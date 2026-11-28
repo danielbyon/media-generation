@@ -308,6 +308,7 @@ def build_parser() -> argparse.ArgumentParser:
     inference_enqueue.add_argument("--request-file", required=True, type=Path)
     inference_enqueue.add_argument("--deadline-seconds", type=float, default=300.0)
     inference_enqueue.add_argument("--runtime-config", required=True, type=Path)
+    inference_enqueue.add_argument("--runtime-qualification", required=True, type=Path)
     inference_enqueue.add_argument("--inventory-report", required=True, type=Path)
     inference_enqueue.add_argument("--admission-policy", required=True, type=Path)
     inference_enqueue.add_argument("--workload-demands", required=True, type=Path)
@@ -798,6 +799,9 @@ def _run_inference(options: argparse.Namespace) -> int:
         )
         service_arguments = {
             "configuration": _load_llama_cpp_configuration(options.runtime_config),
+            "runtime_qualification": _load_runtime_qualifications(
+                options.runtime_qualification
+            ),
             "admission_profile": profile,
             "workload_demand": _load_inference_workload_demands(
                 options.workload_demands
@@ -805,9 +809,6 @@ def _run_inference(options: argparse.Namespace) -> int:
         }
         if command == "worker":
             service_arguments.update(
-                runtime_qualification=_load_runtime_qualifications(
-                    options.runtime_qualification
-                ),
                 candidate_declaration_path=options.candidate,
                 candidate_trusted_evidence=parse_trusted_evidence(
                     options.trusted_evidence

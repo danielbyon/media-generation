@@ -30,7 +30,7 @@ from .privacy import (
     LLAMA_CPP_TOOL_ID,
     invocation_privacy_settings,
 )
-from .supervisor import CapturedStdout, ProcessObservation, ProcessSupervisor
+from .supervisor import CapturedStreams, ProcessObservation, ProcessSupervisor
 
 LLAMA_CPP_SOURCE_COMMIT = "1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e"
 _EXPECTED_SOURCE_VERSION = f"{LLAMA_CPP_SOURCE_COMMIT}+single-turn-v1"
@@ -463,6 +463,38 @@ class RuntimeQualification:
         if prepared.runtime_config != configuration:
             raise RuntimeQualificationError("qualification is bound to another configuration")
 
+        return self._require_bindings(
+            configuration,
+            prepared.request.kind,
+            expected_schema_sha256=prepared.schema_sha256,
+        )
+
+    def require_for_admission(
+        self,
+        configuration: LlamaCppConfiguration,
+        kind: InferenceKind,
+    ) -> "DispatchQualificationReceipt":
+        """Check existing evidence before a matching workload enters the queue."""
+        if not isinstance(configuration, LlamaCppConfiguration):
+            raise TypeError("configuration must be a LlamaCppConfiguration")
+        if not isinstance(kind, InferenceKind):
+            raise TypeError("kind must be an InferenceKind")
+        _verify_component_hashes(configuration)
+        return self._require_bindings(
+            configuration,
+            kind,
+            expected_schema_sha256=response_contract(kind)["schema_sha256"],
+        )
+
+    def _require_bindings(
+        self,
+        configuration: LlamaCppConfiguration,
+        kind: InferenceKind,
+        *,
+        expected_schema_sha256: str,
+    ) -> "DispatchQualificationReceipt":
+        """Match all qualification records to one runtime, kind, and bound."""
+
         binary_sha256 = _sha256_file(configuration.executable_path)
         model_sha256 = configuration.model_component.sha256
         projector_sha256 = configuration.projector_component.sha256
@@ -480,8 +512,10 @@ class RuntimeQualification:
             or stream.source_version != LLAMA_CPP_SOURCE_VERSION
             or stream.model_sha256 != model_sha256
             or stream.projector_sha256 != projector_sha256
-            or stream.inference_kind is not prepared.request.kind
-            or stream.schema_sha256 != prepared.schema_sha256
+            or stream.inference_kind is not kind
+            or stream.schema_sha256 != expected_schema_sha256
+            or stream.stdout_contract != _STREAM_STDOUT_CONTRACT
+            or stream.stderr_contract != _STREAM_STDERR_CONTRACT
         ):
             raise RuntimeQualificationError("response stream evidence does not match invocation")
 
@@ -509,7 +543,7 @@ class RuntimeQualification:
             or resources.max_image_pixels
             != (
                 MAX_INFERENCE_IMAGE_PIXELS
-                if prepared.request.kind is InferenceKind.VISION
+                if kind is InferenceKind.VISION
                 else None
             )
             or resources.measured_peak_bytes > resources.available_memory_bytes
@@ -685,7 +719,7 @@ def execute_invocation(
     if not isinstance(supervisor, ProcessSupervisor):
         raise TypeError("supervisor must be a ProcessSupervisor")
     receipt = qualification.require_for(prepared.runtime_config, prepared)
-    captured = supervisor.run_capturing_stdout(
+    captured = supervisor.run_capturing_streams(
         prepared.argv,
         env=prepared.environment,
         cwd=prepared.workspace,
@@ -811,7 +845,7 @@ def _validate_prepared_invocation(prepared: PreparedInvocation) -> None:
 
 def _validate_captured(
     prepared: PreparedInvocation,
-    captured: CapturedStdout,
+    captured: CapturedStreams,
 ) -> ResponseResult:
     if captured.observation.stdout_bytes != len(captured.stdout_prefix):
         return ResponseResult(ResponseCategory.RESPONSE_CAPTURE_OVERFLOW)

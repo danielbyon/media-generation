@@ -22,6 +22,7 @@ from media_generation.privacy import LLAMA_CPP_SOURCE_VERSION
             [
                 "--idempotency-key", "vision-request-1", "--request-file", "request.json",
                 "--runtime-config", "runtime.json",
+                "--runtime-qualification", "qualification.json",
                 "--inventory-report", "inventory.json",
                 "--admission-policy", "policy.json",
                 "--workload-demands", "demands.json",
@@ -328,12 +329,16 @@ def test_enqueue_command_keeps_prompt_out_of_json_output_and_uses_request_file(
     monkeypatch.setitem(sys.modules, "media_generation.inference_service", module)
     configuration = object()
     admission_profile = object()
+    runtime_qualifications = {InferenceKind.TEXT: object()}
     workload_demands = {InferenceKind.TEXT: object()}
     monkeypatch.setattr(
         cli_module, "_load_llama_cpp_configuration", lambda _: configuration
     )
     monkeypatch.setattr(
         cli_module, "load_admission_profile", lambda *_: admission_profile
+    )
+    monkeypatch.setattr(
+        cli_module, "_load_runtime_qualifications", lambda _: runtime_qualifications
     )
     monkeypatch.setattr(
         cli_module, "_load_inference_workload_demands", lambda _: workload_demands
@@ -344,6 +349,7 @@ def test_enqueue_command_keeps_prompt_out_of_json_output_and_uses_request_file(
             "inference", "enqueue", "--db", str(tmp_path / "jobs.sqlite"),
             "--idempotency-key", "request-1", "--request-file", str(request_file),
             "--runtime-config", "runtime.json",
+            "--runtime-qualification", "qualification.json",
             "--inventory-report", "inventory.json",
             "--admission-policy", "policy.json",
             "--workload-demands", "demands.json",
@@ -355,6 +361,7 @@ def test_enqueue_command_keeps_prompt_out_of_json_output_and_uses_request_file(
     assert calls["request"][1].prompt == prompt
     assert calls["init"][2] == {
         "configuration": configuration,
+        "runtime_qualification": runtime_qualifications,
         "admission_profile": admission_profile,
         "workload_demand": workload_demands,
     }

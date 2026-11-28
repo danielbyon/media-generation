@@ -401,7 +401,7 @@ def test_dispatch_requires_records_before_calling_the_supervisor(
         class _UnusedSupervisor:
             calls = 0
 
-            def run_capturing_stdout(self, *args: object, **kwargs: object) -> None:
+            def run_capturing_streams(self, *args: object, **kwargs: object) -> None:
                 self.calls += 1
                 raise AssertionError("dispatch must be blocked before spawn")
 
@@ -445,7 +445,7 @@ def test_dispatch_rejects_modified_process_arguments_before_supervision(
             def __init__(self) -> None:
                 self.calls = 0
 
-            def run_capturing_stdout(self, *args: object, **kwargs: object) -> None:
+            def run_capturing_streams(self, *args: object, **kwargs: object) -> None:
                 self.calls += 1
                 raise AssertionError("modified arguments must be rejected first")
 
@@ -493,7 +493,7 @@ def test_dispatch_rechecks_component_hashes_before_supervision(
             def __init__(self) -> None:
                 self.calls = 0
 
-            def run_capturing_stdout(self, *args: object, **kwargs: object) -> None:
+            def run_capturing_streams(self, *args: object, **kwargs: object) -> None:
                 self.calls += 1
                 raise AssertionError("changed component must be rejected first")
 

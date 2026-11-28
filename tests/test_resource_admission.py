@@ -15,6 +15,7 @@ def inventory_report(
     *,
     topology_class: str = "unified_shared",
     system_total_bytes: int = 64 * GIB,
+    mode: str = "replay",
     allocatable_pools: list[dict[str, object]] | None = None,
     sharing_relationships: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
@@ -54,7 +55,7 @@ def inventory_report(
         "schema_version": 1,
         "run": {
             "run_id": "inv_fixture",
-            "mode": "replay",
+            "mode": mode,
             "configuration": "configured",
             "status_reasons": [],
         },
@@ -101,7 +102,7 @@ def inventory_report(
             "report_written": True,
             "host_inventory_status": "ok",
             "configuration_inspection": "configured",
-            "evidence_origin": "synthetic_replay",
+            "evidence_origin": "synthetic_replay" if mode == "replay" else "local_host",
             "apex_verification": "unverified",
             "apex_verification_reason": "live_apex_inventory_not_performed",
             "capability_qualification": "unverified",

@@ -133,7 +133,7 @@ def _service(
     started_marker: Path | None = None,
 ) -> tuple[InferenceService, LlamaCppRequest, Path]:
     profile = build_admission_profile(
-        inventory_report(),
+        inventory_report(mode="local"),
         parse_admission_policy(
             {
                 "schema": "media-generation.admission-policy",
@@ -199,19 +199,6 @@ def _service(
         candidate_declaration_path=candidate_path,
         admission_profile=profile,
         workload_demand={kind: demand},
-    )
-    capacity = evaluate_admission(profile, demand)
-    assert capacity.status == "queued"
-    service._admission_for = lambda _kind, _privacy: PendingAdmission(
-        profile=profile,
-        demand=demand,
-        decision=capacity.status,
-        reason=capacity.reason,
-        required_bytes=capacity.required_bytes,
-        unknown_reasons=capacity.unknown_reasons,
-    )
-    service.admission_profile = replace(
-        profile, apex_qualification="ready", apex_evidence=True
     )
     return service, request, counter_file
 

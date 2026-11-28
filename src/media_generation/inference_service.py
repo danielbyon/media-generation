@@ -27,7 +27,6 @@ from .inference import (
     response_contract,
 )
 from .llama_cpp import (
-    LLAMA_CPP_SOURCE_VERSION,
     MAX_CONTEXT_TOKENS,
     MAX_INFERENCE_IMAGE_PIXELS,
     DispatchQualificationReceipt,
@@ -686,7 +685,7 @@ class InferenceService:
                 required_bytes=decision.required_bytes,
                 unknown_reasons=("workload_context_mismatch",),
             )
-        if profile.apex_qualification != "ready" or profile.apex_evidence is not True:
+        if profile.origin != "local_host":
             return PendingAdmission(
                 profile=profile,
                 demand=demand,
@@ -694,6 +693,39 @@ class InferenceService:
                 reason="apex_evidence_missing",
                 required_bytes=decision.required_bytes,
                 unknown_reasons=("apex_evidence_missing",),
+            )
+        qualification = self.runtime_qualifications.get(kind)
+        if qualification is None:
+            return PendingAdmission(
+                profile=profile,
+                demand=demand,
+                decision="blocked",
+                reason="runtime_qualification_missing",
+                required_bytes=decision.required_bytes,
+                unknown_reasons=("runtime_qualification_missing",),
+            )
+        try:
+            qualification.require_for_admission(configuration, kind)
+        except (RuntimeQualificationError, OSError, ValueError, TypeError):
+            return PendingAdmission(
+                profile=profile,
+                demand=demand,
+                decision="blocked",
+                reason="runtime_qualification_mismatch",
+                required_bytes=decision.required_bytes,
+                unknown_reasons=("runtime_qualification_mismatch",),
+            )
+        if (
+            demand.system_ram_bytes + demand.accelerator_memory_bytes
+            < qualification.resources.measured_peak_bytes
+        ):
+            return PendingAdmission(
+                profile=profile,
+                demand=demand,
+                decision="blocked",
+                reason="workload_demand_below_qualified_peak",
+                required_bytes=decision.required_bytes,
+                unknown_reasons=("workload_demand_below_qualified_peak",),
             )
         if privacy.status is not PrivacyComplianceStatus.PASS:
             return PendingAdmission(
@@ -1002,7 +1034,7 @@ class InferenceService:
             raise _PreflightBlocked("workload_context_mismatch")
         if profile.status != "ready":
             raise _PreflightBlocked("admission_profile_not_ready")
-        if profile.apex_qualification != "ready" or profile.apex_evidence is not True:
+        if profile.origin != "local_host":
             raise _PreflightBlocked("apex_evidence_missing")
         configuration_fingerprint = _normal_fingerprint(
             configuration.hardware_fingerprint_sha256
@@ -1143,10 +1175,9 @@ class InferenceService:
         if configuration is None:
             return False
         engine = declaration.engine
-        if (
-            engine.id != "llama.cpp"
-            or engine.version != LLAMA_CPP_SOURCE_VERSION
-        ):
+        # The declaration uses the upstream release tag; runtime evidence pins
+        # the patched source and binary.
+        if engine.id != "llama.cpp":
             return False
         try:
             executable = engine.executable.resolved_path(declaration.root_index)

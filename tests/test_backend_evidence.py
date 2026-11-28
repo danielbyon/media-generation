@@ -985,7 +985,7 @@ def test_supervisor_can_return_bounded_stdout_without_persisting_response_text(
         expected_argv=argv,
         expected_environment={},
         drain_timeout_seconds=0.2,
-    ).run_capturing_stdout(
+    ).run_capturing_streams(
         argv,
         env={},
         cwd=tmp_path,
@@ -997,6 +997,43 @@ def test_supervisor_can_return_bounded_stdout_without_persisting_response_text(
     assert result.observation.stdout_sha256 == hashlib.sha256(payload).hexdigest()
     assert authority.observations == [result.observation]
     assert "stdout_prefix" not in result.observation.to_mapping()
+
+
+def test_supervisor_can_capture_bounded_stderr_for_private_diagnostics(
+    tmp_path: Path,
+) -> None:
+    stdout = b'{"status":"ok"}'
+    stderr = b"runtime diagnostic details"
+    argv = [
+        sys.executable,
+        "-c",
+        (
+            "import sys; "
+            f"sys.stdout.buffer.write({stdout!r}); "
+            f"sys.stderr.buffer.write({stderr!r})"
+        ),
+    ]
+    authority = _TestAuthority("att_bounded_diagnostics")
+
+    result = ProcessSupervisor(
+        authority,
+        expected_argv=argv,
+        expected_environment={},
+        drain_timeout_seconds=0.2,
+    ).run_capturing_streams(
+        argv,
+        env={},
+        cwd=tmp_path,
+        max_stdout_bytes=64,
+        max_stderr_bytes=9,
+    )
+
+    assert result.stdout_prefix == stdout
+    assert result.stderr_prefix == stderr[:9]
+    assert result.observation.stdout_bytes == len(stdout)
+    assert result.observation.stderr_bytes == len(stderr)
+    assert result.observation.stderr_sha256 == hashlib.sha256(stderr).hexdigest()
+    assert "stderr_prefix" not in result.observation.to_mapping()
 
 
 def test_supervisor_returns_despite_surviving_grandchild(tmp_path: Path) -> None:

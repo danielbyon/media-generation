@@ -66,9 +66,14 @@ def _configuration(tmp_path: Path, profile) -> LlamaCppConfiguration:
     )
 
 
-def _admission(kind: InferenceKind, *, context_tokens: int = 4096):
+def _admission(
+    kind: InferenceKind,
+    *,
+    context_tokens: int = 4096,
+    inventory_mode: str = "replay",
+):
     profile = build_admission_profile(
-        inventory_report(),
+        inventory_report(mode=inventory_mode),
         parse_admission_policy(
             {
                 "schema": "media-generation.admission-policy",
@@ -85,6 +90,62 @@ def _admission(kind: InferenceKind, *, context_tokens: int = 4096):
     demand_payload["context"] = {"status": "known", "tokens": context_tokens}
     demand = parse_workload_demand(demand_payload)
     return profile, demand
+
+
+def _runtime_qualification(tmp_path: Path, kind: InferenceKind, profile):
+    configuration = _configuration(tmp_path, profile)
+    workspace = tmp_path / f"{kind.value}-qualification-workspace"
+    workspace.mkdir(mode=0o700)
+    request = LlamaCppRequest(kind, "A deterministic qualification fixture.")
+    with private_workspace(workspace) as invocation_workspace:
+        prepared = prepare_invocation(
+            configuration, request, workspace=invocation_workspace
+        )
+        qualification = _qualification(configuration, prepared)
+    return configuration, qualification
+
+
+def test_candidate_release_tag_matches_exact_runtime_by_binary_identity(
+    tmp_path: Path,
+) -> None:
+    profile, _ = _admission(InferenceKind.TEXT)
+    configuration = _configuration(tmp_path, profile)
+    service = InferenceService(
+        database_path=tmp_path / "candidate-binding.sqlite3",
+        output_directory=tmp_path / "candidate-binding-output",
+        configuration=configuration,
+    )
+
+    def declared_file(path: Path):
+        return SimpleNamespace(
+            resolved_path=lambda _roots: path,
+            size_bytes=path.stat().st_size,
+            sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        )
+
+    declaration = SimpleNamespace(
+        engine=SimpleNamespace(
+            id="llama.cpp",
+            version="b9000",
+            executable=declared_file(configuration.executable_path),
+        ),
+        components=[
+            SimpleNamespace(
+                role=component.role,
+                artifact=declared_file(component.path),
+            )
+            for component in (
+                configuration.model_component,
+                configuration.projector_component,
+            )
+        ],
+        root_index={},
+    )
+
+    assert service._candidate_matches_configuration(declaration)
+
+    declaration.engine.executable.sha256 = "0" * 64
+    assert not service._candidate_matches_configuration(declaration)
 
 
 def test_management_operations_do_not_require_a_runtime_configuration(
@@ -195,6 +256,136 @@ def test_missing_apex_evidence_blocks_before_claim(tmp_path: Path) -> None:
     provenance = service.provenance(str(queued["job_id"]))
     assert provenance["attempts"] == []
     assert provenance["execution"]["resource_state"] == "available"
+
+
+def test_t06_admission_accepts_matching_runtime_evidence_without_profile_override(
+    tmp_path: Path,
+) -> None:
+    profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
+    configuration, qualification = _runtime_qualification(
+        tmp_path, InferenceKind.TEXT, profile
+    )
+    service = InferenceService(
+        database_path=tmp_path / "matching-evidence.sqlite3",
+        output_directory=tmp_path / "matching-evidence-output",
+        configuration=configuration,
+        runtime_qualification={InferenceKind.TEXT: qualification},
+        admission_profile=profile,
+        workload_demand={InferenceKind.TEXT: demand},
+    )
+
+    queued = service.enqueue(
+        "matching-runtime-evidence",
+        LlamaCppRequest(InferenceKind.TEXT, "A deterministic source."),
+    )
+
+    assert queued["status"] == "queued"
+    assert profile.apex_qualification == "unverified"
+    assert profile.apex_evidence is False
+
+
+def test_t06_admission_rejects_missing_runtime_evidence(tmp_path: Path) -> None:
+    profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
+    service = InferenceService(
+        database_path=tmp_path / "missing-runtime-evidence.sqlite3",
+        output_directory=tmp_path / "missing-runtime-evidence-output",
+        configuration=_configuration(tmp_path, profile),
+        admission_profile=profile,
+        workload_demand={InferenceKind.TEXT: demand},
+    )
+
+    queued = service.enqueue(
+        "missing-runtime-evidence",
+        LlamaCppRequest(InferenceKind.TEXT, "A deterministic source."),
+    )
+
+    assert queued["status"] == "blocked"
+    assert queued["reason"] == "runtime_qualification_missing"
+
+
+def test_t06_admission_rejects_synthetic_inventory_with_runtime_evidence(
+    tmp_path: Path,
+) -> None:
+    profile, demand = _admission(InferenceKind.TEXT)
+    configuration, qualification = _runtime_qualification(
+        tmp_path, InferenceKind.TEXT, profile
+    )
+    service = InferenceService(
+        database_path=tmp_path / "synthetic-inventory.sqlite3",
+        output_directory=tmp_path / "synthetic-inventory-output",
+        configuration=configuration,
+        runtime_qualification={InferenceKind.TEXT: qualification},
+        admission_profile=profile,
+        workload_demand={InferenceKind.TEXT: demand},
+    )
+
+    queued = service.enqueue(
+        "synthetic-inventory",
+        LlamaCppRequest(InferenceKind.TEXT, "A deterministic source."),
+    )
+
+    assert queued["status"] == "blocked"
+    assert queued["reason"] == "apex_evidence_missing"
+
+
+def test_t06_admission_rejects_runtime_evidence_for_another_kind(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
+    configuration, qualification = _runtime_qualification(
+        tmp_path, InferenceKind.TEXT, profile
+    )
+    mismatched = replace(
+        qualification,
+        response_stream=replace(
+            qualification.response_stream,
+            inference_kind=InferenceKind.VISION,
+        ),
+    )
+    service = InferenceService(
+        database_path=tmp_path / "wrong-kind.sqlite3",
+        output_directory=tmp_path / "wrong-kind-output",
+        configuration=configuration,
+        runtime_qualification={InferenceKind.TEXT: mismatched},
+        admission_profile=profile,
+        workload_demand={InferenceKind.TEXT: demand},
+    )
+
+    queued = service.enqueue(
+        "wrong-kind-qualification",
+        LlamaCppRequest(InferenceKind.TEXT, "A deterministic source."),
+    )
+
+    assert queued["status"] == "blocked"
+    assert queued["reason"] == "runtime_qualification_mismatch"
+
+
+def test_t06_admission_rejects_changed_model_component_bytes(tmp_path: Path) -> None:
+    profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
+    configuration, qualification = _runtime_qualification(
+        tmp_path, InferenceKind.TEXT, profile
+    )
+    configuration.model_component.path.write_bytes(b"changed checkpoint bytes")
+    service = InferenceService(
+        database_path=tmp_path / "changed-model.sqlite3",
+        output_directory=tmp_path / "changed-model-output",
+        configuration=configuration,
+        runtime_qualification={InferenceKind.TEXT: qualification},
+        admission_profile=profile,
+        workload_demand={InferenceKind.TEXT: demand},
+    )
+
+    queued = service.enqueue(
+        "changed-model-component",
+        LlamaCppRequest(InferenceKind.TEXT, "A deterministic source."),
+    )
+
+    assert queued == {
+        "status": "preflight_blocked",
+        "reason": "request_validation_failed",
+    }
 
 
 def test_vision_enqueue_persists_image_identity_and_redacts_public_provenance(
@@ -318,8 +509,7 @@ def _preflight_inputs(service: InferenceService, request: LlamaCppRequest):
 
 
 def test_preflight_requires_qualification_for_the_request_kind(tmp_path: Path) -> None:
-    profile, demand = _admission(InferenceKind.TEXT)
-    profile = replace(profile, apex_qualification="ready", apex_evidence=True)
+    profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
     configuration = _configuration(tmp_path, profile)
     service = InferenceService(
         database_path=tmp_path / "inference.sqlite3",
@@ -340,8 +530,7 @@ def test_preflight_requires_qualification_for_the_request_kind(tmp_path: Path) -
 
 
 def test_preflight_rejects_missing_candidate_before_claim(tmp_path: Path) -> None:
-    profile, demand = _admission(InferenceKind.TEXT)
-    profile = replace(profile, apex_qualification="ready", apex_evidence=True)
+    profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
     configuration = _configuration(tmp_path, profile)
     output_directory = tmp_path / "output"
     output_directory.mkdir()
@@ -367,8 +556,9 @@ def test_preflight_rejects_missing_candidate_before_claim(tmp_path: Path) -> Non
 
 
 def test_preflight_rejects_persisted_demand_with_wrong_context(tmp_path: Path) -> None:
-    profile, demand = _admission(InferenceKind.TEXT, context_tokens=2048)
-    profile = replace(profile, apex_qualification="ready", apex_evidence=True)
+    profile, demand = _admission(
+        InferenceKind.TEXT, context_tokens=2048, inventory_mode="local"
+    )
     configuration = _configuration(tmp_path, profile)
     output_directory = tmp_path / "output"
     output_directory.mkdir()
@@ -394,8 +584,7 @@ def test_preflight_rejects_persisted_demand_with_wrong_context(tmp_path: Path) -
 
 
 def test_preflight_blocks_nonpassing_application_privacy(tmp_path: Path, monkeypatch) -> None:
-    profile, demand = _admission(InferenceKind.TEXT)
-    profile = replace(profile, apex_qualification="ready", apex_evidence=True)
+    profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
     configuration = _configuration(tmp_path, profile)
     output_directory = tmp_path / "output"
     output_directory.mkdir()

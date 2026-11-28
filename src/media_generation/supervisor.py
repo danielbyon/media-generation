@@ -42,6 +42,7 @@ from .errors import BackendEvidenceError, BackendPreparationError
 
 _CAPTURE_BYTES = 2048
 _MAX_STDOUT_CAPTURE_BYTES = 1024 * 1024
+_MAX_STDERR_CAPTURE_BYTES = 64 * 1024
 _READ_BYTES = 65536
 _PROBE_BYTES = 262144
 _DEFAULT_DRAIN_TIMEOUT_SECONDS = 1.0
@@ -137,11 +138,20 @@ class ProcessObservation:
 
 
 @dataclass(frozen=True, slots=True)
-class CapturedStdout:
-    """Return a bounded response prefix beside text-free process evidence."""
+class CapturedStreams:
+    """Return bounded stream prefixes beside text-free process evidence."""
 
     observation: ProcessObservation
     stdout_prefix: bytes
+    stderr_prefix: bytes = b""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.stdout_prefix, bytes):
+            raise TypeError("stdout_prefix must be bytes")
+        if not isinstance(self.stderr_prefix, bytes):
+            raise TypeError("stderr_prefix must be bytes")
+        if len(self.stderr_prefix) > _MAX_STDERR_CAPTURE_BYTES:
+            raise ValueError("stderr_prefix exceeds the diagnostic capture limit")
 
 
 class ExecutionEvidenceAuthority(ABC):
@@ -377,26 +387,29 @@ class ProcessSupervisor:
             argv, env, already_used_message="supervisor run may be called only once"
         )
         process = self._spawn_and_record_launch(actual_argv, actual_environment, cwd)
-        _, observation, _ = self._finish_child(
+        _, observation, _, _ = self._finish_child(
             process,
             actual_argv,
             started,
         )
         return observation
 
-    def run_capturing_stdout(
+    def run_capturing_streams(
         self,
         argv: Sequence[str],
         *,
         env: Mapping[str, str],
         cwd: Path,
         max_stdout_bytes: int,
-    ) -> CapturedStdout:
-        """Run once and return a bounded stdout prefix in memory.
+        max_stderr_bytes: int = 0,
+    ) -> CapturedStreams:
+        """Run once with bounded in-memory stream prefixes.
 
         The persisted observation retains the full stream digest and byte count
-        without response text. Callers must compare the byte count with the
-        retained prefix length before parsing a possibly incomplete stream.
+        without stream text. Diagnostic callers may request a bounded stderr
+        prefix for private failure analysis. Callers must compare byte counts
+        with retained prefix lengths before parsing either possibly truncated
+        stream.
         """
         if (
             isinstance(max_stdout_bytes, bool)
@@ -406,17 +419,27 @@ class ProcessSupervisor:
             raise ValueError(
                 f"max_stdout_bytes must be between 1 and {_MAX_STDOUT_CAPTURE_BYTES}"
             )
+        if (
+            isinstance(max_stderr_bytes, bool)
+            or not isinstance(max_stderr_bytes, int)
+            or not 0 <= max_stderr_bytes <= _MAX_STDERR_CAPTURE_BYTES
+        ):
+            raise ValueError(
+                "max_stderr_bytes must be between 0 and "
+                f"{_MAX_STDERR_CAPTURE_BYTES}"
+            )
         actual_argv, actual_environment, started = self._begin_invocation(
             argv, env, already_used_message="supervisor run may be called only once"
         )
         process = self._spawn_and_record_launch(actual_argv, actual_environment, cwd)
-        _, observation, stdout_prefix = self._finish_child(
+        _, observation, stdout_prefix, stderr_prefix = self._finish_child(
             process,
             actual_argv,
             started,
             stdout_capture_bytes=max_stdout_bytes,
+            stderr_capture_bytes=max_stderr_bytes,
         )
-        return CapturedStdout(observation, stdout_prefix)
+        return CapturedStreams(observation, stdout_prefix, stderr_prefix)
 
     def run_managed(
         self,
@@ -453,7 +476,7 @@ class ProcessSupervisor:
             already_used_message="supervisor execution may be called only once",
         )
         process = self._spawn_and_record_launch(actual_argv, actual_environment, cwd)
-        callback_result, observation, _ = self._finish_child(
+        callback_result, observation, _, _ = self._finish_child(
             process,
             actual_argv,
             started,
@@ -558,7 +581,8 @@ class ProcessSupervisor:
         listener_owner_pid: Callable[[str, int], int] | None = None,
         shutdown_timeout_seconds: float = 5.0,
         stdout_capture_bytes: int = 0,
-    ) -> tuple[object, ProcessObservation, bytes]:
+        stderr_capture_bytes: int = 0,
+    ) -> tuple[object, ProcessObservation, bytes, bytes]:
         """Drain, reap, and persist common direct-child completion evidence.
 
         ``run`` leaves a finite process to exit on its own. ``run_managed``
@@ -568,7 +592,9 @@ class ProcessSupervisor:
         stdout_capture = _PipeCapture(
             stdout_capture_bytes if stdout_capture_bytes else _CAPTURE_BYTES
         )
-        stderr_capture = _PipeCapture()
+        stderr_capture = _PipeCapture(
+            stderr_capture_bytes if stderr_capture_bytes else _CAPTURE_BYTES
+        )
         drain_result: list[tuple[int, bool, bool]] = []
         drain_error: list[BaseException] = []
 
@@ -679,7 +705,10 @@ class ProcessSupervisor:
         captured_prefix = (
             stdout_capture.prefix if stdout_capture_bytes else b""
         )
-        return callback_result, observation, captured_prefix
+        captured_stderr_prefix = (
+            stderr_capture.prefix if stderr_capture_bytes else b""
+        )
+        return callback_result, observation, captured_prefix, captured_stderr_prefix
 
     def _drain_until_reaped(
         self,
