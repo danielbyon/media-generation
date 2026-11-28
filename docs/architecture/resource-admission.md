@@ -207,5 +207,43 @@ prove that a particular APEX machine reports the topology described above, that
 an inference engine uses only admitted memory, or that a production workload
 fits.
 
-APEX-specific qualification remains **UNVERIFIED** until independently collected
-host evidence and real-tool execution evidence demonstrate it.
+The inventory's APEX verification and capability fields remain **UNVERIFIED**
+until their own gates are satisfied. Workload-specific runtime qualification is
+recorded separately for local text and vision inference.
+
+## 7. Local text and vision inference
+
+The local llama.cpp queue uses the same capacity profile, workload demand, and
+`execution_resource` row. Both `inference enqueue` and `inference worker`
+require a `--runtime-qualification` file with a record for each queued kind.
+
+At enqueue, the service accepts only a `local_host` profile whose environment
+fingerprint matches the runtime configuration. The requested kind's
+qualification must match the llama.cpp source version and executable hash, the
+checkpoint and projector hashes, hardware fingerprint, response schema, token,
+context and image limits, and measured memory. The declared demand must cover
+the measured peak and fit the conservative capacity profile.
+
+The profile's `apex_qualification` stays `unverified`; runtime evidence does
+not rewrite inventory status. The service rejects `synthetic_replay` profiles.
+A text record cannot qualify vision, and a vision record cannot qualify text.
+Before spawning the runtime, the worker repeats the binding checks against the
+prepared invocation and verifies the candidate using its trusted evidence.
+
+This path reserves and releases `execution_resource`, the single heavyweight
+execution authority.
+
+For example:
+
+```sh
+media-generation inference enqueue \
+  --db ./state/jobs.sqlite3 \
+  --output-dir /var/lib/media-generation/private-stage \
+  --idempotency-key request-001 \
+  --request-file ./request.json \
+  --runtime-config ./runtime.json \
+  --runtime-qualification ./runtime-qualification.json \
+  --inventory-report ./inventory.json \
+  --admission-policy ./admission-policy.json \
+  --workload-demands ./workload-demands.json
+```

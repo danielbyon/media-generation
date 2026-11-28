@@ -1,0 +1,762 @@
+from __future__ import annotations
+
+import pytest
+
+from media_generation.cli import (
+    MAX_INFERENCE_REQUEST_FILE_BYTES,
+    _load_llama_cpp_configuration,
+    _load_inference_workload_demands,
+    _parse_inference_request_file,
+    build_parser,
+)
+from media_generation.errors import InputValidationError
+from media_generation.inference import InferenceKind, response_contract
+from media_generation.privacy import LLAMA_CPP_SOURCE_VERSION
+
+
+@pytest.mark.parametrize(
+    ("action", "arguments"),
+    [
+        (
+            "enqueue",
+            [
+                "--output-dir", "/tmp/private-stage",
+                "--idempotency-key", "vision-request-1", "--request-file", "request.json",
+                "--runtime-config", "runtime.json",
+                "--runtime-qualification", "qualification.json",
+                "--inventory-report", "inventory.json",
+                "--admission-policy", "policy.json",
+                "--workload-demands", "demands.json",
+            ],
+        ),
+        (
+            "worker",
+            [
+                "--output-dir", "/tmp/private-stage",
+                "--runtime-config", "runtime.json",
+                "--runtime-qualification", "qualification.json",
+                "--candidate", "candidate.json",
+                "--trusted-evidence", "trusted.json",
+                "--inventory-report", "inventory.json",
+                "--admission-policy", "policy.json",
+                "--workload-demands", "demands.json",
+            ],
+        ),
+        ("cancel", ["--job-id", "job-1"]),
+        ("recover", ["--output-dir", "private-stage"]),
+        ("provenance", ["--job-id", "job-1"]),
+    ],
+)
+def test_parser_exposes_inference_lifecycle_commands(action, arguments):
+    options = build_parser().parse_args(
+        ["inference", action, "--db", "state.sqlite", *arguments]
+    )
+
+    assert options.command == "inference"
+    assert options.inference_command == action
+
+
+def test_enqueue_requires_output_dir_to_bind_worker_staging_path():
+    with pytest.raises(SystemExit) as error:
+        build_parser().parse_args(
+            [
+                "inference", "enqueue", "--db", "state.sqlite",
+                "--idempotency-key", "request-1", "--request-file", "request.json",
+                "--runtime-config", "runtime.json",
+                "--runtime-qualification", "qualification.json",
+                "--inventory-report", "inventory.json",
+                "--admission-policy", "policy.json",
+                "--workload-demands", "demands.json",
+            ]
+        )
+
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("action", "arguments"),
+    [
+        (
+            "enqueue",
+            [
+                "--output-dir", "private-stage",
+                "--idempotency-key", "request-1", "--request-file", "request.json",
+                "--runtime-config", "runtime.json",
+                "--runtime-qualification", "qualification.json",
+                "--inventory-report", "inventory.json",
+                "--admission-policy", "policy.json",
+                "--workload-demands", "demands.json",
+            ],
+        ),
+        (
+            "worker",
+            [
+                "--output-dir", "private-stage",
+                "--runtime-config", "runtime.json",
+                "--runtime-qualification", "qualification.json",
+                "--candidate", "candidate.json",
+                "--trusted-evidence", "trusted.json",
+                "--inventory-report", "inventory.json",
+                "--admission-policy", "policy.json",
+                "--workload-demands", "demands.json",
+            ],
+        ),
+    ],
+)
+def test_inference_working_directory_must_be_absolute(action, arguments):
+    with pytest.raises(SystemExit) as error:
+        build_parser().parse_args(
+            ["inference", action, "--db", "state.sqlite", *arguments]
+        )
+
+    assert error.value.code == 2
+
+
+def test_request_file_parses_a_vision_request_without_cli_prompt_arguments(tmp_path):
+    request_file = tmp_path / "request.json"
+    request_file.write_text(
+        '{"kind":"vision","prompt":"Describe the scene",'
+        '"image_path":"photo.png"}',
+        encoding="utf-8",
+    )
+
+    request = _parse_inference_request_file(request_file)
+
+    assert request.kind is InferenceKind.VISION
+    assert request.prompt == "Describe the scene"
+    assert request.image_path == tmp_path / "photo.png"
+
+
+def test_request_file_rejects_duplicate_json_keys(tmp_path):
+    request_file = tmp_path / "request.json"
+    request_file.write_text(
+        '{"kind":"text","kind":"vision","prompt":"hello"}',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(InputValidationError, match="duplicate"):
+        _parse_inference_request_file(request_file)
+
+
+def test_inference_request_file_reads_only_one_byte_past_its_limit(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pathlib import Path
+
+    source = tmp_path / "oversized-request.json"
+    source.write_bytes(b"x" * (MAX_INFERENCE_REQUEST_FILE_BYTES + 1))
+    read_sizes: list[int] = []
+    original_open = Path.open
+
+    class TrackingReader:
+        def __init__(self, handle) -> None:
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args) -> None:
+            self.handle.close()
+
+        def read(self, size: int = -1) -> bytes:
+            read_sizes.append(size)
+            return self.handle.read(size)
+
+    def tracked_open(path, mode="r", *args, **kwargs):
+        return TrackingReader(original_open(path, mode, *args, **kwargs))
+
+    monkeypatch.setattr(
+        Path, "read_bytes", lambda *_args: pytest.fail("unbounded read_bytes was used")
+    )
+    monkeypatch.setattr(Path, "open", tracked_open)
+    with pytest.raises(InputValidationError, match="size limit"):
+        _parse_inference_request_file(source)
+
+    assert read_sizes == [MAX_INFERENCE_REQUEST_FILE_BYTES + 1]
+
+
+def test_runtime_configuration_resolves_component_paths_from_its_file(tmp_path):
+    import hashlib
+    import json
+
+    executable = tmp_path / "llama-cli"
+    model = tmp_path / "model.gguf"
+    projector = tmp_path / "mmproj.gguf"
+    executable.write_bytes(b"runtime")
+    model.write_bytes(b"model")
+    projector.write_bytes(b"projector")
+    digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+    configuration_file = tmp_path / "runtime.json"
+    configuration_file.write_text(
+        json.dumps(
+            {
+                "executable_path": executable.name,
+                "model_component": {
+                    "role": "checkpoint",
+                    "path": model.name,
+                    "sha256": digest(model),
+                },
+                "projector_component": {
+                    "role": "projector",
+                    "path": projector.name,
+                    "sha256": digest(projector),
+                },
+                "max_tokens": 256,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    configuration = _load_llama_cpp_configuration(configuration_file)
+
+    assert configuration.executable_path == executable
+    assert configuration.model_component.path == model
+    assert configuration.projector_component.path == projector
+    assert configuration.max_tokens == 256
+
+
+def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
+    import hashlib
+    import json
+
+    from media_generation.cli import _load_runtime_qualifications
+
+    executable = tmp_path / "llama-cli"
+    executable.write_bytes(b"runtime")
+    model_sha256 = "1" * 64
+    projector_sha256 = "2" * 64
+    executable_sha256 = hashlib.sha256(executable.read_bytes()).hexdigest()
+    hardware_sha256 = "3" * 64
+    source_commit = LLAMA_CPP_SOURCE_VERSION.split("+", 1)[0]
+    patch_sha256 = "4be84c1914029055c9a029b8c31dc6e6b3d769339e3ce6d813647413f5aedb77"
+
+    def write_evidence(name, payload):
+        path = tmp_path / name
+        path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+    build_evidence_path, build_evidence_sha256 = write_evidence(
+        "build-evidence.json",
+        {
+            "schema": "media-generation.t14-llama-cpp-build-evidence",
+            "schema_version": 1,
+            "source": {"commit": source_commit},
+            "patch": {"sha256": patch_sha256},
+            "executable": {
+                "path": str(executable),
+                "sha256": executable_sha256,
+            },
+            "build": {"exit_code": 0},
+        },
+    )
+
+    hardware_evidence_path, hardware_evidence_sha256 = write_evidence(
+        "hardware-evidence.json",
+        {
+            "schema": "media-generation.t14-hardware-compatibility-evidence",
+            "schema_version": 1,
+            "assessment": "compatible",
+            "executable_sha256": executable_sha256,
+            "model_sha256": model_sha256,
+            "projector_sha256": projector_sha256,
+            "hardware_fingerprint_sha256": hardware_sha256,
+            "gpu": "AMD Radeon 8060S Graphics",
+            "gpu_target": "gfx1151",
+            "layers_offloaded": "25/25",
+            "observed_gpu_activity": True,
+        },
+    )
+
+    def qualification(kind):
+        common = {
+            "executable_sha256": executable_sha256,
+            "model_sha256": model_sha256,
+            "projector_sha256": projector_sha256,
+            "hardware_fingerprint_sha256": hardware_sha256,
+        }
+        stream_common = {
+            key: value
+            for key, value in common.items()
+            if key != "hardware_fingerprint_sha256"
+        }
+        schema_sha256 = response_contract(kind)["schema_sha256"]
+        result_path = tmp_path / f"{kind.value}-result.json"
+        result_path.write_text('{"answer":"fixture"}\n', encoding="utf-8")
+        result_sha256 = hashlib.sha256(result_path.read_bytes()).hexdigest()
+        stdout_path = tmp_path / f"{kind.value}-stdout.bin"
+        stdout_path.write_bytes(b'{"answer":"fixture"}\n')
+        stdout_sha256 = hashlib.sha256(stdout_path.read_bytes()).hexdigest()
+        stderr_path = tmp_path / f"{kind.value}-stderr.bin"
+        stderr_path.write_bytes(b"diagnostic\n")
+        stderr_sha256 = hashlib.sha256(stderr_path.read_bytes()).hexdigest()
+        stream_evidence_path, stream_evidence_sha256 = write_evidence(
+            f"{kind.value}-stream-evidence.json",
+            {
+                "schema": "media-generation.t14-response-stream-evidence",
+                "schema_version": 1,
+                "kind": kind.value,
+                "schema_sha256": schema_sha256,
+                "stdout_complete": True,
+                "response_category": "valid_output",
+                "result_sha256": result_sha256,
+                "stdout_sha256": stdout_sha256,
+                "stderr_sha256": stderr_sha256,
+            },
+        )
+        run_evidence_path, run_evidence_sha256 = write_evidence(
+            f"{kind.value}-native-stream-evidence.json",
+            {
+                "schema": "media-generation.t14-native-stream-evidence",
+                    "schema_version": 2,
+                "runtime_source_commit": source_commit,
+                "runtime_patch_sha256": patch_sha256,
+                "executable_sha256": executable_sha256,
+                "model_sha256": model_sha256,
+                "projector_sha256": projector_sha256,
+                "hardware_fingerprint_sha256": hardware_sha256,
+                "attempts": {
+                    kind.value: {
+                        "exit_code": 0,
+                        "max_tokens": 256,
+                        "context_tokens": 4096,
+                        "max_image_pixels": (
+                            8_388_608 if kind is InferenceKind.VISION else None
+                        ),
+                        "process_group_terminated": True,
+                        "stderr_classification": "utf8",
+                            "stderr_path": stderr_path.name,
+                        "response_category": "valid_output",
+                        "result_path": result_path.name,
+                        "result_sha256": result_sha256,
+                        "schema_sha256": schema_sha256,
+                        "stdout_complete": True,
+                            "stdout_path": stdout_path.name,
+                            "stdout_bytes": len(stdout_path.read_bytes()),
+                        "stdout_sha256": stdout_sha256,
+                            "stderr_bytes": len(stderr_path.read_bytes()),
+                        "stderr_sha256": stderr_sha256,
+                    }
+                },
+            },
+        )
+        resource_evidence_path, resource_evidence_sha256 = write_evidence(
+            f"{kind.value}-resource-evidence.json",
+            {
+                "schema": "media-generation.t14-resource-demand-evidence",
+                "schema_version": 2,
+                "kind": kind.value,
+                **common,
+                "method": "max of shared-system MemAvailable drop, GTT delta, and visible VRAM delta; counters are not added",
+                "execution_bounds": {
+                    "max_tokens": 256,
+                    "context_tokens": 4096,
+                    "max_image_pixels": (
+                        8_388_608 if kind is InferenceKind.VISION else None
+                    ),
+                },
+                "measured_peak_bytes": 1024,
+                "available_memory_bytes": 4096,
+                "peak_available_drop_bytes": 1024,
+                "peak_gtt_delta_bytes": 512,
+                "peak_vram_delta_bytes": 128,
+                "gpu_activity_observed": True,
+                "result_sha256": result_sha256,
+                "sample_count": 1,
+                "stop_reason": None,
+            },
+        )
+        return {
+            "build": {
+                "executable_path": executable.name,
+                "source_version": LLAMA_CPP_SOURCE_VERSION,
+                "binary_sha256": executable_sha256,
+                "build_id": f"{source_commit}-gfx1151-{patch_sha256[:12]}",
+                "evidence_path": build_evidence_path.name,
+                "evidence_sha256": build_evidence_sha256,
+            },
+            "response_stream": {
+                **stream_common,
+                "source_version": LLAMA_CPP_SOURCE_VERSION,
+                "inference_kind": kind.value,
+                "schema_sha256": schema_sha256,
+                "stdout_contract": "single-json-document",
+                "stderr_contract": "diagnostics-only",
+                "evidence_path": stream_evidence_path.name,
+                "run_evidence_path": run_evidence_path.name,
+                "run_evidence_sha256": run_evidence_sha256,
+                "evidence_sha256": stream_evidence_sha256,
+            },
+            "hardware": {
+                **common,
+                "assessment": "compatible",
+                "evidence_path": hardware_evidence_path.name,
+                "evidence_sha256": hardware_evidence_sha256,
+            },
+            "resources": {
+                **common,
+                "max_tokens": 256,
+            "context_tokens": 4096,
+            "max_image_pixels": 8_388_608 if kind is InferenceKind.VISION else None,
+                "measured_peak_bytes": 1024,
+                "available_memory_bytes": 4096,
+                "evidence_path": resource_evidence_path.name,
+                "evidence_sha256": resource_evidence_sha256,
+            },
+        }
+
+    qualification_file = tmp_path / "qualification.json"
+    qualification_file.write_text(
+        json.dumps(
+            {
+                InferenceKind.TEXT.value: qualification(InferenceKind.TEXT),
+                InferenceKind.VISION.value: qualification(InferenceKind.VISION),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    qualifications = _load_runtime_qualifications(qualification_file)
+
+    assert set(qualifications) == {InferenceKind.TEXT, InferenceKind.VISION}
+    assert qualifications[InferenceKind.TEXT].response_stream.inference_kind is InferenceKind.TEXT
+    assert qualifications[InferenceKind.VISION].response_stream.inference_kind is InferenceKind.VISION
+    assert qualifications[InferenceKind.TEXT].resources.context_tokens == 4096
+    assert qualifications[InferenceKind.TEXT].resources.max_image_pixels is None
+    assert qualifications[InferenceKind.VISION].resources.context_tokens == 4096
+    assert qualifications[InferenceKind.VISION].resources.max_image_pixels == 8_388_608
+
+    original_build = build_evidence_path.read_bytes()
+    original_qualification = qualification_file.read_bytes()
+    original_executable = executable.read_bytes()
+    replacement_executable = b"replacement runtime"
+    replacement_sha256 = hashlib.sha256(replacement_executable).hexdigest()
+    executable.write_bytes(replacement_executable)
+    build_receipt = json.loads(original_build)
+    build_receipt["executable"]["sha256"] = replacement_sha256
+    build_evidence_path.write_text(
+        json.dumps(build_receipt, sort_keys=True), encoding="utf-8"
+    )
+    replacement_build_evidence_sha256 = hashlib.sha256(
+        build_evidence_path.read_bytes()
+    ).hexdigest()
+    qualification_payload = json.loads(original_qualification)
+    for kind in InferenceKind:
+        qualification_payload[kind.value]["build"][
+            "binary_sha256"
+        ] = replacement_sha256
+        qualification_payload[kind.value]["build"][
+            "evidence_sha256"
+        ] = replacement_build_evidence_sha256
+    qualification_file.write_text(
+        json.dumps(qualification_payload), encoding="utf-8"
+    )
+    with pytest.raises(
+        InputValidationError, match="response stream executable does not match build"
+    ):
+        _load_runtime_qualifications(qualification_file)
+    executable.write_bytes(original_executable)
+    build_evidence_path.write_bytes(original_build)
+    qualification_file.write_bytes(original_qualification)
+
+    original_executable = executable.read_bytes()
+    executable.write_bytes(b"changed runtime")
+    with pytest.raises(InputValidationError, match="runtime executable bytes"):
+        _load_runtime_qualifications(qualification_file)
+    executable.write_bytes(original_executable)
+
+    vision_stdout_path = tmp_path / "vision-stdout.bin"
+    original_stdout = vision_stdout_path.read_bytes()
+    vision_stdout_path.write_bytes(b"different stdout bytes")
+    with pytest.raises(InputValidationError, match="stdout capture bytes"):
+        _load_runtime_qualifications(qualification_file)
+    vision_stdout_path.write_bytes(original_stdout)
+
+    original_build = build_evidence_path.read_bytes()
+    original_runs = {
+        kind: (tmp_path / f"{kind.value}-native-stream-evidence.json").read_bytes()
+        for kind in InferenceKind
+    }
+    original_qualification = qualification_file.read_bytes()
+    unexpected_patch = "f" * 64
+    build_receipt = json.loads(original_build)
+    build_receipt["patch"]["sha256"] = unexpected_patch
+    build_evidence_path.write_text(
+        json.dumps(build_receipt, sort_keys=True), encoding="utf-8"
+    )
+    payload = json.loads(original_qualification)
+    build_digest = hashlib.sha256(build_evidence_path.read_bytes()).hexdigest()
+    for kind in InferenceKind:
+        run_evidence_path = tmp_path / f"{kind.value}-native-stream-evidence.json"
+        run_receipt = json.loads(original_runs[kind])
+        run_receipt["runtime_patch_sha256"] = unexpected_patch
+        run_evidence_path.write_text(
+            json.dumps(run_receipt, sort_keys=True), encoding="utf-8"
+        )
+        payload[kind.value]["build"]["build_id"] = (
+            f"{source_commit}-gfx1151-{unexpected_patch[:12]}"
+        )
+        payload[kind.value]["build"]["evidence_sha256"] = build_digest
+        payload[kind.value]["response_stream"][
+            "run_evidence_sha256"
+        ] = hashlib.sha256(run_evidence_path.read_bytes()).hexdigest()
+    qualification_file.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(InputValidationError, match="pinned patch"):
+        _load_runtime_qualifications(qualification_file)
+    build_evidence_path.write_bytes(original_build)
+    for kind, original_run in original_runs.items():
+        (tmp_path / f"{kind.value}-native-stream-evidence.json").write_bytes(
+            original_run
+        )
+    qualification_file.write_bytes(original_qualification)
+
+    (tmp_path / "vision-result.json").write_text(
+        '{"answer":"changed"}\n', encoding="utf-8"
+    )
+    with pytest.raises(InputValidationError, match="native result bytes"):
+        _load_runtime_qualifications(qualification_file)
+    (tmp_path / "vision-result.json").write_text(
+        '{"answer":"fixture"}\n', encoding="utf-8"
+    )
+
+    payload = json.loads(qualification_file.read_text(encoding="utf-8"))
+    payload[InferenceKind.VISION.value]["resources"]["measured_peak_bytes"] += 1
+    qualification_file.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(
+        InputValidationError, match="resource evidence does not match"
+    ):
+        _load_runtime_qualifications(qualification_file)
+
+    resource_path = tmp_path / "vision-resource-evidence.json"
+    original_resource = resource_path.read_bytes()
+    resource_doc = json.loads(original_resource)
+    resource_doc["hardware_fingerprint_sha256"] = "f" * 64
+    resource_path.write_text(json.dumps(resource_doc, sort_keys=True), encoding="utf-8")
+    payload = json.loads(original_qualification)
+    payload[InferenceKind.VISION.value]["resources"]["evidence_sha256"] = (
+        hashlib.sha256(resource_path.read_bytes()).hexdigest()
+    )
+    qualification_file.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(InputValidationError, match="resource evidence does not match"):
+        _load_runtime_qualifications(qualification_file)
+    resource_path.write_bytes(original_resource)
+    qualification_file.write_bytes(original_qualification)
+
+
+def test_runtime_qualification_rejects_changed_receipt_bytes(tmp_path):
+    import hashlib
+
+    from media_generation.cli import _load_runtime_evidence_document
+
+    # A receipt changed after its digest was recorded must fail closed.
+    receipt = tmp_path / "build-evidence.json"
+    receipt.write_text(
+        '{"schema":"media-generation.t14-llama-cpp-build-evidence"}',
+        encoding="utf-8",
+    )
+    declared_sha256 = hashlib.sha256(receipt.read_bytes()).hexdigest()
+    receipt.write_text(
+        '{"schema":"media-generation.t14-llama-cpp-build-evidence",'
+        '"exit_code":99}',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(InputValidationError, match="evidence bytes"):
+        _load_runtime_evidence_document(
+            receipt.name, tmp_path, declared_sha256, "text build"
+        )
+
+
+def test_runtime_qualification_rejects_missing_evidence_receipt(tmp_path):
+    from media_generation.cli import _load_runtime_evidence_document
+
+    with pytest.raises(InputValidationError, match="cannot read text build evidence"):
+        _load_runtime_evidence_document(
+            "missing-build-evidence.json", tmp_path, "1" * 64, "text build"
+        )
+
+
+def test_runtime_evidence_schema_rejects_synthetic_receipt():
+    from media_generation.cli import _require_runtime_evidence_schema
+
+    payload = {
+        "schema": "media-generation.t14-resource-demand-evidence",
+        "schema_version": 1,
+        "synthetic": True,
+    }
+    with pytest.raises(InputValidationError, match="synthetic"):
+        _require_runtime_evidence_schema(
+            payload, "media-generation.t14-resource-demand-evidence", "resource"
+        )
+
+
+def test_workload_demand_file_loads_distinct_text_and_vision_budgets(tmp_path):
+    import json
+
+    def demand(kind, system_ram_bytes):
+        return {
+            "schema": "media-generation.workload-demand",
+            "schema_version": 1,
+            "kind": kind,
+            "memory": {
+                "status": "known",
+                "system_ram_bytes": system_ram_bytes,
+                "accelerator_memory_bytes": 0,
+            },
+            "context": {"status": "not_applicable"},
+            "offload": {"status": "known", "mode": "none"},
+            "residency": {"status": "known", "mode": "resident"},
+        }
+
+    demand_file = tmp_path / "demands.json"
+    demand_file.write_text(
+        json.dumps(
+            {
+                "text": demand("text", 1024),
+                "vision": demand("vision", 2048),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    demands = _load_inference_workload_demands(demand_file)
+
+    assert demands[InferenceKind.TEXT].system_ram_bytes == 1024
+    assert demands[InferenceKind.VISION].system_ram_bytes == 2048
+
+
+def test_workload_demand_file_rejects_mismatched_kind(tmp_path):
+    import json
+
+    demand_file = tmp_path / "demands.json"
+    demand_file.write_text(
+        json.dumps(
+            {
+                "text": {
+                    "schema": "media-generation.workload-demand",
+                    "schema_version": 1,
+                    "kind": "vision",
+                    "memory": {"status": "unknown", "reason": "test"},
+                    "context": {"status": "not_applicable"},
+                    "offload": {"status": "not_applicable"},
+                    "residency": {"status": "not_applicable"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(InputValidationError, match="mismatched kind"):
+        _load_inference_workload_demands(demand_file)
+
+
+def test_enqueue_command_keeps_prompt_out_of_json_output_and_uses_request_file(
+    tmp_path, monkeypatch, capsys
+):
+    import json
+    import sys
+    from types import ModuleType
+
+    from media_generation.cli import main
+    import media_generation.cli as cli_module
+
+    prompt = "private text that must not appear in command output"
+    request_file = tmp_path / "request.json"
+    request_file.write_text(
+        json.dumps({"kind": "text", "prompt": prompt}), encoding="utf-8"
+    )
+    output_directory = tmp_path / "private-stage"
+    calls = {}
+
+    class FakeInferenceService:
+        def __init__(self, *, database_path, output_directory, **options):
+            calls["init"] = (database_path, output_directory, options)
+
+        def enqueue(self, idempotency_key, request, *, deadline_seconds):
+            calls["request"] = (idempotency_key, request, deadline_seconds)
+            return {"status": "queued", "job_id": "job-1"}
+
+    module = ModuleType("media_generation.inference_service")
+    module.InferenceService = FakeInferenceService
+    monkeypatch.setitem(sys.modules, "media_generation.inference_service", module)
+    configuration = object()
+    admission_profile = object()
+    runtime_qualifications = {InferenceKind.TEXT: object()}
+    workload_demands = {InferenceKind.TEXT: object()}
+    monkeypatch.setattr(
+        cli_module, "_load_llama_cpp_configuration", lambda _: configuration
+    )
+    monkeypatch.setattr(
+        cli_module, "load_admission_profile", lambda *_: admission_profile
+    )
+    monkeypatch.setattr(
+        cli_module, "_load_runtime_qualifications", lambda _: runtime_qualifications
+    )
+    monkeypatch.setattr(
+        cli_module, "_load_inference_workload_demands", lambda _: workload_demands
+    )
+
+    exit_code = main(
+        [
+            "inference", "enqueue", "--db", str(tmp_path / "jobs.sqlite"),
+            "--output-dir", str(output_directory),
+            "--idempotency-key", "request-1", "--request-file", str(request_file),
+            "--runtime-config", "runtime.json",
+            "--runtime-qualification", "qualification.json",
+            "--inventory-report", "inventory.json",
+            "--admission-policy", "policy.json",
+            "--workload-demands", "demands.json",
+        ]
+    )
+
+    output = capsys.readouterr().out
+    assert exit_code == 0
+    assert calls["init"][1] == output_directory
+    assert calls["request"][1].prompt == prompt
+    assert calls["init"][2] == {
+        "configuration": configuration,
+        "runtime_qualification": runtime_qualifications,
+        "admission_profile": admission_profile,
+        "workload_demand": workload_demands,
+    }
+    assert prompt not in output
+    assert json.loads(output)["job_id"] == "job-1"
+
+
+def test_inference_json_loader_reads_only_one_byte_past_its_limit(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pathlib import Path
+
+    from media_generation.cli import _load_inference_json_object
+    from media_generation.errors import InputValidationError
+
+    limit = 256 * 1024
+    source = tmp_path / "oversized.json"
+    source.write_bytes(b"x" * (limit + 1))
+    read_sizes: list[int] = []
+    original_open = Path.open
+
+    class TrackingReader:
+        def __init__(self, handle) -> None:
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args) -> None:
+            self.handle.close()
+
+        def read(self, size: int = -1) -> bytes:
+            read_sizes.append(size)
+            return self.handle.read(size)
+
+    def tracked_open(path, mode="r", *args, **kwargs):
+        return TrackingReader(original_open(path, mode, *args, **kwargs))
+
+    monkeypatch.setattr(Path, "open", tracked_open)
+    with pytest.raises(InputValidationError, match="size limit"):
+        _load_inference_json_object(source, "inference configuration")
+
+    assert read_sizes == [limit + 1]
