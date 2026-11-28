@@ -1194,8 +1194,12 @@ class InferenceService:
             configuration.model_component,
             configuration.projector_component,
         ):
+            # Candidate declarations call the vision encoder "projector".
+            candidate_role = (
+                "projector" if component.role == "vision_encoder" else component.role
+            )
             matches = [
-                item for item in declaration.components if item.role == component.role
+                item for item in declaration.components if item.role == candidate_role
             ]
             if len(matches) != 1:
                 return False

@@ -49,18 +49,22 @@ The provisional multimodal candidate is SmolVLM2-2.2B-Instruct Q4_K_M with
 `mmproj-SmolVLM2-2.2B-Instruct-f16.gguf`, published by ggml-org at revision
 [`dee053fcacd753963eb4997eef2c176ee8bb2bf7`](https://huggingface.co/ggml-org/SmolVLM2-2.2B-Instruct-GGUF/tree/dee053fcacd753963eb4997eef2c176ee8bb2bf7).
 The model file is the T07 `checkpoint`; the projector file is a T07
-`projector` component. The original model lineage and both component hashes
-still need independent verification. Prepare the published files through T07.
-Do not convert the model as part of application setup.
+`projector` component. T07 accepted these exact published files and recorded
+their digests. The original weight lineage and conversion or quantization
+history remain unknown. Use the accepted files as published; do not convert
+the model during application setup.
 
 The llama.cpp MTMD CLI build is experimental. Its supported build applies the
 one-line single-turn change at the pinned source revision
 [`1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e`](https://github.com/ggml-org/llama.cpp/blob/1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e/tools/mtmd/mtmd-cli.cpp#L301).
+The patch SHA-256 is pinned to
+`4be84c1914029055c9a029b8c31dc6e6b3d769339e3ce6d813647413f5aedb77`.
 The worker passes `--offline` and `--ctx-size 4096`, and caps output at 512
 tokens. A lower output limit is allowed. Each request uses one absolute
 deadline of at most 300 seconds from enqueue; a shorter deadline is allowed.
 Vision inference accepts images up to 8,388,608 pixels. Image generation keeps
-its 16,777,216-pixel limit. Response capture remains capped at 1 MiB.
+its 16,777,216-pixel limit. Captured stdout is capped at 1 MiB and stderr at
+64 KiB.
 Do not dispatch real requests until the exact binary, model and projector
 hashes, hardware compatibility, resource demand, and response stream have
 been verified. Stream evidence must show one JSON document on stdout and
@@ -85,6 +89,13 @@ the context and image bounds. The qualification file has one record per
 request kind, with build, response-stream, hardware, and resource evidence.
 The workload-demand file maps each kind to its T06 demand, including the known
 context size.
+
+Each qualification record points to private JSON receipts. The CLI hashes the
+receipt bytes, checks their schemas, and matches the runtime, model, projector,
+hardware, workload kind, output stream, and execution bounds before it treats
+that workload as qualified. The native-run receipt also points to the retained
+response file, whose bytes are checked against the recorded digest. Missing,
+synthetic, or mismatched receipts leave the workload unqualified.
 
 ```sh
 media-generation inference enqueue \

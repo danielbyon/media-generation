@@ -131,7 +131,11 @@ def test_candidate_release_tag_matches_exact_runtime_by_binary_identity(
         ),
         components=[
             SimpleNamespace(
-                role=component.role,
+                role=(
+                    "projector"
+                    if component.role == "vision_encoder"
+                    else component.role
+                ),
                 artifact=declared_file(component.path),
             )
             for component in (

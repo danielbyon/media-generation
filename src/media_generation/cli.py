@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sqlite3
 import sys
@@ -63,7 +64,7 @@ from .inventory import (
     collect_inventory,
     write_inventory,
 )
-from .inference import InferenceKind
+from .inference import InferenceKind, response_contract
 from .llama_cpp import (
     HardwareCompatibilityEvidence,
     LlamaCppComponent,
@@ -74,10 +75,13 @@ from .llama_cpp import (
     RuntimeBuildEvidence,
     RuntimeQualification,
 )
+from .privacy import LLAMA_CPP_PATCH_SHA256, LLAMA_CPP_SOURCE_VERSION
 
 
 MAX_INFERENCE_REQUEST_FILE_BYTES = 128 * 1024
 _MAX_INFERENCE_JSON_BYTES = 256 * 1024
+_MAX_RUNTIME_RESULT_BYTES = 1024 * 1024
+_MAX_RUNTIME_STDERR_BYTES = 64 * 1024
 
 
 class _JsonArgumentParser(argparse.ArgumentParser):
@@ -1140,6 +1144,323 @@ def _load_llama_cpp_configuration(source: Path) -> LlamaCppConfiguration:
         raise InputValidationError(f"invalid runtime configuration: {error}") from error
 
 
+def _load_runtime_evidence_document(
+    source: object,
+    base: Path,
+    expected_sha256: object,
+    label: str,
+) -> dict[str, object]:
+    """Read one bounded evidence file and check its declared byte digest."""
+    if not isinstance(source, str) or not source:
+        raise InputValidationError(f"{label} evidence path is invalid")
+    try:
+        path = _relative_path(source, base)
+        with path.open("rb") as stream:
+            raw = stream.read(_MAX_INFERENCE_JSON_BYTES + 1)
+    except (OSError, TypeError, ValueError) as error:
+        raise InputValidationError(f"cannot read {label} evidence") from error
+    if len(raw) > _MAX_INFERENCE_JSON_BYTES:
+        raise InputValidationError(f"{label} evidence exceeds the size limit")
+    if (
+        not isinstance(expected_sha256, str)
+        or hashlib.sha256(raw).hexdigest() != expected_sha256
+    ):
+        raise InputValidationError(f"{label} evidence bytes do not match declared digest")
+    try:
+        payload = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_unique_object_pairs
+        )
+    except (json.JSONDecodeError, UnicodeError, ValueError) as error:
+        raise InputValidationError(f"invalid {label} evidence JSON") from error
+    if not isinstance(payload, dict):
+        raise InputValidationError(f"{label} evidence must be a JSON object")
+    return payload
+
+
+def _runtime_capture_digest(
+    source: object, base: Path, *, max_bytes: int, label: str
+) -> tuple[str, int]:
+    """Hash one retained native capture without loading it all into memory."""
+    if not isinstance(source, str) or not source:
+        raise InputValidationError(f"{label} path is invalid")
+    try:
+        path = _relative_path(source, base)
+        digest = hashlib.sha256()
+        byte_count = 0
+        with path.open("rb") as stream:
+            while chunk := stream.read(65536):
+                byte_count += len(chunk)
+                if byte_count > max_bytes:
+                    raise InputValidationError(f"{label} exceeds the size limit")
+                digest.update(chunk)
+    except InputValidationError:
+        raise
+    except (OSError, TypeError, ValueError) as error:
+        raise InputValidationError(f"cannot read {label}") from error
+    return digest.hexdigest(), byte_count
+
+
+def _require_runtime_evidence_schema(
+    payload: dict[str, object], schema: str, label: str, *, version: int = 1
+) -> None:
+    if payload.get("synthetic") is True or payload.get("collection_mode") in {
+        "synthetic",
+        "replay",
+    }:
+        raise InputValidationError(f"{label} evidence cannot be synthetic")
+    if (
+        payload.get("schema") != schema
+        or type(payload.get("schema_version")) is not int
+        or payload.get("schema_version") != version
+    ):
+        raise InputValidationError(f"{label} evidence schema does not match")
+
+
+def _require_runtime_evidence_fields(
+    payload: dict[str, object], expected: dict[str, object], label: str
+) -> None:
+    if any(payload.get(name) != value for name, value in expected.items()):
+        raise InputValidationError(f"{label} evidence does not match runtime qualification")
+
+
+def _verify_runtime_qualification_evidence(
+    kind: InferenceKind,
+    base: Path,
+    build: dict[str, object],
+    stream: dict[str, object],
+    hardware: dict[str, object],
+    resources: dict[str, object],
+) -> None:
+    """Match private build, run, hardware, and resource receipts to one workload."""
+    references = (
+        ("build", build, "evidence_path", "evidence_sha256"),
+        ("response stream", stream, "evidence_path", "evidence_sha256"),
+        ("native run", stream, "run_evidence_path", "run_evidence_sha256"),
+        ("hardware", hardware, "evidence_path", "evidence_sha256"),
+        ("resource", resources, "evidence_path", "evidence_sha256"),
+    )
+    schemas = {
+        "build": ("media-generation.t14-llama-cpp-build-evidence", 1),
+        "response stream": ("media-generation.t14-response-stream-evidence", 1),
+        "native run": ("media-generation.t14-native-stream-evidence", 2),
+        "hardware": (
+            "media-generation.t14-hardware-compatibility-evidence",
+            1,
+        ),
+        "resource": ("media-generation.t14-resource-demand-evidence", 2),
+    }
+    documents: dict[str, dict[str, object]] = {}
+    for label, record, path_key, digest_key in references:
+        document = _load_runtime_evidence_document(
+            record.get(path_key),
+            base,
+            record.get(digest_key),
+            f"{kind.value} {label}",
+        )
+        schema, version = schemas[label]
+        _require_runtime_evidence_schema(
+            document, schema, label, version=version
+        )
+        documents[label] = document
+    build_doc = documents["build"]
+    stream_doc = documents["response stream"]
+    run_doc = documents["native run"]
+    hardware_doc = documents["hardware"]
+    resource_doc = documents["resource"]
+
+    source_commit = LLAMA_CPP_SOURCE_VERSION.split("+", 1)[0]
+    build_source = build_doc.get("source")
+    build_patch = build_doc.get("patch")
+    build_executable = build_doc.get("executable")
+    build_result = build_doc.get("build")
+    if not all(isinstance(value, dict) for value in (build_source, build_patch, build_executable, build_result)):
+        raise InputValidationError("build evidence does not match runtime qualification")
+    patch_sha256 = build_patch.get("sha256")
+    if patch_sha256 != LLAMA_CPP_PATCH_SHA256:
+        raise InputValidationError("build evidence does not match pinned patch")
+    try:
+        evidence_executable = Path(build_executable["path"]).expanduser().resolve(
+            strict=True
+        )
+        qualified_executable = _relative_path(
+            build["executable_path"], base
+        ).resolve(strict=True)
+    except (KeyError, OSError, TypeError, ValueError) as error:
+        raise InputValidationError(
+            "build evidence does not match runtime qualification"
+        ) from error
+    try:
+        with evidence_executable.open("rb") as executable_stream:
+            actual_executable_sha256 = hashlib.file_digest(
+                executable_stream, "sha256"
+            ).hexdigest()
+    except OSError as error:
+        raise InputValidationError(
+            "qualified runtime executable is unavailable"
+        ) from error
+    if actual_executable_sha256 != build.get("binary_sha256"):
+        raise InputValidationError(
+            "runtime executable bytes do not match runtime qualification"
+        )
+    if stream.get("executable_sha256") != build.get("binary_sha256"):
+        raise InputValidationError(
+            "response stream executable does not match build evidence"
+        )
+    build_id = build.get("build_id")
+    if (
+        build.get("source_version") != LLAMA_CPP_SOURCE_VERSION
+        or build_source.get("commit") != source_commit
+        or not isinstance(patch_sha256, str)
+        or len(patch_sha256) != 64
+        or any(character not in "0123456789abcdef" for character in patch_sha256)
+        or build_executable.get("sha256") != build.get("binary_sha256")
+        or evidence_executable != qualified_executable
+        or build.get("binary_sha256") != build_executable.get("sha256")
+        or type(build_result.get("exit_code")) is not int
+        or build_result.get("exit_code") != 0
+        or not isinstance(build_id, str)
+        or source_commit not in build_id
+        or patch_sha256[:12] not in build_id
+    ):
+        raise InputValidationError("build evidence does not match runtime qualification")
+
+    identity = {
+        "executable_sha256": stream.get("executable_sha256"),
+        "model_sha256": stream.get("model_sha256"),
+        "projector_sha256": stream.get("projector_sha256"),
+        "hardware_fingerprint_sha256": hardware.get(
+            "hardware_fingerprint_sha256"
+        ),
+    }
+    _require_runtime_evidence_fields(
+        hardware_doc, {**identity, "assessment": "compatible"}, "hardware"
+    )
+    if (
+        any(hardware.get(name) != value for name, value in identity.items())
+        or hardware.get("assessment") != "compatible"
+        or hardware_doc.get("observed_gpu_activity") is not True
+        or not all(
+            isinstance(hardware_doc.get(name), str) and hardware_doc.get(name)
+            for name in ("gpu", "gpu_target", "layers_offloaded")
+        )
+    ):
+        raise InputValidationError("hardware evidence does not match runtime qualification")
+
+    response_schema_sha256 = response_contract(kind)["schema_sha256"]
+    if (
+        stream.get("inference_kind") != kind.value
+        or stream.get("schema_sha256") != response_schema_sha256
+        or stream_doc.get("kind") != kind.value
+        or stream_doc.get("schema_sha256") != response_schema_sha256
+        or stream_doc.get("stdout_complete") is not True
+        or stream_doc.get("response_category") != "valid_output"
+    ):
+        raise InputValidationError("response stream evidence does not match workload")
+
+    run_identity = {
+        **identity,
+        "runtime_source_commit": source_commit,
+        "runtime_patch_sha256": patch_sha256,
+    }
+    _require_runtime_evidence_fields(run_doc, run_identity, "native run")
+    attempts = run_doc.get("attempts")
+    attempt = attempts.get(kind.value) if isinstance(attempts, dict) else None
+    expected_bounds = {
+        "max_tokens": resources.get("max_tokens"),
+        "context_tokens": resources.get("context_tokens"),
+        "max_image_pixels": resources.get("max_image_pixels"),
+    }
+    if not isinstance(attempt, dict):
+        raise InputValidationError("native run evidence does not match workload bounds")
+    _require_runtime_evidence_fields(
+        attempt,
+        {
+            **expected_bounds,
+            "exit_code": 0,
+            "process_group_terminated": True,
+            "response_category": "valid_output",
+            "result_sha256": stream_doc.get("result_sha256"),
+            "schema_sha256": response_schema_sha256,
+            "stdout_complete": True,
+            "stdout_sha256": stream_doc.get("stdout_sha256"),
+            "stderr_sha256": stream_doc.get("stderr_sha256"),
+        },
+        "native run",
+    )
+    result_digest, _ = _runtime_capture_digest(
+        attempt.get("result_path"),
+        base,
+        max_bytes=_MAX_RUNTIME_RESULT_BYTES,
+        label="native run result",
+    )
+    if result_digest != attempt.get("result_sha256"):
+        raise InputValidationError("native result bytes do not match run evidence")
+    for name, max_bytes in (
+        ("stdout", _MAX_RUNTIME_RESULT_BYTES),
+        ("stderr", _MAX_RUNTIME_STDERR_BYTES),
+    ):
+        capture_digest, capture_bytes = _runtime_capture_digest(
+            attempt.get(f"{name}_path"),
+            base,
+            max_bytes=max_bytes,
+            label=f"native {name} capture",
+        )
+        if (
+            capture_digest != attempt.get(f"{name}_sha256")
+            or capture_bytes != attempt.get(f"{name}_bytes")
+        ):
+            raise InputValidationError(
+                f"native {name} capture bytes do not match run evidence"
+            )
+    if (
+        not isinstance(attempt.get("stdout_bytes"), int)
+        or isinstance(attempt.get("stdout_bytes"), bool)
+        or attempt["stdout_bytes"] <= 0
+        or not isinstance(attempt.get("stderr_bytes"), int)
+        or isinstance(attempt.get("stderr_bytes"), bool)
+        or attempt["stderr_bytes"] < 0
+        or attempt.get("stderr_classification") != "utf8"
+    ):
+        raise InputValidationError("native run evidence has invalid captured streams")
+    if (
+        stream.get("stdout_contract") != "single-json-document"
+        or stream.get("stderr_contract") != "diagnostics-only"
+    ):
+        raise InputValidationError("response stream contract is invalid")
+
+    _require_runtime_evidence_fields(
+        resource_doc,
+        {
+            **identity,
+            "kind": kind.value,
+            "execution_bounds": expected_bounds,
+            "measured_peak_bytes": resources.get("measured_peak_bytes"),
+            "available_memory_bytes": resources.get("available_memory_bytes"),
+            "result_sha256": stream_doc.get("result_sha256"),
+            "method": "max of shared-system MemAvailable drop, GTT delta, and visible VRAM delta; counters are not added",
+            "stop_reason": None,
+        },
+        "resource",
+    )
+    sample_count = resource_doc.get("sample_count")
+    if isinstance(sample_count, bool) or not isinstance(sample_count, int) or sample_count <= 0:
+        raise InputValidationError("resource evidence has no valid sample count")
+    peaks = (
+        resource_doc.get("peak_available_drop_bytes"),
+        resource_doc.get("peak_gtt_delta_bytes"),
+        resource_doc.get("peak_vram_delta_bytes"),
+    )
+    if (
+        any(
+            isinstance(value, bool) or not isinstance(value, int) or value < 0
+            for value in peaks
+        )
+        or resources.get("measured_peak_bytes") != max(peaks)
+        or resource_doc.get("gpu_activity_observed") is not True
+    ):
+        raise InputValidationError("resource measurement is inconsistent")
+
+
 def _load_runtime_qualifications(
     source: Path,
 ) -> dict[InferenceKind, RuntimeQualification]:
@@ -1160,7 +1481,7 @@ def _load_runtime_qualifications(
             record["build"],
             {
                 "executable_path", "source_version", "binary_sha256", "build_id",
-                "evidence_sha256",
+                "evidence_path", "evidence_sha256",
             },
             label=f"{name} build evidence",
         )
@@ -1169,7 +1490,8 @@ def _load_runtime_qualifications(
             {
                 "executable_sha256", "source_version", "model_sha256",
                 "projector_sha256", "inference_kind", "schema_sha256",
-                "stdout_contract", "stderr_contract", "evidence_sha256",
+                "stdout_contract", "stderr_contract", "evidence_path",
+                "run_evidence_path", "run_evidence_sha256", "evidence_sha256",
             },
             label=f"{name} response-stream evidence",
         )
@@ -1177,7 +1499,8 @@ def _load_runtime_qualifications(
             record["hardware"],
             {
                 "executable_sha256", "model_sha256", "projector_sha256",
-                "hardware_fingerprint_sha256", "assessment", "evidence_sha256",
+                "hardware_fingerprint_sha256", "assessment", "evidence_path",
+                "evidence_sha256",
             },
             label=f"{name} hardware evidence",
         )
@@ -1187,30 +1510,53 @@ def _load_runtime_qualifications(
                 "executable_sha256", "model_sha256", "projector_sha256",
                 "hardware_fingerprint_sha256", "max_tokens", "measured_peak_bytes",
             "available_memory_bytes", "context_tokens", "max_image_pixels",
-            "evidence_sha256",
+            "evidence_path", "evidence_sha256",
             },
             label=f"{name} resource evidence",
         )
+        _verify_runtime_qualification_evidence(
+            kind, base, build_raw, stream_raw, hardware_raw, resources_raw
+        )
         try:
-            stream_raw["inference_kind"] = InferenceKind(
-                stream_raw["inference_kind"]
-            )
-            if stream_raw["inference_kind"] is not kind:
+            stream_kind = InferenceKind(stream_raw["inference_kind"])
+            if stream_kind is not kind:
                 raise ValueError("response stream kind does not match its key")
+            build_values = {
+                key: value
+                for key, value in build_raw.items()
+                if key not in {"executable_path", "evidence_path"}
+            }
+            stream_values = {
+                key: value
+                for key, value in stream_raw.items()
+                if key
+                not in {
+                    "evidence_path",
+                    "run_evidence_path",
+                    "run_evidence_sha256",
+                }
+            }
+            stream_values["inference_kind"] = stream_kind
+            hardware_values = {
+                key: value
+                for key, value in hardware_raw.items()
+                if key != "evidence_path"
+            }
+            resource_values = {
+                key: value
+                for key, value in resources_raw.items()
+                if key != "evidence_path"
+            }
             qualifications[kind] = RuntimeQualification(
                 build=RuntimeBuildEvidence(
                     executable_path=_relative_path(
                         build_raw["executable_path"], base
                     ),
-                    **{
-                        key: value
-                        for key, value in build_raw.items()
-                        if key != "executable_path"
-                    },
+                    **build_values,
                 ),
-                response_stream=ResponseStreamVerification(**stream_raw),
-                hardware=HardwareCompatibilityEvidence(**hardware_raw),
-                resources=ResourceDemandEvidence(**resources_raw),
+                response_stream=ResponseStreamVerification(**stream_values),
+                hardware=HardwareCompatibilityEvidence(**hardware_values),
+                resources=ResourceDemandEvidence(**resource_values),
             )
         except (TypeError, ValueError) as error:
             raise InputValidationError(

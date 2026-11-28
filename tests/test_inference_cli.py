@@ -159,7 +159,7 @@ def test_runtime_configuration_resolves_component_paths_from_its_file(tmp_path):
     assert configuration.max_tokens == 256
 
 
-def test_runtime_qualification_file_parses_kind_specific_stream_evidence(tmp_path):
+def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
     import hashlib
     import json
 
@@ -171,6 +171,45 @@ def test_runtime_qualification_file_parses_kind_specific_stream_evidence(tmp_pat
     projector_sha256 = "2" * 64
     executable_sha256 = hashlib.sha256(executable.read_bytes()).hexdigest()
     hardware_sha256 = "3" * 64
+    source_commit = LLAMA_CPP_SOURCE_VERSION.split("+", 1)[0]
+    patch_sha256 = "4be84c1914029055c9a029b8c31dc6e6b3d769339e3ce6d813647413f5aedb77"
+
+    def write_evidence(name, payload):
+        path = tmp_path / name
+        path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+    build_evidence_path, build_evidence_sha256 = write_evidence(
+        "build-evidence.json",
+        {
+            "schema": "media-generation.t14-llama-cpp-build-evidence",
+            "schema_version": 1,
+            "source": {"commit": source_commit},
+            "patch": {"sha256": patch_sha256},
+            "executable": {
+                "path": str(executable),
+                "sha256": executable_sha256,
+            },
+            "build": {"exit_code": 0},
+        },
+    )
+
+    hardware_evidence_path, hardware_evidence_sha256 = write_evidence(
+        "hardware-evidence.json",
+        {
+            "schema": "media-generation.t14-hardware-compatibility-evidence",
+            "schema_version": 1,
+            "assessment": "compatible",
+            "executable_sha256": executable_sha256,
+            "model_sha256": model_sha256,
+            "projector_sha256": projector_sha256,
+            "hardware_fingerprint_sha256": hardware_sha256,
+            "gpu": "AMD Radeon 8060S Graphics",
+            "gpu_target": "gfx1151",
+            "layers_offloaded": "25/25",
+            "observed_gpu_activity": True,
+        },
+    )
 
     def qualification(kind):
         common = {
@@ -184,27 +223,118 @@ def test_runtime_qualification_file_parses_kind_specific_stream_evidence(tmp_pat
             for key, value in common.items()
             if key != "hardware_fingerprint_sha256"
         }
+        schema_sha256 = response_contract(kind)["schema_sha256"]
+        result_path = tmp_path / f"{kind.value}-result.json"
+        result_path.write_text('{"answer":"fixture"}\n', encoding="utf-8")
+        result_sha256 = hashlib.sha256(result_path.read_bytes()).hexdigest()
+        stdout_path = tmp_path / f"{kind.value}-stdout.bin"
+        stdout_path.write_bytes(b'{"answer":"fixture"}\n')
+        stdout_sha256 = hashlib.sha256(stdout_path.read_bytes()).hexdigest()
+        stderr_path = tmp_path / f"{kind.value}-stderr.bin"
+        stderr_path.write_bytes(b"diagnostic\n")
+        stderr_sha256 = hashlib.sha256(stderr_path.read_bytes()).hexdigest()
+        stream_evidence_path, stream_evidence_sha256 = write_evidence(
+            f"{kind.value}-stream-evidence.json",
+            {
+                "schema": "media-generation.t14-response-stream-evidence",
+                "schema_version": 1,
+                "kind": kind.value,
+                "schema_sha256": schema_sha256,
+                "stdout_complete": True,
+                "response_category": "valid_output",
+                "result_sha256": result_sha256,
+                "stdout_sha256": stdout_sha256,
+                "stderr_sha256": stderr_sha256,
+            },
+        )
+        run_evidence_path, run_evidence_sha256 = write_evidence(
+            f"{kind.value}-native-stream-evidence.json",
+            {
+                "schema": "media-generation.t14-native-stream-evidence",
+                    "schema_version": 2,
+                "runtime_source_commit": source_commit,
+                "runtime_patch_sha256": patch_sha256,
+                "executable_sha256": executable_sha256,
+                "model_sha256": model_sha256,
+                "projector_sha256": projector_sha256,
+                "hardware_fingerprint_sha256": hardware_sha256,
+                "attempts": {
+                    kind.value: {
+                        "exit_code": 0,
+                        "max_tokens": 256,
+                        "context_tokens": 4096,
+                        "max_image_pixels": (
+                            8_388_608 if kind is InferenceKind.VISION else None
+                        ),
+                        "process_group_terminated": True,
+                        "stderr_classification": "utf8",
+                            "stderr_path": stderr_path.name,
+                        "response_category": "valid_output",
+                        "result_path": result_path.name,
+                        "result_sha256": result_sha256,
+                        "schema_sha256": schema_sha256,
+                        "stdout_complete": True,
+                            "stdout_path": stdout_path.name,
+                            "stdout_bytes": len(stdout_path.read_bytes()),
+                        "stdout_sha256": stdout_sha256,
+                            "stderr_bytes": len(stderr_path.read_bytes()),
+                        "stderr_sha256": stderr_sha256,
+                    }
+                },
+            },
+        )
+        resource_evidence_path, resource_evidence_sha256 = write_evidence(
+            f"{kind.value}-resource-evidence.json",
+            {
+                "schema": "media-generation.t14-resource-demand-evidence",
+                "schema_version": 2,
+                "kind": kind.value,
+                **common,
+                "method": "max of shared-system MemAvailable drop, GTT delta, and visible VRAM delta; counters are not added",
+                "execution_bounds": {
+                    "max_tokens": 256,
+                    "context_tokens": 4096,
+                    "max_image_pixels": (
+                        8_388_608 if kind is InferenceKind.VISION else None
+                    ),
+                },
+                "measured_peak_bytes": 1024,
+                "available_memory_bytes": 4096,
+                "peak_available_drop_bytes": 1024,
+                "peak_gtt_delta_bytes": 512,
+                "peak_vram_delta_bytes": 128,
+                "gpu_activity_observed": True,
+                "result_sha256": result_sha256,
+                "sample_count": 1,
+                "stop_reason": None,
+            },
+        )
         return {
             "build": {
                 "executable_path": executable.name,
                 "source_version": LLAMA_CPP_SOURCE_VERSION,
                 "binary_sha256": executable_sha256,
-                "build_id": "test-build",
-                "evidence_sha256": "4" * 64,
+                "build_id": f"{source_commit}-gfx1151-{patch_sha256[:12]}",
+                "evidence_path": build_evidence_path.name,
+                "evidence_sha256": build_evidence_sha256,
             },
             "response_stream": {
                 **stream_common,
                 "source_version": LLAMA_CPP_SOURCE_VERSION,
                 "inference_kind": kind.value,
-                "schema_sha256": response_contract(kind)["schema_sha256"],
+                "schema_sha256": schema_sha256,
                 "stdout_contract": "single-json-document",
                 "stderr_contract": "diagnostics-only",
-                "evidence_sha256": "5" * 64,
+                "evidence_path": stream_evidence_path.name,
+                "run_evidence_path": run_evidence_path.name,
+                "run_evidence_sha256": run_evidence_sha256,
+                "evidence_sha256": stream_evidence_sha256,
             },
             "hardware": {
                 **common,
                 "assessment": "compatible",
-                "evidence_sha256": "6" * 64,
+                "evidence_path": hardware_evidence_path.name,
+                "evidence_sha256": hardware_evidence_sha256,
             },
             "resources": {
                 **common,
@@ -213,7 +343,8 @@ def test_runtime_qualification_file_parses_kind_specific_stream_evidence(tmp_pat
             "max_image_pixels": 8_388_608 if kind is InferenceKind.VISION else None,
                 "measured_peak_bytes": 1024,
                 "available_memory_bytes": 4096,
-                "evidence_sha256": "7" * 64,
+                "evidence_path": resource_evidence_path.name,
+                "evidence_sha256": resource_evidence_sha256,
             },
         }
 
@@ -237,6 +368,169 @@ def test_runtime_qualification_file_parses_kind_specific_stream_evidence(tmp_pat
     assert qualifications[InferenceKind.TEXT].resources.max_image_pixels is None
     assert qualifications[InferenceKind.VISION].resources.context_tokens == 4096
     assert qualifications[InferenceKind.VISION].resources.max_image_pixels == 8_388_608
+
+    original_build = build_evidence_path.read_bytes()
+    original_qualification = qualification_file.read_bytes()
+    original_executable = executable.read_bytes()
+    replacement_executable = b"replacement runtime"
+    replacement_sha256 = hashlib.sha256(replacement_executable).hexdigest()
+    executable.write_bytes(replacement_executable)
+    build_receipt = json.loads(original_build)
+    build_receipt["executable"]["sha256"] = replacement_sha256
+    build_evidence_path.write_text(
+        json.dumps(build_receipt, sort_keys=True), encoding="utf-8"
+    )
+    replacement_build_evidence_sha256 = hashlib.sha256(
+        build_evidence_path.read_bytes()
+    ).hexdigest()
+    qualification_payload = json.loads(original_qualification)
+    for kind in InferenceKind:
+        qualification_payload[kind.value]["build"][
+            "binary_sha256"
+        ] = replacement_sha256
+        qualification_payload[kind.value]["build"][
+            "evidence_sha256"
+        ] = replacement_build_evidence_sha256
+    qualification_file.write_text(
+        json.dumps(qualification_payload), encoding="utf-8"
+    )
+    with pytest.raises(
+        InputValidationError, match="response stream executable does not match build"
+    ):
+        _load_runtime_qualifications(qualification_file)
+    executable.write_bytes(original_executable)
+    build_evidence_path.write_bytes(original_build)
+    qualification_file.write_bytes(original_qualification)
+
+    original_executable = executable.read_bytes()
+    executable.write_bytes(b"changed runtime")
+    with pytest.raises(InputValidationError, match="runtime executable bytes"):
+        _load_runtime_qualifications(qualification_file)
+    executable.write_bytes(original_executable)
+
+    vision_stdout_path = tmp_path / "vision-stdout.bin"
+    original_stdout = vision_stdout_path.read_bytes()
+    vision_stdout_path.write_bytes(b"different stdout bytes")
+    with pytest.raises(InputValidationError, match="stdout capture bytes"):
+        _load_runtime_qualifications(qualification_file)
+    vision_stdout_path.write_bytes(original_stdout)
+
+    original_build = build_evidence_path.read_bytes()
+    original_runs = {
+        kind: (tmp_path / f"{kind.value}-native-stream-evidence.json").read_bytes()
+        for kind in InferenceKind
+    }
+    original_qualification = qualification_file.read_bytes()
+    unexpected_patch = "f" * 64
+    build_receipt = json.loads(original_build)
+    build_receipt["patch"]["sha256"] = unexpected_patch
+    build_evidence_path.write_text(
+        json.dumps(build_receipt, sort_keys=True), encoding="utf-8"
+    )
+    payload = json.loads(original_qualification)
+    build_digest = hashlib.sha256(build_evidence_path.read_bytes()).hexdigest()
+    for kind in InferenceKind:
+        run_evidence_path = tmp_path / f"{kind.value}-native-stream-evidence.json"
+        run_receipt = json.loads(original_runs[kind])
+        run_receipt["runtime_patch_sha256"] = unexpected_patch
+        run_evidence_path.write_text(
+            json.dumps(run_receipt, sort_keys=True), encoding="utf-8"
+        )
+        payload[kind.value]["build"]["build_id"] = (
+            f"{source_commit}-gfx1151-{unexpected_patch[:12]}"
+        )
+        payload[kind.value]["build"]["evidence_sha256"] = build_digest
+        payload[kind.value]["response_stream"][
+            "run_evidence_sha256"
+        ] = hashlib.sha256(run_evidence_path.read_bytes()).hexdigest()
+    qualification_file.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(InputValidationError, match="pinned patch"):
+        _load_runtime_qualifications(qualification_file)
+    build_evidence_path.write_bytes(original_build)
+    for kind, original_run in original_runs.items():
+        (tmp_path / f"{kind.value}-native-stream-evidence.json").write_bytes(
+            original_run
+        )
+    qualification_file.write_bytes(original_qualification)
+
+    (tmp_path / "vision-result.json").write_text(
+        '{"answer":"changed"}\n', encoding="utf-8"
+    )
+    with pytest.raises(InputValidationError, match="native result bytes"):
+        _load_runtime_qualifications(qualification_file)
+    (tmp_path / "vision-result.json").write_text(
+        '{"answer":"fixture"}\n', encoding="utf-8"
+    )
+
+    payload = json.loads(qualification_file.read_text(encoding="utf-8"))
+    payload[InferenceKind.VISION.value]["resources"]["measured_peak_bytes"] += 1
+    qualification_file.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(
+        InputValidationError, match="resource evidence does not match"
+    ):
+        _load_runtime_qualifications(qualification_file)
+
+    resource_path = tmp_path / "vision-resource-evidence.json"
+    original_resource = resource_path.read_bytes()
+    resource_doc = json.loads(original_resource)
+    resource_doc["hardware_fingerprint_sha256"] = "f" * 64
+    resource_path.write_text(json.dumps(resource_doc, sort_keys=True), encoding="utf-8")
+    payload = json.loads(original_qualification)
+    payload[InferenceKind.VISION.value]["resources"]["evidence_sha256"] = (
+        hashlib.sha256(resource_path.read_bytes()).hexdigest()
+    )
+    qualification_file.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(InputValidationError, match="resource evidence does not match"):
+        _load_runtime_qualifications(qualification_file)
+    resource_path.write_bytes(original_resource)
+    qualification_file.write_bytes(original_qualification)
+
+
+def test_runtime_qualification_rejects_changed_receipt_bytes(tmp_path):
+    import hashlib
+
+    from media_generation.cli import _load_runtime_evidence_document
+
+    # A receipt changed after its digest was recorded must fail closed.
+    receipt = tmp_path / "build-evidence.json"
+    receipt.write_text(
+        '{"schema":"media-generation.t14-llama-cpp-build-evidence"}',
+        encoding="utf-8",
+    )
+    declared_sha256 = hashlib.sha256(receipt.read_bytes()).hexdigest()
+    receipt.write_text(
+        '{"schema":"media-generation.t14-llama-cpp-build-evidence",'
+        '"exit_code":99}',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(InputValidationError, match="evidence bytes"):
+        _load_runtime_evidence_document(
+            receipt.name, tmp_path, declared_sha256, "text build"
+        )
+
+
+def test_runtime_qualification_rejects_missing_evidence_receipt(tmp_path):
+    from media_generation.cli import _load_runtime_evidence_document
+
+    with pytest.raises(InputValidationError, match="cannot read text build evidence"):
+        _load_runtime_evidence_document(
+            "missing-build-evidence.json", tmp_path, "1" * 64, "text build"
+        )
+
+
+def test_runtime_evidence_schema_rejects_synthetic_receipt():
+    from media_generation.cli import _require_runtime_evidence_schema
+
+    payload = {
+        "schema": "media-generation.t14-resource-demand-evidence",
+        "schema_version": 1,
+        "synthetic": True,
+    }
+    with pytest.raises(InputValidationError, match="synthetic"):
+        _require_runtime_evidence_schema(
+            payload, "media-generation.t14-resource-demand-evidence", "resource"
+        )
 
 
 def test_workload_demand_file_loads_distinct_text_and_vision_budgets(tmp_path):
