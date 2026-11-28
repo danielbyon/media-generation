@@ -262,7 +262,7 @@ def test_missing_apex_evidence_blocks_before_claim(tmp_path: Path) -> None:
     assert provenance["execution"]["resource_state"] == "available"
 
 
-def test_t06_admission_accepts_matching_runtime_evidence_without_profile_override(
+def test_admission_accepts_matching_runtime_evidence_without_profile_override(
     tmp_path: Path,
 ) -> None:
     profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
@@ -288,7 +288,7 @@ def test_t06_admission_accepts_matching_runtime_evidence_without_profile_overrid
     assert profile.apex_evidence is False
 
 
-def test_t06_admission_rejects_missing_runtime_evidence(tmp_path: Path) -> None:
+def test_admission_rejects_missing_runtime_evidence(tmp_path: Path) -> None:
     profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
     service = InferenceService(
         database_path=tmp_path / "missing-runtime-evidence.sqlite3",
@@ -307,7 +307,7 @@ def test_t06_admission_rejects_missing_runtime_evidence(tmp_path: Path) -> None:
     assert queued["reason"] == "runtime_qualification_missing"
 
 
-def test_t06_admission_rejects_synthetic_inventory_with_runtime_evidence(
+def test_admission_rejects_synthetic_inventory_with_runtime_evidence(
     tmp_path: Path,
 ) -> None:
     profile, demand = _admission(InferenceKind.TEXT)
@@ -332,7 +332,7 @@ def test_t06_admission_rejects_synthetic_inventory_with_runtime_evidence(
     assert queued["reason"] == "apex_evidence_missing"
 
 
-def test_t06_admission_rejects_runtime_evidence_for_another_kind(
+def test_admission_rejects_runtime_evidence_for_another_kind(
     tmp_path: Path,
 ) -> None:
     from dataclasses import replace
@@ -366,7 +366,7 @@ def test_t06_admission_rejects_runtime_evidence_for_another_kind(
     assert queued["reason"] == "runtime_qualification_mismatch"
 
 
-def test_t06_admission_rejects_changed_model_component_bytes(tmp_path: Path) -> None:
+def test_admission_rejects_changed_model_component_bytes(tmp_path: Path) -> None:
     profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
     configuration, qualification = _runtime_qualification(
         tmp_path, InferenceKind.TEXT, profile

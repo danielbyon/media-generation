@@ -238,6 +238,7 @@ For example:
 ```sh
 media-generation inference enqueue \
   --db ./state/jobs.sqlite3 \
+  --output-dir /var/lib/media-generation/private-stage \
   --idempotency-key request-001 \
   --request-file ./request.json \
   --runtime-config ./runtime.json \
