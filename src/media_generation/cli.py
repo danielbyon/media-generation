@@ -257,6 +257,14 @@ def _engine_adapter(
     )
 
 
+def _absolute_path_argument(value: str) -> Path:
+    """Parse an absolute path shared by separate inference CLI processes."""
+    path = Path(value)
+    if not path.is_absolute():
+        raise argparse.ArgumentTypeError("must be an absolute path")
+    return path
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the documented local-only command surface."""
     parser = _JsonArgumentParser(
@@ -308,6 +316,12 @@ def build_parser() -> argparse.ArgumentParser:
         "enqueue", help="persist one text or vision inference request"
     )
     inference_enqueue.add_argument("--db", required=True, type=Path)
+    inference_enqueue.add_argument(
+        "--output-dir",
+        required=True,
+        type=_absolute_path_argument,
+        help="absolute working directory shared with the inference worker",
+    )
     inference_enqueue.add_argument("--idempotency-key", required=True)
     inference_enqueue.add_argument("--request-file", required=True, type=Path)
     inference_enqueue.add_argument("--deadline-seconds", type=float, default=300.0)
@@ -321,7 +335,9 @@ def build_parser() -> argparse.ArgumentParser:
         "worker", help="run qualified requests using the local llama.cpp CLI"
     )
     inference_worker.add_argument("--db", required=True, type=Path)
-    inference_worker.add_argument("--output-dir", required=True, type=Path)
+    inference_worker.add_argument(
+        "--output-dir", required=True, type=_absolute_path_argument
+    )
     inference_worker.add_argument("--limit", type=int, default=1)
     inference_worker.add_argument("--runtime-config", required=True, type=Path)
     inference_worker.add_argument("--runtime-qualification", required=True, type=Path)

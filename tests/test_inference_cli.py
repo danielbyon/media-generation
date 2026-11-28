@@ -20,6 +20,7 @@ from media_generation.privacy import LLAMA_CPP_SOURCE_VERSION
         (
             "enqueue",
             [
+                "--output-dir", "/tmp/private-stage",
                 "--idempotency-key", "vision-request-1", "--request-file", "request.json",
                 "--runtime-config", "runtime.json",
                 "--runtime-qualification", "qualification.json",
@@ -31,7 +32,7 @@ from media_generation.privacy import LLAMA_CPP_SOURCE_VERSION
         (
             "worker",
             [
-                "--output-dir", "private-stage",
+                "--output-dir", "/tmp/private-stage",
                 "--runtime-config", "runtime.json",
                 "--runtime-qualification", "qualification.json",
                 "--candidate", "candidate.json",
@@ -53,6 +54,62 @@ def test_parser_exposes_inference_lifecycle_commands(action, arguments):
 
     assert options.command == "inference"
     assert options.inference_command == action
+
+
+def test_enqueue_requires_output_dir_to_bind_worker_staging_path():
+    with pytest.raises(SystemExit) as error:
+        build_parser().parse_args(
+            [
+                "inference", "enqueue", "--db", "state.sqlite",
+                "--idempotency-key", "request-1", "--request-file", "request.json",
+                "--runtime-config", "runtime.json",
+                "--runtime-qualification", "qualification.json",
+                "--inventory-report", "inventory.json",
+                "--admission-policy", "policy.json",
+                "--workload-demands", "demands.json",
+            ]
+        )
+
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("action", "arguments"),
+    [
+        (
+            "enqueue",
+            [
+                "--output-dir", "private-stage",
+                "--idempotency-key", "request-1", "--request-file", "request.json",
+                "--runtime-config", "runtime.json",
+                "--runtime-qualification", "qualification.json",
+                "--inventory-report", "inventory.json",
+                "--admission-policy", "policy.json",
+                "--workload-demands", "demands.json",
+            ],
+        ),
+        (
+            "worker",
+            [
+                "--output-dir", "private-stage",
+                "--runtime-config", "runtime.json",
+                "--runtime-qualification", "qualification.json",
+                "--candidate", "candidate.json",
+                "--trusted-evidence", "trusted.json",
+                "--inventory-report", "inventory.json",
+                "--admission-policy", "policy.json",
+                "--workload-demands", "demands.json",
+            ],
+        ),
+    ],
+)
+def test_inference_working_directory_must_be_absolute(action, arguments):
+    with pytest.raises(SystemExit) as error:
+        build_parser().parse_args(
+            ["inference", action, "--db", "state.sqlite", *arguments]
+        )
+
+    assert error.value.code == 2
 
 
 def test_request_file_parses_a_vision_request_without_cli_prompt_arguments(tmp_path):
@@ -608,6 +665,7 @@ def test_enqueue_command_keeps_prompt_out_of_json_output_and_uses_request_file(
     request_file.write_text(
         json.dumps({"kind": "text", "prompt": prompt}), encoding="utf-8"
     )
+    output_directory = tmp_path / "private-stage"
     calls = {}
 
     class FakeInferenceService:
@@ -641,6 +699,7 @@ def test_enqueue_command_keeps_prompt_out_of_json_output_and_uses_request_file(
     exit_code = main(
         [
             "inference", "enqueue", "--db", str(tmp_path / "jobs.sqlite"),
+            "--output-dir", str(output_directory),
             "--idempotency-key", "request-1", "--request-file", str(request_file),
             "--runtime-config", "runtime.json",
             "--runtime-qualification", "qualification.json",
@@ -652,6 +711,7 @@ def test_enqueue_command_keeps_prompt_out_of_json_output_and_uses_request_file(
 
     output = capsys.readouterr().out
     assert exit_code == 0
+    assert calls["init"][1] == output_directory
     assert calls["request"][1].prompt == prompt
     assert calls["init"][2] == {
         "configuration": configuration,

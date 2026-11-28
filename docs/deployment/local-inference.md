@@ -97,12 +97,19 @@ that workload as qualified. The native-run receipt also points to the retained
 response file, whose bytes are checked against the recorded digest. Missing,
 synthetic, or mismatched receipts leave the workload unqualified.
 
+Pass the same absolute `--output-dir` to `enqueue` and `worker`. The queued
+request is bound to that directory, which the worker uses for private execution
+staging. The enqueue directory must be absolute because the worker may start
+from a different current directory.
+
 ```sh
 media-generation inference enqueue \
   --db /var/lib/media-generation/jobs.sqlite3 \
+  --output-dir /var/lib/media-generation/private-stage \
   --idempotency-key request-001 \
   --request-file /var/lib/media-generation/requests/request-001.json \
   --runtime-config /etc/media-generation/llama-runtime.json \
+  --runtime-qualification /etc/media-generation/llama-qualification.json \
   --inventory-report /var/lib/media-generation/apex-inventory.json \
   --admission-policy /etc/media-generation/admission-policy.json \
   --workload-demands /etc/media-generation/inference-demands.json
