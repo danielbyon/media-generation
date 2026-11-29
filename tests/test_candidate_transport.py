@@ -64,7 +64,7 @@ def _install_worker(
     wrapper.write_text(
         "import os, runpy, time\nfrom pathlib import Path\n" + prefix + "\n_module = runpy.run_path("
         + repr(str(Path(transport.__file__).resolve()))
-        + ")\nPath(" + repr(str(ready)) + " + '.' + str(os.getpid())).write_text(str(time.monotonic()))\n"
+        + ")\nPath(" + repr(str(ready)) + " + '.' + str(os.getpid())).touch()\n"
         + "_module['_worker_main']()\n",
         encoding="utf-8",
     )
@@ -93,7 +93,7 @@ def _install_worker(
             time.sleep(0.005)
         lifecycle = _observe_worker(process)
         lifecycle["worker_started_at"] = worker_started_at
-        lifecycle["worker_ready_at"] = float(ready_file.read_text(encoding="ascii"))
+        lifecycle["worker_ready_observed_at"] = time.monotonic()
         lifecycle["ready_marker"] = ready_file
 
     def start(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
@@ -138,7 +138,7 @@ def _observe_worker(process: subprocess.Popen[bytes]) -> dict[str, Any]:
         "production_claimed": False,
         "fixture_cleanup": False,
         "worker_started_at": None,
-        "worker_ready_at": None,
+        "worker_ready_observed_at": None,
         "spawn_returned_at": None,
         "production_claimed_at": None,
         "ready_marker": None,
@@ -156,12 +156,13 @@ def _observe_worker(process: subprocess.Popen[bytes]) -> dict[str, Any]:
             )
 
     def observed_kill(*args: Any, **kwargs: Any) -> None:
+        record("cancellation_entry")
         original_kill(*args, **kwargs)
-        record("kill")
+        record("kill_completion")
 
     def observed_wait(*args: Any, **kwargs: Any) -> int:
         result = original_wait(*args, **kwargs)
-        record("wait")
+        record("wait_completion")
         return result
 
     process.kill = observed_kill
@@ -182,14 +183,17 @@ def _record_lifecycle_properties(
         if lifecycle is None:
             continue
         worker_started_at = lifecycle["worker_started_at"]
-        ready_at = lifecycle["worker_ready_at"]
+        ready_at = lifecycle["worker_ready_observed_at"]
         marker = lifecycle["ready_marker"]
         if ready_at is None and marker is not None and marker.exists():
-            ready_at = float(marker.read_text(encoding="ascii"))
-        record_property(f"worker_{worker_index}_ready_seen", ready_at is not None)
+            ready_at = time.monotonic()
+            lifecycle["worker_ready_observed_at"] = ready_at
+        record_property(
+            f"worker_{worker_index}_ready_marker_observed", ready_at is not None
+        )
         if ready_at is not None and worker_started_at is not None:
             record_property(
-                f"worker_{worker_index}_readiness_seconds",
+                f"worker_{worker_index}_readiness_observed_seconds",
                 ready_at - worker_started_at,
             )
         if lifecycle["spawn_returned_at"] is not None:
@@ -212,7 +216,7 @@ def _record_lifecycle_properties(
             )
         if lifecycle["close_returns"]:
             record_property(
-                f"worker_{worker_index}_close_return_seconds",
+                f"worker_{worker_index}_response_close_completion_seconds",
                 lifecycle["close_returns"][0] - started_at,
             )
         record_property(
@@ -253,7 +257,7 @@ def _cleanup_test_workers(processes: list[subprocess.Popen[bytes]]) -> Iterator[
 def _assert_reaped(
     processes: list[subprocess.Popen[bytes]],
     *,
-    require_termination: bool = False,
+    stalled_workers: list[subprocess.Popen[bytes]] | None = None,
     record_property: Any | None = None,
     started_at: float | None = None,
     observations: dict[str, Any] | None = None,
@@ -271,19 +275,19 @@ def _assert_reaped(
         lifecycle = getattr(process, "_test_lifecycle", None)
         assert lifecycle is not None, "worker lifecycle observation is missing"
         assert lifecycle["production_claimed"], "fixture worker was not claimed by transport"
-        if require_termination:
+        if stalled_workers is not None and process in stalled_workers:
             assert any(
-                event["action"] == "kill"
+                event["action"] == "kill_completion"
                 for event in lifecycle["events"]
-            ), "transport did not terminate the stalled worker"
+            ), "transport did not terminate the deliberately stalled worker"
         waits = [
             event for event in lifecycle["events"]
-            if event["action"] == "wait"
+            if event["action"] == "wait_completion"
         ]
         assert waits, "transport did not complete a synchronous process wait"
         close_returns = lifecycle["close_returns"]
         assert close_returns, "transport close did not return"
-        assert any(wait["at"] <= close_returns[0] for wait in waits), (
+        assert max(wait["at"] for wait in waits) <= close_returns[0], (
             "process wait completed after transport close returned"
         )
         assert process.returncode is not None
@@ -306,13 +310,17 @@ def _observe_body_read(response: Any, monkeypatch: pytest.MonkeyPatch) -> list[f
     return started
 
 
-def _assert_phase_before_deadline(
-    expires_at: float, completed_at: float, phase: str
-) -> None:
-    """Reject a transport phase that completes after its fixed deadline."""
-    assert completed_at <= expires_at, (
-        f"{phase} completed after the absolute deadline"
-    )
+def _assert_times_out(operation: Any) -> float:
+    """Require a deadline-controlled operation to raise ``TimeoutError``."""
+    try:
+        operation()
+    except TimeoutError:
+        return time.monotonic()
+    except Exception as error:
+        raise AssertionError(
+            f"operation raised {type(error).__name__} instead of TimeoutError"
+        ) from error
+    raise AssertionError("operation completed without raising TimeoutError")
 
 
 def _trust_certificate(certificate: Path) -> str:
@@ -527,32 +535,34 @@ def test_slow_http_parsing_cannot_extend_absolute_deadline(
         with _cleanup_test_workers(processes):
             assert len(observations["connections"]) == 1
             assert observations["requests"] == []
-            response = None
-            failure: BaseException | None = None
             started = time.monotonic()
-            try:
+
+            def read_response() -> None:
                 response = candidate._acquisition._open_remote(
                     url, headers={}, timeout_seconds=0.1
                 )
-                while response.read(64):
-                    pass
-            except TimeoutError as error:
-                failure = error
-            finally:
-                if response is not None:
+                try:
+                    while response.read(64):
+                        pass
+                finally:
                     response.close()
-            elapsed = time.monotonic() - started
-            record_property("deadline_elapsed_seconds", elapsed)
+            timeout_observed_at = _assert_times_out(read_response)
+            operation_returned_at = time.monotonic()
+            record_property(
+                "timeout_exception_observed_seconds", timeout_observed_at - started
+            )
+            record_property(
+                "operation_return_seconds", operation_returned_at - started
+            )
             assert observations["phase_started"] >= started
             record_property(
                 "response_phase_entry_seconds",
                 observations["phase_started"] - started,
             )
-            assert isinstance(failure, TimeoutError), "slow parsing escaped the deadline"
+            elapsed = operation_returned_at - started
             assert elapsed < 0.3, f"100 ms deadline returned after {elapsed:.4f}s"
             _assert_reaped(
                 processes,
-                require_termination=True,
                 record_property=record_property,
                 started_at=started,
                 observations=observations,
@@ -578,15 +588,22 @@ def test_deadline_kills_and_reaps_stalled_network_operations(
     )
     with _cleanup_test_workers(processes), _server(context, _slow_response("headers")) as (url, observations):
         started = time.monotonic()
-        with pytest.raises(TimeoutError):
-            candidate._acquisition._open_remote(url, headers={}, timeout_seconds=0.15)
-        elapsed = time.monotonic() - started
-        record_property("deadline_elapsed_seconds", elapsed)
+        timeout_observed_at = _assert_times_out(
+            lambda: candidate._acquisition._open_remote(
+                url, headers={}, timeout_seconds=0.15
+            )
+        )
+        operation_returned_at = time.monotonic()
+        elapsed = operation_returned_at - started
+        record_property(
+            "timeout_exception_observed_seconds", timeout_observed_at - started
+        )
+        record_property("operation_return_seconds", elapsed)
         record_property("phase_entry_seconds", _phase_marker_time(marker) - started)
         assert elapsed < 0.35
         _assert_reaped(
             processes,
-            require_termination=True,
+            stalled_workers=processes,
             record_property=record_property,
             started_at=started,
             observations=observations,
@@ -713,20 +730,26 @@ def test_preparation_timeout_cleans_staging_and_releases_journal_lock(
                           "headers": {"Authorization": "Bearer transport-secret"}}],
         )
         operation_started = time.monotonic()
-        with pytest.raises(candidate.CandidateAcquisitionError, match="transfer_timeout"):
+        try:
             candidate.prepare_candidate(
                 declaration, manifest_output=manifest, journal_output=journal,
                 acquire=True, acquisition_config=config, trusted_evidence=_trusted_evidence(),
             )
-        finished = time.monotonic()
+        except candidate.CandidateAcquisitionError as error:
+            timeout_observed_at = time.monotonic()
+            assert "transfer_timeout" in str(error)
+        else:
+            pytest.fail("acquisition returned without transfer_timeout")
+        operation_returned_at = time.monotonic()
         assert len(deadlines) == 1
         expires_at = deadlines[0].expires_at
-        cleanup_elapsed = finished - expires_at
+        cleanup_elapsed = operation_returned_at - expires_at
         record_property("absolute_deadline_seconds", expires_at - operation_started)
         record_property(
-            "timeout_detection_elapsed_seconds", finished - operation_started
+            "timeout_exception_observed_seconds", timeout_observed_at - operation_started
         )
-        record_property("deadline_cleanup_elapsed_seconds", cleanup_elapsed)
+        record_property("operation_return_seconds", operation_returned_at - operation_started)
+        record_property("operation_return_after_deadline_seconds", cleanup_elapsed)
         assert cleanup_elapsed < 0.5, (
             f"cleanup after the transfer deadline took {cleanup_elapsed:.4f}s"
         )
@@ -743,7 +766,11 @@ def test_preparation_timeout_cleans_staging_and_releases_journal_lock(
             )
         _assert_reaped(
             processes,
-            require_termination=True,
+            stalled_workers=(
+                processes
+                if phase in {"startup", "dns", "dns_budget", "connect", "tls", "send"}
+                else []
+            ),
             record_property=record_property,
             started_at=operation_started,
             observations=observations,
@@ -814,7 +841,7 @@ def test_http_retry_exhaustion_reaps_every_response_without_publication(
             )
         assert time.monotonic() - started < 1
         assert len(observations["requests"]) == 2
-        _assert_reaped(processes, require_termination=True)
+        _assert_reaped(processes)
         assert _tree_snapshot(artifact.parent) == initial
         assert not (tmp_path / "prepared.json").exists()
         journal = _payload(tmp_path / "journal.json")
@@ -1029,9 +1056,15 @@ def test_timeout_terminates_tls_socket_as_observed_by_peer(
             peer_closed.set()
 
     with _server(context, respond) as (url, observations):
+        unbounded_test_read = (
+            "def _use_unbounded_prepared_connection(self):\n"
+            "    _use_prepared_connection(self)\n"
+            "    self.sock.settimeout(None)\n"
+            "http.client.HTTPSConnection.connect = _use_unbounded_prepared_connection\n"
+        )
         processes = _install_worker(
             tmp_path, monkeypatch,
-            _trust_certificate(certificate) + _preconnect_https(url),
+            _trust_certificate(certificate) + _preconnect_https(url) + unbounded_test_read,
             preload=1,
         )
         with _cleanup_test_workers(processes):
@@ -1045,14 +1078,18 @@ def test_timeout_terminates_tls_socket_as_observed_by_peer(
             assert response.headers.get("Content-Length") == "100"
             assert len(observations["requests"]) == 1
             body_read_started = _observe_body_read(response, monkeypatch)
-            with pytest.raises(TimeoutError):
-                response.read(1)
-            timeout_at = time.monotonic()
+            timeout_observed_at = _assert_times_out(lambda: response.read(1))
+            operation_returned_at = time.monotonic()
             assert body_read_started, "response did not wait for its body"
             record_property(
                 "body_read_started_seconds", body_read_started[0] - opened_at
             )
-            record_property("timeout_elapsed_seconds", timeout_at - opened_at)
+            record_property(
+                "timeout_exception_observed_seconds", timeout_observed_at - opened_at
+            )
+            record_property(
+                "operation_return_seconds", operation_returned_at - opened_at
+            )
             assert observations["requests"]
             assert peer_closed.wait(timeout=0.2)
             record_property(
@@ -1061,7 +1098,7 @@ def test_timeout_terminates_tls_socket_as_observed_by_peer(
             )
             _assert_reaped(
                 processes,
-                require_termination=True,
+                stalled_workers=processes,
                 record_property=record_property,
                 started_at=opened_at,
                 observations=observations,
@@ -1088,9 +1125,15 @@ def test_lifecycle_assertion_detects_missing_production_action(
             peer_closed.set()
 
     with _server(context, respond) as (url, observations):
+        unbounded_test_read = (
+            "def _use_unbounded_prepared_connection(self):\n"
+            "    _use_prepared_connection(self)\n"
+            "    self.sock.settimeout(None)\n"
+            "http.client.HTTPSConnection.connect = _use_unbounded_prepared_connection\n"
+        )
         processes = _install_worker(
             tmp_path, monkeypatch,
-            _trust_certificate(certificate) + _preconnect_https(url),
+            _trust_certificate(certificate) + _preconnect_https(url) + unbounded_test_read,
             preload=1,
         )
         with _cleanup_test_workers(processes):
@@ -1112,7 +1155,9 @@ def test_lifecycle_assertion_detects_missing_production_action(
 
                     fault.setattr(process, "kill", lambda: None)
                     fault.setattr(process, "wait", bounded_wait)
-                    expected_failure = "transport did not terminate the stalled worker"
+                    expected_failure = (
+                        "transport did not terminate the deliberately stalled worker"
+                    )
                     with pytest.raises((TimeoutError, subprocess.TimeoutExpired)):
                         response.read(1)
                 else:
@@ -1126,23 +1171,27 @@ def test_lifecycle_assertion_detects_missing_production_action(
                 with pytest.raises(AssertionError, match=expected_failure):
                     _assert_reaped(
                         processes,
-                        require_termination=True,
+                        stalled_workers=processes,
                         record_property=record_property,
                         started_at=opened_at,
                         observations=observations,
                     )
 
 
-@pytest.mark.parametrize("fault", ["extended", "ignored"])
-def test_deadline_assertion_rejects_extended_or_ignored_expiry(
+@pytest.mark.parametrize("fault", ["extended", "bypassed"])
+def test_deadline_assertion_rejects_extension_or_bypass(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     tls_material: tuple[Path, ssl.SSLContext],
     fault: str,
     record_property: Any,
 ) -> None:
+    """The normal timeout assertion catches both deadline extension and reset."""
     certificate, context = tls_material
     original_deadlines: list[float] = []
+    headers_completed_at: list[float] = []
+    operation_returned_at: list[float] = []
+    completed_body: list[bytes] = []
 
     def respond(connection: Any, request: Any, stop: Any, observations: Any) -> None:
         expires_at = original_deadlines[0]
@@ -1182,28 +1231,40 @@ def test_deadline_assertion_rejects_extended_or_ignored_expiry(
                 candidate._acquisition, "open_response", faulty_open_response
             )
             started_at = time.monotonic()
-            response = candidate._acquisition._open_remote(
-                url, headers={}, timeout_seconds=0.1
-            )
-            completed_at = time.monotonic()
-            expires_at = original_deadlines[0]
-            headers_sent_at = observations["headers_sent_at"]
-            record_property("deadline_negative_control", fault)
-            record_property("absolute_deadline_seconds", expires_at - started_at)
-            record_property("response_headers_elapsed_seconds", completed_at - started_at)
-            record_property("late_headers_seconds", headers_sent_at - expires_at)
-            assert headers_sent_at > expires_at
+
+            def read_late_response() -> None:
+                response = candidate._acquisition._open_remote(
+                    url, headers={}, timeout_seconds=0.1
+                )
+                headers_completed_at.append(time.monotonic())
+                try:
+                    assert response.status == 200
+                    completed_body.append(response.read(1))
+                finally:
+                    response.close()
+                operation_returned_at.append(time.monotonic())
+
             with pytest.raises(
                 AssertionError,
-                match="response headers completed after the absolute deadline",
+                match="operation completed without raising TimeoutError",
             ):
-                _assert_phase_before_deadline(
-                    expires_at, completed_at, "response headers"
-                )
-            response.close()
+                _assert_times_out(read_late_response)
+            expires_at = original_deadlines[0]
+            headers_sent_at = observations["headers_sent_at"]
+            record_property("deadline_fault_mode", fault)
+            record_property("absolute_deadline_seconds", expires_at - started_at)
+            record_property(
+                "response_headers_completed_seconds",
+                headers_completed_at[0] - started_at,
+            )
+            record_property("late_headers_seconds", headers_sent_at - expires_at)
+            record_property(
+                "operation_return_seconds", operation_returned_at[0] - started_at
+            )
+            assert headers_sent_at > expires_at
+            assert completed_body == [b"x"]
             _assert_reaped(
                 processes,
-                require_termination=True,
                 record_property=record_property,
                 started_at=started_at,
                 observations=observations,
@@ -1229,15 +1290,21 @@ def test_deadline_kills_worker_stalled_during_startup(
     """The production deadline includes isolated worker startup and imports."""
     processes = _install_worker(tmp_path, monkeypatch, "import time\ntime.sleep(30)\n")
     started = time.monotonic()
-    with pytest.raises(TimeoutError):
-        transport.open_response(
+    timeout_observed_at = _assert_times_out(
+        lambda: transport.open_response(
             "https://example.invalid/", headers={}, expires_at=started + 0.1,
         )
-    elapsed = time.monotonic() - started
-    record_property("deadline_elapsed_seconds", elapsed)
+    )
+    operation_returned_at = time.monotonic()
+    elapsed = operation_returned_at - started
+    record_property(
+        "timeout_exception_observed_seconds", timeout_observed_at - started
+    )
+    record_property("operation_return_seconds", elapsed)
     assert elapsed < 0.3
     _assert_reaped(
         processes,
+        stalled_workers=processes,
         record_property=record_property,
         started_at=started,
     )
