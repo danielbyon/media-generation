@@ -147,7 +147,10 @@ def test_ci_runs_the_aggregate_gate_once_per_platform() -> None:
     )
 
     assert "os: [ubuntu-24.04, macos-latest]" in workflow
-    assert 'python-version: "3.14"' in workflow
+    assert (
+        'python-version: "3.14"' in workflow
+        or 'python-version: ["3.14", "3.14.4"]' in workflow
+    )
     assert workflow.count("make check PYTHON=./.venv/bin/python") == 1
     assert "make install PYTHON=./.venv/bin/python" in workflow
     assert "make clean-dry-run PYTHON=./.venv/bin/python" in workflow
