@@ -140,7 +140,7 @@ cannot carry strength. These distinctions are not inferred from the model name.
 
 ## Execution record state machine
 
-Schema version 6 adds one `backend_executions` row per attempt with a resolved execution plan. The primary key is `attempt_id`; `job_id` must identify an execution job. The row
+Database schema 11 stores one `backend_executions` row per attempt with a resolved execution plan. The primary key is `attempt_id`; `job_id` must identify an execution job. The row
 has a `resolved` stage, a one-way transition to `launched`, and a one-way
 transition to `observed`. SQLite table constraints tie each optional JSON and
 timestamp column to the corresponding state. Triggers enforce these rules in
@@ -251,7 +251,7 @@ steps, CFG 4, flow shift 3.1, Euler sampling, the simple scheduler, denoise 1,
 and no Lightning LoRA. Validation rejects additional, missing, disconnected,
 or substituted nodes and unapproved inputs.
 
-SQLite database schema 6 remains unchanged. Current ComfyUI executions use a
+SQLite database schema 11 remains unchanged. Current ComfyUI executions use a
 v4 resolved record in the existing immutable
 `backend_executions.resolved_json` column, bound by `resolved_digest`.
 Historical v2 and v3 resolved rows remain readable and are never rewritten.
@@ -291,7 +291,7 @@ decoder-native output. Editing records
 `mode=flux-kontext-image-scale` with an unknown sampling width and height,
 because `FluxKontextImageScale` determines those model-side dimensions. It also
 records the requested post-decode output dimensions. These fields remain inside
-the existing v3 resolved record and therefore do not change database schema 6
+the existing v3 resolved record and therefore do not change database schema 11
 or either historical launch or observed record version.
 
 `ProcessSupervisor.run_managed` is the additive path for a service-owned

@@ -15,7 +15,7 @@ relative filename, observed source identity and timestamps, and import time.
 The source bytes are copied unchanged, including metadata and orientation.
 Later edits to the source file cannot change the stored artifact.
 
-The current schema is `user_version = 10`. A new database creates artifact,
+The current schema is `user_version = 11`. A new database creates artifact,
 lineage, publication, execution, backend-evidence, privacy, admission, and
 batch-coordination structures directly in one transaction. An existing
 database reopens through a read-only connection and must match the complete

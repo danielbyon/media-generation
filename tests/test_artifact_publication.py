@@ -642,6 +642,228 @@ def test_t03_atomicity_sqlite_commit_exception_is_resolved_from_durable_state(
     assert len(_rows(workspace.database, "SELECT * FROM generation_attempts")) == 1
 
 
+def test_sqlite_full_publication_rolls_back_and_recovers_once(
+    workspace: _Workspace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A native SQLITE_FULL rolls back publication metadata, then recovers once."""
+    long_output = workspace.output.parent / ("sql-full-" + "x" * 192)
+    workspace = _Workspace(workspace.database, long_output, workspace.source_root)
+
+    adapter = DeterministicCpuAdapter()
+    adapter_calls = []
+    original_generate = adapter.generate
+
+    def count_generate(plan, stream):
+        adapter_calls.append(None)
+        return original_generate(plan, stream)
+
+    monkeypatch.setattr(adapter, "generate", count_generate)
+    armed = Event()
+    resource_at_commit: list[dict] = []
+    page_limits: list[dict] = []
+    restored_limits: list[dict] = []
+    sqlite_errors: list[tuple[str, int | None, str | None]] = []
+    page_size_configured = False
+    page_limit_applied = False
+    recovery_started = False
+    database_uri = workspace.database.as_uri()
+    real_connect = sqlite3.connect
+
+    class CapturingConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            nonlocal page_limit_applied
+            statement = str(sql).strip().upper()
+            if statement == "BEGIN IMMEDIATE" and armed.is_set() and not page_limit_applied:
+                # Earlier metadata writes can leave free pages; compact before capping.
+                self.execute("VACUUM")
+                page_size = self.execute("PRAGMA page_size").fetchone()[0]
+                page_count = self.execute("PRAGMA page_count").fetchone()[0]
+                freelist_count = self.execute("PRAGMA freelist_count").fetchone()[0]
+                applied_limit = self.execute(
+                    f"PRAGMA max_page_count = {page_count}"
+                ).fetchone()[0]
+                page_limits.append({
+                    "page_size": page_size,
+                    "page_count": page_count,
+                    "freelist_count": freelist_count,
+                    "applied_limit": applied_limit,
+                })
+                page_limit_applied = True
+            elif statement == "BEGIN IMMEDIATE" and recovery_started:
+                page_count = self.execute("PRAGMA page_count").fetchone()[0]
+                restored_limit = self.execute(
+                    "PRAGMA max_page_count = 2147483647"
+                ).fetchone()[0]
+                restored_limits.append({
+                    "page_count": page_count,
+                    "restored_limit": restored_limit,
+                })
+            try:
+                return super().execute(sql, parameters)
+            except sqlite3.Error as error:
+                sqlite_errors.append((
+                    str(sql),
+                    getattr(error, "sqlite_errorcode", None),
+                    getattr(error, "sqlite_errorname", None),
+                ))
+                raise
+
+    def connect(database, *args, **kwargs):
+        nonlocal page_size_configured
+        kwargs["factory"] = CapturingConnection
+        connection = real_connect(database, *args, **kwargs)
+        database_name = str(database)
+        if not database_name.startswith(database_uri):
+            return connection
+
+        if "mode=rwc" in database_name and not page_size_configured:
+            connection.execute("PRAGMA page_size = 512")
+            page_size_configured = True
+            return connection
+        return connection
+
+    def checkpoint(name: str) -> None:
+        if name == "before_commit" and not armed.is_set():
+            resource_at_commit.extend(_rows(
+                workspace.database,
+                """SELECT state, job_id, attempt_id, owner_id, reason
+                   FROM execution_resource WHERE id = 1""",
+            ))
+            armed.set()
+
+    with monkeypatch.context() as initialization:
+        initialization.setattr(store_module.sqlite3, "connect", connect)
+        service = workspace.service(adapter=adapter, publication_checkpoint=checkpoint)
+
+    with closing(sqlite3.connect(workspace.database)) as connection:
+        assert connection.execute("PRAGMA page_size").fetchone()[0] == 512
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store_module.sqlite3, "connect", connect)
+        with pytest.raises(PublicationIncompleteError):
+            service.submit("sqlite-full", _request())
+
+    assert len(page_limits) == 1
+    assert page_limits[0]["page_size"] == 512
+    assert page_limits[0]["page_count"] > 0
+    assert page_limits[0]["freelist_count"] == 0
+    assert page_limits[0]["applied_limit"] == page_limits[0]["page_count"]
+    full_errors = [error for error in sqlite_errors if error[1] == sqlite3.SQLITE_FULL]
+    assert len(full_errors) == 1, sqlite_errors
+    assert full_errors[0][2] == "SQLITE_FULL"
+    assert full_errors[0][0].lstrip().upper().startswith(
+        "INSERT INTO GENERATION_ARTIFACTS"
+    )
+
+    records = _rows(
+        workspace.database,
+        "SELECT * FROM artifact_publications WHERE job_id IS NOT NULL",
+    )
+    assert len(records) == 1
+    record = records[0]
+    assert record["state"] == "ready"
+    _assert_unpublished(workspace, record, "running")
+
+    slot_rows = _rows(
+        workspace.database,
+        "SELECT output_slot_id FROM generation_jobs WHERE job_id = ?",
+        (record["job_id"],),
+    )
+    assert len(slot_rows) == 1
+    output_slot_id = slot_rows[0]["output_slot_id"]
+    attempt_rows = _rows(
+        workspace.database,
+        "SELECT attempt_id, status FROM generation_attempts WHERE job_id = ?",
+        (record["job_id"],),
+    )
+    assert attempt_rows == [{"attempt_id": record["attempt_id"], "status": "running"}]
+    assert len(resource_at_commit) == 1
+    failed_resource = _rows(
+        workspace.database,
+        """SELECT state, job_id, attempt_id, owner_id, reason
+           FROM execution_resource WHERE id = 1""",
+    )
+    assert failed_resource == resource_at_commit
+    assert failed_resource[0]["state"] == "claimed"
+    assert failed_resource[0]["job_id"] == record["job_id"]
+    assert failed_resource[0]["attempt_id"] == record["attempt_id"]
+    assert len(adapter_calls) == 1
+
+    # max_page_count belongs to a connection. Closing the failed writer restores
+    # the normal limit for recovery connections.
+    with closing(sqlite3.connect(workspace.database)) as connection:
+        current_pages = connection.execute("PRAGMA page_count").fetchone()[0]
+        assert connection.execute("PRAGMA max_page_count").fetchone()[0] > current_pages
+
+    recovery_started = True
+    reports = []
+    first_artifact = None
+    first_bytes = None
+    first_identity = None
+    with monkeypatch.context() as recovery_fault:
+        recovery_fault.setattr(store_module.sqlite3, "connect", connect)
+        for index in range(3):
+            report = workspace.service(adapter=adapter).reconcile()
+            assert report["status"] == "complete", report
+            reports.append(report)
+            if index == 0:
+                first_artifact = _assert_committed(workspace, record)
+                artifact_path = Path(first_artifact["path"])
+                first_bytes = artifact_path.read_bytes()
+                first_identity = _identity(artifact_path)
+
+    assert reports
+    assert restored_limits
+    assert all(
+        entry["restored_limit"] > entry["page_count"] for entry in restored_limits
+    )
+    assert first_artifact is not None
+    assert first_bytes is not None
+    assert first_identity is not None
+    assert len(adapter_calls) == 1
+
+    final_artifact = _assert_committed(workspace, record)
+    artifact_path = Path(final_artifact["path"])
+    assert final_artifact == first_artifact
+    assert artifact_path.read_bytes() == first_bytes
+    assert _identity(artifact_path) == first_identity
+    assert final_artifact["attempt_id"] == record["attempt_id"]
+    assert final_artifact["output_slot_id"] == output_slot_id
+    assert len(_rows(
+        workspace.database,
+        "SELECT artifact_id FROM generation_artifacts WHERE job_id = ?",
+        (record["job_id"],),
+    )) == 1
+    publications = _rows(
+        workspace.database,
+        "SELECT publication_id, artifact_id, state FROM artifact_publications WHERE job_id = ?",
+        (record["job_id"],),
+    )
+    assert publications == [{
+        "publication_id": record["publication_id"],
+        "artifact_id": record["artifact_id"],
+        "state": "committed",
+    }]
+    attempts = _rows(
+        workspace.database,
+        "SELECT attempt_id, status FROM generation_attempts WHERE job_id = ?",
+        (record["job_id"],),
+    )
+    assert attempts == [{"attempt_id": record["attempt_id"], "status": "succeeded"}]
+    released_resource = _rows(
+        workspace.database,
+        """SELECT state, job_id, attempt_id, owner_id, reason
+           FROM execution_resource WHERE id = 1""",
+    )
+    assert released_resource == [{
+        "state": "available",
+        "job_id": None,
+        "attempt_id": None,
+        "owner_id": None,
+        "reason": None,
+    }]
+
+
 def test_t03_atomicity_partial_lineage_insert_rolls_back_artifact_and_job(
     workspace: _Workspace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
