@@ -90,7 +90,7 @@ def _install_worker(
                 with _cleanup_test_workers(processes):
                     pytest.fail("test transport worker did not finish isolated startup")
             time.sleep(0.005)
-        _observe_worker(process, fixture_created=True)
+        _observe_worker(process)
 
     def start(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
         if preloaded:
@@ -99,7 +99,7 @@ def _install_worker(
             return process
         process = original(*args, **kwargs)
         processes.append(process)
-        lifecycle = _observe_worker(process, fixture_created=False)
+        lifecycle = _observe_worker(process)
         lifecycle["production_claimed"] = True
         return process
 
@@ -109,74 +109,45 @@ def _install_worker(
 
     def observed_close(response: Any) -> None:
         lifecycle = getattr(response._process, "_test_lifecycle", None)
-        try:
-            original_close(response)
-        except BaseException:
-            if (
-                lifecycle is not None
-                and lifecycle["production_claimed"]
-                and not lifecycle["fixture_cleanup"]
-            ):
-                lifecycle["close_errors"].append(time.monotonic())
-            raise
-        else:
-            if (
-                lifecycle is not None
-                and lifecycle["production_claimed"]
-                and not lifecycle["fixture_cleanup"]
-            ):
-                lifecycle["close_returns"].append(time.monotonic())
+        original_close(response)
+        if (
+            lifecycle is not None
+            and lifecycle["production_claimed"]
+            and not lifecycle["fixture_cleanup"]
+        ):
+            lifecycle["close_returns"].append(time.monotonic())
 
     monkeypatch.setattr(transport._Response, "close", observed_close)
     return processes
 
 
-def _observe_worker(
-    process: subprocess.Popen[bytes], *, fixture_created: bool
-) -> dict[str, Any]:
+def _observe_worker(process: subprocess.Popen[bytes]) -> dict[str, Any]:
     """Track transport worker calls so assertions never reap the process."""
     lifecycle: dict[str, Any] = {
-        "fixture_created": fixture_created,
         "production_claimed": False,
         "fixture_cleanup": False,
         "events": [],
         "close_returns": [],
-        "close_errors": [],
     }
     process._test_lifecycle = lifecycle
-    original_poll = process.poll
     original_kill = process.kill
     original_wait = process.wait
 
-    def record(action: str, **details: Any) -> None:
+    def record(action: str) -> None:
         if lifecycle["production_claimed"] and not lifecycle["fixture_cleanup"]:
             lifecycle["events"].append(
-                {"action": action, "at": time.monotonic(), **details}
+                {"action": action, "at": time.monotonic()}
             )
 
-    def observed_poll() -> int | None:
-        result = original_poll()
-        record("poll", returncode=result)
-        return result
-
     def observed_kill(*args: Any, **kwargs: Any) -> None:
-        try:
-            original_kill(*args, **kwargs)
-        except BaseException as error:
-            record("kill", succeeded=False, error=type(error).__name__)
-            raise
-        record("kill", succeeded=True)
+        original_kill(*args, **kwargs)
+        record("kill")
 
     def observed_wait(*args: Any, **kwargs: Any) -> int:
-        try:
-            result = original_wait(*args, **kwargs)
-        except BaseException as error:
-            record("wait", succeeded=False, error=type(error).__name__)
-            raise
-        record("wait", succeeded=True, returncode=result)
+        result = original_wait(*args, **kwargs)
+        record("wait")
         return result
 
-    process.poll = observed_poll
     process.kill = observed_kill
     process.wait = observed_wait
     return lifecycle
@@ -211,12 +182,12 @@ def _assert_reaped(
         assert lifecycle["production_claimed"], "fixture worker was not claimed by transport"
         if require_termination:
             assert any(
-                event["action"] == "kill" and event["succeeded"]
+                event["action"] == "kill"
                 for event in lifecycle["events"]
             ), "transport did not terminate the stalled worker"
         waits = [
             event for event in lifecycle["events"]
-            if event["action"] == "wait" and event["succeeded"]
+            if event["action"] == "wait"
         ]
         assert waits, "transport did not complete a synchronous process wait"
         close_returns = lifecycle["close_returns"]
@@ -937,11 +908,11 @@ def test_timeout_terminates_tls_socket_as_observed_by_peer(
             with pytest.raises(TimeoutError):
                 response.read(1)
             timeout_at = time.monotonic()
+            assert body_read_started, "response did not wait for its body"
             record_property(
                 "body_read_started_seconds", body_read_started[0] - opened_at
             )
             record_property("timeout_elapsed_seconds", timeout_at - opened_at)
-            assert body_read_started, "response did not wait for its body"
             assert observations["requests"]
             assert peer_closed.wait(timeout=0.2)
             _assert_reaped(processes, require_termination=True)
