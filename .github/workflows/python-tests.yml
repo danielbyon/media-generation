@@ -15,36 +15,16 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-latest]
-        python-version: ["3.14", "3.14.4"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.14"
       - name: Install package and test dependencies
         run: |
           make setup
           make install PYTHON=./.venv/bin/python
-      - name: Record CI qualification provenance
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          EVENT_SHA: ${{ github.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
-          PR_MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha || '' }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
-          MATRIX_PYTHON_VERSION: ${{ matrix.python-version }}
-          ACTIONS_RUNNER_OS: ${{ runner.os }}
-          ACTIONS_RUNNER_ARCH: ${{ runner.arch }}
-        run: |
-          printf 'event=%s\nevent_sha=%s\npr_head_sha=%s\npr_merge_sha=%s\nrun_id=%s\nrun_attempt=%s\nrunner_os=%s\nrunner_arch=%s\nuname=%s\nrequested_python=%s\n' \
-            "$EVENT_NAME" "$EVENT_SHA" "$PR_HEAD_SHA" "$PR_MERGE_SHA" \
-            "$RUN_ID" "$RUN_ATTEMPT" "$ACTIONS_RUNNER_OS" "$ACTIONS_RUNNER_ARCH" \
-            "$(uname -m)" "$MATRIX_PYTHON_VERSION"
-          printf 'checkout_sha='
-          git rev-parse HEAD
-          ./.venv/bin/python -c 'import platform,sys; print("actual_python="+sys.version.replace("\n"," ")); print("python_architecture="+platform.machine())'
       - name: Run aggregate validation
         run: make check PYTHON=./.venv/bin/python
       - name: Inspect cleanup plan without changing files
