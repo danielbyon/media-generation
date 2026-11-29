@@ -62,9 +62,9 @@ def _install_worker(
     wrapper = tmp_path / "worker.py"
     ready = tmp_path / "worker-ready"
     wrapper.write_text(
-        "import os, runpy\nfrom pathlib import Path\n" + prefix + "\n_module = runpy.run_path("
+        "import os, runpy, time\nfrom pathlib import Path\n" + prefix + "\n_module = runpy.run_path("
         + repr(str(Path(transport.__file__).resolve()))
-        + ")\nPath(" + repr(str(ready)) + " + '.' + str(os.getpid())).touch()\n"
+        + ")\nPath(" + repr(str(ready)) + " + '.' + str(os.getpid())).write_text(str(time.monotonic()))\n"
         + "_module['_worker_main']()\n",
         encoding="utf-8",
     )
@@ -76,6 +76,7 @@ def _install_worker(
     original = subprocess.Popen
     preloaded: list[subprocess.Popen[bytes]] = []
     for _ in range(preload):
+        worker_started_at = time.monotonic()
         process = original(
             transport._worker_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, bufsize=0, close_fds=True, env={}, cwd="/",
@@ -90,17 +91,27 @@ def _install_worker(
                 with _cleanup_test_workers(processes):
                     pytest.fail("test transport worker did not finish isolated startup")
             time.sleep(0.005)
-        _observe_worker(process)
+        lifecycle = _observe_worker(process)
+        lifecycle["worker_started_at"] = worker_started_at
+        lifecycle["worker_ready_at"] = float(ready_file.read_text(encoding="ascii"))
+        lifecycle["ready_marker"] = ready_file
 
     def start(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
         if preloaded:
             process = preloaded.pop(0)
-            process._test_lifecycle["production_claimed"] = True
+            lifecycle = process._test_lifecycle
+            lifecycle["production_claimed"] = True
+            lifecycle["production_claimed_at"] = time.monotonic()
             return process
+        worker_started_at = time.monotonic()
         process = original(*args, **kwargs)
         processes.append(process)
         lifecycle = _observe_worker(process)
+        lifecycle["worker_started_at"] = worker_started_at
+        lifecycle["spawn_returned_at"] = time.monotonic()
+        lifecycle["ready_marker"] = ready.with_name(f"{ready.name}.{process.pid}")
         lifecycle["production_claimed"] = True
+        lifecycle["production_claimed_at"] = time.monotonic()
         return process
 
     monkeypatch.setattr(transport.subprocess, "Popen", start)
@@ -126,6 +137,11 @@ def _observe_worker(process: subprocess.Popen[bytes]) -> dict[str, Any]:
     lifecycle: dict[str, Any] = {
         "production_claimed": False,
         "fixture_cleanup": False,
+        "worker_started_at": None,
+        "worker_ready_at": None,
+        "spawn_returned_at": None,
+        "production_claimed_at": None,
+        "ready_marker": None,
         "events": [],
         "close_returns": [],
     }
@@ -153,6 +169,69 @@ def _observe_worker(process: subprocess.Popen[bytes]) -> dict[str, Any]:
     return lifecycle
 
 
+def _record_lifecycle_properties(
+    processes: list[subprocess.Popen[bytes]],
+    record_property: Any,
+    *,
+    started_at: float,
+    observations: dict[str, Any] | None,
+) -> None:
+    """Export test-local worker lifecycle timings into the JUnit result."""
+    for worker_index, process in enumerate(processes, start=1):
+        lifecycle = getattr(process, "_test_lifecycle", None)
+        if lifecycle is None:
+            continue
+        worker_started_at = lifecycle["worker_started_at"]
+        ready_at = lifecycle["worker_ready_at"]
+        marker = lifecycle["ready_marker"]
+        if ready_at is None and marker is not None and marker.exists():
+            ready_at = float(marker.read_text(encoding="ascii"))
+        record_property(f"worker_{worker_index}_ready_seen", ready_at is not None)
+        if ready_at is not None and worker_started_at is not None:
+            record_property(
+                f"worker_{worker_index}_readiness_seconds",
+                ready_at - worker_started_at,
+            )
+        if lifecycle["spawn_returned_at"] is not None:
+            record_property(
+                f"worker_{worker_index}_spawn_return_seconds",
+                lifecycle["spawn_returned_at"] - started_at,
+            )
+        if lifecycle["production_claimed_at"] is not None:
+            record_property(
+                f"worker_{worker_index}_claim_seconds",
+                lifecycle["production_claimed_at"] - started_at,
+            )
+        action_counts: dict[str, int] = {}
+        for event in lifecycle["events"]:
+            action = event["action"]
+            action_counts[action] = action_counts.get(action, 0) + 1
+            record_property(
+                f"worker_{worker_index}_{action}_{action_counts[action]}_seconds",
+                event["at"] - started_at,
+            )
+        if lifecycle["close_returns"]:
+            record_property(
+                f"worker_{worker_index}_close_return_seconds",
+                lifecycle["close_returns"][0] - started_at,
+            )
+        record_property(
+            f"worker_{worker_index}_pipes_closed",
+            all(
+                stream is not None and stream.closed
+                for stream in (process.stdin, process.stdout)
+            ),
+        )
+    if observations is not None:
+        for request_index, received_at in enumerate(
+            observations.get("request_received_at", ()), start=1
+        ):
+            record_property(
+                f"request_{request_index}_dispatch_seconds",
+                received_at - started_at,
+            )
+
+
 @contextlib.contextmanager
 def _cleanup_test_workers(processes: list[subprocess.Popen[bytes]]) -> Iterator[None]:
     """Reap a preloaded fixture even if server setup or an assertion fails."""
@@ -172,10 +251,22 @@ def _cleanup_test_workers(processes: list[subprocess.Popen[bytes]]) -> Iterator[
 
 
 def _assert_reaped(
-    processes: list[subprocess.Popen[bytes]], *, require_termination: bool = False
+    processes: list[subprocess.Popen[bytes]],
+    *,
+    require_termination: bool = False,
+    record_property: Any | None = None,
+    started_at: float | None = None,
+    observations: dict[str, Any] | None = None,
 ) -> None:
     """Check production lifecycle events without polling or waiting in the assertion."""
     assert processes
+    if record_property is not None and started_at is not None:
+        _record_lifecycle_properties(
+            processes,
+            record_property,
+            started_at=started_at,
+            observations=observations,
+        )
     for process in processes:
         lifecycle = getattr(process, "_test_lifecycle", None)
         assert lifecycle is not None, "worker lifecycle observation is missing"
@@ -275,7 +366,7 @@ def _stall_phase(phase: str, marker: Path) -> str:
     if phase == "startup":
         return (
             "import time\nfrom pathlib import Path\n"
-            "Path(" + repr(str(marker)) + ").write_text('entered')\n"
+            "Path(" + repr(str(marker)) + ").write_text('entered ' + str(time.monotonic()))\n"
             "time.sleep(30)\n"
         )
     target = {
@@ -287,10 +378,17 @@ def _stall_phase(phase: str, marker: Path) -> str:
     return (
         "import socket, ssl, time\nfrom pathlib import Path\n"
         "def _blocked(*args, **kwargs):\n"
-        "    Path(" + repr(str(marker)) + ").write_text('entered')\n"
+        "    Path(" + repr(str(marker)) + ").write_text('entered ' + str(time.monotonic()))\n"
         "    time.sleep(30)\n"
         + target + " = _blocked\n"
     )
+
+
+def _phase_marker_time(marker: Path) -> float:
+    """Read the monotonic timestamp when a stalled worker entered its phase."""
+    state, timestamp = marker.read_text(encoding="ascii").split()
+    assert state == "entered"
+    return float(timestamp)
 
 
 @contextlib.contextmanager
@@ -303,7 +401,9 @@ def _server(
     listener.listen()
     listener.settimeout(0.05)
     stop = threading.Event()
-    observations: dict[str, Any] = {"requests": [], "connections": [], "errors": []}
+    observations: dict[str, Any] = {
+        "requests": [], "request_received_at": [], "connections": [], "errors": [],
+    }
 
     def serve() -> None:
         while not stop.is_set():
@@ -325,6 +425,7 @@ def _server(
                         request.extend(part)
                     if request:
                         observations["requests"].append(bytes(request))
+                        observations["request_received_at"].append(time.monotonic())
                         handler(connection, bytes(request), stop, observations)
             except (OSError, ssl.SSLError) as error:
                 observations["errors"].append(type(error).__name__)
@@ -443,9 +544,19 @@ def test_slow_http_parsing_cannot_extend_absolute_deadline(
             elapsed = time.monotonic() - started
             record_property("deadline_elapsed_seconds", elapsed)
             assert observations["phase_started"] >= started
+            record_property(
+                "response_phase_entry_seconds",
+                observations["phase_started"] - started,
+            )
             assert isinstance(failure, TimeoutError), "slow parsing escaped the deadline"
             assert elapsed < 0.3, f"100 ms deadline returned after {elapsed:.4f}s"
-            _assert_reaped(processes, require_termination=True)
+            _assert_reaped(
+                processes,
+                require_termination=True,
+                record_property=record_property,
+                started_at=started,
+                observations=observations,
+            )
 
 
 @pytest.mark.parametrize("phase", ["dns", "connect", "tls", "send"])
@@ -465,15 +576,21 @@ def test_deadline_kills_and_reaps_stalled_network_operations(
         startup_delay + context_delay + _trust_certificate(certificate) + _stall_phase(phase, marker),
         preload=1,
     )
-    with _cleanup_test_workers(processes), _server(context, _slow_response("headers")) as (url, _):
+    with _cleanup_test_workers(processes), _server(context, _slow_response("headers")) as (url, observations):
         started = time.monotonic()
         with pytest.raises(TimeoutError):
             candidate._acquisition._open_remote(url, headers={}, timeout_seconds=0.15)
         elapsed = time.monotonic() - started
         record_property("deadline_elapsed_seconds", elapsed)
-        assert marker.read_text() == "entered"
+        record_property("phase_entry_seconds", _phase_marker_time(marker) - started)
         assert elapsed < 0.35
-        _assert_reaped(processes, require_termination=True)
+        _assert_reaped(
+            processes,
+            require_termination=True,
+            record_property=record_property,
+            started_at=started,
+            observations=observations,
+        )
         assert processes[0].returncode == -9
 
 
@@ -595,6 +712,7 @@ def test_preparation_timeout_cleans_staging_and_releases_journal_lock(
             credentials=[{"origin": url.rsplit("/", 1)[0],
                           "headers": {"Authorization": "Bearer transport-secret"}}],
         )
+        operation_started = time.monotonic()
         with pytest.raises(candidate.CandidateAcquisitionError, match="transfer_timeout"):
             candidate.prepare_candidate(
                 declaration, manifest_output=manifest, journal_output=journal,
@@ -604,14 +722,34 @@ def test_preparation_timeout_cleans_staging_and_releases_journal_lock(
         assert len(deadlines) == 1
         expires_at = deadlines[0].expires_at
         cleanup_elapsed = finished - expires_at
+        record_property("absolute_deadline_seconds", expires_at - operation_started)
+        record_property(
+            "timeout_detection_elapsed_seconds", finished - operation_started
+        )
         record_property("deadline_cleanup_elapsed_seconds", cleanup_elapsed)
         assert cleanup_elapsed < 0.5, (
             f"cleanup after the transfer deadline took {cleanup_elapsed:.4f}s"
         )
         assert expirations and set(expirations) == {expires_at}
-        _assert_reaped(processes, require_termination=True)
+        if marker.exists():
+            record_property(
+                "phase_entry_seconds",
+                _phase_marker_time(marker) - operation_started,
+            )
+        if "phase_started" in observations:
+            record_property(
+                "response_phase_entry_seconds",
+                observations["phase_started"] - operation_started,
+            )
+        _assert_reaped(
+            processes,
+            require_termination=True,
+            record_property=record_property,
+            started_at=operation_started,
+            observations=observations,
+        )
         if phase in {"startup", "dns", "dns_budget", "connect", "tls", "send"}:
-            assert marker.read_text() == "entered"
+            _phase_marker_time(marker)
         if phase in {"redirect", "retry"}:
             assert len(observations["requests"]) == 2
             assert len(processes) == 2
@@ -884,8 +1022,10 @@ def test_timeout_terminates_tls_socket_as_observed_by_peer(
         connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
         try:
             if connection.recv(1) == b"":
+                observations["peer_closed_at"] = time.monotonic()
                 peer_closed.set()
         except (ConnectionResetError, ssl.SSLEOFError):
+            observations["peer_closed_at"] = time.monotonic()
             peer_closed.set()
 
     with _server(context, respond) as (url, observations):
@@ -915,7 +1055,17 @@ def test_timeout_terminates_tls_socket_as_observed_by_peer(
             record_property("timeout_elapsed_seconds", timeout_at - opened_at)
             assert observations["requests"]
             assert peer_closed.wait(timeout=0.2)
-            _assert_reaped(processes, require_termination=True)
+            record_property(
+                "peer_socket_closed_seconds",
+                observations["peer_closed_at"] - opened_at,
+            )
+            _assert_reaped(
+                processes,
+                require_termination=True,
+                record_property=record_property,
+                started_at=opened_at,
+                observations=observations,
+            )
 
 
 @pytest.mark.parametrize("omission", ["termination", "reaping"])
@@ -944,6 +1094,7 @@ def test_lifecycle_assertion_detects_missing_production_action(
             preload=1,
         )
         with _cleanup_test_workers(processes):
+            opened_at = time.monotonic()
             response = candidate._acquisition._open_remote(
                 url, headers={}, timeout_seconds=0.15
             )
@@ -973,7 +1124,13 @@ def test_lifecycle_assertion_detects_missing_production_action(
                 assert body_read_started, "control did not reach the body-read phase"
                 assert observations["requests"]
                 with pytest.raises(AssertionError, match=expected_failure):
-                    _assert_reaped(processes, require_termination=True)
+                    _assert_reaped(
+                        processes,
+                        require_termination=True,
+                        record_property=record_property,
+                        started_at=opened_at,
+                        observations=observations,
+                    )
 
 
 @pytest.mark.parametrize("fault", ["extended", "ignored"])
@@ -1024,6 +1181,7 @@ def test_deadline_assertion_rejects_extended_or_ignored_expiry(
             monkeypatch.setattr(
                 candidate._acquisition, "open_response", faulty_open_response
             )
+            started_at = time.monotonic()
             response = candidate._acquisition._open_remote(
                 url, headers={}, timeout_seconds=0.1
             )
@@ -1031,6 +1189,8 @@ def test_deadline_assertion_rejects_extended_or_ignored_expiry(
             expires_at = original_deadlines[0]
             headers_sent_at = observations["headers_sent_at"]
             record_property("deadline_negative_control", fault)
+            record_property("absolute_deadline_seconds", expires_at - started_at)
+            record_property("response_headers_elapsed_seconds", completed_at - started_at)
             record_property("late_headers_seconds", headers_sent_at - expires_at)
             assert headers_sent_at > expires_at
             with pytest.raises(
@@ -1041,7 +1201,13 @@ def test_deadline_assertion_rejects_extended_or_ignored_expiry(
                     expires_at, completed_at, "response headers"
                 )
             response.close()
-            _assert_reaped(processes, require_termination=True)
+            _assert_reaped(
+                processes,
+                require_termination=True,
+                record_property=record_property,
+                started_at=started_at,
+                observations=observations,
+            )
 
 
 def test_expired_artifact_deadline_does_not_start_a_worker(
@@ -1056,7 +1222,9 @@ def test_expired_artifact_deadline_does_not_start_a_worker(
 
 
 def test_deadline_kills_worker_stalled_during_startup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    record_property: Any,
 ) -> None:
     """The production deadline includes isolated worker startup and imports."""
     processes = _install_worker(tmp_path, monkeypatch, "import time\ntime.sleep(30)\n")
@@ -1065,8 +1233,14 @@ def test_deadline_kills_worker_stalled_during_startup(
         transport.open_response(
             "https://example.invalid/", headers={}, expires_at=started + 0.1,
         )
-    assert time.monotonic() - started < 0.3
-    _assert_reaped(processes)
+    elapsed = time.monotonic() - started
+    record_property("deadline_elapsed_seconds", elapsed)
+    assert elapsed < 0.3
+    _assert_reaped(
+        processes,
+        record_property=record_property,
+        started_at=started,
+    )
     assert processes[0].returncode == -9
 
 
