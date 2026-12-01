@@ -220,6 +220,23 @@ def _query_accelerator_observations(timeout_seconds: float) -> dict[str, object]
         if observation.ok:
             return _parse_rocm_observations(ledger, observation)
         return _failed_accelerator_query(ledger, observation, "rocm-smi")
+    amd_path = ledger.which(
+        ProbeSpec("measurement:amd-smi", "measurement-environment"), "amd-smi"
+    )
+    if amd_path.ok:
+        observation = ledger.run(
+            ProbeSpec("measurement:amd-telemetry", "measurement-environment"),
+            [amd_path.text, "metric", "--json"],
+            timeout_seconds=timeout_seconds,
+            output_limit=32 * 1024,
+        )
+        if observation.truncated and observation.status != "timeout":
+            return _unavailable_accelerator_observations(
+                "device_output_truncated", source="amd-smi", probe=_probe_dict(ledger)
+            )
+        if not observation.ok:
+            return _failed_accelerator_query(ledger, observation, "amd-smi")
+        return _parse_amd_smi_observations(ledger, observation)
     return _unavailable_accelerator_observations("supported_query_tool_unavailable")
 
 
@@ -349,6 +366,84 @@ def _parse_rocm_observations(
             probe=_probe_dict(ledger),
         )
     return {"status": "ok", "accelerators": rows, "probe": _probe_dict(ledger)}
+
+
+def _parse_amd_smi_observations(
+    ledger: ProbeLedger, observation: Observation
+) -> dict[str, object]:
+    """Parse the AMD SMI metric JSON and retain the vendor field for each reading."""
+    import json
+
+    source = "amd-smi"
+    probe = _probe_dict(ledger)
+    try:
+        payload = json.loads(observation.text)
+    except (ValueError, RecursionError):
+        payload = None
+    devices = payload.get("gpu_data") if isinstance(payload, Mapping) else None
+    if not isinstance(devices, list):
+        return _unavailable_accelerator_observations(
+            "malformed_device_output", source=source, probe=probe
+        )
+
+    # AMD SMI's VRAM fields divide bytes by 1024² before labeling the result MB.
+    fields = {
+        "temperature": ("temperature", "edge", "C"),
+        "power": ("power", "socket_power", "W"),
+        "utilization": ("usage", "gfx_activity", "%"),
+        "memory_used": ("mem_usage", "used_vram", "MB"),
+        "memory_total": ("mem_usage", "total_vram", "MB"),
+        "memory_free": ("mem_usage", "free_vram", "MB"),
+    }
+    observed_at, overhead_ms = _probe_provenance(ledger)
+    rows: list[dict[str, object]] = []
+    ordinals: set[int] = set()
+    for device in devices:
+        ordinal = device.get("gpu") if isinstance(device, Mapping) else None
+        if type(ordinal) is not int or ordinal < 0 or ordinal in ordinals:
+            return _unavailable_accelerator_observations(
+                "malformed_device_output", source=source, probe=probe
+            )
+        ordinals.add(ordinal)
+        metrics: dict[str, object] = {}
+        for name, (group, field, expected_unit) in fields.items():
+            section = device.get(group)
+            reading = section.get(field) if isinstance(section, Mapping) else None
+            reported_unit = reading.get("unit") if isinstance(reading, Mapping) else None
+            value = reading.get("value") if isinstance(reading, Mapping) else reading
+            if value is not None and type(value) not in (int, float):
+                value = "N/A"
+            if name == "utilization" and type(value) in (int, float) and not 0 <= value <= 100:
+                value = "N/A"
+            metric = _parsed_device_metric(
+                value,
+                unit=_ACCELERATOR_METRIC_UNITS[name],
+                source=source,
+                observed_at=observed_at,
+                overhead_ms=overhead_ms,
+            )
+            if reported_unit != expected_unit and (
+                reported_unit is not None or metric["status"] == "ok"
+            ):
+                metric.update(status="unavailable", reason="unsupported_unit")
+                metric.pop("value", None)
+            metric["field"] = f"{group}.{field}"
+            if isinstance(reported_unit, str):
+                metric["reported_unit"] = reported_unit
+            metrics[name] = metric
+        rows.append(
+            {
+                "device_id": f"amd-smi:{ordinal}",
+                "name": f"AMD SMI GPU {ordinal}",
+                "source": source,
+                "metrics": metrics,
+            }
+        )
+    if not rows:
+        return _unavailable_accelerator_observations(
+            "accelerator_not_reported", source=source, probe=probe
+        )
+    return {"status": "ok", "accelerators": rows, "probe": probe}
 
 
 def _first_device_value(

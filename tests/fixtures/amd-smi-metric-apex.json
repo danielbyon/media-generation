@@ -1,0 +1,71 @@
+{
+  "gpu_data": [
+    {
+      "gpu": 0,
+      "usage": {
+        "gfx_activity": {
+          "value": 0,
+          "unit": "%"
+        }
+      },
+      "power": {
+        "socket_power": {
+          "value": 10,
+          "unit": "W"
+        },
+        "apu_average_gfx_power": {
+          "value": 0.18,
+          "unit": "W"
+        }
+      },
+      "temperature": {
+        "edge": {
+          "value": 40,
+          "unit": "C"
+        },
+        "apu_temperature_soc": {
+          "value": 41.0,
+          "unit": "C"
+        }
+      },
+      "mem_usage": {
+        "total_vram": {
+          "value": 512,
+          "unit": "MB"
+        },
+        "used_vram": {
+          "value": 365,
+          "unit": "MB"
+        },
+        "free_vram": {
+          "value": 147,
+          "unit": "MB"
+        },
+        "total_visible_vram": {
+          "value": 512,
+          "unit": "MB"
+        },
+        "used_visible_vram": {
+          "value": 365,
+          "unit": "MB"
+        },
+        "free_visible_vram": {
+          "value": 147,
+          "unit": "MB"
+        },
+        "total_gtt": {
+          "value": 36864,
+          "unit": "MB"
+        },
+        "used_gtt": {
+          "value": 33,
+          "unit": "MB"
+        },
+        "free_gtt": {
+          "value": 36831,
+          "unit": "MB"
+        }
+      }
+    }
+  ]
+}

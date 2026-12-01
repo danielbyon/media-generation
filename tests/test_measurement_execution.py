@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -98,7 +99,16 @@ def test_environment_snapshot_records_opt_in_device_metrics_and_load(
 
 @pytest.mark.parametrize(
     ("tool_name", "output"),
-    [("nvidia-smi", "malformed output\n"), ("rocm-smi", "{")],
+    [
+        ("nvidia-smi", "malformed output\n"),
+        ("rocm-smi", "{"),
+        ("amd-smi", "{"),
+        ("amd-smi", '{"gpu_data": {"gpu": 0}}'),
+        ("amd-smi", '{"gpu_data": [{"gpu": "0"}]}'),
+        pytest.param("amd-smi", "[" * 1500 + "]" * 1500, id="amd-smi-deep-json"),
+        pytest.param("amd-smi", '{"gpu_data": [{"gpu": ' + "1" * 5000 + "}]}",
+                     id="amd-smi-oversized-integer"),
+    ],
 )
 def test_malformed_device_output_preserves_query_provenance(
     tmp_path, monkeypatch, tool_name, output
@@ -155,6 +165,129 @@ def test_environment_snapshot_explains_disabled_device_queries(tmp_path, monkeyp
     assert observations["metrics"]["temperature"]["reason"] == (
         "inventory_manifest_not_supplied"
     )
+
+
+def _stub_amd_smi(monkeypatch, observation, *, enabled=True):
+    from media_generation.inventory.schema import Observation
+
+    class Source:
+        def which(self, name):
+            assert enabled, "disabled policy must not look up a vendor tool"
+            if name == "amd-smi":
+                return Observation(status="ok", text="/opt/rocm/bin/amd-smi")
+            return Observation(status="unavailable", reason="binary_not_found")
+
+        def run(self, argv, *, timeout_seconds, output_limit):
+            assert enabled, "disabled policy must not run a vendor tool"
+            assert list(argv) == ["/opt/rocm/bin/amd-smi", "metric", "--json"]
+            assert timeout_seconds == 2.0
+            assert output_limit == 32 * 1024
+            return observation
+
+    _stub_inventory(monkeypatch)
+    monkeypatch.setattr(execution_module, "LocalObservationSource", Source)
+    monkeypatch.setattr(
+        execution_module,
+        "parse_manifest",
+        lambda path: SimpleNamespace(
+            policy=SimpleNamespace(device_queries=enabled, timeout_seconds=2.0)
+        ),
+    )
+
+
+def test_amd_smi_snapshot_uses_captured_apex_metric_fields(tmp_path, monkeypatch):
+    from media_generation.inventory.schema import Observation
+
+    capture = Path(__file__).with_name("fixtures") / "amd-smi-metric-apex.json"
+    _stub_amd_smi(monkeypatch, Observation(status="ok", text=capture.read_text()))
+
+    observations = collect_environment_snapshot(
+        tmp_path, tmp_path / "manifest.json"
+    )["accelerator_observations"]
+
+    assert observations["status"] == "ok"
+    device, = observations["accelerators"]
+    assert device["device_id"] == "amd-smi:0"
+    expected = {
+        "temperature": (40, "C", "temperature.edge", "C"),
+        "power": (10, "W", "power.socket_power", "W"),
+        "utilization": (0, "percent", "usage.gfx_activity", "%"),
+        "memory_used": (365, "MiB", "mem_usage.used_vram", "MB"),
+        "memory_total": (512, "MiB", "mem_usage.total_vram", "MB"),
+        "memory_free": (147, "MiB", "mem_usage.free_vram", "MB"),
+    }
+    for name, (value, unit, field, reported_unit) in expected.items():
+        assert device["metrics"][name] == {
+            "status": "ok",
+            "value": value,
+            "unit": unit,
+            "source": "amd-smi",
+            "field": field,
+            "reported_unit": reported_unit,
+            "observed_at": observations["probe"]["started_at"],
+            "overhead_ms": observations["probe"]["duration_ms"],
+        }
+
+
+def test_amd_smi_keeps_device_ordinals_and_unavailable_fields(tmp_path, monkeypatch):
+    from media_generation.inventory.schema import Observation
+
+    payload = {"gpu_data": [
+        {"gpu": 2, "power": {"socket_power": {"value": 12, "unit": "mW"}},
+         "mem_usage": {"used_gtt": {"value": 512, "unit": "MB"}}},
+        {"gpu": 5, "temperature": {"edge": "N/A"},
+         "power": {"socket_power": {"value": "N/A", "unit": "mW"}},
+         "usage": {"gfx_activity": {"value": 115, "unit": "%"}}},
+    ]}
+    _stub_amd_smi(monkeypatch, Observation(status="ok", text=json.dumps(payload)))
+
+    readings = collect_environment_snapshot(
+        tmp_path, tmp_path / "manifest.json"
+    )["accelerator_observations"]["accelerators"]
+
+    first, second = readings
+    assert (first["device_id"], second["device_id"]) == ("amd-smi:2", "amd-smi:5")
+    assert first["metrics"]["power"]["reason"] == "unsupported_unit"
+    assert first["metrics"]["memory_used"]["reason"] == "field_not_reported"
+    assert second["metrics"]["temperature"]["reason"] == "unsupported_value"
+    assert second["metrics"]["power"]["reason"] == "unsupported_unit"
+    assert second["metrics"]["utilization"]["reason"] == "unsupported_value"
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "truncated", "expected"),
+    [
+        ("timeout", "timeout", False, "timeout"),
+        ("error", "nonzero_exit", False, "nonzero_exit"),
+        ("error", "nonzero_exit", True, "device_output_truncated"),
+        ("timeout", "timeout", True, "timeout"),
+        ("ok", None, True, "device_output_truncated"),
+    ],
+)
+def test_amd_smi_query_failure_reports_reason(tmp_path, monkeypatch, status, reason,
+                                             truncated, expected):
+    from media_generation.inventory.schema import Observation
+
+    _stub_amd_smi(monkeypatch, Observation(status=status, reason=reason, truncated=truncated))
+    result = collect_environment_snapshot(
+        tmp_path, tmp_path / "manifest.json"
+    )["accelerator_observations"]
+
+    assert result["status"] == "unavailable"
+    assert result["reason"] == expected
+    assert result["accelerators"] == []
+    assert result["metrics"]["temperature"]["source"] == "amd-smi"
+    assert result["metrics"]["temperature"]["observed_at"] == result["probe"]["started_at"]
+
+
+def test_manifest_explicitly_disables_amd_smi_query(tmp_path, monkeypatch):
+    _stub_amd_smi(monkeypatch, None, enabled=False)
+    result = collect_environment_snapshot(
+        tmp_path, tmp_path / "manifest.json"
+    )["accelerator_observations"]
+
+    assert result["status"] == "skipped"
+    assert result["reason"] == "disabled_by_policy"
 
 
 def _run(
