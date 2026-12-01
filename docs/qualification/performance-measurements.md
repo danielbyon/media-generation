@@ -33,7 +33,11 @@ For a native image adapter, the generation service passes the earlier deadline t
 
 A stop deadline asks generation to stop; GPU execution and cleanup may continue afterward. The report lists each triggered deadline with its reason, detection delay, and whether termination was proven. `termination_overrun_seconds` measures the time from the deadline to the supervisor returning. It does not imply that termination is instantaneous.
 
-The first `measure run` invocation processes the four profile smoke samples and stops before authorizing a measured repetition. It compares each pilot’s `end_to_end` duration with the configured limit; before/after inventory collection is excluded. It returns `pilot_review_required` when all four finish below the limit. The owner reviews that report and explicitly releases the remaining schedule with `measure resume --continue-after-pilot`. If any pilot reaches the limit, the run ends as `pilot_threshold_exceeded`. Missing pilot evidence and uncertain termination block continuation. Failed smoke samples remain visible for review and do not by themselves establish that a profile is unsupported.
+Before submitting the pilot, the runner evaluates admission for every planned workload/profile cell and records each decision with its reason. If any cell is blocked, denied, or unsupported, it submits no work. The existing per-job admission and resource-claim checks still apply when a job is queued.
+
+The first `measure run` invocation processes the four profile smoke samples and stops before authorizing a measured repetition. It compares each pilot’s `end_to_end` duration with the configured limit; before/after inventory collection is excluded. Every designated smoke must have a successful generation status, successful service execution status, successful coordinator state, and a valid duration. Failed, canceled, timed-out, ambiguous, incomplete, or unsupported smoke evidence blocks continuation, even when the measured duration is below the limit. The owner reviews the completed pilot report and explicitly releases the remaining schedule with `measure resume --continue-after-pilot`. If any successful pilot reaches the limit, the run ends as `pilot_threshold_exceeded`.
+
+Two consecutive `engine_launch_failed` results or completed backend failures with the same existing `retryable` or `crash` classification stop further scheduling. Generic terminal failures do not identify a backend launch or termination failure and do not count toward the streak. The observer rebuilds the streak from durable sample sidecars during resume. Uncertain termination or ownership stops immediately and keeps the existing resource quarantine in force.
 
 Each batch slot has one allowed attempt. Timed-out work is not retried automatically. If termination cannot be proven, the sample is marked `deadline_termination_uncertain`, scheduling stops, and the batch retains its existing resource quarantine. A proven deadline stop is recorded as `timed_out` and remains a failed sample for analysis.
 
@@ -54,19 +58,21 @@ Each supervised backend invocation starts a new child process. These measurement
 
 ## 5. Environment snapshots
 
-The runner calls the existing read-only inventory collector before and after every sample. Each snapshot stores the host fields, environment fingerprint, probe sources and outcomes, collection timestamps, and collection duration. Memory quantities use bytes; inventory and probe durations use milliseconds. The snapshot collector’s duration is recorded as overhead outside the generation timing intervals.
+The runner calls the existing read-only inventory collector before and after every sample. Each snapshot stores host fields, system load averages, the environment fingerprint, probe sources and outcomes, collection timestamps, and collection duration. Load averages cover one, five, and fifteen minutes. Memory quantities and units are recorded with each reading; inventory and probe durations use milliseconds. The snapshot collector’s full duration is recorded as overhead outside the generation timing intervals.
 
-The current collector does not report temperature, power, energy, GPU utilization, or per-process accelerator memory use. Those fields are reported as unavailable. The run makes no average-power, peak-temperature, or energy-consumption claim.
+Accelerator telemetry is opt-in. Pass `--inventory-manifest` to `measure run`; device queries run only when that manifest enables `device_queries`. Each opt-in snapshot runs one bounded vendor telemetry query in addition to inventory's identity and capacity probes. The query time and full snapshot duration are recorded as overhead. Supported NVIDIA or AMD tools may report temperature, power, utilization, and memory readings. Every value carries its unit, source, observation time, and query duration. Unsupported, disabled, malformed, and unavailable readings retain explicit reasons. No sysfs fallback or continuous monitor is used. These bounded before/after samples do not establish average power, peak temperature, or energy consumption.
 
 The four dimension profiles preserve each workload's prompt, seed, references, conditioning roles, and engine settings. Contact sheets show output differences associated with the tested dimensions; the run does not vary independent recipe-quality settings or score visual quality. The final profile retains the original conditioning relationships.
 
 ## 6. Statistics and comparisons
 
-Measured samples are grouped by workload and profile. The report gives each timing metric’s sample count, median, inclusive Q1 and Q3, and IQR. It computes a distribution-free central interval for the population median only when at least six observations are available. At ten observations the selected interval uses ranks 2–9 with 97.8516% coverage; at six observations it uses the minimum and maximum with 96.875% coverage. The interval assumes independent, identically distributed continuous observations from one common population. The report does not calculate p95.
+Measured samples are grouped by workload and profile. The report gives each timing metric’s valid observation count, minimum, maximum, median, inclusive Q1 and Q3, and IQR. Missing metric reasons and planned cells with no completed observations remain visible. The report computes a distribution-free central interval for the population median only when at least six observations are available. At ten observations the selected interval uses ranks 2–9 with 97.8516% coverage; at six observations it uses the minimum and maximum with 96.875% coverage. The interval assumes independent, identically distributed continuous observations from one common population. The report does not calculate p95.
 
-For the 512×512 and 1024×1024 profiles, successful samples are paired by randomized block within each workload. The report shows descriptive median final-to-preview ratios and differences for end-to-end duration and artifact size. It does not attach a confidence interval to these paired ratios. Serial correlation, thermal drift, and interrupted execution can weaken the interval assumptions and are reported as limitations. Image quality remains unscored; review the contact sheets and artifacts directly.
+Successful samples are paired by randomized block for both square preview/final and landscape/portrait profiles. Each metric reports its own paired count, block list, difference and ratio summaries, and median uncertainty interval when the sample count supports one. Raw sample sidecars remain authoritative; reports link to each sidecar instead of copying its observations.
 
-Artifact links point to the generated files. Contact sheets are written under the run’s `reports/contact-sheets` directory with the project’s Pillow dependency. If an artifact cannot be read, the report lists the skipped file and keeps the individual artifact links.
+The report creates one contact sheet per workload for designated block 1. Each planned profile has a tile, with labeled placeholders for unavailable outputs. The report links to the original sample sidecars, generated artifacts, and contact sheets. Serial correlation, thermal drift, and interrupted execution can weaken interval assumptions. Image quality remains unscored; review the contact sheets and artifacts directly.
+
+Contact sheets are written under the run’s `reports/contact-sheets` directory with the project’s Pillow dependency. If a designated artifact is missing, outside the output root, or cannot be decoded, the sheet shows a placeholder and the report records the sample and reason.
 
 ## 7. Commands
 
@@ -84,7 +90,7 @@ Preflight the candidate and collect a read-only inventory for the measurement ho
   --hash-components
 ```
 
-Start a new run. The command executes the four pilot samples, then pauses before measured repetitions:
+Start a new run. The command executes the pilot only after every planned cell passes admission, then pauses before measured repetitions. Add `--inventory-manifest` only when its policy explicitly enables device queries:
 
 ```sh
 ./.venv/bin/python -m media_generation measure run \
@@ -100,6 +106,8 @@ Start a new run. The command executes the four pilot samples, then pauses before
 ```
 
 After reviewing the pilot report and approving continuation, resume on the same boot with the same database, output directory, candidate, and admission evidence:
+
+If the run used `--inventory-manifest`, pass the same path to `measure resume`. The run manifest records the path and resume rejects a different one.
 
 ```sh
 ./.venv/bin/python -m media_generation measure resume \

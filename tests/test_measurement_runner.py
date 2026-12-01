@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 from PIL import Image
 import pytest
@@ -48,9 +49,10 @@ class _FakeBatches:
 
 
 class _PilotBatches(_FakeBatches):
-    def __init__(self, *, pilot_duration_seconds=1200) -> None:
+    def __init__(self, *, pilot_duration_seconds=1200, pilot_status="succeeded") -> None:
         super().__init__()
         self.pilot_duration_seconds = pilot_duration_seconds
+        self.pilot_status = pilot_status
         self.stopped_before_measurements = False
 
     def submit(self, batch_key, requests, *, workload_demands, max_attempts, observer):
@@ -68,8 +70,9 @@ class _PilotBatches(_FakeBatches):
                 observer.plan.run_id,
                 sample.sample_id,
                 {
-                    "status": "succeeded",
-                    "execution_status": "succeeded",
+                    "status": self.pilot_status,
+                    "execution_status": self.pilot_status,
+                    "coordinator_state": self.pilot_status,
                     "started_monotonic_ns": 100,
                     "finished_monotonic_ns": (
                         100 + self.pilot_duration_seconds * 1_000_000_000
@@ -91,10 +94,12 @@ class _PilotBatches(_FakeBatches):
                 {
                     "output_slot": sample.sample_id,
                     "execution_status": (
-                        "succeeded" if sample.sample_type == "smoke" else "not_accepted"
+                        self.pilot_status
+                        if sample.sample_type == "smoke"
+                        else "not_accepted"
                     ),
                     "coordinator_state": (
-                        "succeeded" if sample.sample_type == "smoke" else "planned"
+                        self.pilot_status if sample.sample_type == "smoke" else "planned"
                     ),
                 }
                 for sample in observer.plan.samples
@@ -111,6 +116,7 @@ def _fake_runner(tmp_path, monkeypatch, batches, *, boot_id="boot-a", now_ns=200
             self.database_path = Path(database_path)
             self.output_directory = Path(output_directory)
             self.adapter = adapter
+            self.admission_profile = admission_profile
             self.execution_identity = {"adapter_id": adapter.adapter_id}
 
         def get_provenance(self, job_id):
@@ -119,6 +125,22 @@ def _fake_runner(tmp_path, monkeypatch, batches, *, boot_id="boot-a", now_ns=200
     monkeypatch.setattr(runner_module, "GenerationService", _Service)
     monkeypatch.setattr(runner_module, "GenerationBatchService", lambda _service: batches)
     monkeypatch.setattr(runner_module, "parse_workload_demand", lambda _value: object())
+    monkeypatch.setattr(
+        runner_module,
+        "evaluate_admission",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            status="queued",
+            reason="capacity_fit",
+            to_dict=lambda: {
+                "status": "queued",
+                "reason": "capacity_fit",
+                "required_bytes": {},
+                "profile_fingerprint": "profile-1",
+                "unknown_reasons": [],
+            },
+        ),
+        raising=False,
+    )
     monkeypatch.setattr(
         runner_module,
         "build_measurement_report",
@@ -192,6 +214,8 @@ def test_report_separates_success_and_failure_samples_and_excludes_smokes(
     cell = report["statistics"][key]
     assert cell["successful_generation"]["sample_count"] == 6
     assert cell["successful_generation"]["metrics"]["end_to_end"]["count"] == 6
+    assert cell["successful_generation"]["metrics"]["end_to_end"]["minimum"] == 1.0
+    assert cell["successful_generation"]["metrics"]["end_to_end"]["maximum"] == 6.0
     assert (
         cell["successful_generation"]["metrics"]["end_to_end"]
         ["median_confidence_interval"]["coverage_percent"]
@@ -201,6 +225,64 @@ def test_report_separates_success_and_failure_samples_and_excludes_smokes(
     assert cell["failed_attempts"]["metrics"]["end_to_end"]["count"] == 1
     assert report["status_counts"]["scheduled"] == 77
     assert "p95" not in str(report["statistics"]).lower()
+
+
+def test_report_includes_unobserved_cells_metric_reasons_and_sidecar_references(
+    tmp_path: Path,
+) -> None:
+    plan = MeasurementPlan.from_mapping(_plan_document())
+    store = MeasurementRunStore(tmp_path / "runs")
+    store.create(
+        plan,
+        execution_identity={},
+        boot_id="boot-a",
+        now_monotonic_ns=100,
+        created_at="2026-11-30T10:00:00Z",
+    )
+    sample = next(
+        item
+        for item in plan.samples
+        if item.sample_type == "measurement"
+        and item.block_number == 1
+        and item.workload_id == "workshop"
+        and item.profile_id == "square-512"
+    )
+    store.write_sample(
+        plan.run_id,
+        sample.sample_id,
+        {
+            "status": "succeeded",
+            "timings_seconds": {"end_to_end": 4.0},
+            "artifact_bytes": 120,
+        },
+    )
+
+    report = build_measurement_report(
+        store=store,
+        run_id=plan.run_id,
+        database_path=None,
+        output_directory=tmp_path / "output",
+        create_contact_sheets=False,
+    )
+
+    empty_key = "rainy-city/portrait-768"
+    empty_cell = report["statistics"][empty_key]
+    assert empty_cell["successful_generation"]["sample_count"] == 0
+    assert empty_cell["successful_generation"]["metrics"]["end_to_end"]["count"] == 0
+    assert empty_cell["successful_generation"]["metrics"]["end_to_end"][
+        "unavailable_reasons"
+    ] == {"no_completed_observations": 10}
+    assert empty_key in report["planned_cells_without_observations"]
+
+    cell = report["statistics"]["workshop/square-512"]
+    queue_wait = cell["successful_generation"]["metrics"]["queue_wait"]
+    assert queue_wait["count"] == 0
+    assert queue_wait["unavailable_reasons"] == {"metric_not_recorded": 1}
+    reference = next(
+        item for item in report["sample_references"] if item["sample_id"] == sample.sample_id
+    )
+    assert reference["sidecar_path"] == str(store.sample_path(plan.run_id, sample.sample_id))
+    assert reference["artifact_path"] is None
 
 
 def test_report_flags_missing_sidecars_instead_of_treating_them_as_retries(
@@ -215,7 +297,14 @@ def test_report_flags_missing_sidecars_instead_of_treating_them_as_retries(
         now_monotonic_ns=100,
         created_at="2026-11-30T10:00:00Z",
     )
-    sample = plan.samples[0]
+    sample = next(
+        item
+        for item in plan.samples
+        if item.sample_type == "measurement"
+        and item.block_number == 1
+        and item.workload_id == "workshop"
+        and item.profile_id == "square-512"
+    )
     store.sample_path(plan.run_id, sample.sample_id).unlink()
 
     report = build_measurement_report(
@@ -327,6 +416,55 @@ def test_report_pairs_preview_and_final_profiles_by_randomized_block(tmp_path) -
     assert comparison["quality_assessment"].startswith("not_measured")
 
 
+def test_report_compares_square_and_landscape_profiles_with_metric_specific_pairs(
+    tmp_path: Path,
+) -> None:
+    plan = MeasurementPlan.from_mapping(_plan_document())
+    store = MeasurementRunStore(tmp_path / "runs")
+    store.create(
+        plan,
+        execution_identity={},
+        boot_id="boot-a",
+        now_monotonic_ns=100,
+        created_at="2026-11-30T10:00:00Z",
+    )
+    for sample in plan.samples:
+        if sample.sample_type != "measurement" or sample.workload_id != "workshop":
+            continue
+        wide_or_final = sample.profile_id in {"square-1024", "portrait-768"}
+        store.write_sample(
+            plan.run_id,
+            sample.sample_id,
+            {
+                "status": "succeeded",
+                "timings_seconds": {"end_to_end": 2.0 if wide_or_final else 1.0},
+                "artifact_bytes": 200 if wide_or_final else 100,
+            },
+        )
+
+    report = build_measurement_report(
+        store=store,
+        run_id=plan.run_id,
+        database_path=None,
+        output_directory=tmp_path / "output",
+        create_contact_sheets=False,
+    )
+    comparisons = {
+        item["comparison_id"]: item
+        for item in report["paired_block_comparisons"]
+        if item["workload_id"] == "workshop"
+    }
+
+    square = comparisons["square_preview_final"]["metrics"]
+    landscape = comparisons["landscape_portrait"]["metrics"]
+    for metrics in (square, landscape):
+        duration = metrics["end_to_end"]
+        assert duration["paired_count"] == 10
+        assert duration["difference_summary"]["count"] == 10
+        assert duration["difference_summary"]["median_confidence_interval"] is not None
+        assert metrics["artifact_bytes"]["paired_count"] == 10
+
+
 def test_invalid_workload_demand_does_not_reserve_run_id(tmp_path, monkeypatch) -> None:
     document = _plan_document()
     workloads = document["workloads"]
@@ -350,6 +488,58 @@ def test_invalid_workload_demand_does_not_reserve_run_id(tmp_path, monkeypatch) 
 
     assert not runner.store.manifest_path(plan.run_id).exists()
     assert batches.submit_arguments is None
+
+
+def test_admission_preflights_every_planned_cell_before_pilot_submission(
+    tmp_path, monkeypatch
+) -> None:
+    plan = MeasurementPlan.from_mapping(_plan_document())
+    batches = _FakeBatches()
+    runner = _fake_runner(tmp_path, monkeypatch, batches)
+    decisions = []
+
+    def evaluate(profile, demand, *, allow_not_required):
+        index = len(decisions)
+        status = "denied" if index == 7 else "queued"
+        reason = "capacity_exceeded" if status == "denied" else "capacity_fit"
+        decision = {
+            "status": status,
+            "reason": reason,
+            "required_bytes": {"accelerator-0": 100},
+            "profile_fingerprint": "profile-1",
+            "unknown_reasons": [],
+        }
+        decisions.append((profile, demand, allow_not_required, decision))
+        return SimpleNamespace(
+            status=status,
+            reason=reason,
+            to_dict=lambda decision=decision: decision,
+        )
+
+    monkeypatch.setattr(runner_module, "evaluate_admission", evaluate)
+    expected_cells = {
+        (workload.workload_id, profile.profile_id)
+        for workload in plan.workloads
+        for profile in plan.profiles
+    }
+
+    result = runner.run(plan)
+    manifest = runner.store.load(plan.run_id)
+
+    assert len(decisions) == len(expected_cells) == 8
+    assert batches.submit_arguments is None
+    assert result["run_status"] == "attention_required"
+    preflight = manifest["admission_preflight"]
+    assert preflight["status"] == "blocked"
+    assert len(preflight["cells"]) == 8
+    denied = [cell for cell in preflight["cells"] if cell["decision"]["status"] == "denied"]
+    assert len(denied) == 1
+    assert denied[0]["decision"]["reason"] == "capacity_exceeded"
+    assert denied[0]["decision"]["required_bytes"] == {"accelerator-0": 100}
+
+    runner.resume(plan.run_id, continue_after_pilot=True)
+
+    assert batches.resume_calls == 0
 
 
 def test_new_run_persists_batch_before_execution_with_one_attempt_per_slot(
@@ -473,6 +663,27 @@ def test_pilot_stops_before_measurements_and_requires_explicit_continuation(
     assert continued["run_status"] == "partial"
     assert batches.resume_calls == 1
     assert runner.store.load(plan.run_id)["pilot_gate"]["status"] == "continuation_approved"
+
+
+def test_failed_smoke_below_limit_cannot_release_measured_schedule(
+    tmp_path, monkeypatch
+) -> None:
+    batches = _PilotBatches(pilot_duration_seconds=300, pilot_status="failed")
+    runner = _fake_runner(tmp_path, monkeypatch, batches)
+    plan = MeasurementPlan.from_mapping(_plan_document())
+
+    runner.run(plan)
+    gate = runner.store.load(plan.run_id)["pilot_gate"]
+
+    assert gate["status"] == "evidence_unavailable"
+    assert gate["reason"] == "pilot_sample_not_successful"
+    assert gate["sample_status"] == "failed"
+    assert gate["execution_status"] == "failed"
+    assert gate["coordinator_state"] == "failed"
+
+    runner.resume(plan.run_id, continue_after_pilot=True)
+
+    assert batches.resume_calls == 0
 
 
 def test_pilot_at_continuation_limit_stops_the_run_permanently(
@@ -977,7 +1188,14 @@ def test_report_builds_contact_sheet_only_from_artifacts_inside_output_root(
     output_root.mkdir()
     image_path = output_root / "sample.png"
     Image.new("RGB", (16, 16), "navy").save(image_path)
-    sample = plan.samples[0]
+    sample = next(
+        item
+        for item in plan.samples
+        if item.sample_type == "measurement"
+        and item.block_number == 1
+        and item.workload_id == "workshop"
+        and item.profile_id == "square-512"
+    )
     store.write_sample(
         plan.run_id,
         sample.sample_id,
@@ -989,7 +1207,14 @@ def test_report_builds_contact_sheet_only_from_artifacts_inside_output_root(
             },
         },
     )
-    second = plan.samples[1]
+    second = next(
+        item
+        for item in plan.samples
+        if item.sample_type == "measurement"
+        and item.block_number == 1
+        and item.workload_id == "workshop"
+        and item.profile_id == "square-1024"
+    )
     outside_path = tmp_path / "outside.png"
     Image.new("RGB", (16, 16), "red").save(outside_path)
     store.write_sample(
@@ -1014,10 +1239,25 @@ def test_report_builds_contact_sheet_only_from_artifacts_inside_output_root(
 
     contact_sheets = report["contact_sheets"]
     assert contact_sheets["status"] == "generated"
-    assert len(contact_sheets["sheets"]) == 1
-    assert contact_sheets["sheets"][0]["sample_count"] == 1
+    assert len(contact_sheets["sheets"]) == 2
+    workshop_sheet = next(
+        item for item in contact_sheets["sheets"] if item["workload_id"] == "workshop"
+    )
+    assert workshop_sheet["designated_block_number"] == 1
+    assert workshop_sheet["tile_count"] == 4
+    assert workshop_sheet["placeholder_count"] == 3
+    assert len(workshop_sheet["tiles"]) == 4
     assert any(
         item["sample_id"] == second.sample_id
         and item["reason"] == "artifact_path_unavailable"
         for item in contact_sheets["skipped_artifacts"]
     )
+    assert any(
+        item["profile_id"] == "portrait-768"
+        and item["placeholder_reason"] == "sample_not_completed"
+        for item in workshop_sheet["tiles"]
+    )
+    references = {item["sample_id"]: item for item in report["sample_references"]}
+    assert references[sample.sample_id]["artifact_path"] == str(image_path)
+    assert references[second.sample_id]["artifact_path"] == str(outside_path)
+    assert Path(workshop_sheet["path"]).is_file()

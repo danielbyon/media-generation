@@ -28,6 +28,135 @@ class _Service:
         return self.provenance
 
 
+def _stub_inventory(monkeypatch) -> None:
+    inventory = {
+        "run": {
+            "started_at": "2026-11-30T10:00:00Z",
+            "finished_at": "2026-11-30T10:00:00Z",
+            "duration_ms": 2,
+        },
+        "host": {},
+        "environment_fingerprint": "sha256:host",
+        "probes": [],
+    }
+    monkeypatch.setattr(
+        execution_module,
+        "collect_inventory",
+        lambda options: SimpleNamespace(
+            inventory=inventory,
+            host_inventory_status="ok",
+        ),
+    )
+
+
+def test_environment_snapshot_records_opt_in_device_metrics_and_load(
+    tmp_path, monkeypatch
+) -> None:
+    from media_generation.inventory.schema import Observation
+
+    class Source:
+        def which(self, name):
+            return Observation(
+                status="ok" if name == "nvidia-smi" else "unavailable",
+                text="/usr/bin/nvidia-smi" if name == "nvidia-smi" else "",
+                reason=None if name == "nvidia-smi" else "binary_not_found",
+            )
+
+        def run(self, argv, *, timeout_seconds, output_limit):
+            return Observation(
+                status="ok",
+                text="45, N/A, 72, 1024, 8192, 7168, Test GPU, 0000:01:00.0\n",
+            )
+
+    _stub_inventory(monkeypatch)
+    monkeypatch.setattr(execution_module, "LocalObservationSource", Source)
+    monkeypatch.setattr(
+        execution_module,
+        "parse_manifest",
+        lambda path: SimpleNamespace(
+            policy=SimpleNamespace(device_queries=True, timeout_seconds=2.0)
+        ),
+    )
+    monkeypatch.setattr(execution_module.os, "getloadavg", lambda: (1.0, 2.0, 3.0))
+
+    snapshot = collect_environment_snapshot(tmp_path, Path("/tmp/inventory.json"))
+
+    assert snapshot["system_load"]["values"] == {"1m": 1.0, "5m": 2.0, "15m": 3.0}
+    metrics = snapshot["accelerator_observations"]["accelerators"][0]["metrics"]
+    assert metrics["temperature"]["value"] == 45.0
+    assert metrics["temperature"]["unit"] == "C"
+    assert metrics["power"]["status"] == "unavailable"
+    assert metrics["power"]["reason"] == "unsupported_value"
+    assert metrics["utilization"]["unit"] == "percent"
+    assert metrics["memory_used"]["value"] == 1024.0
+    assert metrics["memory_total"]["unit"] == "MiB"
+    for observation in metrics.values():
+        assert observation["source"] == "nvidia-smi"
+        assert observation["observed_at"].endswith("Z")
+        assert isinstance(observation["overhead_ms"], int)
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "output"),
+    [("nvidia-smi", "malformed output\n"), ("rocm-smi", "{")],
+)
+def test_malformed_device_output_preserves_query_provenance(
+    tmp_path, monkeypatch, tool_name, output
+) -> None:
+    from media_generation.inventory.schema import Observation
+
+    class Source:
+        def which(self, name):
+            available = name == tool_name
+            return Observation(
+                status="ok" if available else "unavailable",
+                text=f"/usr/bin/{name}" if available else "",
+                reason=None if available else "binary_not_found",
+            )
+
+        def run(self, argv, *, timeout_seconds, output_limit):
+            return Observation(status="ok", text=output)
+
+    _stub_inventory(monkeypatch)
+    monkeypatch.setattr(execution_module, "LocalObservationSource", Source)
+    monkeypatch.setattr(
+        execution_module,
+        "parse_manifest",
+        lambda path: SimpleNamespace(
+            policy=SimpleNamespace(device_queries=True, timeout_seconds=2.0)
+        ),
+    )
+
+    snapshot = collect_environment_snapshot(tmp_path, Path("/tmp/inventory.json"))
+
+    observations = snapshot["accelerator_observations"]
+    assert observations["reason"] == "malformed_device_output"
+    probe = observations["probe"]
+    assert probe["status"] == "ok"
+    assert probe["source"]
+    for metric in observations["metrics"].values():
+        assert metric["source"] == tool_name
+        assert metric["observed_at"] == probe["started_at"]
+        assert metric["overhead_ms"] == probe["duration_ms"]
+
+
+def test_environment_snapshot_explains_disabled_device_queries(tmp_path, monkeypatch) -> None:
+    _stub_inventory(monkeypatch)
+
+    def unexpected_source():
+        raise AssertionError("device queries must remain disabled without a manifest")
+
+    monkeypatch.setattr(execution_module, "LocalObservationSource", unexpected_source)
+    snapshot = collect_environment_snapshot(tmp_path)
+
+    observations = snapshot["accelerator_observations"]
+    assert observations["status"] == "skipped"
+    assert observations["reason"] == "inventory_manifest_not_supplied"
+    assert observations["metrics"]["temperature"]["reason"] == (
+        "inventory_manifest_not_supplied"
+    )
+
+
 def _run(
     tmp_path: Path,
     *,
@@ -413,6 +542,71 @@ def test_pilot_threshold_excludes_after_sample_inventory_overhead(tmp_path) -> N
     assert store.load(plan.run_id).get("pilot_gate") is None
 
 
+@pytest.mark.parametrize(
+    ("sample_status", "execution_status", "coordinator_state", "reason"),
+    [
+        ("failed", "failed", "failed", "pilot_sample_not_successful"),
+        ("canceled", "canceled", "canceled", "pilot_sample_not_successful"),
+        ("timed_out", "failed", "failed", "pilot_sample_not_successful"),
+        (
+            "attention_required",
+            "ambiguous",
+            "attention_required",
+            "pilot_sample_not_successful",
+        ),
+        ("unsupported", "unsupported", "failed", "pilot_sample_not_successful"),
+        ("scheduled", "not_accepted", "planned", "pilot_sample_incomplete"),
+        ("succeeded", "failed", "succeeded", "pilot_sample_not_successful"),
+        (
+            "succeeded",
+            "succeeded",
+            "attention_required",
+            "pilot_sample_not_successful",
+        ),
+    ],
+)
+def test_pilot_gate_requires_successful_authoritative_execution(
+    tmp_path,
+    sample_status,
+    execution_status,
+    coordinator_state,
+    reason,
+) -> None:
+    plan = MeasurementPlan.from_mapping(_plan_document())
+    store = MeasurementRunStore(tmp_path / "runs")
+    store.create(
+        plan,
+        execution_identity={"adapter_id": "stable-diffusion-cpp"},
+        boot_id="boot-a",
+        now_monotonic_ns=100,
+        created_at="2026-11-30T10:00:00Z",
+    )
+    smoke_samples = [sample for sample in plan.samples if sample.sample_type == "smoke"]
+    for sample in smoke_samples:
+        outcome = {
+            "status": "succeeded",
+            "execution_status": "succeeded",
+            "coordinator_state": "succeeded",
+            "timings_seconds": {"end_to_end": 300.0},
+        }
+        if sample == smoke_samples[0]:
+            outcome.update(
+                status=sample_status,
+                execution_status=execution_status,
+                coordinator_state=coordinator_state,
+            )
+        store.write_sample(plan.run_id, sample.sample_id, outcome)
+
+    gate = execution_module.evaluate_pilot_gate(plan, store)
+
+    assert gate["status"] == "evidence_unavailable"
+    assert gate["reason"] == reason
+    assert gate["sample_id"] == smoke_samples[0].sample_id
+    assert gate["sample_status"] == sample_status
+    assert gate["execution_status"] == execution_status
+    assert gate["coordinator_state"] == coordinator_state
+
+
 def test_expired_run_budget_stops_scheduling_before_a_slot_starts(tmp_path) -> None:
     plan, store, observer = _run(
         tmp_path,
@@ -482,7 +676,9 @@ def test_environment_snapshot_maps_the_existing_inventory_result(
     snapshot = collect_environment_snapshot(tmp_path)
 
     assert options_seen[0].output_directory == tmp_path
-    assert snapshot["collector"] == "media_generation.inventory.collect_inventory"
+    assert snapshot["collector"] == (
+        "media_generation.measurement_execution.collect_environment_snapshot"
+    )
     assert snapshot["inventory_status"] == "complete"
     assert snapshot["environment_fingerprint"] == "fingerprint-1"
     assert snapshot["units"]["probe_duration_ms"] == "milliseconds"
@@ -511,6 +707,263 @@ def test_provenance_failure_is_recorded_and_prevents_next_sample(tmp_path) -> No
     assert record["status"] == "measurement_unavailable"
     assert "provenance database unavailable" in record["measurement_error"]
     assert observer.unavailable_reason == "service_provenance_unavailable"
+
+
+@pytest.mark.parametrize(
+    ("second_failure_class", "second_failure_message", "should_stop"),
+    [
+        (
+            "terminal",
+            "execution_preparation_failed: engine_launch_failed",
+            True,
+        ),
+        ("crash", "backend_process_failed", False),
+        ("terminal", "unsupported_configuration", False),
+    ],
+)
+def test_repeated_systemic_failures_are_reconstructed_from_sample_sidecars(
+    tmp_path,
+    second_failure_class,
+    second_failure_message,
+    should_stop,
+) -> None:
+    plan, store, _observer = _run(tmp_path)
+    store.update_manifest(
+        plan.run_id,
+        {"pilot_gate": {"status": "continuation_approved"}},
+    )
+    next_sample = plan.samples[-1]
+    preceding = plan.samples[:-1]
+    for sample in preceding[:-2]:
+        store.write_sample(
+            plan.run_id,
+            sample.sample_id,
+            {
+                "status": "succeeded",
+                "execution_status": "succeeded",
+                "coordinator_state": "succeeded",
+                "timings_seconds": {"end_to_end": 300.0},
+                "termination_proven": True,
+            },
+        )
+    for sample, failure_class, failure_message in (
+        (
+            preceding[-2],
+            "terminal",
+            "execution_preparation_failed: engine_launch_failed",
+        ),
+        (preceding[-1], second_failure_class, second_failure_message),
+    ):
+        store.write_sample(
+            plan.run_id,
+            sample.sample_id,
+            {
+                "status": "failed",
+                "execution_status": "failed",
+                "coordinator_state": "failed",
+                "failure_class": failure_class,
+                "failure_message": failure_message,
+                "termination_proven": True,
+                "process_group_terminated": True,
+                "attempt_id": (
+                    "attempt-1"
+                    if failure_message
+                    != "execution_preparation_failed: engine_launch_failed"
+                    else None
+                ),
+            },
+        )
+
+    resumed_observer = MeasurementExecutionObserver(
+        store=store,
+        plan=plan,
+        manifest=store.load(plan.run_id),
+        service=_Service({}),
+        snapshot_collector=lambda: {"status": "collected"},
+        monotonic_ns=lambda: 200,
+        wall_clock=lambda: "2026-11-30T10:00:00Z",
+    )
+
+    slot = {"output_slot": next_sample.sample_id}
+    stop = resumed_observer._repeated_systemic_failure_stop(slot)
+    stopped = resumed_observer.should_stop_scheduling(slot)
+
+    assert stopped is should_stop
+    if should_stop:
+        assert stop is not None
+        assert stop["classification"] == "engine_launch_failed"
+        assert stop["consecutive_count"] == 2
+        assert stop["sample_ids"] == [preceding[-2].sample_id, preceding[-1].sample_id]
+        manifest = store.load(plan.run_id)
+        assert manifest["run_status"] == "attention_required"
+        assert manifest["stop_reason"] == "systemic_failure_stop"
+
+
+@pytest.mark.parametrize(
+    ("failure_class", "failure_message", "execution_status", "expected_class"),
+    [
+        (
+            "retryable",
+            "execution_retryable",
+            "queued",
+            "backend_termination_retryable",
+        ),
+        (
+            "crash",
+            "worker process ended after adapter termination evidence was validated",
+            "queued",
+            "backend_termination_crash",
+        ),
+        (
+            "retryable",
+            "execution_retryable",
+            "failed",
+            "backend_termination_retryable",
+        ),
+    ],
+)
+def test_confirmed_termination_failure_streak_stops_after_resume(
+    tmp_path, failure_class, failure_message, execution_status, expected_class
+) -> None:
+    plan, store, _observer = _run(tmp_path)
+    store.update_manifest(
+        plan.run_id,
+        {"pilot_gate": {"status": "continuation_approved"}},
+    )
+    preceding = plan.samples[:-1]
+    for sample in preceding[:-2]:
+        store.write_sample(
+            plan.run_id,
+            sample.sample_id,
+            {"status": "succeeded", "execution_status": "succeeded"},
+        )
+    for index, sample in enumerate(preceding[-2:]):
+        store.write_sample(
+            plan.run_id,
+            sample.sample_id,
+            {
+                "status": "failed",
+                "execution_status": execution_status,
+                "coordinator_state": "failed",
+                "attempt_id": f"attempt-{index}",
+                "failure_class": failure_class,
+                "failure_message": failure_message,
+                "termination_proven": True,
+                "process_group_terminated": True,
+            },
+        )
+
+    resumed_observer = MeasurementExecutionObserver(
+        store=store,
+        plan=plan,
+        manifest=store.load(plan.run_id),
+        service=_Service({}),
+        snapshot_collector=lambda: {"status": "collected"},
+        monotonic_ns=lambda: 200,
+        wall_clock=lambda: "2026-11-30T10:00:00Z",
+    )
+
+    slot = {"output_slot": plan.samples[-1].sample_id}
+    stop = resumed_observer._repeated_systemic_failure_stop(slot)
+    assert stop is not None
+    assert resumed_observer.should_stop_scheduling(slot)
+    assert stop["classification"] == expected_class
+    assert stop["consecutive_count"] == 2
+
+
+def test_unrelated_terminal_failures_do_not_form_a_systemic_streak(tmp_path) -> None:
+    plan, store, _observer = _run(tmp_path)
+    store.update_manifest(
+        plan.run_id,
+        {"pilot_gate": {"status": "continuation_approved"}},
+    )
+    preceding = plan.samples[:-1]
+    for sample in preceding[:-2]:
+        store.write_sample(
+            plan.run_id,
+            sample.sample_id,
+            {"status": "succeeded", "execution_status": "succeeded"},
+        )
+    for index, sample in enumerate(preceding[-2:]):
+        store.write_sample(
+            plan.run_id,
+            sample.sample_id,
+            {
+                "status": "failed",
+                "execution_status": "failed",
+                "coordinator_state": "failed",
+                "attempt_id": f"attempt-{index}",
+                "failure_class": "terminal",
+                "failure_message": (
+                    "unsupported_configuration"
+                    if index == 0
+                    else "execution_failed"
+                ),
+                "termination_proven": True,
+                "process_group_terminated": True,
+            },
+        )
+
+    resumed_observer = MeasurementExecutionObserver(
+        store=store,
+        plan=plan,
+        manifest=store.load(plan.run_id),
+        service=_Service({}),
+        snapshot_collector=lambda: {"status": "collected"},
+        monotonic_ns=lambda: 200,
+        wall_clock=lambda: "2026-11-30T10:00:00Z",
+    )
+
+    slot = {"output_slot": plan.samples[-1].sample_id}
+    assert resumed_observer._repeated_systemic_failure_stop(slot) is None
+    assert not resumed_observer.should_stop_scheduling(slot)
+
+
+def test_uncertain_prior_termination_blocks_dispatch_on_resume(tmp_path) -> None:
+    plan, store, _observer = _run(tmp_path)
+    store.update_manifest(
+        plan.run_id,
+        {"pilot_gate": {"status": "continuation_approved"}},
+    )
+    preceding = plan.samples[:-1]
+    for sample in preceding[:-1]:
+        store.write_sample(
+            plan.run_id,
+            sample.sample_id,
+            {"status": "succeeded", "execution_status": "succeeded"},
+        )
+    uncertain = preceding[-1]
+    store.write_sample(
+        plan.run_id,
+        uncertain.sample_id,
+        {
+            "status": "failed",
+            "execution_status": "failed",
+            "coordinator_state": "failed",
+            "attempt_id": "attempt-uncertain",
+            "failure_class": "terminal",
+            "termination_proven": False,
+            "process_group_terminated": False,
+        },
+    )
+    resumed_observer = MeasurementExecutionObserver(
+        store=store,
+        plan=plan,
+        manifest=store.load(plan.run_id),
+        service=_Service({}),
+        snapshot_collector=lambda: {"status": "collected"},
+        monotonic_ns=lambda: 200,
+        wall_clock=lambda: "2026-11-30T10:00:00Z",
+    )
+
+    slot = {"output_slot": plan.samples[-1].sample_id}
+    stop = resumed_observer._repeated_systemic_failure_stop(slot)
+    assert stop is not None
+    assert stop["classification"] == "termination_or_ownership_uncertain"
+    assert resumed_observer.should_stop_scheduling(slot)
+    manifest = store.load(plan.run_id)
+    assert manifest["run_status"] == "attention_required"
+    assert manifest["stop_reason"] == "termination_or_ownership_uncertain"
 
 
 def test_observer_validates_slot_and_timing_event_inputs(tmp_path) -> None:

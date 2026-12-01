@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import math
+import os
 import time
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
@@ -12,6 +14,9 @@ from typing import Any
 from .batch_execution_observer import BatchExecutionContext
 from .execution_deadline import ExecutionDeadline
 from .inventory import InventoryOptions, collect_inventory
+from .inventory.manifest import parse_manifest
+from .inventory.probes import LocalObservationSource, ProbeLedger, ProbeSpec
+from .inventory.schema import InventoryValidationError, Observation
 from .measurement_runs import MeasurementError, MeasurementPlan, MeasurementRunStore
 
 _RESERVED_SAMPLE_FIELDS = {"schema", "schema_version", "run_id", "sample_id"}
@@ -27,12 +32,20 @@ def utc_timestamp() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def collect_environment_snapshot(output_directory: Path) -> dict[str, object]:
-    """Collect the existing read-only host inventory used for sample context."""
-    result = collect_inventory(InventoryOptions(output_directory=output_directory))
+def collect_environment_snapshot(
+    output_directory: Path,
+    inventory_manifest_path: Path | None = None,
+) -> dict[str, object]:
+    """Collect bounded host and opt-in accelerator observations for a sample."""
+    result = collect_inventory(
+        InventoryOptions(
+            output_directory=output_directory,
+            manifest_path=inventory_manifest_path,
+        )
+    )
     return {
         "status": "collected",
-        "collector": "media_generation.inventory.collect_inventory",
+        "collector": "media_generation.measurement_execution.collect_environment_snapshot",
         "started_at": result.inventory["run"]["started_at"],
         "finished_at": result.inventory["run"]["finished_at"],
         "duration_ms": result.inventory["run"]["duration_ms"],
@@ -40,11 +53,381 @@ def collect_environment_snapshot(output_directory: Path) -> dict[str, object]:
         "host": result.inventory["host"],
         "environment_fingerprint": result.inventory["environment_fingerprint"],
         "probes": result.inventory["probes"],
+        "system_load": _system_load_observation(),
+        "accelerator_observations": _accelerator_observations(
+            inventory_manifest_path
+        ),
         "units": {
             "memory_fields_suffix_bytes": "bytes",
             "run_duration_ms": "milliseconds",
             "probe_duration_ms": "milliseconds",
         },
+    }
+
+
+def _system_load_observation() -> dict[str, object]:
+    """Capture the platform load average with an explicit unsupported reason."""
+    started = time.monotonic()
+    observed_at = utc_timestamp()
+    try:
+        values = os.getloadavg()
+    except (AttributeError, OSError) as error:
+        return {
+            "status": "unavailable",
+            "reason": "unsupported_platform"
+            if isinstance(error, AttributeError)
+            else "load_average_unavailable",
+            "source": "os.getloadavg",
+            "observed_at": observed_at,
+            "overhead_ms": int((time.monotonic() - started) * 1000),
+            "unit": "runnable_processes",
+        }
+    return {
+        "status": "ok",
+        "values": {
+            "1m": float(values[0]),
+            "5m": float(values[1]),
+            "15m": float(values[2]),
+        },
+        "source": "os.getloadavg",
+        "observed_at": observed_at,
+        "overhead_ms": int((time.monotonic() - started) * 1000),
+        "unit": "runnable_processes",
+    }
+
+
+_ACCELERATOR_METRIC_UNITS = {
+    "temperature": "C",
+    "power": "W",
+    "utilization": "percent",
+    "memory_used": "MiB",
+    "memory_total": "MiB",
+    "memory_free": "MiB",
+}
+
+
+def _accelerator_observations(
+    inventory_manifest_path: Path | None,
+) -> dict[str, object]:
+    """Query supported device telemetry only when its manifest policy opts in."""
+    unavailable_reason = "inventory_manifest_not_supplied"
+    if inventory_manifest_path is not None:
+        try:
+            policy = parse_manifest(inventory_manifest_path).policy
+        except (OSError, ValueError, InventoryValidationError) as error:
+            return _unavailable_accelerator_observations(
+                "inventory_manifest_invalid",
+                detail=f"{type(error).__name__}: {error}"[:300],
+            )
+        if not policy.device_queries:
+            unavailable_reason = "disabled_by_policy"
+        else:
+            return _query_accelerator_observations(policy.timeout_seconds)
+    return _unavailable_accelerator_observations(unavailable_reason)
+
+
+def _unavailable_accelerator_observations(
+    reason: str,
+    *,
+    detail: str | None = None,
+    source: str | None = None,
+    probe: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    """Return explicit per-metric reasons when device readings are unavailable."""
+    probe_started_at = probe.get("started_at") if probe is not None else None
+    observed_at = (
+        probe_started_at if isinstance(probe_started_at, str) else utc_timestamp()
+    )
+    probe_duration = probe.get("duration_ms") if probe is not None else None
+    overhead_ms = (
+        probe_duration
+        if type(probe_duration) is int and probe_duration >= 0
+        else 0
+    )
+    observation_source = source or (
+        "inventory_manifest.policy"
+        if reason in {"disabled_by_policy", "inventory_manifest_not_supplied"}
+        else "measurement.device_query"
+    )
+    status = (
+        "skipped"
+        if reason in {"disabled_by_policy", "inventory_manifest_not_supplied"}
+        else "unavailable"
+    )
+    return {
+        "status": status,
+        "reason": reason,
+        **({"detail": detail} if detail is not None else {}),
+        **({"probe": dict(probe)} if probe is not None else {}),
+        "accelerators": [],
+        "metrics": {
+            name: {
+                "status": status,
+                "reason": reason,
+                "unit": unit,
+                "source": observation_source,
+                "observed_at": observed_at,
+                "overhead_ms": overhead_ms,
+            }
+            for name, unit in _ACCELERATOR_METRIC_UNITS.items()
+        },
+    }
+
+
+def _query_accelerator_observations(timeout_seconds: float) -> dict[str, object]:
+    """Run one fixed, bounded vendor query and retain metric-level provenance."""
+    ledger = ProbeLedger(LocalObservationSource())
+    nvidia_path = ledger.which(
+        ProbeSpec("measurement:nvidia-smi", "measurement-environment"),
+        "nvidia-smi",
+    )
+    if nvidia_path.ok:
+        command = [
+            nvidia_path.text,
+            "--query-gpu=temperature.gpu,power.draw,utilization.gpu,memory.used,memory.total,memory.free,name,pci.bus_id",
+            "--format=csv,noheader,nounits",
+        ]
+        observation = ledger.run(
+            ProbeSpec("measurement:nvidia-telemetry", "measurement-environment"),
+            command,
+            timeout_seconds=timeout_seconds,
+            output_limit=32 * 1024,
+        )
+        if observation.ok:
+            return _parse_nvidia_observations(ledger, observation)
+        return _failed_accelerator_query(ledger, observation, "nvidia-smi")
+
+    rocm_path = ledger.which(
+        ProbeSpec("measurement:rocm-smi", "measurement-environment"), "rocm-smi"
+    )
+    if rocm_path.ok:
+        command = [
+            rocm_path.text,
+            "--showtemp",
+            "--showpower",
+            "--showuse",
+            "--showmemuse",
+            "--showmeminfo",
+            "vram",
+            "--json",
+        ]
+        observation = ledger.run(
+            ProbeSpec("measurement:rocm-telemetry", "measurement-environment"),
+            command,
+            timeout_seconds=timeout_seconds,
+            output_limit=32 * 1024,
+        )
+        if observation.ok:
+            return _parse_rocm_observations(ledger, observation)
+        return _failed_accelerator_query(ledger, observation, "rocm-smi")
+    return _unavailable_accelerator_observations("supported_query_tool_unavailable")
+
+
+def _probe_provenance(ledger: ProbeLedger) -> tuple[str, int]:
+    record = ledger.records[-1]
+    return record.started_at, record.duration_ms
+
+
+def _parse_nvidia_observations(
+    ledger: ProbeLedger, observation: Observation
+) -> dict[str, object]:
+    rows: list[dict[str, object]] = []
+    try:
+        parsed_rows = list(csv.reader(observation.text.splitlines()))
+    except csv.Error:
+        return _unavailable_accelerator_observations(
+            "malformed_device_output",
+            source="nvidia-smi",
+            probe=_probe_dict(ledger),
+        )
+    observed_at, overhead_ms = _probe_provenance(ledger)
+    for index, fields in enumerate(parsed_rows):
+        if len(fields) != 8:
+            continue
+        metrics: dict[str, object] = {}
+        names = (
+            "temperature",
+            "power",
+            "utilization",
+            "memory_used",
+            "memory_total",
+            "memory_free",
+        )
+        units = ("C", "W", "percent", "MiB", "MiB", "MiB")
+        for metric, raw_value, metric_unit in zip(names, fields[:6], units, strict=True):
+            metrics[metric] = _parsed_device_metric(
+                raw_value,
+                unit=metric_unit,
+                source="nvidia-smi",
+                observed_at=observed_at,
+                overhead_ms=overhead_ms,
+            )
+        rows.append(
+            {
+                "device_id": fields[7].strip() or f"nvidia:{index}",
+                "name": fields[6].strip() or "nvidia-smi",
+                "source": "nvidia-smi",
+                "metrics": metrics,
+            }
+        )
+    if not rows:
+        return _unavailable_accelerator_observations(
+            "malformed_device_output",
+            source="nvidia-smi",
+            probe=_probe_dict(ledger),
+        )
+    return {"status": "ok", "accelerators": rows, "probe": _probe_dict(ledger)}
+
+
+def _parse_rocm_observations(
+    ledger: ProbeLedger, observation: Observation
+) -> dict[str, object]:
+    import json
+
+    try:
+        payload = json.loads(observation.text)
+    except json.JSONDecodeError:
+        return _unavailable_accelerator_observations(
+            "malformed_device_output",
+            source="rocm-smi",
+            probe=_probe_dict(ledger),
+        )
+    if not isinstance(payload, Mapping):
+        return _unavailable_accelerator_observations(
+            "malformed_device_output",
+            source="rocm-smi",
+            probe=_probe_dict(ledger),
+        )
+    observed_at, overhead_ms = _probe_provenance(ledger)
+    rows: list[dict[str, object]] = []
+    for device_id, raw in payload.items():
+        if not isinstance(raw, Mapping):
+            continue
+        fields = {str(key).casefold(): value for key, value in raw.items()}
+        raw_values = {
+            "temperature": _first_device_value(fields, ("temperature", "(c)")),
+            "power": _first_device_value(fields, ("power", "(w)")),
+            "utilization": _first_device_value(fields, ("gpu use", "gpu utilization")),
+            "memory_used": _first_device_value(fields, ("vram total used memory",)),
+            "memory_total": _first_device_value(fields, ("vram total memory",)),
+        }
+        total = _number_or_none(raw_values["memory_total"])
+        used = _number_or_none(raw_values["memory_used"])
+        raw_values["memory_total"] = (
+            total / (1024 * 1024) if total is not None else None
+        )
+        raw_values["memory_used"] = (
+            used / (1024 * 1024) if used is not None else None
+        )
+        raw_values["memory_free"] = (
+            (total - used) / (1024 * 1024)
+            if total is not None and used is not None and total >= used
+            else None
+        )
+        metrics = {
+            metric: _parsed_device_metric(
+                value,
+                unit="MiB" if metric.startswith("memory_") else _ACCELERATOR_METRIC_UNITS[metric],
+                source="rocm-smi",
+                observed_at=observed_at,
+                overhead_ms=overhead_ms,
+            )
+            for metric, value in raw_values.items()
+        }
+        rows.append(
+            {
+                "device_id": str(device_id),
+                "name": str(fields.get("card series") or fields.get("card model") or device_id),
+                "source": "rocm-smi",
+                "metrics": metrics,
+            }
+        )
+    if not rows:
+        return _unavailable_accelerator_observations(
+            "accelerator_not_reported",
+            source="rocm-smi",
+            probe=_probe_dict(ledger),
+        )
+    return {"status": "ok", "accelerators": rows, "probe": _probe_dict(ledger)}
+
+
+def _first_device_value(
+    fields: Mapping[str, object], fragments: tuple[str, ...]
+) -> object | None:
+    return next(
+        (value for key, value in fields.items() if all(part in key for part in fragments)),
+        None,
+    )
+
+
+def _number_or_none(value: object) -> float | None:
+    try:
+        return float(str(value).strip().removesuffix("%").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _parsed_device_metric(
+    raw_value: object,
+    *,
+    unit: str,
+    source: str,
+    observed_at: str,
+    overhead_ms: int,
+) -> dict[str, object]:
+    value = _number_or_none(raw_value)
+    if value is None or not math.isfinite(value) or value < 0:
+        return {
+            "status": "unavailable",
+            "reason": "field_not_reported" if raw_value is None else "unsupported_value",
+            "unit": unit,
+            "source": source,
+            "observed_at": observed_at,
+            "overhead_ms": overhead_ms,
+        }
+    return {
+        "status": "ok",
+        "value": value,
+        "unit": unit,
+        "source": source,
+        "observed_at": observed_at,
+        "overhead_ms": overhead_ms,
+    }
+
+
+def _failed_accelerator_query(
+    ledger: ProbeLedger, observation: Observation, source: str
+) -> dict[str, object]:
+    probe = _probe_dict(ledger)
+    reason = observation.reason or observation.status
+    return {
+        "status": "unavailable",
+        "reason": reason,
+        "probe": probe,
+        "accelerators": [],
+        "metrics": {
+            metric: {
+                "status": "unavailable",
+                "reason": reason,
+                "source": source,
+                "observed_at": probe["started_at"],
+                "overhead_ms": probe["duration_ms"],
+                "unit": unit,
+            }
+            for metric, unit in _ACCELERATOR_METRIC_UNITS.items()
+        },
+    }
+
+
+def _probe_dict(ledger: ProbeLedger) -> dict[str, object]:
+    record = ledger.records[-1]
+    return {
+        "probe_id": record.probe_id,
+        "status": record.status,
+        "source": record.source,
+        "started_at": record.started_at,
+        "duration_ms": record.duration_ms,
+        "reason": record.reason,
     }
 
 
@@ -54,7 +437,7 @@ def evaluate_pilot_gate(
     *,
     require_complete: bool = True,
 ) -> dict[str, object]:
-    """Summarize completed smoke samples before releasing measured slots."""
+    """Require successful authoritative smoke outcomes before measured slots."""
     samples: list[dict[str, object]] = []
     expected_count = sum(sample.sample_type == "smoke" for sample in plan.samples)
     for sample in plan.samples:
@@ -68,17 +451,40 @@ def evaluate_pilot_gate(
                     "status": "evidence_unavailable",
                     "reason": "pilot_sample_incomplete",
                     "sample_id": sample.sample_id,
+                    "sample_status": status,
+                    "execution_status": record.get("execution_status"),
+                    "coordinator_state": record.get("coordinator_state"),
                     "pilot_sample_limit_seconds": plan.pilot_sample_limit_seconds,
                     "samples": samples,
                 }
             continue
+        execution_status = record.get("execution_status")
+        coordinator_state = record.get("coordinator_state")
+        if (
+            status != "succeeded"
+            or execution_status != "succeeded"
+            or coordinator_state != "succeeded"
+        ):
+            return {
+                "status": "evidence_unavailable",
+                "reason": (
+                    "pilot_sample_incomplete"
+                    if status in {"scheduled", "running"}
+                    else "pilot_sample_not_successful"
+                ),
+                "sample_id": sample.sample_id,
+                "sample_status": status,
+                "execution_status": execution_status,
+                "coordinator_state": coordinator_state,
+                "pilot_sample_limit_seconds": plan.pilot_sample_limit_seconds,
+                "samples": samples,
+            }
         timings = record.get("timings_seconds")
         duration_seconds = (
             timings.get("end_to_end") if isinstance(timings, Mapping) else None
         )
         if (
-            status not in {"succeeded", "failed", "timed_out", "canceled"}
-            or not isinstance(duration_seconds, (int, float))
+            not isinstance(duration_seconds, (int, float))
             or isinstance(duration_seconds, bool)
             or not math.isfinite(float(duration_seconds))
             or duration_seconds < 0
@@ -95,6 +501,8 @@ def evaluate_pilot_gate(
                 "sample_id": sample.sample_id,
                 "profile_id": sample.profile_id,
                 "status": status,
+                "execution_status": execution_status,
+                "coordinator_state": coordinator_state,
                 "duration_seconds": float(duration_seconds),
             }
         )
@@ -210,6 +618,25 @@ class MeasurementExecutionObserver:
                 "record_invalid",
             }:
                 return True
+            systemic_stop = self._repeated_systemic_failure_stop(slot)
+            if systemic_stop is not None:
+                uncertain = (
+                    systemic_stop.get("classification")
+                    == "termination_or_ownership_uncertain"
+                )
+                self._stop_reason = (
+                    "termination_or_ownership_uncertain"
+                    if uncertain
+                    else "systemic_failure_stop"
+                )
+                self.manifest = self.store.update_manifest(
+                    self.plan.run_id,
+                    {
+                        "run_status": "attention_required",
+                        "stop_reason": self._stop_reason,
+                    },
+                )
+                return True
         if self._stop_reason is not None:
             return True
         deadline = self.manifest.get("run_deadline_monotonic_ns")
@@ -319,6 +746,92 @@ class MeasurementExecutionObserver:
                 )
                 return True
         return False
+
+    def _repeated_systemic_failure_stop(
+        self, slot: Mapping[str, object]
+    ) -> dict[str, object] | None:
+        """Rebuild a same-class backend failure streak from earlier sidecars."""
+        current_id = self._sample_id(slot)
+        current_index = next(
+            (index for index, sample in enumerate(self.plan.samples) if sample.sample_id == current_id),
+            None,
+        )
+        if current_index is None:
+            return None
+
+        streak: list[str] = []
+        classification: str | None = None
+        for sample in reversed(self.plan.samples[:current_index]):
+            record = self.store.read_sample(self.plan.run_id, sample.sample_id)
+            status = record.get("status")
+            if status in {
+                "attention_required",
+                "deadline_termination_uncertain",
+                "measurement_unavailable",
+                "record_missing",
+                "record_invalid",
+            }:
+                return {
+                    "classification": "termination_or_ownership_uncertain",
+                    "consecutive_count": len(streak),
+                    "sample_ids": list(reversed(streak)),
+                    "blocking_sample_id": sample.sample_id,
+                }
+            if (
+                status in {"failed", "timed_out"}
+                and isinstance(record.get("attempt_id"), str)
+                and bool(record.get("attempt_id"))
+                and (
+                    record.get("execution_status") == "ambiguous"
+                    or record.get("coordinator_state") == "attention_required"
+                    or record.get("termination_proven") is not True
+                    or record.get("process_group_terminated") is False
+                )
+            ):
+                return {
+                    "classification": "termination_or_ownership_uncertain",
+                    "consecutive_count": len(streak),
+                    "sample_ids": list(reversed(streak)),
+                    "blocking_sample_id": sample.sample_id,
+                }
+            candidate = self._systemic_failure_class(record)
+            if candidate is None or status != "failed":
+                break
+            if classification is None:
+                classification = candidate
+            elif candidate != classification:
+                break
+            streak.append(sample.sample_id)
+            if len(streak) == 2:
+                return {
+                    "classification": classification,
+                    "consecutive_count": len(streak),
+                    "sample_ids": list(reversed(streak)),
+                }
+        return None
+
+    @staticmethod
+    def _systemic_failure_class(record: Mapping[str, object]) -> str | None:
+        """Name only backend failures supported by existing attempt evidence."""
+        message = record.get("failure_message")
+        if message == "execution_preparation_failed: engine_launch_failed":
+            return "engine_launch_failed"
+        failure_class = record.get("failure_class")
+        termination_messages = {
+            "retryable": "execution_retryable",
+            "crash": "worker process ended after adapter termination evidence was validated",
+        }
+        if (
+            record.get("execution_status") in {"queued", "failed"}
+            and isinstance(record.get("attempt_id"), str)
+            and bool(record.get("attempt_id"))
+            and record.get("termination_proven") is True
+            and record.get("process_group_terminated") is True
+            and failure_class in termination_messages
+            and message == termination_messages[failure_class]
+        ):
+            return f"backend_termination_{failure_class}"
+        return None
 
     def begin_slot(self, slot: Mapping[str, object]) -> BatchExecutionContext:
         """Persist the pre-sample state and return the existing stop hook."""
@@ -448,6 +961,8 @@ class MeasurementExecutionObserver:
             else provenance.get("status") if provenance is not None else None
         )
         error_message = latest_attempt.get("error_message")
+        if not isinstance(error_message, str) and isinstance(execution, Mapping):
+            error_message = execution.get("failure_message")
         deadline = active.get("deadline")
         if not isinstance(deadline, ExecutionDeadline):
             deadline = self._deadline_from_record(record)
@@ -515,6 +1030,7 @@ class MeasurementExecutionObserver:
             "execution_status": execution_status,
             "attempt_id": latest_attempt.get("attempt_id"),
             "failure_message": error_message,
+            "failure_class": latest_attempt.get("failure_class"),
             "termination_proven": termination_proven,
             "process_group_terminated": process_group_terminated,
             "deadline_triggered": deadline_requested,

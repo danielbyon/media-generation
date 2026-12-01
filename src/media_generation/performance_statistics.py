@@ -30,6 +30,8 @@ class MetricSummary:
     """Summary statistics and sample count for one metric."""
 
     count: int
+    minimum: float | None
+    maximum: float | None
     median: float | None
     q1: float | None
     q3: float | None
@@ -91,7 +93,9 @@ def summarize_metrics(
     for name, samples in metrics.items():
         values = tuple(sorted(float(sample) for sample in samples))
         if not values:
-            summaries[name] = MetricSummary(0, None, None, None, None, None)
+            summaries[name] = MetricSummary(
+                0, None, None, None, None, None, None, None
+            )
             continue
 
         q1 = _inclusive_quantile(values, 0.25)
@@ -99,6 +103,8 @@ def summarize_metrics(
         q3 = _inclusive_quantile(values, 0.75)
         summaries[name] = MetricSummary(
             count=len(values),
+            minimum=values[0],
+            maximum=values[-1],
             median=median,
             q1=q1,
             q3=q3,

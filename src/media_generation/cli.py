@@ -507,6 +507,11 @@ def build_parser() -> argparse.ArgumentParser:
     measure_run.add_argument("--output-dir", required=True, type=Path)
     measure_run.add_argument("--inventory-report", required=True, type=Path)
     measure_run.add_argument("--admission-policy", required=True, type=Path)
+    measure_run.add_argument(
+        "--inventory-manifest",
+        type=Path,
+        help="optional inventory manifest whose policy may enable bounded device queries",
+    )
     _add_engine_arguments(measure_run, required_candidate=True)
 
     measure_resume = measure_commands.add_parser(
@@ -518,6 +523,11 @@ def build_parser() -> argparse.ArgumentParser:
     measure_resume.add_argument("--output-dir", required=True, type=Path)
     measure_resume.add_argument("--inventory-report", required=True, type=Path)
     measure_resume.add_argument("--admission-policy", required=True, type=Path)
+    measure_resume.add_argument(
+        "--inventory-manifest",
+        type=Path,
+        help="the same optional inventory manifest frozen by the measurement run",
+    )
     measure_resume.add_argument(
         "--continue-after-pilot",
         action="store_true",
@@ -657,6 +667,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     output_directory=options.output_dir,
                     adapter=adapter,
                     admission_profile=profile,
+                    inventory_manifest_path=options.inventory_manifest,
                 )
                 if options.measure_command == "run":
                     assert plan is not None

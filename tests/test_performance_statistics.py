@@ -13,6 +13,22 @@ def test_summary_uses_inclusive_quartiles_and_reports_count() -> None:
     assert summary.median_confidence_interval is None
 
 
+def test_summary_reports_minimum_maximum_and_empty_metric_bounds() -> None:
+    summaries = summarize_metrics(
+        {
+            "latency_seconds": [4, 1, 3, 2],
+            "missing_metric": [],
+        }
+    )
+
+    assert summaries["latency_seconds"].minimum == 1
+    assert summaries["latency_seconds"].maximum == 4
+    assert summaries["latency_seconds"].count == 4
+    assert summaries["missing_metric"].count == 0
+    assert summaries["missing_metric"].minimum is None
+    assert summaries["missing_metric"].maximum is None
+
+
 def test_summary_uses_narrowest_exact_central_median_intervals() -> None:
     samples = list(range(1, 11))
     summaries = summarize_metrics(

@@ -10,7 +10,13 @@ import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from .admission import AdmissionProfile, WorkloadDemand, parse_workload_demand
+from .admission import (
+    AdmissionProfile,
+    WorkloadDemand,
+    evaluate_admission,
+    is_lightweight_cpu_adapter,
+    parse_workload_demand,
+)
 from .batch_execution import GenerationBatchService
 from .engine import NATIVE_IMAGE_ADAPTER_ID
 from .measurement_execution import (
@@ -102,6 +108,7 @@ class MeasurementRunner:
         monotonic_ns: Callable[[], int] = time.monotonic_ns,
         wall_clock: Callable[[], str] = utc_timestamp,
         snapshot_collector: Callable[[], Mapping[str, object]] | None = None,
+        inventory_manifest_path: Path | None = None,
     ) -> None:
         self.store = store
         self.database_path = Path(database_path).expanduser().resolve()
@@ -110,6 +117,11 @@ class MeasurementRunner:
         self._monotonic_ns = monotonic_ns
         self._wall_clock = wall_clock
         self._snapshot_collector = snapshot_collector
+        self.inventory_manifest_path = (
+            Path(inventory_manifest_path).expanduser().resolve()
+            if inventory_manifest_path is not None
+            else None
+        )
         self.service = GenerationService(
             self.database_path,
             self.output_directory,
@@ -134,9 +146,64 @@ class MeasurementRunner:
             now_monotonic_ns=self._monotonic_ns(),
             created_at=self._wall_clock(),
         )
+        manifest = self.store.update_manifest(
+            plan.run_id,
+            {
+                "environment_inventory_manifest_path": (
+                    str(self.inventory_manifest_path)
+                    if self.inventory_manifest_path is not None
+                    else None
+                )
+            },
+        )
+        admission_preflight = self._admission_preflight(plan, workload_demands)
+        manifest = self.store.update_manifest(
+            plan.run_id, {"admission_preflight": admission_preflight}
+        )
+        if admission_preflight["status"] == "blocked":
+            self.store.update_manifest(
+                plan.run_id,
+                {
+                    "run_status": "attention_required",
+                    "stop_reason": "admission_preflight_blocked",
+                    "finished_at": self._wall_clock(),
+                },
+            )
+            return self.report(plan.run_id)
         return self._execute(
             plan, manifest, resume=False, workload_demands=workload_demands
         )
+
+    def _admission_preflight(
+        self,
+        plan: MeasurementPlan,
+        workload_demands: Mapping[str, WorkloadDemand],
+    ) -> dict[str, object]:
+        """Record capacity decisions for every planned workload/profile cell."""
+        cells: dict[tuple[str, str], WorkloadDemand] = {}
+        for sample in plan.samples:
+            key = (sample.workload_id, sample.profile_id)
+            cells.setdefault(key, workload_demands[sample.request.output_slot])
+
+        decisions: list[dict[str, object]] = []
+        allow_not_required = is_lightweight_cpu_adapter(self.service.adapter)
+        blocked = False
+        accepted_statuses = {"queued", "not_required"}
+        for (workload_id, profile_id), demand in sorted(cells.items()):
+            decision = evaluate_admission(
+                self.service.admission_profile,
+                demand,
+                allow_not_required=allow_not_required,
+            )
+            blocked = blocked or decision.status not in accepted_statuses
+            decisions.append(
+                {
+                    "workload_id": workload_id,
+                    "profile_id": profile_id,
+                    "decision": decision.to_dict(),
+                }
+            )
+        return {"status": "blocked" if blocked else "ready", "cells": decisions}
 
     def resume(
         self,
@@ -146,6 +213,14 @@ class MeasurementRunner:
     ) -> dict[str, object]:
         """Continue a same-boot run without resetting its deadlines."""
         manifest = self.store.load(run_id)
+        saved_manifest_path = manifest.get("environment_inventory_manifest_path")
+        if self.inventory_manifest_path is not None:
+            if saved_manifest_path != str(self.inventory_manifest_path):
+                raise MeasurementError(
+                    "inventory manifest differs from the frozen measurement run"
+                )
+        elif isinstance(saved_manifest_path, str) and saved_manifest_path:
+            self.inventory_manifest_path = Path(saved_manifest_path)
         if manifest.get("run_status") in _NONRESUMABLE_RUN_STATUSES:
             return self.report(run_id)
         if manifest.get("run_status") == "pilot_review_required" and not continue_after_pilot:
@@ -269,7 +344,11 @@ class MeasurementRunner:
             manifest=manifest,
             service=self.service,
             snapshot_collector=self._snapshot_collector
-            or (lambda: collect_environment_snapshot(self.output_directory)),
+            or (
+                lambda: collect_environment_snapshot(
+                    self.output_directory, self.inventory_manifest_path
+                )
+            ),
             monotonic_ns=self._monotonic_ns,
             wall_clock=self._wall_clock,
         )
@@ -327,7 +406,12 @@ class MeasurementRunner:
         ) or (
             batch_report.get("requires_attention") is True
             or observer.unavailable_reason is not None
-            or observer.stop_reason == "artifact_size_unavailable"
+            or observer.stop_reason
+            in {
+                "artifact_size_unavailable",
+                "termination_or_ownership_uncertain",
+                "systemic_failure_stop",
+            }
         )
         if attention:
             run_status = "attention_required"
