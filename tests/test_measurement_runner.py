@@ -48,6 +48,24 @@ class _FakeBatches:
         return self.report_value
 
 
+class _AdmissionObservingBatches(_FakeBatches):
+    def __init__(self) -> None:
+        super().__init__()
+        self.preflight_at_submit = None
+
+    def submit(self, batch_key, requests, *, workload_demands, max_attempts, observer):
+        self.preflight_at_submit = observer.store.load(observer.plan.run_id).get(
+            "admission_preflight"
+        )
+        return super().submit(
+            batch_key,
+            requests,
+            workload_demands=workload_demands,
+            max_attempts=max_attempts,
+            observer=observer,
+        )
+
+
 class _PilotBatches(_FakeBatches):
     def __init__(self, *, pilot_duration_seconds=1200, pilot_status="succeeded") -> None:
         super().__init__()
@@ -158,6 +176,16 @@ def _fake_runner(tmp_path, monkeypatch, batches, *, boot_id="boot-a", now_ns=200
         monotonic_ns=lambda: now_ns,
         wall_clock=lambda: "2026-11-30T10:00:00Z",
         snapshot_collector=lambda: {"status": "collected"},
+    )
+
+
+def _persist_unsubmitted_manifest(runner, plan) -> None:
+    runner.store.create(
+        plan,
+        execution_identity=runner.service.execution_identity,
+        boot_id=runner._current_boot_id(),
+        now_monotonic_ns=runner._monotonic_ns(),
+        created_at="2026-11-30T10:00:00Z",
     )
 
 
@@ -540,6 +568,111 @@ def test_admission_preflights_every_planned_cell_before_pilot_submission(
     runner.resume(plan.run_id, continue_after_pilot=True)
 
     assert batches.resume_calls == 0
+
+
+def test_resume_preflights_all_cells_after_manifest_creation_before_submit(
+    tmp_path, monkeypatch
+) -> None:
+    plan = MeasurementPlan.from_mapping(_plan_document())
+    batches = _AdmissionObservingBatches()
+    runner = _fake_runner(tmp_path, monkeypatch, batches)
+    _persist_unsubmitted_manifest(runner, plan)
+    expected_cells = {
+        (workload.workload_id, profile.profile_id)
+        for workload in plan.workloads
+        for profile in plan.profiles
+    }
+
+    result = runner.resume(plan.run_id)
+
+    preflight = batches.preflight_at_submit
+    assert isinstance(preflight, dict)
+    assert preflight["status"] == "ready"
+    assert {
+        (cell["workload_id"], cell["profile_id"])
+        for cell in preflight["cells"]
+    } == expected_cells
+    assert result["run_status"] == "partial"
+
+
+def test_resume_replaces_incomplete_admission_preflight_before_submit(
+    tmp_path, monkeypatch
+) -> None:
+    plan = MeasurementPlan.from_mapping(_plan_document())
+    batches = _AdmissionObservingBatches()
+    runner = _fake_runner(tmp_path, monkeypatch, batches)
+    _persist_unsubmitted_manifest(runner, plan)
+    workload_demands = {
+        sample.request.output_slot: object() for sample in plan.samples
+    }
+    incomplete = runner._admission_preflight(plan, workload_demands)
+    incomplete["cells"] = incomplete["cells"][:-1]
+    runner.store.update_manifest(
+        plan.run_id, {"admission_preflight": incomplete}
+    )
+    expected_cells = {
+        (workload.workload_id, profile.profile_id)
+        for workload in plan.workloads
+        for profile in plan.profiles
+    }
+
+    result = runner.resume(plan.run_id)
+
+    preflight = batches.preflight_at_submit
+    assert isinstance(preflight, dict)
+    assert preflight["status"] == "ready"
+    assert {
+        (cell["workload_id"], cell["profile_id"])
+        for cell in preflight["cells"]
+    } == expected_cells
+    assert result["run_status"] == "partial"
+
+
+def test_resume_fails_closed_after_persisted_blocked_admission_preflight(
+    tmp_path, monkeypatch
+) -> None:
+    plan = MeasurementPlan.from_mapping(_plan_document())
+    batches = _AdmissionObservingBatches()
+    runner = _fake_runner(tmp_path, monkeypatch, batches)
+    _persist_unsubmitted_manifest(runner, plan)
+    decisions = []
+
+    def evaluate(profile, demand, *, allow_not_required):
+        status = "denied" if not decisions else "queued"
+        reason = "capacity_exceeded" if status == "denied" else "capacity_fit"
+        decision = {
+            "status": status,
+            "reason": reason,
+            "required_bytes": {"accelerator-0": 100},
+            "profile_fingerprint": "profile-1",
+            "unknown_reasons": [],
+        }
+        decisions.append((profile, demand, allow_not_required))
+        return SimpleNamespace(
+            status=status,
+            to_dict=lambda decision=decision: decision,
+        )
+
+    monkeypatch.setattr(runner_module, "evaluate_admission", evaluate)
+    workload_demands = {
+        sample.request.output_slot: object() for sample in plan.samples
+    }
+    preflight = runner._admission_preflight(plan, workload_demands)
+    runner.store.update_manifest(
+        plan.run_id, {"admission_preflight": preflight}
+    )
+    assert preflight["status"] == "blocked"
+    assert len(decisions) == 8
+
+    result = runner.resume(plan.run_id)
+
+    manifest = runner.store.load(plan.run_id)
+    assert batches.submit_arguments is None
+    assert batches.preflight_at_submit is None
+    assert len(decisions) == 8
+    assert result["run_status"] == "attention_required"
+    assert manifest["stop_reason"] == "admission_preflight_blocked"
+    assert manifest["admission_preflight"] == preflight
 
 
 def test_new_run_persists_batch_before_execution_with_one_attempt_per_slot(

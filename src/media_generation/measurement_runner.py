@@ -205,6 +205,46 @@ class MeasurementRunner:
             )
         return {"status": "blocked" if blocked else "ready", "cells": decisions}
 
+    @staticmethod
+    def _admission_preflight_state(
+        plan: MeasurementPlan, evidence: object
+    ) -> str:
+        """Validate that persisted admission evidence covers every plan cell."""
+        if not isinstance(evidence, Mapping):
+            return "incomplete"
+        status = evidence.get("status")
+        if status == "blocked":
+            return "blocked"
+        if status != "ready":
+            return "incomplete"
+
+        expected = {
+            (sample.workload_id, sample.profile_id) for sample in plan.samples
+        }
+        cells = evidence.get("cells")
+        if not isinstance(cells, list):
+            return "incomplete"
+        recorded: set[tuple[str, str]] = set()
+        for cell in cells:
+            if not isinstance(cell, Mapping):
+                return "incomplete"
+            workload_id = cell.get("workload_id")
+            profile_id = cell.get("profile_id")
+            decision = cell.get("decision")
+            if (
+                not isinstance(workload_id, str)
+                or not isinstance(profile_id, str)
+                or not isinstance(decision, Mapping)
+            ):
+                return "incomplete"
+            key = (workload_id, profile_id)
+            if key not in expected or key in recorded:
+                return "incomplete"
+            if decision.get("status") not in {"queued", "not_required"}:
+                return "blocked"
+            recorded.add(key)
+        return "ready" if recorded == expected else "incomplete"
+
     def resume(
         self,
         run_id: str,
@@ -285,6 +325,25 @@ class MeasurementRunner:
                 {"run_status": run_status, "resume_blocker": None},
             )
             return self.report(run_id)
+        if not (isinstance(batch_id, str) and batch_id):
+            preflight = manifest.get("admission_preflight")
+            preflight_state = self._admission_preflight_state(plan, preflight)
+            if preflight_state == "incomplete":
+                preflight = self._admission_preflight(plan, workload_demands)
+                manifest = self.store.update_manifest(
+                    run_id, {"admission_preflight": preflight}
+                )
+                preflight_state = self._admission_preflight_state(plan, preflight)
+            if preflight_state != "ready":
+                self.store.update_manifest(
+                    run_id,
+                    {
+                        "run_status": "attention_required",
+                        "stop_reason": "admission_preflight_blocked",
+                        "finished_at": self._wall_clock(),
+                    },
+                )
+                return self.report(run_id)
         if continue_after_pilot:
             pilot_gate = evaluate_pilot_gate(plan, self.store)
             if pilot_gate.get("status") == "evidence_unavailable":
