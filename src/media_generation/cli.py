@@ -48,6 +48,9 @@ from .candidate import (
 )
 from .service import GenerationService
 from .batch_execution import GenerationBatchService
+from .measurement_report import build_measurement_report
+from .measurement_runner import MeasurementRunner
+from .measurement_runs import MeasurementError, MeasurementPlan, MeasurementRunStore
 from .screening import (
     ScreeningConfigurationError,
     ScreeningError,
@@ -489,6 +492,57 @@ def build_parser() -> argparse.ArgumentParser:
     batch_report.add_argument("--db", required=True, type=Path)
     batch_report.add_argument("--batch-id", required=True)
 
+    measure = commands.add_parser(
+        "measure", help="run, resume, or report an opt-in performance measurement"
+    )
+    measure_commands = measure.add_subparsers(
+        dest="measure_command", required=True
+    )
+    measure_run = measure_commands.add_parser(
+        "run", help="freeze a measurement plan and run one attempt per sample"
+    )
+    measure_run.add_argument("--plan", required=True, type=Path)
+    measure_run.add_argument("--run-data-dir", required=True, type=Path)
+    measure_run.add_argument("--db", required=True, type=Path)
+    measure_run.add_argument("--output-dir", required=True, type=Path)
+    measure_run.add_argument("--inventory-report", required=True, type=Path)
+    measure_run.add_argument("--admission-policy", required=True, type=Path)
+    measure_run.add_argument(
+        "--inventory-manifest",
+        type=Path,
+        help="optional inventory manifest whose policy may enable bounded device queries",
+    )
+    _add_engine_arguments(measure_run, required_candidate=True)
+
+    measure_resume = measure_commands.add_parser(
+        "resume", help="continue a same-boot run with its original deadlines"
+    )
+    measure_resume.add_argument("--run-id", required=True)
+    measure_resume.add_argument("--run-data-dir", required=True, type=Path)
+    measure_resume.add_argument("--db", required=True, type=Path)
+    measure_resume.add_argument("--output-dir", required=True, type=Path)
+    measure_resume.add_argument("--inventory-report", required=True, type=Path)
+    measure_resume.add_argument("--admission-policy", required=True, type=Path)
+    measure_resume.add_argument(
+        "--inventory-manifest",
+        type=Path,
+        help="the same optional inventory manifest frozen by the measurement run",
+    )
+    measure_resume.add_argument(
+        "--continue-after-pilot",
+        action="store_true",
+        help="release measured samples after reviewing the completed pilot",
+    )
+    _add_engine_arguments(measure_resume, required_candidate=True)
+
+    measure_report = measure_commands.add_parser(
+        "report", help="summarize samples, timings, artifacts, and contact sheets"
+    )
+    measure_report.add_argument("--run-id", required=True)
+    measure_report.add_argument("--run-data-dir", required=True, type=Path)
+    measure_report.add_argument("--db", required=True, type=Path)
+    measure_report.add_argument("--output-dir", required=True, type=Path)
+
     screen = commands.add_parser(
         "screen", help="run, resume, or report a versioned character-screening benchmark"
     )
@@ -587,6 +641,44 @@ def main(arguments: Sequence[str] | None = None) -> int:
             return _run_inventory(options)
         if options.command == "screen":
             return _run_screen(options)
+        if options.command == "measure":
+            store = MeasurementRunStore(options.run_data_dir)
+            if options.measure_command == "report":
+                report = build_measurement_report(
+                    store=store,
+                    run_id=options.run_id,
+                    database_path=options.db,
+                    output_directory=options.output_dir,
+                )
+            else:
+                plan = (
+                    MeasurementPlan.from_file(options.plan)
+                    if options.measure_command == "run"
+                    else None
+                )
+                profile = load_admission_profile(
+                    options.inventory_report,
+                    options.admission_policy,
+                )
+                adapter = _engine_adapter(options, options.output_dir)
+                runner = MeasurementRunner(
+                    store=store,
+                    database_path=options.db,
+                    output_directory=options.output_dir,
+                    adapter=adapter,
+                    admission_profile=profile,
+                    inventory_manifest_path=options.inventory_manifest,
+                )
+                if options.measure_command == "run":
+                    assert plan is not None
+                    report = runner.run(plan)
+                else:
+                    report = runner.resume(
+                        options.run_id,
+                        continue_after_pilot=options.continue_after_pilot,
+                    )
+            _write_json(report, sys.stdout)
+            return int(report.get("run_status") != "complete")
         if options.command == "batch":
             if options.batch_command == "report":
                 report = GenerationBatchService.report_database(
@@ -802,6 +894,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
         return _write_error("candidate_acquisition_error", str(error), 8)
     except InventoryValidationError as error:
         return _write_error("admission_validation_error", str(error), 2)
+    except MeasurementError as error:
+        return _write_error("measurement_error", str(error), 2)
     except (json.JSONDecodeError, UnicodeError, ValueError) as error:
         return _write_error("validation_error", f"invalid request JSON: {error}", 2)
 

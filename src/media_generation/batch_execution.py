@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .admission import WorkloadDemand, is_lightweight_cpu_adapter
+from .batch_execution_observer import BatchExecutionContext, BatchExecutionObserver
 from .domain import GenerationRequest
 from .errors import (
     IdempotencyConflictError,
@@ -95,6 +96,14 @@ def _validate_batch_key(batch_key: object) -> str:
     return batch_key
 
 
+def _mark_observer_unavailable(observer: BatchExecutionObserver) -> None:
+    """Contain observer failures and keep them out of generation state."""
+    try:
+        observer.mark_unavailable("measurement_observer_failed")
+    except Exception:
+        pass
+
+
 def _slot_id(batch_key: str, ordinal: int) -> str:
     return str(
         uuid.uuid5(uuid.NAMESPACE_URL, f"media-generation-batch:{batch_key}:{ordinal}")
@@ -138,10 +147,13 @@ class GenerationBatchService:
         *,
         workload_demands: Mapping[str, WorkloadDemand] | None = None,
         max_attempts: int = 1,
+        observer: BatchExecutionObserver | None = None,
     ) -> dict[str, object]:
         """Persist a complete batch manifest, then run its slots in order."""
         batch_key = _validate_batch_key(batch_key)
         max_attempts = _positive_integer(max_attempts, label="max_attempts")
+        if observer is not None and max_attempts != 1:
+            raise InputValidationError("observed batches must allow one attempt per slot")
         request_list = tuple(requests)
         if not request_list:
             raise InputValidationError("a batch must contain at least one request")
@@ -225,6 +237,12 @@ class GenerationBatchService:
             slots=slots,
             timestamp=_timestamp(_now()),
         )
+        if observer is not None:
+            try:
+                observer.on_batch_created(batch_id)
+            except Exception:
+                _mark_observer_unavailable(observer)
+                return self.report(batch_id)
         return self._run(
             batch_id,
             {
@@ -232,6 +250,7 @@ class GenerationBatchService:
                 for index, slot in enumerate(slots)
             },
             allow_retry=False,
+            observer=observer,
         )
 
     def resume(
@@ -239,14 +258,22 @@ class GenerationBatchService:
         batch_id: str,
         *,
         workload_demands: Mapping[str, WorkloadDemand] | None = None,
+        observer: BatchExecutionObserver | None = None,
     ) -> dict[str, object]:
         """Resume only when current execution and admission inputs still match."""
         batch = self._store.get_generation_batch(batch_id)
         slots = self._store.get_generation_batch_slots(str(batch["batch_id"]))
         demands = self._validate_resume_inputs(batch, slots, workload_demands)
+        if observer is not None and any(int(slot["max_attempts"]) != 1 for slot in slots):
+            raise InputValidationError("observed batches must allow one attempt per slot")
         self._verify_manifest(batch, slots)
         self._verify_execution_identity(batch)
-        return self._run(str(batch["batch_id"]), demands, allow_retry=True)
+        return self._run(
+            str(batch["batch_id"]),
+            demands,
+            allow_retry=True,
+            observer=observer,
+        )
 
     def report(self, batch_id: str) -> dict[str, object]:
         """Return a read-only execution, publication, integrity, and coordinator view."""
@@ -473,6 +500,7 @@ class GenerationBatchService:
         demands: Mapping[str, WorkloadDemand | None],
         *,
         allow_retry: bool,
+        observer: BatchExecutionObserver | None = None,
     ) -> dict[str, object]:
         owner = str(uuid.uuid4())
         now = _now()
@@ -503,6 +531,17 @@ class GenerationBatchService:
                     "canceled",
                 }:
                     continue
+                execution_context: BatchExecutionContext | None = None
+                if observer is not None:
+                    try:
+                        if observer.should_skip_slot(slot):
+                            continue
+                        if observer.should_stop_scheduling(slot):
+                            break
+                        execution_context = observer.begin_slot(slot)
+                    except Exception:
+                        _mark_observer_unavailable(observer)
+                        break
                 request = GenerationRequest(**json.loads(str(slot["request_json"])))
                 stop_after_current = self._run_slot(
                     batch_id,
@@ -513,9 +552,24 @@ class GenerationBatchService:
                     epoch,
                     allow_retry,
                     lost_claim,
+                    execution_context=execution_context,
                 )
                 if lost_claim.is_set():
                     break
+                if observer is not None:
+                    latest_slots = self._store.get_generation_batch_slots(batch_id)
+                    updated_slot = next(
+                        item
+                        for item in latest_slots
+                        if str(item["slot_id"]) == str(slot["slot_id"])
+                    )
+                    try:
+                        keep_scheduling = observer.finish_slot(slot, updated_slot)
+                    except Exception:
+                        _mark_observer_unavailable(observer)
+                        keep_scheduling = False
+                    if not keep_scheduling:
+                        stop_after_current = True
                 if stop_after_current:
                     break
 
@@ -581,6 +635,30 @@ class GenerationBatchService:
         """Fence a new coordinator operation against the current claim epoch."""
         return self._renew_claim(batch_id, owner, epoch, lost_claim)
 
+    def _submit_slot(
+        self,
+        idempotency_key: str,
+        request: GenerationRequest,
+        workload_demand: WorkloadDemand | None,
+        execution_context: BatchExecutionContext | None,
+    ) -> None:
+        """Submit a slot with its optional execution deadline and timing hook."""
+        self.generation_service.submit(
+            idempotency_key,
+            request,
+            workload_demand=workload_demand,
+            execution_deadline=(
+                None
+                if execution_context is None
+                else execution_context.execution_deadline
+            ),
+            timing_observer=(
+                None
+                if execution_context is None
+                else execution_context.timing_observer
+            ),
+        )
+
     def _run_slot(
         self,
         batch_id: str,
@@ -591,6 +669,8 @@ class GenerationBatchService:
         epoch: int,
         allow_retry: bool,
         lost_claim: threading.Event,
+        *,
+        execution_context: BatchExecutionContext | None = None,
     ) -> bool:
         """Resolve one accepted T04 job and execute only its eligible state."""
         slot_id = str(slot["slot_id"])
@@ -672,6 +752,7 @@ class GenerationBatchService:
                 epoch,
                 allow_retry,
                 lost_claim,
+                execution_context=execution_context,
             )
         except ResourceBusyError:
             if lost_claim.is_set():
@@ -736,6 +817,8 @@ class GenerationBatchService:
         epoch: int,
         allow_retry: bool,
         lost_claim: threading.Event,
+        *,
+        execution_context: BatchExecutionContext | None = None,
     ) -> bool:
         """Apply T04 submit, retry, or recover only to a proven service state."""
         batch_id_value = batch_id
@@ -817,8 +900,11 @@ class GenerationBatchService:
                         batch_id_value, owner, epoch, lost_claim
                     ):
                         return True
-                    self.generation_service.submit(
-                        idempotency_key, request, workload_demand=workload_demand
+                    self._submit_slot(
+                        idempotency_key,
+                        request,
+                        workload_demand,
+                        execution_context,
                     )
                     if lost_claim.is_set():
                         return True
@@ -854,8 +940,11 @@ class GenerationBatchService:
                         batch_id_value, owner, epoch, lost_claim
                     ):
                         return True
-                    self.generation_service.submit(
-                        idempotency_key, request, workload_demand=workload_demand
+                    self._submit_slot(
+                        idempotency_key,
+                        request,
+                        workload_demand,
+                        execution_context,
                     )
                     if lost_claim.is_set():
                         return True
@@ -903,8 +992,11 @@ class GenerationBatchService:
                         batch_id_value, owner, epoch, lost_claim
                     ):
                         return True
-                    self.generation_service.submit(
-                        idempotency_key, request, workload_demand=workload_demand
+                    self._submit_slot(
+                        idempotency_key,
+                        request,
+                        workload_demand,
+                        execution_context,
                     )
                     if lost_claim.is_set():
                         return True
