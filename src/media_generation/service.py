@@ -7,6 +7,7 @@ import json
 import os
 import fcntl
 import threading
+import time
 import uuid
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -37,6 +38,8 @@ from .domain import (
     GenerationRequest,
     ResolvedReference,
 )
+from .execution_deadline import ExecutionDeadline
+from .execution_timing import ExecutionTimingObserver, notify_timing
 from .errors import (
     AmbiguousBackendOutcome,
     BackendEvidenceError,
@@ -528,6 +531,8 @@ class GenerationService:
         request: GenerationRequest,
         *,
         workload_demand: WorkloadDemand | None = None,
+        execution_deadline: ExecutionDeadline | None = None,
+        timing_observer: ExecutionTimingObserver | None = None,
     ) -> SubmissionResult:
         """Admit work, then synchronously execute one matching local attempt.
 
@@ -547,6 +552,15 @@ class GenerationService:
         containment contract. Incomplete publications also retain their
         diagnostic and recovery context.
         """
+        if execution_deadline is not None and not isinstance(
+            execution_deadline, ExecutionDeadline
+        ):
+            raise ValueError("execution_deadline must be an ExecutionDeadline")
+        if (
+            execution_deadline is not None
+            and self.adapter.adapter_id != NATIVE_IMAGE_ADAPTER_ID
+        ):
+            raise ValueError("execution deadlines require native image stop support")
         queued = self._admit(
             idempotency_key,
             request,
@@ -560,7 +574,11 @@ class GenerationService:
             return admitted
         failures: list[Exception] = []
         report = self._run_jobs(
-            limit=1, job_id=admitted.job_id, _failures=failures
+            limit=1,
+            job_id=admitted.job_id,
+            _failures=failures,
+            execution_deadline=execution_deadline,
+            timing_observer=timing_observer,
         )
         if report["status"] == "resource_busy" or (
             report["status"] == "attention_required"
@@ -795,6 +813,8 @@ class GenerationService:
         limit: int,
         job_id: str | None,
         _failures: list[Exception] | None = None,
+        execution_deadline: ExecutionDeadline | None = None,
+        timing_observer: ExecutionTimingObserver | None = None,
     ) -> dict[str, object]:
         with self._resource_lock() as locked:
             if not locked:
@@ -844,7 +864,20 @@ class GenerationService:
                 processed_claims.add(
                     (claim.job_id, claim.attempt_id, claim.owner_id)
                 )
-                failure = self._execute_claim(claim)
+                notify_timing(
+                    timing_observer,
+                    "attempt_claimed",
+                    time.monotonic_ns(),
+                    {"job_id": claim.job_id, "attempt_id": claim.attempt_id},
+                )
+                if execution_deadline is None and timing_observer is None:
+                    failure = self._execute_claim(claim)
+                else:
+                    failure = self._execute_claim(
+                        claim,
+                        execution_deadline=execution_deadline,
+                        timing_observer=timing_observer,
+                    )
                 if failure is not None and _failures is not None:
                     _failures.append(failure)
                 # Snapshot each claim before another retry can replace the
@@ -907,7 +940,13 @@ class GenerationService:
                 "resource_reason": reason,
             }
 
-    def _execute_claim(self, claim: ExecutionClaim) -> Exception | None:
+    def _execute_claim(
+        self,
+        claim: ExecutionClaim,
+        *,
+        execution_deadline: ExecutionDeadline | None = None,
+        timing_observer: ExecutionTimingObserver | None = None,
+    ) -> Exception | None:
         stop_heartbeat = threading.Event()
 
         def heartbeat() -> None:
@@ -933,6 +972,7 @@ class GenerationService:
         adapter_dispatched = False
         execute_entered = False
         executed = False
+        durable_terminal = False
         prepared_execution = None
         supervisor: ProcessSupervisor | None = None
         try:
@@ -963,15 +1003,31 @@ class GenerationService:
 
             def write_image(destination: Path, staged: BinaryIO) -> None:
                 nonlocal metadata, adapter_dispatched, execute_entered, executed, supervisor
+                notify_timing(
+                    timing_observer,
+                    "writer_entry",
+                    time.monotonic_ns(),
+                    {"attempt_id": claim.attempt_id},
+                )
                 if prepared_execution is not None:
                     authority = _StoreExecutionAuthority(self._store, claim)
+
+                    def stop_requested() -> bool:
+                        if not authority.verify_current():
+                            return True
+                        return (
+                            execution_deadline is not None
+                            and execution_deadline.request_if_expired()
+                        )
+
                     supervisor = ProcessSupervisor(
                         authority,
                         expected_argv=prepared_execution.argv,
                         expected_environment=prepared_execution.environment,
                         stop_requested=(
-                            lambda: not authority.verify_current()
+                            stop_requested
                         ) if claim.adapter_id == NATIVE_IMAGE_ADAPTER_ID else None,
+                        timing_observer=timing_observer,
                     )
                     execute_entered = True
                     metadata = self.adapter.execute(
@@ -979,11 +1035,37 @@ class GenerationService:
                         staged,
                         supervisor=supervisor,
                     )
+                    notify_timing(
+                        timing_observer,
+                        "backend_output_complete",
+                        time.monotonic_ns(),
+                        {"attempt_id": claim.attempt_id},
+                    )
+                    if (
+                        execution_deadline is not None
+                        and claim.adapter_id == NATIVE_IMAGE_ADAPTER_ID
+                        and stop_requested()
+                    ):
+                        raise TimeoutError(
+                            "execution deadline was reached before publication"
+                        )
                     executed = True
                     self._verify_execution_evidence(claim, prepared_execution)
                 else:
                     adapter_dispatched = True
                     metadata = self.adapter.generate(plan, staged)
+                    notify_timing(
+                        timing_observer,
+                        "backend_output_complete",
+                        time.monotonic_ns(),
+                        {"attempt_id": claim.attempt_id},
+                    )
+                notify_timing(
+                    timing_observer,
+                    "writer_exit",
+                    time.monotonic_ns(),
+                    {"attempt_id": claim.attempt_id},
+                )
 
             def make_artifact(info: ImageInfo, destination: Path) -> GenerationArtifact:
                 if metadata is None or (
@@ -1012,6 +1094,12 @@ class GenerationService:
                     created_at=_now(),
                 )
 
+            notify_timing(
+                timing_observer,
+                "publication_entry",
+                time.monotonic_ns(),
+                {"attempt_id": claim.attempt_id},
+            )
             self._publication.publish(
                 write_image,
                 make_artifact,
@@ -1025,10 +1113,18 @@ class GenerationService:
                 attempt_owner_id=claim.owner_id,
                 claim_epoch=claim.claim_epoch,
             )
+            durable_terminal = True
+            notify_timing(
+                timing_observer,
+                "publication_return",
+                time.monotonic_ns(),
+                {"attempt_id": claim.attempt_id},
+            )
             return None
         except Exception as error:
             snapshot = self._store.get_provenance(claim.job_id)
             if snapshot["artifact"] is not None and snapshot["status"] == "succeeded":
+                durable_terminal = True
                 return None
             if snapshot["status"] == "canceled":
                 prelaunch_refusal = (
@@ -1063,6 +1159,7 @@ class GenerationService:
                     return PublicationIncompleteError(
                         claim.job_id, "canceled attempt could not be durably finalized"
                     )
+                durable_terminal = True
                 return error
             process_started = supervisor is not None and supervisor.process_started
             preparation_error: BackendPreparationError | None = None
@@ -1072,8 +1169,13 @@ class GenerationService:
                     preparation_error = cursor
                     break
                 cursor = cursor.__cause__
+            deadline_requested = (
+                execution_deadline is not None
+                and execution_deadline.requested_at_monotonic_ns is not None
+            )
             if not adapter_dispatched and (
                 not execute_entered
+                or (deadline_requested and not process_started)
                 or (
                     not process_started
                     and supervisor is not None
@@ -1082,12 +1184,16 @@ class GenerationService:
                     and not isinstance(error, AmbiguousBackendOutcome)
                 )
             ):
-                preparation_message = "execution_preparation_failed"
-                if preparation_error is not None:
+                preparation_message = (
+                    "execution_deadline_exceeded"
+                    if deadline_requested
+                    else "execution_preparation_failed"
+                )
+                if preparation_error is not None and not deadline_requested:
                     preparation_message = (
                         f"execution_preparation_failed: {preparation_error.code}"
                     )
-                self._store.fail_execution(
+                finalized = self._store.fail_execution(
                     claim.job_id,
                     claim.attempt_id,
                     preparation_message,
@@ -1098,6 +1204,8 @@ class GenerationService:
                     termination_proven=True,
                     prelaunch_refusal=True,
                 )
+                if finalized:
+                    durable_terminal = True
                 return error
             retryable_failure = False
             cursor: BaseException | None = error
@@ -1106,6 +1214,8 @@ class GenerationService:
                     retryable_failure = True
                     break
                 cursor = cursor.__cause__
+            if deadline_requested:
+                retryable_failure = False
             termination_proven = self._store.attempt_termination_proven(
                 claim.job_id, claim.attempt_id
             )
@@ -1117,12 +1227,19 @@ class GenerationService:
                     break
                 cursor = cursor.__cause__
             if not termination_proven or ambiguous_acceptance:
-                self._store.fail_execution(
+                failure_message = "execution_ambiguous"
+                if deadline_requested:
+                    failure_message = (
+                        "execution_deadline_termination_unconfirmed"
+                        if not termination_proven
+                        else "execution_deadline_outcome_ambiguous"
+                    )
+                finalized = self._store.fail_execution(
                     claim.job_id,
                     claim.attempt_id,
                     "execution_retryable"
                     if retryable_failure and not ambiguous_acceptance
-                    else "execution_ambiguous",
+                    else failure_message,
                     _now(),
                     attempt_owner_id=claim.owner_id,
                     claim_epoch=claim.claim_epoch,
@@ -1131,20 +1248,35 @@ class GenerationService:
                     else "ambiguous",
                     termination_proven=termination_proven,
                 )
+                if finalized:
+                    durable_terminal = True
                 return error
             failure_class = "retryable" if retryable_failure else "terminal"
-            self._store.fail_execution(
+            finalized = self._store.fail_execution(
                 claim.job_id,
                 claim.attempt_id,
-                "execution_retryable" if retryable_failure else "execution_failed",
+                "execution_retryable"
+                if retryable_failure
+                else "execution_deadline_exceeded"
+                if deadline_requested
+                else "execution_failed",
                 _now(),
                 attempt_owner_id=claim.owner_id,
                 claim_epoch=claim.claim_epoch,
                 failure_class=failure_class,
                 termination_proven=True,
             )
+            if finalized:
+                durable_terminal = True
             return error
         finally:
+            if durable_terminal:
+                notify_timing(
+                    timing_observer,
+                    "durable_terminal",
+                    time.monotonic_ns(),
+                    {"attempt_id": claim.attempt_id},
+                )
             stop_heartbeat.set()
             heartbeat_thread.join(timeout=max(0.1, self._heartbeat_seconds * 2))
             cleanup = getattr(self.adapter, "cleanup_execution", None)

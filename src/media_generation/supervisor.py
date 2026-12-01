@@ -39,6 +39,7 @@ from .backend_provenance import (
     classify_output,
 )
 from .errors import BackendEvidenceError, BackendPreparationError
+from .execution_timing import ExecutionTimingObserver, notify_timing
 
 _CAPTURE_BYTES = 2048
 _MAX_STDOUT_CAPTURE_BYTES = 1024 * 1024
@@ -330,6 +331,7 @@ class ProcessSupervisor:
         expected_environment: Mapping[str, str],
         drain_timeout_seconds: float = _DEFAULT_DRAIN_TIMEOUT_SECONDS,
         stop_requested: Callable[[], bool] | None = None,
+        timing_observer: ExecutionTimingObserver | None = None,
     ) -> None:
         if not isinstance(authority, ExecutionEvidenceAuthority):
             raise TypeError("authority must implement ExecutionEvidenceAuthority")
@@ -354,6 +356,7 @@ class ProcessSupervisor:
         self._expected_environment = dict(expected_environment)
         self._drain_timeout_seconds = float(drain_timeout_seconds)
         self._stop_requested = stop_requested
+        self._timing_observer = timing_observer
         self._group_signal_safe = False
         self._used = False
         self._process_started = False
@@ -387,10 +390,36 @@ class ProcessSupervisor:
             argv, env, already_used_message="supervisor run may be called only once"
         )
         process = self._spawn_and_record_launch(actual_argv, actual_environment, cwd)
-        _, observation, _, _ = self._finish_child(
-            process,
-            actual_argv,
-            started,
+        notify_timing(
+            self._timing_observer,
+            "child_launched",
+            time.monotonic_ns(),
+            {"attempt_id": self.attempt_id, "pid": process.pid},
+        )
+        try:
+            _, observation, _, _ = self._finish_child(
+                process,
+                actual_argv,
+                started,
+            )
+        except Exception:
+            notify_timing(
+                self._timing_observer,
+                "supervisor_return",
+                time.monotonic_ns(),
+                {"attempt_id": self.attempt_id, "outcome": "error"},
+            )
+            raise
+        notify_timing(
+            self._timing_observer,
+            "supervisor_return",
+            time.monotonic_ns(),
+            {
+                "attempt_id": self.attempt_id,
+                "outcome": "observed",
+                "supervised_backend_duration_seconds": observation.duration_seconds,
+                "process_group_terminated": observation.process_group_terminated,
+            },
         )
         return observation
 
