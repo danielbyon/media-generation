@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from ..darwin import MEMORY_SOURCE, UNIFIED_MEMORY_RELATIONSHIP, UNIFIED_POOL_KIND
 from .fingerprint import build_environment_fingerprint
 from .schema import (
     InventoryValidationError,
@@ -40,10 +41,15 @@ _REPORT_KEYS = frozenset(
 )
 _TOPOLOGY_CLASSES = frozenset({"unified_shared", "discrete", "unknown", "ambiguous"})
 _POOL_KINDS = frozenset({"system_ram", "dedicated_vram"})
-_SHARING_RELATIONSHIPS = frozenset(
+SHARED_MEMORY_RELATIONSHIPS = frozenset(
     {
         "shared_system_aperture",
         "carveout_within_system_ram",
+        UNIFIED_MEMORY_RELATIONSHIP,
+    }
+)
+_SHARING_RELATIONSHIPS = SHARED_MEMORY_RELATIONSHIPS | frozenset(
+    {
         "duplicate_alias_not_additive",
         "unknown_sharing",
     }
@@ -272,11 +278,20 @@ def validate_inventory_report(
                     )
                 elif (
                     topology_class == "discrete"
-                    and relationship
-                    in {"shared_system_aperture", "carveout_within_system_ram"}
+                    and relationship in SHARED_MEMORY_RELATIONSHIPS
                 ):
                     sharing_issues.append(
                         f"discrete_topology_has_shared_pool:{accelerator_id}:{pool_id}"
+                    )
+                elif relationship == UNIFIED_MEMORY_RELATIONSHIP and not (
+                    topology_class == "unified_shared"
+                    and topology["confidence"] in {"medium", "high"}
+                    and not topology["warnings"]
+                    and len(relationships) == len(pools) == 1
+                    and _has_apple_unified_pool(host, accelerator_id, pool_id)
+                ):
+                    sharing_issues.append(
+                        f"unified_system_memory_evidence_conflict:{accelerator_id}:{pool_id}"
                     )
 
     return ValidatedInventoryReport(
@@ -286,4 +301,40 @@ def validate_inventory_report(
         mode=mode,
         origin=origin,
         sharing_issues=tuple(sorted(set(sharing_issues))),
+    )
+
+
+def _has_apple_unified_pool(host: dict[str, Any], accelerator_id: str, pool_id: str) -> bool:
+    """Check the Apple sharing relationship against the observed host and GPU pool."""
+    identity = host.get("identity")
+    kernel = host.get("kernel")
+    enumeration = host.get("accelerator_enumeration")
+    system = host["memory"].get("system")
+    if (
+        not isinstance(identity, dict)
+        or identity.get("platform") != "Darwin"
+        or not isinstance(kernel, dict)
+        or kernel.get("machine") != "arm64"
+        or not isinstance(enumeration, dict)
+        or enumeration.get("status") != "observed"
+        or not isinstance(system, dict)
+        or system.get("source") != MEMORY_SOURCE
+        or system.get("total_bytes") is None
+    ):
+        return False
+    accelerators = host.get("accelerators") or []
+    if len(accelerators) != 1:
+        return False
+    accelerator = accelerators[0]
+    if accelerator.get("id") != accelerator_id or accelerator.get("source") != "system_profiler":
+        return False
+    pools = accelerator.get("pools")
+    return (
+        isinstance(pools, list)
+        and len(pools) == 1
+        and isinstance(pools[0], dict)
+        and pools[0].get("kind") == UNIFIED_POOL_KIND
+        and pools[0].get("name") == pool_id
+        and pools[0].get("additive") is False
+        and pools[0].get("total_bytes") == system["total_bytes"]
     )

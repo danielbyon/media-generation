@@ -653,6 +653,40 @@ class PublicationManager:
                 if Path(artifact.path).parent.resolve(strict=True) != root:
                     raise PublicationError('stored path changed during verification')
 
+    def cleanup_metal_restart_recovery(
+        self, evidence: dict[str, object],
+    ) -> dict[str, str]:
+        """Clean owned stages for one prepared restart under the resource lock."""
+        records = self.store.metal_restart_recovery_publications(evidence)
+        if not records:
+            return {}
+        if any(record['root'] != str(self.root) for record in records):
+            raise PublicationError('restart recovery journals belong to a different destination')
+        with self._locked() as directory:
+            for record in records:
+                self._check_recorded_root(directory, record)
+            cleanup = {
+                str(record['publication_id']): self._clean_stage(directory, record)
+                for record in records
+            }
+            self.store.record_metal_restart_cleanup(evidence, cleanup)
+            return cleanup
+
+    def reconcile_metal_ready(self, publication_id: str) -> None:
+        """Replay one ready journal after the caller verifies restart and claim identity."""
+        record = self.store.publication(publication_id)
+        if record['root'] != str(self.root):
+            raise PublicationError('restart recovery journal belongs to a different destination')
+        with self._locked() as directory:
+            record = self.store.publication(publication_id)
+            if record['state'] != 'ready' or record['root'] != str(self.root):
+                raise PublicationError('restart recovery requires a ready journal at this destination')
+            self._check_recorded_root(directory, record)
+            self._finish(directory, record)
+            cleanup = self._clean_stage(directory, self.store.publication(publication_id))
+            if cleanup not in {'removed_owned_stage', 'absent'}:
+                raise PublicationError(f'{publication_id}: {cleanup}')
+
     def reconcile(self) -> dict[str, object]:
         """Recover owned journal entries and report unknown files without deleting them."""
         with self._locked() as directory:
@@ -670,8 +704,14 @@ class PublicationManager:
                     if (record['root_dev'], record['root_ino']) != self._identity(os.fstat(directory)):
                         raise PublicationError('publication destination identity changed')
                     if record['state'] == 'ready':
-                        self._finish(directory, record)
-                        record = self.store.publication(str(record['publication_id']))
+                        publication_id = str(record['publication_id'])
+                        if self.store.publication_attempt_stopped(publication_id):
+                            self.store.revoke_ready_publication(
+                                publication_id, 'attempt stopped before publication',
+                            )
+                        else:
+                            self._finish(directory, record)
+                        record = self.store.publication(publication_id)
                     if record['state'] == 'allocated':
                         cleanup = self._abandon(
                             directory,

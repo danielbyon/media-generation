@@ -26,6 +26,8 @@ from .admission import (
     WorkloadDemand,
     evaluate_admission,
     is_lightweight_cpu_adapter,
+    parse_admission_profile,
+    parse_workload_demand,
 )
 from .admission_store import AdmissionInspection, PendingAdmission
 from .domain import (
@@ -37,6 +39,7 @@ from .domain import (
     GenerationRequest,
     ResolvedReference,
 )
+from .darwin import boot_identity
 from .errors import (
     AmbiguousBackendOutcome,
     BackendEvidenceError,
@@ -71,17 +74,26 @@ from .backend_provenance import (
     COMFYUI_RESOLVED_CLI_CONTRACT,
     COMFYUI_RESOLVED_INVOCATION_CONTRACT,
     COMFYUI_RESOLVED_RECORD_SCHEMA_VERSIONS,
+    METAL_RESOLVED_RECORD_SCHEMA_VERSION,
     RECORD_SCHEMA_VERSION,
     RESOLVED_RECORD_SCHEMA_VERSION,
     environment_record,
 )
-from .engine import StableDiffusionCppAdapter
+from .engine import (
+    METAL_CONTEXT_TOKENS,
+    METAL_IMAGE_SIZE,
+    METAL_MINIMUM_MEMORY_BYTES,
+    StableDiffusionCppAdapter,
+    validate_metal_inputs,
+)
+from .metal_attempt import MetalAttempt
 from .store import ExecutionClaim, QueuedExecution, SQLiteStore
 from .supervisor import (
     ExecutionEvidenceAuthority,
     LaunchFact,
     ProcessObservation,
     ProcessSupervisor,
+    StopReason,
 )
 from .images import ImageInfo, open_approved_source, copy_source
 from .publication import PublicationManager, Checkpoint
@@ -253,6 +265,21 @@ class _StoreExecutionAuthority(ExecutionEvidenceAuthority):
             self._claim.owner_id,
             self._claim.claim_epoch,
         )
+
+    def stop_reason(self) -> StopReason | None:
+        """Distinguish an explicit cancellation from any other loss of authority."""
+        if self.verify_current():
+            return None
+        attempt = self._store.current_attempt(self._claim.job_id)
+        if attempt is not None and (
+            attempt["attempt_id"] == self._claim.attempt_id
+            and attempt["owner_id"] == self._claim.owner_id
+            and attempt["claim_epoch"] == self._claim.claim_epoch
+            and attempt["job_status"] == "canceled"
+            and attempt["fence_epoch"] == self._claim.claim_epoch + 1
+        ):
+            return "canceled"
+        return "authority_lost"
 
     def record_launch(self, fact: LaunchFact) -> None:
         """Record the launch fact only after a successful spawn."""
@@ -486,6 +513,15 @@ class GenerationService:
             raise InputValidationError(
                 "admission profile and workload demand must be supplied together"
             )
+        if self._uses_metal():
+            try:
+                self._verify_metal_inputs(
+                    request.prompt, request.width, request.height, request.reference_ids,
+                    request.reference_roles or ("reference",) * len(request.reference_ids),
+                )
+                self._verify_metal_demand(self._admission_profile, workload_demand)
+            except BackendPreparationError as error:
+                raise InputValidationError(str(error)) from error
         decision = evaluate_admission(
             self._admission_profile,
             workload_demand,
@@ -654,13 +690,17 @@ class GenerationService:
             raise GenerationError("job is not eligible for retry")
         return self._submission_for_job(job_id)
 
-    def recover(self) -> dict[str, object]:
+    def recover(self, *, after_host_restart: bool = False) -> dict[str, object]:
         """Reconcile a crashed journal or classify an interrupted invocation."""
         with self._resource_lock() as locked:
             if not locked:
                 return {"status": "resource_busy"}
             resource = self._store.resource_snapshot()
             state = str(resource["state"])
+            if after_host_restart:
+                if state == "available":
+                    return {**self._resource_result("complete"), "restart_recovery": "no_held_attempt"}
+                return self._recover_metal_restart(resource)
             if state == "quarantined":
                 return self._resource_result("attention_required")
             if state == "available":
@@ -678,6 +718,80 @@ class GenerationService:
                 return self._resource_result("attention_required")
             return self._recover_attempt(job_id, attempt_id)
 
+    def _recover_metal_restart(self, resource: Mapping[str, object]) -> dict[str, object]:
+        """Release a held Metal attempt using current native restart evidence."""
+        job_id, attempt_id, owner_id = (
+            resource.get("job_id"), resource.get("attempt_id"), resource.get("owner_id")
+        )
+        if not isinstance(job_id, str) or not isinstance(attempt_id, str) or not isinstance(owner_id, str):
+            return self._resource_result("attention_required")
+        attempt = self._store.current_attempt(job_id)
+        if (
+            not self._job_uses_metal(job_id)
+            or attempt is None
+            or attempt["attempt_id"] != attempt_id
+            or attempt["owner_id"] != owner_id
+        ):
+            return self._resource_result("attention_required")
+        backend = self._store.get_backend_execution(job_id, attempt_id)
+        resolved = backend.get("resolved") if backend else None
+        if resource["state"] == "claimed":
+            if resource.get("claim_epoch") != attempt["claim_epoch"]:
+                return self._resource_result("attention_required")
+        try:
+            host, boot = boot_identity()
+        except (OSError, ValueError):
+            return {
+                **self._resource_result("attention_required"),
+                "restart_recovery": "host_identity_unavailable",
+            }
+        runtime = resolved.get("runtime") if isinstance(resolved, dict) else None
+        if (
+            not isinstance(resolved, dict)
+            or resolved.get("schema_version") != METAL_RESOLVED_RECORD_SCHEMA_VERSION
+            or not isinstance(runtime, dict)
+            or runtime["host_sha256"] != host
+            or runtime["boot_session_sha256"] == boot
+        ):
+            return {
+                **self._resource_result("attention_required"),
+                "restart_recovery": "restart_or_claim_unverified",
+            }
+        if resource["state"] == "claimed" and self._store.attempt_termination_proven(job_id, attempt_id):
+            observed = backend["observed"]
+            if isinstance(observed, dict) and observed["stop_reason"] is None and observed["exit_code"] == 0:
+                for record in self._store.publications(str(self.output_directory)):
+                    if record["state"] == "ready" and record["attempt_id"] == attempt_id:
+                        publication_id = str(record["publication_id"])
+                        if self._store.publication_authority_current(publication_id):
+                            try:
+                                self._publication.reconcile_metal_ready(publication_id)
+                            except (GenerationError, OSError):
+                                return self._resource_result("attention_required")
+                            return self._resource_result("recovered")
+        evidence = self._store.prepare_metal_restart_recovery(
+            job_id=job_id, attempt_id=attempt_id, owner_id=owner_id,
+            claim_epoch=int(attempt["claim_epoch"]), fence_epoch=int(attempt["fence_epoch"]),
+            host_sha256=host, boot_session_sha256=boot, timestamp=_now(),
+        )
+        if evidence is None:
+            return {
+                **self._resource_result("attention_required"),
+                "restart_recovery": "restart_or_claim_unverified",
+            }
+        try:
+            cleanup = self._publication.cleanup_metal_restart_recovery(evidence=evidence)
+        except (GenerationError, OSError):
+            return {
+                **self._resource_result("attention_required"),
+                "restart_recovery": "publication_cleanup_unverified",
+            }
+        released = self._store.release_metal_restart_recovery(evidence=evidence, cleanup=cleanup, timestamp=_now())
+        return {
+            **self._resource_result("recovered" if released else "attention_required"),
+            "restart_recovery": "verified_host_restart" if released else "release_unverified",
+        }
+
     def _resource_result(self, outcome: str) -> dict[str, object]:
         """Return a recovery outcome whose clean status requires released capacity."""
         resource = self._store.resource_snapshot()
@@ -693,6 +807,8 @@ class GenerationService:
         attempt = self._store.current_attempt(job_id)
         if attempt is None or attempt["attempt_id"] != attempt_id:
             return self._resource_result("complete")
+        metal = self._job_uses_metal(job_id)
+        backend = self._store.get_backend_execution(job_id, attempt_id) if metal else None
         publication = next(
             (
                 record
@@ -728,17 +844,21 @@ class GenerationService:
         owner_id = None if attempt["owner_id"] is None else str(attempt["owner_id"])
         epoch = int(attempt["claim_epoch"])
         contained = self._store.attempt_termination_proven(job_id, attempt_id)
+        prelaunch = metal and backend is None and publication is None
+        observed = backend.get("observed") if backend is not None else None
+        stop_reason = observed.get("stop_reason") if metal and isinstance(observed, dict) else None
         timestamp = _now()
         if attempt["job_status"] == "canceled":
             finalized = self._store.fail_execution(
                 job_id,
                 attempt_id,
-                "adapter invocation ended after cancellation",
+                stop_reason or "adapter invocation ended after cancellation",
                 timestamp,
                 attempt_owner_id=owner_id,
                 claim_epoch=epoch,
                 failure_class="canceled",
-                termination_proven=contained,
+                termination_proven=contained or prelaunch,
+                prelaunch_refusal=prelaunch,
                 _revoked_publication_id=str(publication["publication_id"]) if publication_was_fenced else None,
             )
             if not finalized:
@@ -749,7 +869,7 @@ class GenerationService:
                 job_id,
                 attempt_id,
                 (
-                    "ready publication was revoked after attempt authority was fenced"
+                    stop_reason or "ready publication was revoked after attempt authority was fenced"
                     if contained
                     else "fenced attempt has no trusted process-termination proof"
                 ),
@@ -763,16 +883,20 @@ class GenerationService:
             if not finalized:
                 return self._resource_result("attention_required")
             return self._resource_result("attention_required")
-        if contained:
+        if contained or prelaunch:
             finalized = self._store.fail_execution(
                 job_id,
                 attempt_id,
-                "worker process ended after adapter termination evidence was validated",
+                stop_reason or (
+                    "worker ended before invocation resolution" if prelaunch
+                    else "worker process ended after adapter termination evidence was validated"
+                ),
                 timestamp,
                 attempt_owner_id=owner_id,
                 claim_epoch=epoch,
-                failure_class="crash",
+                failure_class="terminal" if metal else "crash",
                 termination_proven=True,
+                prelaunch_refusal=prelaunch,
             )
             if not finalized:
                 return self._resource_result("attention_required")
@@ -788,6 +912,13 @@ class GenerationService:
             termination_proven=False,
         )
         return self._resource_result("attention_required")
+
+    def _job_uses_metal(self, job_id: str) -> bool:
+        try:
+            job = self._store.get_job(job_id)
+        except RecordNotFoundError:
+            return False
+        return job.adapter_id == NATIVE_IMAGE_ADAPTER_ID and "metal_envelope" in job.adapter_configuration
 
     def _run_jobs(
         self,
@@ -935,6 +1066,7 @@ class GenerationService:
         executed = False
         prepared_execution = None
         supervisor: ProcessSupervisor | None = None
+        metal_attempt: MetalAttempt | None = None
         try:
             plan = GenerationPlan(
                 job_id=claim.job_id,
@@ -948,6 +1080,7 @@ class GenerationService:
                 output_slot_id=claim.output_slot_id,
             )
             self._validate_reference_artifacts(claim.references)
+            metal_memory_bytes = self._verify_metal_claim(claim) if self._uses_metal() else None
             if self._backend_execution_contract is not None:
                 prepared_execution = self.adapter.resolve_execution(plan)
                 self._require_execution_privacy(prepared_execution, claim=claim)
@@ -962,16 +1095,22 @@ class GenerationService:
             generated_artifact_id = _new_id("art")
 
             def write_image(destination: Path, staged: BinaryIO) -> None:
-                nonlocal metadata, adapter_dispatched, execute_entered, executed, supervisor
+                nonlocal metadata, adapter_dispatched, execute_entered, executed, supervisor, metal_attempt
                 if prepared_execution is not None:
                     authority = _StoreExecutionAuthority(self._store, claim)
+                    if metal_memory_bytes is not None:
+                        self._validate_reference_artifacts(claim.references)
+                        metal_attempt = MetalAttempt(authority.stop_reason)
+                        metal_attempt.start(expected_memory_bytes=metal_memory_bytes)
                     supervisor = ProcessSupervisor(
                         authority,
                         expected_argv=prepared_execution.argv,
                         expected_environment=prepared_execution.environment,
                         stop_requested=(
                             lambda: not authority.verify_current()
-                        ) if claim.adapter_id == NATIVE_IMAGE_ADAPTER_ID else None,
+                        ) if metal_attempt is None and claim.adapter_id == NATIVE_IMAGE_ADAPTER_ID else None,
+                        stop_reason_requested=metal_attempt.stop_reason if metal_attempt else None,
+                        on_settled=metal_attempt.close if metal_attempt else None,
                     )
                     execute_entered = True
                     metadata = self.adapter.execute(
@@ -980,6 +1119,8 @@ class GenerationService:
                         supervisor=supervisor,
                     )
                     executed = True
+                    if supervisor.stop_reason is not None:
+                        raise GenerationError("stopped attempt cannot publish an image")
                     self._verify_execution_evidence(claim, prepared_execution)
                 else:
                     adapter_dispatched = True
@@ -1051,7 +1192,7 @@ class GenerationService:
                 finalized = self._store.fail_execution(
                     claim.job_id,
                     claim.attempt_id,
-                    "execution_canceled",
+                    supervisor.stop_reason if supervisor and supervisor.stop_reason else "execution_canceled",
                     _now(),
                     attempt_owner_id=claim.owner_id,
                     claim_epoch=claim.claim_epoch,
@@ -1109,6 +1250,23 @@ class GenerationService:
             termination_proven = self._store.attempt_termination_proven(
                 claim.job_id, claim.attempt_id
             )
+            stop_reason = supervisor.stop_reason if supervisor is not None else None
+            if stop_reason is not None:
+                finalized = self._store.fail_execution(
+                    claim.job_id,
+                    claim.attempt_id,
+                    stop_reason,
+                    _now(),
+                    attempt_owner_id=claim.owner_id,
+                    claim_epoch=claim.claim_epoch,
+                    failure_class="terminal" if termination_proven else "ambiguous",
+                    termination_proven=termination_proven,
+                )
+                if not finalized:
+                    return PublicationIncompleteError(
+                        claim.job_id, "stopped attempt could not be durably finalized"
+                    )
+                return error
             ambiguous_acceptance = False
             cursor = error
             while cursor is not None:
@@ -1145,6 +1303,8 @@ class GenerationService:
             )
             return error
         finally:
+            if metal_attempt is not None:
+                metal_attempt.close()
             stop_heartbeat.set()
             heartbeat_thread.join(timeout=max(0.1, self._heartbeat_seconds * 2))
             cleanup = getattr(self.adapter, "cleanup_execution", None)
@@ -1362,12 +1522,15 @@ class GenerationService:
             == COMFYUI_RESOLVED_INVOCATION_CONTRACT
             and record.get("cli_contract") == COMFYUI_RESOLVED_CLI_CONTRACT
         )
-        if schema_version == RECORD_SCHEMA_VERSION:
+        if schema_version in (RECORD_SCHEMA_VERSION, METAL_RESOLVED_RECORD_SCHEMA_VERSION):
             if "effective_execution" in record:
                 raise BackendEvidenceError(
-                    "resolved v2 execution record unexpectedly contains effective ComfyUI evidence"
+                    "resolved SD-C++ record unexpectedly contains effective ComfyUI evidence"
                 )
-            privacy = invocation_privacy_settings(argv, environment)
+            metal = schema_version == METAL_RESOLVED_RECORD_SCHEMA_VERSION
+            if metal != ("metal_envelope" in configuration) or metal != self._uses_metal():
+                raise _resolved_execution_mismatch("resolved platform does not match the selected adapter")
+            privacy = invocation_privacy_settings(argv, environment, metal=metal)
         elif is_comfyui_record:
             effective_execution = record.get("effective_execution")
             if not isinstance(effective_execution, Mapping):
@@ -1521,6 +1684,68 @@ class GenerationService:
     def _resource_lock(self) -> Iterator[bool]:
         """Return the store-owned lock shared by every heavyweight worker."""
         return self._store.resource_lock()
+
+    def _uses_metal(self) -> bool:
+        return isinstance(self.adapter, StableDiffusionCppAdapter) and self.adapter.is_metal
+
+    def _verify_metal_inputs(
+        self, prompt: str, width: int, height: int, artifact_ids: tuple[str, ...],
+        roles: tuple[str, ...],
+    ) -> None:
+        validate_metal_inputs(prompt=prompt, width=width, height=height, reference_roles=roles)
+        for artifact_id in artifact_ids:
+            artifact = self._store.get_artifact(artifact_id)
+            if (artifact.width, artifact.height) != (METAL_IMAGE_SIZE, METAL_IMAGE_SIZE):
+                raise BackendPreparationError(
+                    "operation_unsupported", "Metal requires a decoded 512 by 512 conditioning image"
+                )
+
+    @staticmethod
+    def _verify_metal_demand(profile: AdmissionProfile | None, demand: WorkloadDemand | None) -> None:
+        if profile is None or profile.status != "ready" or profile.topology != "unified_shared":
+            raise BackendPreparationError("admission_mismatch", "Metal requires a ready unified memory profile")
+        if (
+            demand is None
+            or demand.kind != "image"
+            or demand.memory_status != "known"
+            or demand.system_ram_bytes < METAL_MINIMUM_MEMORY_BYTES
+            or demand.accelerator_memory_bytes != 0
+            or demand.accelerator_pool_id is not None
+            or (demand.context.status, demand.context.value) != ("known", METAL_CONTEXT_TOKENS)
+            or (demand.offload.status, demand.offload.value) != ("known", "none")
+            or (demand.residency.status, demand.residency.value) != ("known", "transient")
+        ):
+            raise BackendPreparationError(
+                "admission_mismatch", "Metal demand does not cover the selected image workload"
+            )
+
+    def _verify_metal_claim(self, claim: ExecutionClaim) -> int:
+        """Rebind the exact durable workload to its claimed reservation before resolution."""
+        self._verify_metal_inputs(
+            claim.resolved_prompt, claim.width, claim.height,
+            tuple(reference.artifact_id for reference in claim.references),
+            tuple(reference.role for reference in claim.references),
+        )
+        inspection = self._store.inspect_admission(claim.job_id)
+        if inspection is None or inspection.resource is None:
+            raise BackendPreparationError("admission_mismatch", "Metal attempt has no reservation")
+        admission, resource = inspection.admission, inspection.resource
+        if (
+            (resource["state"], resource["attempt_id"], resource["owner_id"], resource["claim_epoch"])
+            != ("claimed", claim.attempt_id, claim.owner_id, claim.claim_epoch)
+            or admission.decision != "reserved"
+            or admission.reserved_bytes is None
+            or admission.profile is None
+            or admission.demand is None
+        ):
+            raise BackendPreparationError("admission_mismatch", "Metal reservation does not match the claim")
+        profile = parse_admission_profile(admission.profile)
+        demand = parse_workload_demand(admission.demand)
+        self._verify_metal_demand(profile, demand)
+        if admission.reserved_bytes != {"system_ram": demand.system_ram_bytes}:
+            raise BackendPreparationError("admission_mismatch", "Metal reservation bytes do not cover the demand")
+        system_pool = next(pool for pool in profile.pools if pool.id == "system_ram")
+        return system_pool.total_bytes
 
     def _validate_reference_artifacts(self, references: tuple[ResolvedReference, ...]) -> None:
         """Require current authoritative bytes to match the immutable artifact."""

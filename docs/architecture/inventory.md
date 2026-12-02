@@ -323,6 +323,13 @@ read, not a device query.
 
 ## 8. Memory semantics
 
+On Apple silicon, the host probe records the built-in Metal device and
+`hw.memsize`. When both observations agree, the report records the
+`unified_system_memory` relationship and one allocatable `system_ram`
+pool. If either probe cannot establish its result, the report leaves
+unified topology unready. Exact Metal allocator behavior is a runtime
+qualification result.
+
 The report keeps these values distinct. PCI class `0x0300` identifies a display
 device; it does not prove that a memory pool is dedicated or shared.
 Dedicated VRAM is marked when a device query reports it explicitly, such as

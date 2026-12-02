@@ -16,7 +16,7 @@ from typing import Any
 
 from .adapters import DeterministicCpuAdapter
 from .inventory import validate_inventory_report
-from .inventory.contract import require_positive_int
+from .inventory.contract import SHARED_MEMORY_RELATIONSHIPS, require_positive_int
 from .inventory.schema import (
     InventoryValidationError,
     digest_value,
@@ -838,7 +838,7 @@ def build_admission_profile(
     if topology_class not in {"unified_shared", "discrete"}:
         unknown_reasons.append(f"topology_{topology_class}")
     if topology_class == "unified_shared" and not relationship_types.intersection(
-        {"shared_system_aperture", "carveout_within_system_ram"}
+        SHARED_MEMORY_RELATIONSHIPS
     ):
         unknown_reasons.append("unified_shared_relationship_evidence_missing")
 

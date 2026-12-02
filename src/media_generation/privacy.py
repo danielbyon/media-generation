@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from enum import Enum
 from ipaddress import ip_address
 from pathlib import Path
+from types import MappingProxyType
 
 
 PRIVACY_PROFILE_SCHEMA_VERSION = "local-inference-privacy-profile/v1"
@@ -1260,6 +1261,13 @@ _SAFE_INVOCATION_FLAGS = frozenset(
         "-o",
     }
 )
+METAL_BACKEND_OPTIONS = MappingProxyType({
+    "--backend": "metal",
+    "--params-backend": "metal",
+    "--auto-fit": "off",
+})
+METAL_VERBOSE_FLAGS = frozenset({"--verbose", "-v"})
+
 _SAFE_MODEL_ARGUMENT_KEYS = frozenset({"qwen_image_zero_cond_t"})
 _SAFE_ENVIRONMENT_NAMES = frozenset(
     {
@@ -1297,6 +1305,8 @@ def _apply_control_tokens(
 def invocation_privacy_settings(
     argv: Iterable[str],
     environment: Mapping[str, str],
+    *,
+    metal: bool = False,
 ) -> dict[str, bool | None]:
     """Derive local-only controls from the exact child invocation.
 
@@ -1307,6 +1317,10 @@ def invocation_privacy_settings(
     argument or environment name the application cannot classify leaves the
     controls unverified instead of assuming they are absent.
 
+    The Metal contract also requires the fixed backend and auto-fit options
+    and one exact verbosity flag. Other invocation contracts retain their
+    existing option allowlists.
+
     Free-form prompt text and numeric dimensions are data, not configuration.
     The result therefore describes invocation settings only; it is not proof
     that the engine makes no network request.
@@ -1316,11 +1330,31 @@ def invocation_privacy_settings(
     }
     tokens = list(argv)
     unknown = False
+    pending_metal_options = set(METAL_BACKEND_OPTIONS) if metal else set()
+    needs_metal_verbose = metal
     index = 0
     while index < len(tokens):
         token = tokens[index]
         if not isinstance(token, str):
             raise ValueError("argv entries must be strings")
+        if metal and token in METAL_BACKEND_OPTIONS:
+            if (
+                token not in pending_metal_options
+                or index + 1 >= len(tokens)
+                or tokens[index + 1] != METAL_BACKEND_OPTIONS[token]
+            ):
+                unknown = True
+                index += 1
+                continue
+            pending_metal_options.remove(token)
+            index += 2
+            continue
+        if metal and token in METAL_VERBOSE_FLAGS:
+            if not needs_metal_verbose:
+                unknown = True
+            needs_metal_verbose = False
+            index += 1
+            continue
         if token in _INVOCATION_VALUE_FLAGS:
             if index + 1 >= len(tokens):
                 unknown = True
@@ -1353,13 +1387,14 @@ def invocation_privacy_settings(
         _apply_control_tokens(settings, token)
         index += 1
 
+    safe_names = {"PATH"} if metal else _SAFE_ENVIRONMENT_NAMES
     for name, value in environment.items():
         normalized = name.lower()
         if name == "PYTHONHASHSEED" and not is_valid_python_hash_seed(value):
             unknown = True
         if normalized.endswith("_proxy"):
             settings[PrivacyControl.REMOTE_ENDPOINT_OR_PROXY.value] = True
-        elif name not in _SAFE_ENVIRONMENT_NAMES:
+        elif name not in safe_names:
             if _matches_remote_token(name):
                 _apply_control_tokens(settings, name)
             else:
@@ -1367,7 +1402,7 @@ def invocation_privacy_settings(
         if _REMOTE_URL.search(value):
             settings[PrivacyControl.REMOTE_ENDPOINT_OR_PROXY.value] = True
 
-    if unknown:
+    if unknown or pending_metal_options or needs_metal_verbose:
         for control, value in settings.items():
             if value is False:
                 settings[control] = None

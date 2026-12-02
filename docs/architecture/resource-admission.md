@@ -87,6 +87,29 @@ For `unified_shared` inventory, omit `accelerator_pool_id`: accelerator demand
 is charged to `system_ram`. A named accelerator pool is rejected because a
 shared aperture does not establish a second allocatable pool.
 
+The Apple Metal image lane accepts one 512 × 512 conditioning image and
+512 × 512 output through either reference generation or source editing.
+Its pinned recipe and application checks bound conditioning and fix the
+precision, placement, and transient residency. Supply the total unified
+memory demand in `system_ram_bytes`, zero in `accelerator_memory_bytes`,
+and an image context bound of 2,048 tokens. The engine and recipe declare
+`conditioning_token_bound=2048` so independent compatibility evidence can
+bind the claim. Verify it for the chosen build and template before signing
+off on the candidate. The engine CLI exposes no context size for this path.
+
+Start with an 8 GiB adjustable policy reserve and a provisional 112 GiB
+demand. Reassess demand using the exact build's loader behavior and completed
+workload observations. Process footprint and Metal allocations can cover the
+same pages. Keep those measurements separate. The resource lock protects
+one database, so schedule physical qualification while every other inference
+worker on the workstation is idle.
+
+Before launch, warning pressure prompts a bounded paging check. Critical
+pressure, unavailable readings, or harmful paging prevent launch. During
+inference, the supervisor reads the sampler's latest stop decision without
+waiting on a system command. Existing swap occupancy alone does not block
+execution.
+
 ## 3. Conservative memory accounting
 
 A profile consumes the validated T02 report's

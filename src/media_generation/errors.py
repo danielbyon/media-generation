@@ -114,6 +114,12 @@ BACKEND_PREPARATION_CODES = frozenset(
         "recipe_invalid",
         "operation_unsupported",
         "resolved_execution_mismatch",
+        "admission_mismatch",
+        "canceled",
+        "authority_lost",
+        "deadline",
+        "resource_pressure",
+        "pressure_unavailable",
     }
 )
 

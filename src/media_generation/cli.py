@@ -378,6 +378,10 @@ def build_parser() -> argparse.ArgumentParser:
     recover = commands.add_parser("recover", help="reconcile interrupted execution")
     recover.add_argument("--db", required=True, type=Path)
     recover.add_argument("--output-dir", required=True, type=Path)
+    recover.add_argument(
+        "--after-host-restart", action="store_true",
+        help="release a held Metal attempt after verifying a restart on the same Mac",
+    )
 
     for name, help_text in (
         ("request", "retrieve an immutable request snapshot"),
@@ -700,7 +704,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
 
         if options.command == "recover":
             service = GenerationService(options.db, options.output_dir)
-            report = service.recover()
+            report = service.recover(after_host_restart=True) if options.after_host_restart else service.recover()
             if report["status"] == "resource_busy":
                 return _write_error("resource_busy", "local generation resource is busy", 1)
             _write_json(report, sys.stdout)

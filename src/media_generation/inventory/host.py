@@ -1,7 +1,9 @@
 """Read-only host, accelerator, and memory-topology observation.
 
-Passive probes use standard-library platform facts, ``/etc/os-release``,
-``/proc``, and Linux DRM sysfs.  External device commands (``lspci``,
+Linux probes use standard-library platform facts, ``/etc/os-release``,
+``/proc``, and DRM sysfs. Apple silicon inventory uses ``sysctl`` for RAM
+and ``system_profiler`` for the built-in Metal GPU. Linux device commands
+(``lspci``,
 ``nvidia-smi``, ``rocm-smi``, ``hipconfig``) run only when a manifest enables
 ``probe_policy.device_queries``; every invocation is fixed in code, bounded, and
 recorded in the probe ledger.  When an amdgpu device exposes the UMA sysfs
@@ -14,9 +16,10 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .. import darwin
 from .manifest import ProbePolicy
 from .probes import DEFAULT_OUTPUT_LIMIT, ProbeLedger, ProbeSpec
 from .schema import Finding, Observation, ProbeStatus, Severity, utc_now
@@ -327,10 +330,9 @@ def resolve_memory_topology(
     """Describe reported pools and sharing without summing shared memory twice.
 
     System RAM and each dedicated VRAM pool are independent and may be added for
-    a reported total.  GTT apertures, visible VRAM aliases, and APU carve-outs
-    are views into memory that has already been counted; they are recorded but
-    never added.  A dedicated VRAM pool larger than system RAM is valid.  Only a
-    *shared* pool larger than system RAM is treated as a conflict.
+    a reported total. GTT apertures, visible VRAM aliases, APU carve-outs, and
+    Apple unified memory refer to memory already counted in another pool.
+    A shared pool larger than system RAM is treated as a conflict.
     """
     findings: list[Finding] = []
     evidence: list[dict[str, object]] = []
@@ -407,6 +409,18 @@ def resolve_memory_topology(
                 if system_total_bytes is not None and total is not None and total > system_total_bytes:
                     conflict = True
                     warnings.append("shared_pool_exceeds_system_memory")
+            elif kind == darwin.UNIFIED_POOL_KIND:
+                shared = True
+                sharing.append(
+                    {
+                        "accelerator_id": accelerator_id,
+                        "pool": pool.get("name"),
+                        "relationship": darwin.UNIFIED_MEMORY_RELATIONSHIP,
+                    }
+                )
+                if total is None or total != system_total_bytes:
+                    conflict = True
+                    warnings.append("unified_pool_total_mismatch")
             elif kind == "shared_gtt":
                 sharing.append(
                     {
@@ -474,17 +488,18 @@ def resolve_memory_topology(
         reported_total = None
         confidence = "low"
 
+    warning_messages = {
+        "shared_pool_exceeds_system_memory": "Reported shared GPU memory exceeds system memory; totals were not combined.",
+        "unified_pool_total_mismatch": "The reported unified pool does not match system RAM.",
+        "no_gpu_memory_pools_observed": "Accelerators were observed without a reported VRAM or shared pool.",
+    }
     for code in sorted(set(warnings)):
         findings.append(
             Finding(
                 code=code,
                 severity=Severity.WARNING.value,
                 subject="memory.topology",
-                message=(
-                    "Reported shared GPU memory exceeds system memory; totals were not combined."
-                    if code == "shared_pool_exceeds_system_memory"
-                    else "Accelerators were observed without a reported VRAM or shared pool."
-                ),
+                message=warning_messages[code],
             )
         )
     return (
@@ -501,6 +516,86 @@ def resolve_memory_topology(
         },
         findings,
     )
+
+
+def _darwin_system_memory(ledger: ProbeLedger) -> int | None:
+    """Read installed RAM from hw.memsize."""
+    result = ledger.run(
+        ProbeSpec("host:darwin-memsize", "memory"),
+        (darwin.SYSCTL, "-n", "hw.memsize"),
+        timeout_seconds=darwin.SYSCTL_TIMEOUT_SECONDS,
+        output_limit=darwin.SYSCTL_OUTPUT_LIMIT,
+    )
+    try:
+        value = darwin.checked_command_text(result, output_limit=darwin.SYSCTL_OUTPUT_LIMIT)
+    except (OSError, ValueError):
+        return None
+    if re.fullmatch(r"[0-9]{1,19}", value) is None:
+        return None
+    total = int(value)
+    return total if 0 < total < 1 << 63 else None
+
+
+def _collect_darwin_accelerator(
+    ledger: ProbeLedger,
+    *,
+    system_total_bytes: int | None,
+) -> tuple[list[dict[str, object]], list[Finding], bool, dict[str, object]]:
+    """Observe the built-in GPU and describe its share of system RAM."""
+    result = ledger.run(
+        ProbeSpec("gpu:darwin-system-profiler", "gpu"),
+        darwin.DISPLAY_COMMAND,
+        timeout_seconds=darwin.DISPLAY_TIMEOUT_SECONDS,
+        output_limit=darwin.DISPLAY_OUTPUT_LIMIT,
+    )
+    # The raw display report can include attached display serial numbers.
+    ledger.records[-1] = replace(ledger.records[-1], detail=None, excerpt="")
+    try:
+        text = darwin.checked_command_text(result, output_limit=darwin.DISPLAY_OUTPUT_LIMIT)
+        name, metal = darwin.parse_apple_metal_gpu(text)
+    except (OSError, ValueError) as error:
+        status = ProbeStatus.UNAVAILABLE.value if isinstance(error, OSError) else ProbeStatus.MALFORMED.value
+        reason = result.reason or "darwin_display_output_unusable"
+        if result.ok:
+            ledger.records[-1] = replace(ledger.records[-1], status=status, reason=reason)
+        finding = Finding(
+            code="darwin_accelerator_unavailable",
+            severity=Severity.WARNING.value,
+            subject="gpu",
+            message="The Darwin display probe did not establish a single built-in Apple Metal GPU.",
+        )
+        return [], [finding], True, {
+            "status": status,
+            "reason": reason,
+            "listing_truncated": result.truncated,
+        }
+
+    pools = []
+    if system_total_bytes is not None:
+        pools.append(
+            _make_pool(
+                name=darwin.UNIFIED_POOL_NAME,
+                kind=darwin.UNIFIED_POOL_KIND,
+                total_bytes=system_total_bytes,
+                source=darwin.MEMORY_SOURCE,
+            )
+        )
+    accelerator = {
+        "id": "metal:apple",
+        "name": name,
+        "vendor": "Apple",
+        "metal_support": metal,
+        "source": "system_profiler",
+        "pools": pools,
+    }
+    return [accelerator], [], False, {
+        "status": "observed",
+        "candidate_count": 1,
+        "inspected_count": 1,
+        "inspection_failures": 0,
+        "listing_truncated": False,
+        "card_limit_reached": False,
+    }
 
 
 def _trusted_sysfs_device(device_facts: dict[str, object]) -> bool:
@@ -1094,6 +1189,7 @@ def collect_host(ledger: ProbeLedger, policy: ProbePolicy) -> HostFacts:
     platform_facts = ledger.platform_facts()
     system = str(platform_facts.get("system") or "")
     machine = str(platform_facts.get("machine") or "")
+    apple_silicon = system == "Darwin" and machine == "arm64"
     release = str(platform_facts.get("release") or "")
     hostname = str(platform_facts.get("hostname") or "")
     mac_version = str(platform_facts.get("mac_version") or "")
@@ -1112,10 +1208,13 @@ def collect_host(ledger: ProbeLedger, policy: ProbePolicy) -> HostFacts:
             reason=None if system and release else "platform_identity_unavailable",
         ),
     )
-    os_release = ledger.read(
-        ProbeSpec("host:os-release", "host"), Path("/etc/os-release"), limit=16 * 1024
-    )
-    os_values = parse_os_release(os_release.text) if os_release.ok else {}
+    os_values: dict[str, str] = {}
+    if not apple_silicon:
+        os_release = ledger.read(
+            ProbeSpec("host:os-release", "host"), Path("/etc/os-release"), limit=16 * 1024
+        )
+        if os_release.ok:
+            os_values = parse_os_release(os_release.text)
     if os_values.get("ID") or os_values.get("NAME"):
         os_data: dict[str, object] = {
             "id": os_values.get("ID") or system.lower(),
@@ -1164,18 +1263,23 @@ def collect_host(ledger: ProbeLedger, policy: ProbePolicy) -> HostFacts:
     memory_total: int | None = None
     memory_available: int | None = None
     memory_source = "unavailable"
-    meminfo = ledger.read(
-        ProbeSpec("host:meminfo", "memory"), Path("/proc/meminfo"), limit=64 * 1024
-    )
-    if meminfo.ok:
-        values = parse_meminfo(meminfo.text)
-        memory_total = values.get("MemTotal")
-        memory_available = values.get("MemAvailable")
-        memory_source = "/proc/meminfo"
-    if memory_total is None:
-        memory_total = physical_memory if isinstance(physical_memory, int) else None
+    if apple_silicon:
+        memory_total = _darwin_system_memory(ledger)
         if memory_total is not None:
-            memory_source = "sysconf"
+            memory_source = darwin.MEMORY_SOURCE
+    else:
+        meminfo = ledger.read(
+            ProbeSpec("host:meminfo", "memory"), Path("/proc/meminfo"), limit=64 * 1024
+        )
+        if meminfo.ok:
+            values = parse_meminfo(meminfo.text)
+            memory_total = values.get("MemTotal")
+            memory_available = values.get("MemAvailable")
+            memory_source = "/proc/meminfo"
+        if memory_total is None:
+            memory_total = physical_memory if isinstance(physical_memory, int) else None
+            if memory_total is not None:
+                memory_source = "sysconf"
     memory_system = {
         "total_bytes": memory_total,
         "available_bytes": memory_available,
@@ -1193,27 +1297,24 @@ def collect_host(ledger: ProbeLedger, policy: ProbePolicy) -> HostFacts:
     if memory_total is None:
         degraded = True
 
-    (
-        accelerators,
-        accelerator_findings,
-        accelerator_degraded,
-        accelerator_enumeration,
-    ) = _collect_accelerators(
-        ledger,
-        system=system,
-        system_total_bytes=memory_total,
-    )
+    if apple_silicon:
+        accelerator_result = _collect_darwin_accelerator(ledger, system_total_bytes=memory_total)
+    else:
+        accelerator_result = _collect_accelerators(ledger, system=system, system_total_bytes=memory_total)
+    accelerators, accelerator_findings, accelerator_degraded, accelerator_enumeration = accelerator_result
     findings.extend(accelerator_findings)
     degraded = degraded or accelerator_degraded
-    toolchain = _collect_device_queries(ledger, policy, accelerators)
-    rocm_version_file = ledger.read(
-        ProbeSpec("gpu:rocm-version-file", "gpu-tool"),
-        Path("/opt/rocm/.info/version"),
-        limit=4096,
-    )
-    if rocm_version_file.ok:
-        toolchain["rocm_version"] = rocm_version_file.text.strip()
-        toolchain["rocm_version_source"] = "/opt/rocm/.info/version"
+    toolchain: dict[str, object] = {}
+    if not apple_silicon:
+        toolchain = _collect_device_queries(ledger, policy, accelerators)
+        rocm_version_file = ledger.read(
+            ProbeSpec("gpu:rocm-version-file", "gpu-tool"),
+            Path("/opt/rocm/.info/version"),
+            limit=4096,
+        )
+        if rocm_version_file.ok:
+            toolchain["rocm_version"] = rocm_version_file.text.strip()
+            toolchain["rocm_version_source"] = "/opt/rocm/.info/version"
     topology, topology_findings = resolve_memory_topology(
         system_total_bytes=memory_total,
         accelerators=accelerators,
