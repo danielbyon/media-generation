@@ -1,5 +1,6 @@
 """Exercise Metal stop policy without loading an inference runtime."""
 
+import json
 import sys
 import threading
 from pathlib import Path
@@ -7,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from media_generation.supervisor import ExecutionEvidenceAuthority, ProcessSupervisor
-from test_metal_recovery import prepared_metal
+from test_metal_recovery import _queued_metal, prepared_metal
 
 
 class _Authority(ExecutionEvidenceAuthority):
@@ -96,6 +97,53 @@ def test_pressure_policy_uses_deltas_and_two_unavailable_samples(history, expect
         assessment.observe(None if sample is None else PressureSample(*sample))
 
     assert assessment.stop_reason == expected
+
+
+@pytest.mark.parametrize(
+    ("paging_delta", "expected"),
+    [
+        pytest.param((3, 2), "resource_pressure", id="sustained-swap-in-only"),
+        pytest.param((2, 3), "resource_pressure", id="sustained-swap-out-only"),
+        pytest.param((2, 2), None, id="ordinary-idle-paging"),
+    ],
+)
+def test_warning_pressure_compares_each_paging_direction_to_idle(
+    paging_delta: tuple[int, int], expected: str | None,
+) -> None:
+    from media_generation.darwin import PressureSample
+    from media_generation.metal_attempt import _PressureAssessment
+
+    assessment = _PressureAssessment(idle=(2, 2))
+    samples = (
+        PressureSample("normal", 100, 200, 10_000),
+        PressureSample(
+            "warning", 100 + paging_delta[0], 200 + paging_delta[1], 9_000,
+        ),
+        PressureSample(
+            "warning", 100 + 2 * paging_delta[0], 200 + 2 * paging_delta[1], 8_000,
+        ),
+    )
+    for sample in samples:
+        assessment.observe(sample)
+
+    assert assessment.stop_reason == expected
+
+
+def test_warning_pressure_resets_after_transient_paging() -> None:
+    from media_generation.darwin import PressureSample
+    from media_generation.metal_attempt import _PressureAssessment
+
+    assessment = _PressureAssessment(idle=(2, 2))
+    samples = (
+        PressureSample("normal", 100, 200, 10_000),
+        PressureSample("warning", 103, 202, 9_000),
+        PressureSample("warning", 105, 204, 8_000),
+        PressureSample("warning", 108, 206, 7_000),
+    )
+    for sample in samples:
+        assessment.observe(sample)
+
+    assert assessment.stop_reason is None
 
 
 def test_resume_past_metal_deadline_stops_before_checking_pressure() -> None:
@@ -422,3 +470,59 @@ def test_service_owns_metal_publication_after_child_exit(tmp_path, monkeypatch, 
     else:
         assert provenance["status"] == "succeeded"
         assert service.get_integrity(provenance["artifact"]["artifact_id"])["status"] == "ok"
+
+
+def test_worker_refuses_mismatched_durable_reservation_before_spawning_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from media_generation import service as service_module
+    from test_resource_admission import GIB
+
+    service, queued, _ = _queued_metal(tmp_path, monkeypatch)
+    original_claim = service._store.claim_next_execution
+
+    def claim_with_mismatched_reservation(**kwargs):
+        claim = original_claim(**kwargs)
+        if claim is not None:
+            with service._store._connection(transaction=True) as connection:
+                connection.execute(
+                    "UPDATE execution_admissions SET reserved_bytes_json = ? WHERE job_id = ?",
+                    (json.dumps({"system_ram": 111 * GIB}), queued.job_id),
+                )
+        return claim
+
+    monkeypatch.setattr(service._store, "claim_next_execution", claim_with_mismatched_reservation)
+    attempts_started = []
+    spawned_children = []
+
+    class NoOpAttempt:
+        def __init__(self, authority_stop):
+            self.authority_stop = authority_stop
+
+        def start(self, *, expected_memory_bytes):
+            attempts_started.append(expected_memory_bytes)
+
+        def close(self):
+            pass
+
+        def stop_reason(self):
+            return self.authority_stop()
+
+    def refuse_child_spawn(*args, **kwargs):
+        spawned_children.append((args, kwargs))
+        raise AssertionError("mismatched reservation must be rejected before child spawn")
+
+    monkeypatch.setattr(service_module, "MetalAttempt", NoOpAttempt)
+    monkeypatch.setattr(ProcessSupervisor, "_spawn_and_record_launch", refuse_child_spawn)
+
+    response = service.work()
+
+    provenance = service.get_provenance(queued.job_id)
+    attempt = provenance["attempts"][0]
+    assert response["status"] == "complete"
+    assert attempts_started == []
+    assert spawned_children == []
+    assert provenance["status"] == "failed"
+    assert provenance["artifact"] is None
+    assert attempt["failure_class"] == "terminal"
+    assert attempt["termination_proven"] is True

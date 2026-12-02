@@ -81,8 +81,7 @@ def test_claim_without_resolved_boot_remains_held(prepared_metal) -> None:
     assert store.current_attempt(claim.job_id) == original_attempt
 
 
-@pytest.fixture
-def prepared_metal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def _queued_metal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from dataclasses import replace
 
     from PIL import Image
@@ -131,6 +130,15 @@ def prepared_metal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         reference_ids=(reference.artifact_id,),
     )
     queued = service.enqueue("metal-restart", request, workload_demand=demand, max_attempts=2)
+
+    return service, queued, adapter
+
+
+@pytest.fixture
+def prepared_metal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from test_resource_admission import GIB
+
+    service, queued, adapter = _queued_metal(tmp_path, monkeypatch)
     claim = _claim(service, queued.job_id)
     assert service._store.inspect_admission(claim.job_id).admission.reserved_bytes == {
         "system_ram": 112 * GIB,
@@ -410,6 +418,30 @@ def test_restart_leaves_valid_ready_journal_for_ordinary_recovery(prepared_metal
     assert provenance["status"] == "succeeded"
     assert "recovery_evidence" not in provenance["attempt"]
     assert store.resource_snapshot()["state"] == "available"
+
+
+def test_public_restart_recovery_replays_eligible_ready_publication(
+    prepared_metal, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from media_generation import service as service_module
+
+    service, claim, prepared = prepared_metal
+    store = service._store
+    _record_launch(store, claim, prepared)
+    journal = _interrupted_stage(service, claim, "ready_committed")
+    observation = dict(_stopped_observation(claim), stop_reason=None)
+    store.mark_execution_observed(**_identity(claim), record=observation, timestamp=STAMP)
+    monkeypatch.setattr(service_module, "boot_identity", lambda: (HOST, CURRENT_BOOT))
+
+    response = service.recover(after_host_restart=True)
+
+    provenance = store.get_provenance(claim.job_id)
+    assert response["status"] == "recovered"
+    assert provenance["status"] == "succeeded"
+    assert provenance["artifact"]["artifact_id"] == journal["artifact_id"]
+    assert Path(provenance["artifact"]["path"]).is_file()
+    assert store.resource_snapshot()["state"] == "available"
+    assert "recovery_evidence" not in provenance["attempt"]
 
 
 def test_canceled_restart_keeps_fence_and_preserves_final_link(prepared_metal) -> None:

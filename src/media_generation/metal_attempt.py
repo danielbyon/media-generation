@@ -53,7 +53,7 @@ class _PressureAssessment:
         if sample.level == "critical" or (sample.swap_free_bytes == 0 and max(delta) > 0):
             self.stop_reason = "resource_pressure"
             return
-        if sample.level == "warning" and all(
+        if sample.level == "warning" and any(
             current > idle for current, idle in zip(delta, self.idle, strict=True)
         ):
             self.warning_paging += 1
