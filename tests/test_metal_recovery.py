@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from media_generation import engine
+from media_generation import engine, publication as publication_module
 from media_generation.errors import BackendEvidenceError, PublicationError
 from media_generation.publication import PublicationManager
 from media_generation.store import SQLiteStore
@@ -21,6 +24,36 @@ STAMP = "2026-12-01T19:00:00+00:00"
 HOST = "1" * 64
 PREVIOUS_BOOT = "2" * 64
 CURRENT_BOOT = "3" * 64
+
+
+@contextmanager
+def _renumber_destination_device(monkeypatch: pytest.MonkeyPatch, root: Path):
+    """Simulate a reboot that changes st_dev while preserving directory entries."""
+    recorded_device = os.stat(root).st_dev
+    current_device = recorded_device + 1
+    native_stat = os.stat
+    native_fstat = os.fstat
+
+    def renumber(value: os.stat_result) -> os.stat_result:
+        if value.st_dev != recorded_device:
+            return value
+        fields = list(value)
+        fields[2] = current_device
+        return os.stat_result(fields)
+
+    def stat(path, *args, **kwargs):
+        return renumber(native_stat(path, *args, **kwargs))
+
+    def fstat(descriptor: int) -> os.stat_result:
+        return renumber(native_fstat(descriptor))
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(publication_module.os, "stat", stat)
+        scoped.setattr(publication_module.os, "fstat", fstat)
+        scoped.setattr(
+            publication_module, "sys", SimpleNamespace(platform="darwin"), raising=False,
+        )
+        yield recorded_device, current_device
 
 
 @pytest.fixture
@@ -433,7 +466,16 @@ def test_public_restart_recovery_replays_eligible_ready_publication(
     store.mark_execution_observed(**_identity(claim), record=observation, timestamp=STAMP)
     monkeypatch.setattr(service_module, "boot_identity", lambda: (HOST, CURRENT_BOOT))
 
-    response = service.recover(after_host_restart=True)
+    historical_identity = {
+        key: journal[key]
+        for key in ("root_dev", "root_ino", "root_token", "stage_dev", "stage_ino")
+    }
+    with _renumber_destination_device(monkeypatch, service.output_directory) as (
+        recorded_device, current_device,
+    ):
+        assert recorded_device == journal["root_dev"]
+        assert current_device != recorded_device
+        response = service.recover(after_host_restart=True)
 
     provenance = store.get_provenance(claim.job_id)
     assert response["status"] == "recovered"
@@ -442,6 +484,42 @@ def test_public_restart_recovery_replays_eligible_ready_publication(
     assert Path(provenance["artifact"]["path"]).is_file()
     assert store.resource_snapshot()["state"] == "available"
     assert "recovery_evidence" not in provenance["attempt"]
+    replayed = store.publication(journal["publication_id"])
+    assert {key: replayed[key] for key in historical_identity} == historical_identity
+
+
+def test_public_restart_recovery_cleans_owned_stage_after_device_renumbering(
+    prepared_metal, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from media_generation import service as service_module
+
+    service, claim, prepared = prepared_metal
+    store = service._store
+    _record_launch(store, claim, prepared)
+    journal = _interrupted_stage(service, claim, "stage_created")
+    stage = service.output_directory / str(journal["stage_name"])
+    historical_identity = {
+        key: journal[key]
+        for key in ("root_dev", "root_ino", "root_token", "stage_dev", "stage_ino")
+    }
+    monkeypatch.setattr(service_module, "boot_identity", lambda: (HOST, CURRENT_BOOT))
+
+    with _renumber_destination_device(monkeypatch, service.output_directory) as (
+        recorded_device, current_device,
+    ):
+        assert recorded_device == journal["root_dev"]
+        assert current_device != recorded_device
+        response = service.recover(after_host_restart=True)
+
+    provenance = store.get_provenance(claim.job_id)
+    assert response["status"] == "recovered"
+    assert provenance["status"] == "ambiguous"
+    assert provenance["execution"]["retry_eligible"] is False
+    assert "recovery_evidence" in provenance["attempt"]
+    assert store.resource_snapshot()["state"] == "available"
+    assert not stage.exists()
+    recovered = store.publication(journal["publication_id"])
+    assert {key: recovered[key] for key in historical_identity} == historical_identity
 
 
 def test_canceled_restart_keeps_fence_and_preserves_final_link(prepared_metal) -> None:

@@ -38,6 +38,16 @@ before spawn, settles publication, and records the release on the original
 attempt. The prior termination observation retains its original meaning.
 Restart recovery grants no retry or publication authority.
 
+Publication records keep the original root and stage device/inode values as
+historical evidence. Darwin can report a new device number after restart, so
+recovery matches the recorded inode and ownership token and checks owned files
+against the destination's current filesystem. Linux still requires the recorded
+device and inode. Live descriptor and path checks compare current identities on
+both platforms; recovery does not rewrite journal history. The private-storage
+threat model does not cover a cloned volume with copied ownership tokens and
+matching inode numbers. Device values remain in the journal for historical
+evidence and for platforms that treat them as stable.
+
 ## Qualification
 
 The first reference-conditioned artifact establishes feasibility. Functional
