@@ -13,6 +13,7 @@ import errno
 import json
 import os
 import stat
+import sys
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -100,6 +101,26 @@ class PublicationManager:
         return value.st_dev, value.st_ino
 
     @staticmethod
+    def _matches_recorded_identity(
+        observed: os.stat_result,
+        recorded_device: object,
+        recorded_inode: object,
+        *,
+        current_device: int | None = None,
+    ) -> bool:
+        """Match durable inode evidence across Darwin boots without weakening live checks.
+
+        Darwin may report a different ``st_dev`` for the same filesystem after
+        restart. The ownership token and inode remain the durable identity there.
+        Linux continues to require both recorded values; owned files also have
+        to remain on the destination's current filesystem on every platform.
+        """
+        device_matches = sys.platform == 'darwin' or observed.st_dev == recorded_device
+        if current_device is not None:
+            device_matches = device_matches and observed.st_dev == current_device
+        return device_matches and observed.st_ino == recorded_inode
+
+    @staticmethod
     def _same_file_snapshot(first: os.stat_result, second: os.stat_result) -> bool:
         """Compare the inode and metadata that can change during an in-place rewrite."""
         return all(
@@ -135,9 +156,12 @@ class PublicationManager:
             os.fsync(directory)
         if len(token) != 32 or any(byte not in b'0123456789abcdef' for byte in token):
             raise PublicationError('destination ownership token is invalid')
+        observed = os.fstat(directory)
         for record in records:
             if (token.decode('ascii') != record['root_token'] or
-                self._identity(os.fstat(directory)) != (record['root_dev'], record['root_ino'])):
+                not self._matches_recorded_identity(
+                    observed, record['root_dev'], record['root_ino'],
+                )):
                 raise PublicationError('destination ownership token or inode changed')
         return token
 
@@ -148,9 +172,13 @@ class PublicationManager:
             token = read_token(directory, _ROOT_TOKEN)
         except OSError as error:
             raise PublicationError('recorded destination ownership token is unavailable') from error
-        if (token.decode('ascii') != record['root_token'] or
-                (os.fstat(directory).st_dev, os.fstat(directory).st_ino) !=
-                (record['root_dev'], record['root_ino'])):
+        observed = os.fstat(directory)
+        if (
+            token.decode('ascii') != record['root_token']
+            or not PublicationManager._matches_recorded_identity(
+                observed, record['root_dev'], record['root_ino'],
+            )
+        ):
             raise PublicationError('recorded destination ownership token or inode changed')
 
     @staticmethod
@@ -166,7 +194,12 @@ class PublicationManager:
         try:
             observed = os.fstat(descriptor)
             return (stat.S_ISREG(observed.st_mode)
-                and (observed.st_dev, observed.st_ino) == (record['stage_dev'], record['stage_ino'])
+                and PublicationManager._matches_recorded_identity(
+                    observed,
+                    record['stage_dev'],
+                    record['stage_ino'],
+                    current_device=os.fstat(directory).st_dev,
+                )
                 and read_token(descriptor, _STAGE_TOKEN) == str(record['publication_id']).encode('ascii'))
         except OSError:
             return False
@@ -466,7 +499,12 @@ class PublicationManager:
             observed = os.fstat(content.fileno())
             if (not stat.S_ISREG(observed.st_mode)
                     or (expected_identity is not None
-                        and self._identity(observed) != expected_identity)
+                        and not self._matches_recorded_identity(
+                            observed,
+                            expected_identity[0],
+                            expected_identity[1],
+                            current_device=os.fstat(directory).st_dev,
+                        ))
                     or (stage_token is not None
                         and read_token(content.fileno(), _STAGE_TOKEN) != stage_token)):
                 raise PublicationError('published file changed while opening')
@@ -483,7 +521,9 @@ class PublicationManager:
 
     def _finish(self, directory: int, record: dict[str, object]) -> None:
         """Replay a validated publication without invoking a generation adapter."""
-        if (record['root_dev'], record['root_ino']) != self._identity(os.fstat(directory)):
+        if not self._matches_recorded_identity(
+            os.fstat(directory), record['root_dev'], record['root_ino'],
+        ):
             raise PublicationError('publication belongs to a different destination inode')
         artifact = self._artifact(record)
         final_name = str(record['final_name'])
@@ -653,6 +693,40 @@ class PublicationManager:
                 if Path(artifact.path).parent.resolve(strict=True) != root:
                     raise PublicationError('stored path changed during verification')
 
+    def cleanup_metal_restart_recovery(
+        self, evidence: dict[str, object],
+    ) -> dict[str, str]:
+        """Clean owned stages for one prepared restart under the resource lock."""
+        records = self.store.metal_restart_recovery_publications(evidence)
+        if not records:
+            return {}
+        if any(record['root'] != str(self.root) for record in records):
+            raise PublicationError('restart recovery journals belong to a different destination')
+        with self._locked() as directory:
+            for record in records:
+                self._check_recorded_root(directory, record)
+            cleanup = {
+                str(record['publication_id']): self._clean_stage(directory, record)
+                for record in records
+            }
+            self.store.record_metal_restart_cleanup(evidence, cleanup)
+            return cleanup
+
+    def reconcile_metal_ready(self, publication_id: str) -> None:
+        """Replay one ready journal after the caller verifies restart and claim identity."""
+        record = self.store.publication(publication_id)
+        if record['root'] != str(self.root):
+            raise PublicationError('restart recovery journal belongs to a different destination')
+        with self._locked() as directory:
+            record = self.store.publication(publication_id)
+            if record['state'] != 'ready' or record['root'] != str(self.root):
+                raise PublicationError('restart recovery requires a ready journal at this destination')
+            self._check_recorded_root(directory, record)
+            self._finish(directory, record)
+            cleanup = self._clean_stage(directory, self.store.publication(publication_id))
+            if cleanup not in {'removed_owned_stage', 'absent'}:
+                raise PublicationError(f'{publication_id}: {cleanup}')
+
     def reconcile(self) -> dict[str, object]:
         """Recover owned journal entries and report unknown files without deleting them."""
         with self._locked() as directory:
@@ -667,11 +741,19 @@ class PublicationManager:
                     known.add(str(record['final_name']))
                 result = {'publication_id': record['publication_id'], 'artifact_id': record['artifact_id']}
                 try:
-                    if (record['root_dev'], record['root_ino']) != self._identity(os.fstat(directory)):
+                    if not self._matches_recorded_identity(
+                        os.fstat(directory), record['root_dev'], record['root_ino'],
+                    ):
                         raise PublicationError('publication destination identity changed')
                     if record['state'] == 'ready':
-                        self._finish(directory, record)
-                        record = self.store.publication(str(record['publication_id']))
+                        publication_id = str(record['publication_id'])
+                        if self.store.publication_attempt_stopped(publication_id):
+                            self.store.revoke_ready_publication(
+                                publication_id, 'attempt stopped before publication',
+                            )
+                        else:
+                            self._finish(directory, record)
+                        record = self.store.publication(publication_id)
                     if record['state'] == 'allocated':
                         cleanup = self._abandon(
                             directory,

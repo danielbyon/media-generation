@@ -456,6 +456,19 @@ class AdmissionPersistence:
         )
 
     @staticmethod
+    def release_quarantined(
+        connection: sqlite3.Connection, job_id: str, *, reason: str, timestamp: str
+    ) -> bool:
+        """Release verified restart capacity in the transaction that records its evidence."""
+        updated = connection.execute(
+            """UPDATE execution_admissions
+               SET decision = 'released', decision_reason = ?, updated_at = ?
+               WHERE job_id = ? AND decision = 'quarantined'""",
+            (reason, timestamp, job_id),
+        )
+        return updated.rowcount == 1
+
+    @staticmethod
     def snapshot(
         connection: sqlite3.Connection, job_id: str
     ) -> AdmissionRecord | None:

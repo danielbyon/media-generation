@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from ._candidate_contract import COMPONENT_ROLES
-from .errors import BackendEvidenceError
+from .errors import BackendEvidenceError, BackendPreparationError
 from .privacy import (
     COMFYUI_ADAPTER_ID,
     COMFYUI_SAFE_ENVIRONMENT_NAMES,
@@ -55,6 +55,11 @@ _COMFYUI_PYTHON_BOOTSTRAP_PATH = str(
 RECORD_SCHEMA_VERSION = 2
 RESOLVED_RECORD_SCHEMA_VERSION = 4
 LEGACY_COMFYUI_RESOLVED_RECORD_SCHEMA_VERSION = 3
+METAL_RESOLVED_RECORD_SCHEMA_VERSION = 5
+METAL_OBSERVED_RECORD_SCHEMA_VERSION = 3
+METAL_STOP_REASONS = frozenset(
+    {"canceled", "authority_lost", "deadline", "resource_pressure", "pressure_unavailable"}
+)
 COMFYUI_RESOLVED_RECORD_SCHEMA_VERSIONS = frozenset(
     {LEGACY_COMFYUI_RESOLVED_RECORD_SCHEMA_VERSION, RESOLVED_RECORD_SCHEMA_VERSION}
 )
@@ -534,8 +539,8 @@ def _boolean(value: object, *, label: str) -> bool:
     return value
 
 
-def _validate_resolved_record_v2(value: object) -> None:
-    """Validate the historical resolved execution record contract."""
+def _validate_native_resolved_record(value: object, *, metal: bool = False) -> None:
+    """Validate the shared fields of the native resolved execution records."""
 
     record = _mapping(value, label="resolved backend execution")
     _exact_keys(
@@ -569,7 +574,8 @@ def _validate_resolved_record_v2(value: object) -> None:
         },
         label="resolved backend execution",
     )
-    if record["schema"] != RESOLVED_SCHEMA or record["schema_version"] != RECORD_SCHEMA_VERSION:
+    version = METAL_RESOLVED_RECORD_SCHEMA_VERSION if metal else RECORD_SCHEMA_VERSION
+    if record["schema"] != RESOLVED_SCHEMA or record["schema_version"] != version:
         raise BackendEvidenceError("resolved backend execution has an unsupported schema")
     _string(record["attempt_id"], label="resolved.attempt_id")
     _string(record["backend_kind"], label="resolved.backend_kind")
@@ -644,7 +650,7 @@ def _validate_resolved_record_v2(value: object) -> None:
         entry = _mapping(item, label=label)
         _exact_keys(entry, {"artifact_id", "role", "content_sha256"}, label=label)
         _string(entry["artifact_id"], label=f"{label}.artifact_id")
-        if entry["role"] not in {"reference", "source"}:
+        if entry["role"] not in ("reference", "source"):
             raise BackendEvidenceError(f"{label}.role must be reference or source")
         _sha256(entry["content_sha256"], label=f"{label}.content_sha256")
 
@@ -679,22 +685,25 @@ def _validate_resolved_record_v2(value: object) -> None:
     _string(record["invocation_contract"], label="resolved.invocation_contract")
     _string(record["cli_contract"], label="resolved.cli_contract")
 
-    runtime = _mapping(record["runtime"], label="resolved.runtime")
-    _exact_keys(
-        runtime,
-        {
-            "platform",
-            "machine",
-            "rocm_path",
-            "rocm_version",
-            "amdgpu_version",
-            "hsa_override_gfx_version",
-            "hip_visible_devices",
-        },
-        label="resolved.runtime",
-    )
-    for name, item in runtime.items():
-        _optional_string(item, label=f"resolved.runtime.{name}")
+    if metal:
+        validate_metal_runtime(record["runtime"])
+    else:
+        runtime = _mapping(record["runtime"], label="resolved.runtime")
+        _exact_keys(
+            runtime,
+            {
+                "platform",
+                "machine",
+                "rocm_path",
+                "rocm_version",
+                "amdgpu_version",
+                "hsa_override_gfx_version",
+                "hip_visible_devices",
+            },
+            label="resolved.runtime",
+        )
+        for name, item in runtime.items():
+            _optional_string(item, label=f"resolved.runtime.{name}")
 
     privacy = _mapping(record["privacy"], label="resolved.privacy")
     _exact_keys(
@@ -733,6 +742,135 @@ def _validate_resolved_record_v2(value: object) -> None:
         verification["statement"],
         label="resolved.verification_window.statement",
     )
+
+
+def validate_metal_runtime(value: object) -> None:
+    """Validate the boot-scoped Darwin identity recorded for Metal dispatch."""
+    runtime = _mapping(value, label="resolved.runtime")
+    _exact_keys(
+        runtime,
+        {"platform", "machine", "os_build", "gpu_name", "host_sha256", "boot_session_sha256"},
+        label="resolved.runtime",
+    )
+    if runtime["platform"] != "darwin" or runtime["machine"] != "arm64":
+        raise BackendEvidenceError("resolved Metal runtime requires Darwin arm64")
+    identifiers = (
+        ("os_build", r"[0-9]{1,3}[A-Z][0-9]{1,8}[a-z]?"),
+        ("gpu_name", r"Apple [A-Za-z0-9][A-Za-z0-9 -]{0,123}"),
+    )
+    for name, pattern in identifiers:
+        text = _string(runtime[name], label=f"resolved.runtime.{name}")
+        if text != text.strip() or re.fullmatch(pattern, text) is None:
+            raise BackendEvidenceError(f"resolved.runtime.{name} must be a bounded identifier")
+    for name in ("host_sha256", "boot_session_sha256"):
+        _sha256(runtime[name], label=f"resolved.runtime.{name}")
+
+
+def _validate_metal_resolved_record(record: Mapping[str, object]) -> None:
+    """Check the fixed Metal envelope against the structured plan and argv."""
+    from .engine import (
+        BACKEND_KIND,
+        CLI_CONTRACTS,
+        INVOCATION_CONTRACT,
+        OUTPUT_BASENAME,
+        ROLE_ARGUMENTS,
+        SamplingSettings,
+        SUPPORTED_ENGINE_ID,
+        ZERO_CONDITIONING_FLAG,
+        _METAL_MAX_SEED,
+        _METAL_SAMPLING,
+        sampling_arguments,
+        validate_metal_inputs,
+    )
+    from .privacy import METAL_BACKEND_OPTIONS, METAL_VERBOSE_FLAGS
+
+    _bounded_json(record, label="resolved Metal execution")
+    _validate_native_resolved_record(record, metal=True)
+    engine = _mapping(record["engine"], label="resolved.engine")
+    if (
+        record["backend_kind"] != BACKEND_KIND
+        or record["invocation_contract"] != INVOCATION_CONTRACT
+        or record["cli_contract"] not in CLI_CONTRACTS
+        or engine["id"] != SUPPORTED_ENGINE_ID
+        or record["output_basename"] != OUTPUT_BASENAME
+        or record["adapters"] != []
+        or record["seed"] > _METAL_MAX_SEED
+    ):
+        raise BackendEvidenceError("resolved Metal execution has an unsupported contract")
+
+    environment = _mapping(record["environment"], label="resolved.environment")
+    _exact_keys(environment, {"names", "values", "sha256"}, label="resolved.environment")
+    if environment["names"] not in ([], ["PATH"]) or environment["values"] != {}:
+        raise BackendEvidenceError("resolved Metal environment permits only an unrecorded PATH")
+
+    # The shared validator has checked the types of these nested record fields.
+    conditioning = record["conditioning"]
+    assert isinstance(conditioning, list)
+    try:
+        validate_metal_inputs(
+            prompt=record["prompt"],
+            width=record["width"],
+            height=record["height"],
+            reference_roles=tuple(entry["role"] for entry in conditioning),
+        )
+    except BackendPreparationError as error:
+        raise BackendEvidenceError(str(error)) from error
+
+    components = record["components"]
+    assert isinstance(components, list)
+    roles = {component["role"] for component in components}
+    if (
+        len(roles) != len(components)
+        or not {"diffusion_model", "vae", "text_encoder"} <= roles <= ROLE_ARGUMENTS.keys()
+        or any(
+            item["precision"] != "bf16" or item["quantization"] != "none"
+            for item in components
+        )
+    ):
+        raise BackendEvidenceError("resolved Metal components must provide the BF16 recipe roles")
+
+    sampling = SamplingSettings(**_mapping(record["sampling"], label="resolved.sampling"))
+    if sampling != _METAL_SAMPLING:
+        raise BackendEvidenceError("resolved Metal sampling is outside the recipe bounds")
+
+    argv = record["argv"]
+    assert isinstance(argv, list)
+    arguments = iter(argv)
+
+    def require(*expected: str) -> None:
+        for argument in expected:
+            if next(arguments, None) != argument:
+                raise BackendEvidenceError("resolved Metal argv does not match its execution plan")
+
+    def local_path() -> PurePosixPath:
+        path = next(arguments, None)
+        if path is None or "\x00" in path or not PurePosixPath(path).is_absolute():
+            raise BackendEvidenceError("resolved Metal argv requires an absolute local path")
+        return PurePosixPath(path)
+
+    local_path()
+    for flag, argument in METAL_BACKEND_OPTIONS.items():
+        require(flag, argument)
+    if next(arguments, None) not in METAL_VERBOSE_FLAGS:
+        raise BackendEvidenceError("resolved Metal argv requires bounded placement diagnostics")
+    for component in components:
+        require(ROLE_ARGUMENTS[component["role"]])
+        local_path()
+    require(*sampling_arguments(
+        record["prompt"], record["width"], record["height"], record["seed"], sampling,
+    ))
+    require("-r")
+    local_path()
+    if record["cli_contract"] == "bare-flag/v1":
+        require("--qwen-image-zero-cond-t")
+    else:
+        require("--model-args", f"{ZERO_CONDITIONING_FLAG}=true")
+    require("-o")
+    if local_path().name != OUTPUT_BASENAME or next(arguments, None) is not None:
+        raise BackendEvidenceError("resolved Metal argv requires only the declared output path")
+
+    if len(canonical_json(record).encode("utf-8")) > MAX_RESOLVED_RECORD_BYTES:
+        raise BackendEvidenceError("resolved Metal execution exceeds the bounded evidence size")
 
 
 def _bounded_json(value: object, *, label: str) -> None:
@@ -2613,7 +2751,12 @@ def validate_resolved_record(
             raise BackendEvidenceError(
                 "historical resolved v2 record cannot bind a v3 workflow approval"
             )
-        _validate_resolved_record_v2(record)
+        _validate_native_resolved_record(record)
+        return
+    if version == METAL_RESOLVED_RECORD_SCHEMA_VERSION:
+        if expected_workflow_approval is not None:
+            raise BackendEvidenceError("resolved Metal execution cannot bind a workflow approval")
+        _validate_metal_resolved_record(record)
         return
     if version not in COMFYUI_RESOLVED_RECORD_SCHEMA_VERSIONS:
         raise BackendEvidenceError("resolved backend execution has an unsupported schema")
@@ -2652,7 +2795,7 @@ def validate_resolved_record(
     common["schema_version"] = RECORD_SCHEMA_VERSION
     common.pop("effective_execution")
     common.pop("privacy_evidence", None)
-    _validate_resolved_record_v2(common)
+    _validate_native_resolved_record(common)
     if (
         record["backend_kind"] != COMFYUI_RESOLVED_BACKEND_KIND
         or record["invocation_contract"] != COMFYUI_RESOLVED_INVOCATION_CONTRACT
@@ -2752,6 +2895,18 @@ def validate_observed_record(value: object) -> None:
     """Validate one supervisor observation or raise BackendEvidenceError."""
 
     record = _mapping(value, label="observation record")
+    version = record.get("schema_version")
+    if record.get("schema") != OBSERVED_SCHEMA or version not in (
+        RECORD_SCHEMA_VERSION, METAL_OBSERVED_RECORD_SCHEMA_VERSION
+    ):
+        raise BackendEvidenceError("observation record has an unsupported schema")
+    if version == METAL_OBSERVED_RECORD_SCHEMA_VERSION:
+        if type(version) is not int or "stop_reason" not in record:
+            raise BackendEvidenceError("Metal observation requires a v3 schema and stop_reason")
+        reason = record["stop_reason"]
+        if reason is not None and (not isinstance(reason, str) or reason not in METAL_STOP_REASONS):
+            raise BackendEvidenceError("observed.stop_reason must be a known stop reason or null")
+        record = {key: entry for key, entry in record.items() if key != "stop_reason"}
     if "process_group_terminated" in record:
         _boolean(record["process_group_terminated"], label="observed.process_group_terminated")
         record = {key: entry for key, entry in record.items() if key != "process_group_terminated"}
@@ -2779,8 +2934,6 @@ def validate_observed_record(value: object) -> None:
         },
         label="observation record",
     )
-    if record["schema"] != OBSERVED_SCHEMA or record["schema_version"] != RECORD_SCHEMA_VERSION:
-        raise BackendEvidenceError("observation record has an unsupported schema")
     _string(record["attempt_id"], label="observed.attempt_id")
     exit_code = _optional_integer(record["exit_code"], label="observed.exit_code")
     signal = _optional_integer(record["signal"], label="observed.signal", minimum=1)

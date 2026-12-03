@@ -23,11 +23,42 @@ child was reaped can establish direct-child termination.
 
 The opt-in stable-diffusion.cpp adapter accepts a T07 candidate declaration and
 an optional separate file of host-owned trusted evidence. Loading the adapter
-parses both documents, validates the engine identifier, ROCm backend declaration,
-CLI contract, recipe identity and schema, and executable access, then derives the
+parses both documents and checks the engine identifier, accelerator declaration,
+CLI contract, recipe identity and schema, and executable access. It derives the
 restart-stable candidate identity and declared capabilities. Construction does
 not load a model, hash model component files, start a process, inspect Git, or
 capture host runtime facts.
+
+For Metal, the verified recipe declares the BF16 image envelope and the
+adapter selects the fixed local Metal compute and parameter placement. The
+resolved v5 record binds the exact invocation, OS build, and host and boot
+digests to the attempt. The Metal observation records a stop reason when
+one applies. Historical SD-C++ v2 and ComfyUI records keep their original
+validation rules. Pressure readings and boot identity are separate from the
+stable candidate selection.
+
+The backend deadline and pressure checks end when the supervisor settles
+the child and its process group. A final stop check covers the drain window
+before the observation is written. Durable cancellation and ownership
+checks continue through artifact commit.
+
+For an authorized qualification run, construct the adapter with the optional
+`metal_diagnostics` callback and submit through `GenerationService`. It
+receives limited stdout and stderr prefixes after reap. Check the full byte
+counts before relying on a prefix. Store any content-bearing diagnostics only
+in the private run directory. If diagnostics cannot attribute denoising to
+Metal, a bounded Instruments trace can attach to the live supervisor-owned
+child. The persisted `listener_pid` identifies the supervisor.
+
+To recover a held Metal attempt after restarting the same Mac, run
+`media-generation recover --after-host-restart --db <database> --output-dir <output>`.
+Use the same database and output directory as the interrupted worker. The
+command verifies the stored host and boot digests and reconciles the exact
+attempt before releasing the reservation. Missing proof or unresolved
+publication leaves capacity held. The attempt provenance records the
+restart-based release, while the child observation still describes only what
+the original supervisor saw. Submit a new request with a new idempotency key
+to run new work.
 
 Before dispatch, the adapter verifies the recipe, model components, and trusted
 evidence through the T07 evaluator. The candidate must match the selection

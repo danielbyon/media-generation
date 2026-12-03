@@ -18,7 +18,7 @@ import shutil
 import stat
 import tempfile
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -44,11 +44,13 @@ from .adapters import (
     ImageMetadata,
 )
 from .backend_provenance import (
+    METAL_RESOLVED_RECORD_SCHEMA_VERSION,
     RECORDED_ENVIRONMENT_VALUES,
     RECORD_SCHEMA_VERSION,
     RESOLVED_SCHEMA,
     capture_runtime_fingerprint,
     environment_record,
+    validate_metal_runtime,
 )
 from .candidate import (
     CandidateValidationError,
@@ -57,14 +59,20 @@ from .candidate import (
     parse_trusted_evidence,
 )
 from .domain import GenerationPlan
-from .errors import BackendPreparationError, GenerationError, InputValidationError
+from .errors import (
+    BackendEvidenceError,
+    BackendPreparationError,
+    GenerationError,
+    InputValidationError,
+)
 from .images import copy_source, open_regular, validate_image
 from .privacy import (
     LOCAL_INFERENCE_CONFIGURATION_VERSION,
+    METAL_BACKEND_OPTIONS,
     NATIVE_IMAGE_ADAPTER_ID,
     invocation_privacy_settings,
 )
-from .supervisor import ProcessSupervisor
+from .supervisor import CapturedStreams, ProcessSupervisor
 
 ADAPTER_ID = NATIVE_IMAGE_ADAPTER_ID
 BACKEND_KIND = "local-inference"
@@ -90,6 +98,12 @@ APP_MAX_DIMENSION = 2048
 APP_DIMENSION_MULTIPLE = 8
 APP_MAX_REFERENCES = 3
 APP_MAX_SOURCE_IMAGES = 1
+METAL_IMAGE_SIZE = 512
+METAL_MAX_PROMPT_BYTES = 512
+METAL_CONTEXT_TOKENS = 2048
+METAL_MINIMUM_MEMORY_BYTES = 112 * 1024**3
+_METAL_MAX_SEED = 2**32 - 1
+_METAL_DIAGNOSTIC_BYTES_PER_STREAM = 64 * 1024
 
 
 SAMPLING_METHODS = frozenset(
@@ -159,6 +173,9 @@ class SamplingSettings:
     strength: float | None
 
 
+_METAL_SAMPLING = SamplingSettings("euler", 20, 2.5, 3.0, None)
+
+
 @dataclass(frozen=True, slots=True)
 class OperationProfile:
     """Declared invocation settings for one supported operation."""
@@ -189,6 +206,11 @@ class EngineCandidate:
     cli_contract: str
     candidate_id: str
     trusted_evidence: tuple[TrustedEvidence, ...] = ()
+
+    @property
+    def is_metal(self) -> bool:
+        flags = dict(self.declaration.engine.architecture_flags)
+        return flags.get(_BACKEND_FLAG) == _METAL_BACKEND
 
 
 @dataclass(frozen=True, slots=True)
@@ -392,6 +414,10 @@ def _parse_operation(
 
 _BACKEND_FLAG = "backend"
 _ROCM_BACKEND = "rocm"
+_METAL_BACKEND = "metal"
+_METAL_OPTIONS = tuple(
+    argument for option in METAL_BACKEND_OPTIONS.items() for argument in option
+) + ("--verbose",)
 _GENERATE_OPERATION = "generate"
 _EDIT_OPERATION = "edit"
 _GIT_MARKER = ".git"
@@ -596,10 +622,11 @@ def _declared_candidate(
             "bundle_incompatible",
             "recipe engine_id does not match the declared engine id",
         )
-    if dict(declaration.engine.architecture_flags).get(_BACKEND_FLAG) != _ROCM_BACKEND:
+    backend = dict(declaration.engine.architecture_flags).get(_BACKEND_FLAG)
+    if backend not in (_ROCM_BACKEND, _METAL_BACKEND):
         raise BackendPreparationError(
             "bundle_incompatible",
-            f"engine architecture_flags must declare {_BACKEND_FLAG}={_ROCM_BACKEND}",
+            "engine architecture_flags must declare backend=rocm or backend=metal",
         )
     contract = _cli_contract(declaration)
     executable = declaration.engine.executable.resolved_path(declaration.root_index)
@@ -610,6 +637,8 @@ def _declared_candidate(
     recipe = _parse_recipe(
         _read_recipe_document(declaration), declaration=declaration
     )
+    if backend == _METAL_BACKEND:
+        _validate_metal_candidate(declaration, recipe)
     return EngineCandidate(
         declaration=declaration,
         recipe=recipe,
@@ -646,6 +675,8 @@ def _static_invocation_tokens(candidate: EngineCandidate) -> list[str]:
     declaration = candidate.declaration
     roots = declaration.root_index
     tokens = [str(declaration.engine.executable.resolved_path(roots))]
+    if candidate.is_metal:
+        tokens.extend(_METAL_OPTIONS)
     tokens.extend(ROLE_ARGUMENTS.values())
     for component in declaration.components:
         tokens.append(str(component.artifact.resolved_path(roots)))
@@ -667,7 +698,9 @@ def _privacy_settings(candidate: EngineCandidate) -> dict[str, bool | None]:
     only; it is not an operating-system network confinement claim.
     """
     return invocation_privacy_settings(
-        _static_invocation_tokens(candidate), _child_environment()
+        _static_invocation_tokens(candidate),
+        _metal_child_environment() if candidate.is_metal else _child_environment(),
+        metal=candidate.is_metal,
     )
 
 
@@ -681,7 +714,7 @@ def _static_configuration(candidate: EngineCandidate) -> dict[str, object]:
     Dispatch records the currently installed executable in the attempt instead.
     """
     declaration = candidate.declaration
-    return {
+    configuration: dict[str, object] = {
         "configuration_version": LOCAL_INFERENCE_CONFIGURATION_VERSION,
         "backend_kind": BACKEND_KIND,
         "invocation_contract": INVOCATION_CONTRACT,
@@ -722,6 +755,23 @@ def _static_configuration(candidate: EngineCandidate) -> dict[str, object]:
         },
         "privacy": _privacy_settings(candidate),
     }
+    if candidate.is_metal:
+        configuration["metal_envelope"] = {
+            "width": METAL_IMAGE_SIZE,
+            "height": METAL_IMAGE_SIZE,
+            "reference_width": METAL_IMAGE_SIZE,
+            "reference_height": METAL_IMAGE_SIZE,
+            "conditioning_images": 1,
+            "max_prompt_bytes": METAL_MAX_PROMPT_BYTES,
+            "context_tokens": METAL_CONTEXT_TOKENS,
+            "minimum_memory_bytes": METAL_MINIMUM_MEMORY_BYTES,
+            "argv": list(_METAL_OPTIONS),
+            "component_paths": {
+                component.role: component.artifact.identity()["path"]
+                for component in declaration.components
+            },
+        }
+    return configuration
 
 
 def _component_for_role(
@@ -776,6 +826,109 @@ def _require_qwen_edit_policy(
             f"{ZERO_CONDITIONING_FLAG}=true"
         )
 
+def _validate_metal_candidate(
+    declaration: CandidateDeclaration, recipe: RecipePlan
+) -> None:
+    """Require the Qwen BF16 candidate envelope before loading model files."""
+    if not _declares_qwen_image_edit_2511(declaration):
+        _invalid("Metal requires a Qwen Image Edit 2511 candidate")
+    for flags in (
+        declaration.engine.architecture_flags,
+        declaration.recipe.architecture_flags,
+    ):
+        declared = dict(flags)
+        if declared.get(ZERO_CONDITIONING_FLAG) is not True:
+            _invalid(f"Metal requires engine and recipe to declare {ZERO_CONDITIONING_FLAG}=true")
+        if type(declared.get("conditioning_token_bound")) is not int or (
+            declared["conditioning_token_bound"] != METAL_CONTEXT_TOKENS
+        ):
+            _invalid("Metal requires a pinned 2048-token conditioning bound")
+    if declaration.adapters:
+        _invalid("Metal does not support declared adapters")
+    roles = {component.role for component in declaration.components}
+    if (
+        len(roles) != len(declaration.components)
+        or roles != set(declaration.recipe.required_roles)
+    ):
+        _invalid("Metal requires one component per declared recipe role")
+    if any(
+        component.precision != "bf16" or component.quantization != "none"
+        for component in declaration.components
+    ):
+        _invalid("Metal requires unquantized BF16 components")
+    if set(recipe.operations) != {_GENERATE_OPERATION, _EDIT_OPERATION}:
+        _invalid("Metal requires pinned generate and edit recipes")
+    if (
+        recipe.max_width != METAL_IMAGE_SIZE
+        or recipe.max_height != METAL_IMAGE_SIZE
+        or recipe.max_references != 1
+        or recipe.max_source_images != 1
+    ):
+        _invalid("Metal recipe limits must allow exactly one input and 512 by 512 output")
+    for operation in recipe.operations.values():
+        if set(operation.required_roles) != roles:
+            _invalid("each Metal operation must pass every pinned recipe component")
+        if operation.model_args != (f"{ZERO_CONDITIONING_FLAG}=true",):
+            _invalid(f"each Metal operation requires {ZERO_CONDITIONING_FLAG}=true")
+        if operation.sampling != _METAL_SAMPLING:
+            _invalid("Metal requires the Euler, 20-step, CFG 2.5, flow shift 3 sampling envelope")
+
+
+def validate_metal_inputs(
+    *,
+    prompt: str,
+    width: int,
+    height: int,
+    reference_roles: tuple[str, ...],
+) -> None:
+    """Validate the shared Metal input envelope before admission or resolution.
+
+    The caller verifies the decoded reference dimensions. One reference
+    selects generation and one source selects editing.
+    """
+    if (
+        not isinstance(prompt, str)
+        or not 1 <= len(prompt) <= METAL_MAX_PROMPT_BYTES
+        or not prompt.isascii()
+        or not prompt.isprintable()
+        or not prompt.strip()
+        or "<" in prompt
+        or ">" in prompt
+    ):
+        raise BackendPreparationError(
+            "operation_unsupported",
+            "Metal requires a nonblank prompt of at most 512 printable ASCII bytes without angle brackets",
+        )
+    if (
+        type(width) is not int
+        or type(height) is not int
+        or (width, height) != (METAL_IMAGE_SIZE, METAL_IMAGE_SIZE)
+    ):
+        raise BackendPreparationError(
+            "operation_unsupported", "Metal requires 512 by 512 output"
+        )
+    if reference_roles not in (("reference",), ("source",)):
+        raise BackendPreparationError(
+            "operation_unsupported", "Metal requires exactly one reference or source image"
+        )
+
+
+def sampling_arguments(
+    prompt: str, width: int, height: int, seed: int, sampling: SamplingSettings,
+) -> list[str]:
+    """Render the application-owned sampling fields in SD-C++ CLI order."""
+    return [
+        "-p", prompt,
+        "-W", str(width),
+        "-H", str(height),
+        "--seed", str(seed),
+        "--sampling-method", sampling.sampling_method,
+        "--steps", str(sampling.steps),
+        "--cfg-scale", _format_number(sampling.cfg_scale),
+        "--flow-shift", _format_number(sampling.flow_shift),
+    ]
+
+
 def _build_invocation(
     candidate: EngineCandidate,
     plan: GenerationPlan,
@@ -786,6 +939,8 @@ def _build_invocation(
     declaration = candidate.declaration
     roots = declaration.root_index
     argv = [str(declaration.engine.executable.resolved_path(roots))]
+    if candidate.is_metal:
+        argv.extend(_METAL_OPTIONS)
     components: list[dict[str, object]] = []
     for role in operation.required_roles:
         component = _component_for_role(declaration, role)
@@ -807,26 +962,9 @@ def _build_invocation(
             "the documented operation does not support --strength; "
             "Qwen Image Edit 2511 conditions every input through -r",
         )
-    argv.extend(
-        [
-            "-p",
-            plan.resolved_prompt,
-            "-W",
-            str(plan.width),
-            "-H",
-            str(plan.height),
-            "--seed",
-            str(plan.seed),
-            "--sampling-method",
-            sampling.sampling_method,
-            "--steps",
-            str(sampling.steps),
-            "--cfg-scale",
-            _format_number(sampling.cfg_scale),
-            "--flow-shift",
-            _format_number(sampling.flow_shift),
-        ]
-    )
+    argv.extend(sampling_arguments(
+        plan.resolved_prompt, plan.width, plan.height, plan.seed, sampling,
+    ))
 
     for reference in plan.references:
         argv.extend(["-r", str(reference.path)])
@@ -849,13 +987,19 @@ def _build_invocation(
 
 
 def _child_environment() -> dict[str, str]:
-    """Rebuild the child environment from the fixed allowlist."""
+    """Rebuild the ROCm child environment from the fixed allowlist."""
     environment: dict[str, str] = {}
     for name in ENVIRONMENT_ALLOWLIST:
         value = os.environ.get(name)
         if value:
             environment[name] = value
     return environment
+
+
+def _metal_child_environment() -> dict[str, str]:
+    """Pass the search path and drop inherited loader overrides and credentials."""
+    path = os.environ.get("PATH")
+    return {"PATH": path} if path else {}
 
 
 def _environment_record(environment: Mapping[str, str]) -> dict[str, object]:
@@ -870,6 +1014,13 @@ def _validate_runtime(runtime: Mapping[str, object]) -> None:
             "runtime_platform_mismatch",
             "the engine requires a Linux ROCm host",
         )
+
+
+def _capture_metal_runtime() -> dict[str, str]:
+    """Obtain native Darwin identity only for Metal resolution."""
+    from .darwin import runtime_identity
+
+    return runtime_identity()
 
 
 def _validate_plan_limits(candidate: EngineCandidate, plan: GenerationPlan) -> None:
@@ -957,7 +1108,7 @@ def _create_scratch(output_directory: Path) -> Path:
 
 
 class StableDiffusionCppAdapter:
-    """Execute one pinned stable-diffusion.cpp candidate on a local ROCm host.
+    """Execute one pinned stable-diffusion.cpp candidate on its local host.
 
     The adapter owns T07 re-evaluation, exact argument construction, the private
     scratch output, and direct-child invocation. It never reports its own privacy
@@ -979,7 +1130,17 @@ class StableDiffusionCppAdapter:
         candidate_path: Path,
         output_directory: Path,
         trusted_evidence_path: Path | None = None,
+        metal_diagnostics: Callable[[CapturedStreams], None] | None = None,
     ) -> None:
+        """Select a candidate and optionally receive private Metal stream prefixes.
+
+        A qualification caller may inspect the bounded capture after reaping
+        to verify principal computation placement. It must compare each
+        prefix length with the observed byte count before parsing. Incomplete
+        evidence, unexpected fallback, or retries leave placement unverified.
+        The prefixes may contain prompts and paths, so keep them out of logs
+        and durable evidence.
+        """
         self._candidate_path = Path(candidate_path).expanduser()
         self._trusted_evidence_path = (
             None if trusted_evidence_path is None else Path(trusted_evidence_path).expanduser()
@@ -989,12 +1150,13 @@ class StableDiffusionCppAdapter:
             self._candidate_path, self._trusted_evidence_path
         )
         self._candidate = candidate
+        self._metal_diagnostics = metal_diagnostics
         self._resolved_lock = threading.Lock()
         self._resolved: dict[str, ResolvedExecution] = {}
         max_references = min(candidate.recipe.max_references, APP_MAX_REFERENCES)
         self.capabilities = AdapterCapabilities(
-            min_width=APP_MIN_DIMENSION,
-            min_height=APP_MIN_DIMENSION,
+            min_width=METAL_IMAGE_SIZE if candidate.is_metal else APP_MIN_DIMENSION,
+            min_height=METAL_IMAGE_SIZE if candidate.is_metal else APP_MIN_DIMENSION,
             max_width=min(candidate.recipe.max_width, APP_MAX_DIMENSION),
             max_height=min(candidate.recipe.max_height, APP_MAX_DIMENSION),
             supports_references=max_references > 0,
@@ -1008,6 +1170,11 @@ class StableDiffusionCppAdapter:
             dimension_multiple=APP_DIMENSION_MULTIPLE,
             supported_operations=frozenset(candidate.recipe.operations),
         )
+
+    @property
+    def is_metal(self) -> bool:
+        """Return whether the selected candidate uses the Darwin Metal contract."""
+        return self._candidate.is_metal
 
     @property
     def configuration(self) -> dict[str, object]:
@@ -1038,6 +1205,17 @@ class StableDiffusionCppAdapter:
                 "bundle_corrupt",
                 "candidate declaration changed after the adapter configuration was captured",
             )
+        if candidate.is_metal:
+            validate_metal_inputs(
+                prompt=plan.resolved_prompt,
+                width=plan.width,
+                height=plan.height,
+                reference_roles=tuple(reference.role for reference in plan.references),
+            )
+            if type(plan.seed) is not int or not 0 <= plan.seed <= _METAL_MAX_SEED:
+                raise BackendPreparationError(
+                    "operation_unsupported", "Metal requires a 32-bit unsigned seed"
+                )
         evaluation = evaluate_candidate(
             candidate.declaration,
             trusted_evidence=candidate.trusted_evidence,
@@ -1067,8 +1245,18 @@ class StableDiffusionCppAdapter:
             )
         _validate_plan_limits(candidate, plan)
         _require_qwen_edit_policy(declaration, operation_name, operation)
-        runtime = capture_runtime_fingerprint()
-        _validate_runtime(runtime)
+        if candidate.is_metal:
+            try:
+                runtime = _capture_metal_runtime()
+                validate_metal_runtime(runtime)
+            except (BackendEvidenceError, OSError, RuntimeError, ValueError) as error:
+                raise BackendPreparationError(
+                    "runtime_platform_mismatch",
+                    "Metal requires verified Darwin arm64 runtime identity",
+                ) from error
+        else:
+            runtime = capture_runtime_fingerprint()
+            _validate_runtime(runtime)
 
         scratch = _create_scratch(self._output_directory)
         try:
@@ -1076,11 +1264,17 @@ class StableDiffusionCppAdapter:
             argv, components = _build_invocation(
                 candidate, plan, operation, output_path
             )
-            environment = _child_environment()
+            environment = (
+                _metal_child_environment() if candidate.is_metal else _child_environment()
+            )
             sampling = operation.sampling
             record: dict[str, object] = {
                 "schema": RESOLVED_SCHEMA,
-                "schema_version": RECORD_SCHEMA_VERSION,
+                "schema_version": (
+                    METAL_RESOLVED_RECORD_SCHEMA_VERSION
+                    if candidate.is_metal
+                    else RECORD_SCHEMA_VERSION
+                ),
                 "attempt_id": plan.attempt_id,
                 "backend_kind": BACKEND_KIND,
                 "candidate_id": candidate.candidate_id,
@@ -1123,7 +1317,9 @@ class StableDiffusionCppAdapter:
                 "invocation_contract": INVOCATION_CONTRACT,
                 "cli_contract": candidate.cli_contract,
                 "runtime": dict(runtime),
-                "privacy": invocation_privacy_settings(argv, environment),
+                "privacy": invocation_privacy_settings(
+                    argv, environment, metal=candidate.is_metal
+                ),
                 "verification_window": {
                     "verified_before_launch": True,
                     "engine_may_open_different_bytes_after_launch": True,
@@ -1186,13 +1382,31 @@ class StableDiffusionCppAdapter:
             )
 
         try:
-            process_observation = supervisor.run(
-                resolved.argv,
-                env=resolved.environment,
-                cwd=Path("/"),
-            )
-            if process_observation.process_group_terminated is not None and (
-                not process_observation.process_group_terminated
+            if self.is_metal:
+                capture = supervisor.run_capturing_streams(
+                    resolved.argv,
+                    env=resolved.environment,
+                    cwd=Path("/"),
+                    max_stdout_bytes=_METAL_DIAGNOSTIC_BYTES_PER_STREAM,
+                    max_stderr_bytes=_METAL_DIAGNOSTIC_BYTES_PER_STREAM,
+                )
+                process_observation = capture.observation
+                if self._metal_diagnostics is not None:
+                    try:
+                        self._metal_diagnostics(capture)
+                    except Exception:
+                        raise GenerationError("Metal diagnostics collector failed") from None
+                if supervisor.stop_reason is not None:
+                    raise GenerationError("Metal execution stopped before image publication")
+            else:
+                process_observation = supervisor.run(
+                    resolved.argv,
+                    env=resolved.environment,
+                    cwd=Path("/"),
+                )
+            group_terminated = process_observation.process_group_terminated
+            if (self.is_metal or group_terminated is not None) and (
+                not group_terminated
                 or process_observation.stream_state_unknown
                 or process_observation.inherited_streams_retained_after_reap
             ):

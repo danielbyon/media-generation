@@ -29,9 +29,10 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Callable
+from typing import BinaryIO, Callable, Literal
 
 from .backend_provenance import (
+    METAL_OBSERVED_RECORD_SCHEMA_VERSION,
     LAUNCH_SCHEMA,
     OBSERVED_SCHEMA,
     RECORD_SCHEMA_VERSION,
@@ -47,6 +48,10 @@ _READ_BYTES = 65536
 _PROBE_BYTES = 262144
 _DEFAULT_DRAIN_TIMEOUT_SECONDS = 1.0
 _PROMPT_ARGUMENTS = frozenset({"-p", "--prompt"})
+
+StopReason = Literal[
+    "canceled", "authority_lost", "deadline", "resource_pressure", "pressure_unavailable"
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,13 +112,15 @@ class ProcessObservation:
     inherited_streams_retained_after_reap: bool
     stream_state_unknown: bool
     process_group_terminated: bool | None = None
+    schema_version: int = RECORD_SCHEMA_VERSION
+    stop_reason: StopReason | None = None
 
     def to_mapping(self) -> dict[str, object]:
         """Return the versioned observation record persisted by the service."""
 
         return {
             "schema": OBSERVED_SCHEMA,
-            "schema_version": RECORD_SCHEMA_VERSION,
+            "schema_version": self.schema_version,
             "attempt_id": self.attempt_id,
             "exit_code": self.exit_code,
             "signal": self.signal,
@@ -134,6 +141,10 @@ class ProcessObservation:
             "stream_state_unknown": self.stream_state_unknown,
             **({"process_group_terminated": self.process_group_terminated}
                if self.process_group_terminated is not None else {}),
+            **(
+                {"stop_reason": self.stop_reason}
+                if self.schema_version == METAL_OBSERVED_RECORD_SCHEMA_VERSION else {}
+            ),
         }
 
 
@@ -330,6 +341,8 @@ class ProcessSupervisor:
         expected_environment: Mapping[str, str],
         drain_timeout_seconds: float = _DEFAULT_DRAIN_TIMEOUT_SECONDS,
         stop_requested: Callable[[], bool] | None = None,
+        stop_reason_requested: Callable[[], StopReason | None] | None = None,
+        on_settled: Callable[[], None] | None = None,
     ) -> None:
         if not isinstance(authority, ExecutionEvidenceAuthority):
             raise TypeError("authority must implement ExecutionEvidenceAuthority")
@@ -354,6 +367,12 @@ class ProcessSupervisor:
         self._expected_environment = dict(expected_environment)
         self._drain_timeout_seconds = float(drain_timeout_seconds)
         self._stop_requested = stop_requested
+        if stop_requested is not None and stop_reason_requested is not None:
+            raise ValueError("provide one process stop callback")
+        self._stop_reason_requested = stop_reason_requested
+        self._stop_reason: StopReason | None = None
+        self._on_settled = on_settled
+        self._stops_process_group = stop_requested is not None or stop_reason_requested is not None
         self._group_signal_safe = False
         self._used = False
         self._process_started = False
@@ -368,6 +387,18 @@ class ProcessSupervisor:
     def process_started(self) -> bool:
         """Return whether this supervisor successfully started a direct child."""
         return self._process_started
+
+    @property
+    def stop_reason(self) -> StopReason | None:
+        """Return the first stop accepted for this invocation."""
+        return self._stop_reason
+
+    def _poll_stop(self) -> bool:
+        if self._stop_reason_requested is not None:
+            if self._stop_reason is None:
+                self._stop_reason = self._stop_reason_requested()
+            return self._stop_reason is not None
+        return self._stop_requested is not None and self._stop_requested()
 
     def run(
         self,
@@ -468,7 +499,7 @@ class ProcessSupervisor:
             or not 0.0 <= float(shutdown_timeout_seconds) <= 60.0
         ):
             raise ValueError("shutdown_timeout_seconds must be between 0 and 60")
-        if self._stop_requested is not None:
+        if self._stops_process_group:
             raise ValueError("process-group supervision requires a finite child invocation")
         actual_argv, actual_environment, started = self._begin_invocation(
             argv,
@@ -522,7 +553,9 @@ class ProcessSupervisor:
                 "attempt ownership, epoch, or current-job authority is stale; "
                 "no process was started"
             )
-        if self._stop_requested is not None and self._stop_requested():
+        if self._poll_stop():
+            if self.stop_reason is not None:
+                raise BackendPreparationError(self.stop_reason, "execution stopped before child start")
             raise TimeoutError("execution stopped before child start")
         return actual_argv, actual_environment, time.monotonic()
 
@@ -552,7 +585,7 @@ class ProcessSupervisor:
                 "the resolved engine invocation could not be started",
             ) from error
         self._process_started = True
-        self._group_signal_safe = self._stop_requested is not None
+        self._group_signal_safe = self._stops_process_group
         try:
             self._authority.record_launch(
                 LaunchFact(
@@ -613,7 +646,7 @@ class ProcessSupervisor:
         callback_result: object = None
         callback_error: BaseException | None = None
         termination_error: BaseException | None = None
-        if self._stop_requested is not None:
+        if self._stops_process_group:
             # The finite invocation has no concurrent protocol callback.
             # Keep signaling, pipe draining, and reaping with one owner.
             drain()
@@ -680,6 +713,12 @@ class ProcessSupervisor:
         stderr_classification = stderr_capture.classification(
             prompt_markers=prompt_markers
         )
+        group_terminated = self._wait_group_empty(process.pid) if self._stops_process_group else None
+        if self._stop_reason_requested is not None:
+            # A stop can arrive after the last poll, including during the bounded drain.
+            self._poll_stop()
+        if self._on_settled is not None:
+            self._on_settled()
         observation = ProcessObservation(
             attempt_id=self._authority.attempt_id,
             exit_code=exit_code,
@@ -695,9 +734,12 @@ class ProcessSupervisor:
             stderr_codes=stderr_classification.codes,
             inherited_streams_retained_after_reap=inherited_streams_retained,
             stream_state_unknown=stream_state_unknown,
-            process_group_terminated=(
-                self._wait_group_empty(process.pid) if self._stop_requested is not None else None
+            process_group_terminated=group_terminated,
+            schema_version=(
+                METAL_OBSERVED_RECORD_SCHEMA_VERSION
+                if self._stop_reason_requested is not None else RECORD_SCHEMA_VERSION
             ),
+            stop_reason=self._stop_reason,
         )
         self._authority.record_observation(observation)
         if callback_error is not None:
@@ -756,9 +798,9 @@ class ProcessSupervisor:
             while True:
                 if returncode is None:
                     now = time.monotonic()
-                    if self._stop_requested is not None and now >= next_check:
+                    if self._stops_process_group and now >= next_check:
                         next_check = now + 0.25
-                        if stop_at is None and self._stop_requested():
+                        if stop_at is None and self._poll_stop():
                             self._signal_group(process.pid, signal.SIGTERM)
                             stop_at = time.monotonic()
                         elif stop_at is not None and now >= stop_at + 10:
@@ -773,7 +815,7 @@ class ProcessSupervisor:
                         # An interrupt in that window must revoke signal authority.
                         self._group_signal_safe = False
                         returncode = process.poll()
-                        self._group_signal_safe = self._stop_requested is not None and returncode is None
+                        self._group_signal_safe = self._stops_process_group and returncode is None
                     if returncode is not None:
                         deadline = time.monotonic() + self._drain_timeout_seconds
                 timeout = 0.05

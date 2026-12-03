@@ -23,10 +23,11 @@ import sys
 import textwrap
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Barrier, Event
+from types import SimpleNamespace
 from typing import BinaryIO, Callable
 
 import pytest
@@ -349,6 +350,38 @@ def _reconcile_repeatedly(workspace: _Workspace, *, status: str = "complete") ->
     return reports
 
 
+@contextmanager
+def _simulate_macos_device_renumber(
+    monkeypatch: pytest.MonkeyPatch, workspace: _Workspace, *, platform: str = "darwin",
+):
+    """Keep filesystem objects stable while changing their reported device ID."""
+    original_device = os.stat(workspace.output).st_dev
+    renumbered_device = original_device + 1
+    native_stat = os.stat
+    native_fstat = os.fstat
+
+    def renumber(value: os.stat_result) -> os.stat_result:
+        if value.st_dev != original_device:
+            return value
+        fields = list(value)
+        fields[2] = renumbered_device
+        return os.stat_result(fields)
+
+    def stat(path, *args, **kwargs):
+        return renumber(native_stat(path, *args, **kwargs))
+
+    def fstat(descriptor: int) -> os.stat_result:
+        return renumber(native_fstat(descriptor))
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(publication_module.os, "stat", stat)
+        scoped.setattr(publication_module.os, "fstat", fstat)
+        scoped.setattr(
+            publication_module, "sys", SimpleNamespace(platform=platform), raising=False,
+        )
+        yield original_device, renumbered_device
+
+
 CRASH_PROGRAM = textwrap.dedent(
     """
     import json
@@ -484,6 +517,123 @@ def test_t03_recovery_abrupt_exit_reopens_and_converges_without_reexecution(
     assert len(_rows(workspace.database, "SELECT * FROM generation_attempts")) == (
         1 if operation == "generated" else 0
     )
+
+
+def test_t03_macos_device_renumbering_preserves_reference_validation_and_publication(
+    workspace: _Workspace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reboot may change st_dev while the owned root and imported image remain intact."""
+    before_service = workspace.service()
+    reference = before_service.import_image(workspace.source_root, "input.png")
+    original = _publication_for(workspace, reference.artifact_id)
+    original_identity = {
+        key: original[key]
+        for key in ("root_dev", "root_ino", "root_token", "stage_dev", "stage_ino")
+    }
+
+    with _simulate_macos_device_renumber(monkeypatch, workspace) as (
+        original_device, renumbered_device,
+    ):
+        assert original_device == original["root_dev"]
+        assert renumbered_device != original_device
+        service = workspace.service()
+        assert service.get_integrity(reference.artifact_id)["status"] == "ok"
+
+        result = service.submit(
+            "after-macos-restart",
+            _request(reference_ids=(reference.artifact_id,)),
+        )
+        assert result.status == "succeeded"
+        assert service.get_integrity(result.artifact_id)["status"] == "ok"
+        report = service.reconcile()
+        assert report["status"] == "complete", report
+
+    assert _publication_for(workspace, reference.artifact_id)["root_dev"] == original_identity["root_dev"]
+    assert {
+        key: _publication_for(workspace, reference.artifact_id)[key]
+        for key in original_identity
+    } == original_identity
+    assert len(_rows(
+        workspace.database,
+        "SELECT * FROM artifact_edges WHERE source_id = ? AND target_id = ?",
+        (reference.artifact_id, result.artifact_id),
+    )) == 1
+
+
+def test_t03_macos_device_renumbering_replays_ready_publication_idempotently(
+    workspace: _Workspace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ready journal remains replayable after reboot without rewriting its evidence."""
+    record = _crash_at(workspace, "ready_committed")
+    identity = {
+        key: record[key]
+        for key in ("root_dev", "root_ino", "root_token", "stage_dev", "stage_ino")
+    }
+
+    with _simulate_macos_device_renumber(monkeypatch, workspace) as (
+        original_device, renumbered_device,
+    ):
+        assert original_device == record["root_dev"]
+        assert renumbered_device != original_device
+        for _ in range(3):
+            report = workspace.service().reconcile()
+            assert report["status"] == "complete", report
+        artifact = workspace.service().get_artifact(record["artifact_id"])
+        assert workspace.service().get_integrity(artifact.artifact_id)["status"] == "ok"
+
+    recovered = _publication_for(workspace, record["artifact_id"])
+    assert {key: recovered[key] for key in identity} == identity
+    assert recovered["state"] == "committed"
+    assert len(_rows(workspace.database, "SELECT * FROM generation_attempts")) == 1
+
+
+def test_t03_linux_device_renumbering_keeps_ready_publication_quarantined(
+    workspace: _Workspace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Linux recovery continues to require the journaled device and inode pair."""
+    record = _crash_at(workspace, "ready_committed")
+
+    with _simulate_macos_device_renumber(monkeypatch, workspace, platform="linux") as (
+        original_device, renumbered_device,
+    ):
+        assert original_device == record["root_dev"]
+        assert renumbered_device != original_device
+        with pytest.raises(PublicationError, match="ownership token or inode changed"):
+            workspace.service().reconcile()
+
+    assert _only_publication(workspace)["state"] == "ready"
+    _assert_unpublished(workspace, record, "running")
+
+
+def test_t03_macos_recovery_rejects_stage_on_a_different_current_device(
+    workspace: _Workspace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Historical device drift is allowed only while the live stage stays on the root device."""
+    record = _crash_at(workspace, "ready_committed")
+    stage = workspace.output / str(record["stage_name"])
+
+    with _simulate_macos_device_renumber(monkeypatch, workspace) as (_, current_device):
+        native_fstat = publication_module.os.fstat
+
+        def cross_device_stage(descriptor: int) -> os.stat_result:
+            observed = native_fstat(descriptor)
+            if observed.st_ino == record["stage_ino"]:
+                fields = list(observed)
+                fields[2] = current_device + 1
+                return os.stat_result(fields)
+            return observed
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(publication_module.os, "fstat", cross_device_stage)
+            report = workspace.service().reconcile()
+
+        assert report["status"] == "attention_required", report
+        assert report["publications"][0]["state"] == "ready"
+        assert "owned staging content is missing or replaced" in report["publications"][0]["error"]
+        assert stage.is_file()
+
+    assert _only_publication(workspace)["state"] == "ready"
+    _assert_unpublished(workspace, record, "running")
 
 
 def test_t03_publication_file_and_directory_are_synced_before_metadata_is_visible(

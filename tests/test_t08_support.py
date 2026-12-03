@@ -407,6 +407,9 @@ def build_bundle(
         "sd_cpp_cli_contract": recipe_cli_contract or cli_contract,
         "qwen_image_zero_cond_t": True,
     }
+    if backend == "metal":
+        recipe_flags["conditioning_token_bound"] = 2048
+        engine_flags["conditioning_token_bound"] = 2048
     claims = [
         "engine",
         "version",

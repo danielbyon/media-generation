@@ -85,8 +85,16 @@ unrelated processes must never unlink the lock file or edit the private
 and reconciliation operations may create, inspect, and remove entries while
 holding the publication lock and after verifying directory and captured inode
 ownership tokens. A stable random directory ownership token is synced and bound
-into each publication record; a reused inode number alone is insufficient proof
-of ownership.
+into each publication record. The journal also retains the device and inode
+reported when the directory and stage were created. Linux recovery requires the
+recorded device and inode. Darwin can report a different device number after a
+restart, so it matches the recorded inode and ownership token instead. Owned
+files must still be on the destination's current filesystem, and live
+descriptor/path checks continue to compare current device and inode values. A
+reused inode number alone is insufficient proof of ownership; recovery never
+rewrites the recorded identity. The private-storage threat model does not cover
+a deliberately cloned volume that reproduces both inode numbers and ownership
+tokens.
 
 The publication lock serializes final names, staging cleanup, and reconciliation.
 Execution scheduling uses separate SQLite rows and transaction guards in the
@@ -181,7 +189,9 @@ The publication sequence is:
 2. Exclusively create the private stage on the destination filesystem. Attach
    its unique publication token as an extended attribute and sync it before
    recording device and inode and syncing the directory. Both adapters and import
-   write directly to the pinned stream; they never reopen its pathname.
+   write directly to the pinned stream; they never reopen its pathname. The
+   recorded identity remains historical evidence and is not updated during
+   recovery.
 3. Validate the complete image and digest, flush and sync the file, and commit
    validated artifact and ordered source descriptions as a `ready` journal.
 4. Hard-link the owned inode into its final name without overwriting an existing
@@ -210,10 +220,11 @@ continue to resolve the original job. Reconciliation never invokes an adapter.
 publication to finish before inspecting entries. Recovery is idempotent:
 
 1. An allocated, incomplete publication is abandoned. Its real running job may
-   be failed, and the stage is removed only when its regular-file device/inode
-   and random ownership token match the durable record. Capture precedes the
-   final ownership check so a replacement public stage name cannot cause an
-   unrelated file to be deleted.
+   be failed, and the stage is removed only when its regular-file inode and
+   random ownership token match the durable record. Linux also requires the
+   recorded device; Darwin checks the stage against the destination's current
+   device. Capture precedes the final ownership check so a replacement public
+   stage name cannot cause an unrelated file to be deleted.
 2. A ready publication with current attempt authority is revalidated. Owned
    staged content may be linked and synced, or an already linked owned final file
    may be adopted, before the same artifact/lineage transaction completes.
@@ -231,9 +242,9 @@ publication to finish before inspecting entries. Recovery is idempotent:
    ownership is preserved and reported. In the unavoidable window between
    exclusive create and recording its inode, recovery cannot prove ownership of
    an existing entry and reports `ownership_uncertain`. It does not delete it.
-   Recovery also refuses missing or mismatched directory or file ownership
-   tokens; it never manufactures them. Interrupted cleanup resumes from the
-   captured entry in the private cleanup directory.
+   Directory and file tokens must still match; recovery never creates
+   replacement tokens for existing entries. Interrupted cleanup resumes from
+   the captured entry in the private cleanup directory.
 6. A missing or changed published image is reported as `missing` or `corrupt`.
    Observations are stored separately from immutable historical metadata. Such
    content cannot be used as a new trusted reference. Matching restored original

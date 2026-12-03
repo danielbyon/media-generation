@@ -187,6 +187,11 @@ An explicit caller-supplied policy cannot replace the application-owned profile
 that the service selects for the supported SD-C++ contract. The profile
 evaluates the resolved argv and child environment.
 
+The Metal lane adds fixed local compute and parameter placement, disabled
+auto-fit, and bounded verbose diagnostics. The static and resolved policy
+checks accept the same exact options. The child environment excludes
+acquisition credentials, proxy settings, and dynamic loader overrides.
+
 The service repeats the derivation at dispatch instead of trusting the stored
 map. It recomputes the settings from the argv and child environment it is about
 to spawn, requires an exact match with the resolved record, and requires

@@ -232,7 +232,7 @@ def test_current_schema_contains_batch_tables_and_writer_guards(tmp_path: Path) 
     SQLiteStore(database)
 
     objects = _objects(database)
-    assert _CURRENT_SCHEMA_VERSION == 11
+    assert _CURRENT_SCHEMA_VERSION == 12
     assert {"generation_batches", "generation_batch_slots"} <= objects["table"]
     batch_guards = {
         SQLiteStore._writer_guard_sql(table, operation)[0]

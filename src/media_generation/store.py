@@ -10,8 +10,10 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from threading import local
 from typing import Iterator
 
+from . import backend_provenance
 from .admission import is_lightweight_cpu_adapter_id
 from .backend_provenance import (
     COMFYUI_RESOLVED_BACKEND_KIND,
@@ -131,9 +133,107 @@ def _persisted_workflow_approval(value: object) -> Mapping[str, object]:
             "persisted ComfyUI adapter configuration has no workflow approval pin"
         )
     return configuration["workflow_approval"]
-_WRITER_EPOCH = 9
+_WRITER_EPOCH = 10
 _WRITER_EPOCH_FUNCTION = "media_generation_writer_epoch"
-_CURRENT_SCHEMA_VERSION = 11
+_CURRENT_SCHEMA_VERSION = 12
+_METAL_RESTART_RECOVERY_SCHEMA = "media-generation.metal-restart-recovery"
+_METAL_RESTART_RECOVERY_VERSION = 1
+_METAL_RESTART_RECOVERY_REASON = "verified host restart"
+_METAL_RESTART_TERMINAL_STATES = frozenset({"ambiguous", "canceled", "failed", "succeeded"})
+
+
+def _is_digest(value: object) -> bool:
+    return (
+        isinstance(value, str) and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def _validate_legacy_observation(observed: dict[str, object]) -> None:
+    validate_observed_record(observed)
+    if observed["schema_version"] != backend_provenance.RECORD_SCHEMA_VERSION:
+        raise BackendEvidenceError("legacy execution requires a legacy observation version")
+
+
+def _persisted_metal_configuration(
+    adapter_id: object, configuration_json: object,
+) -> dict[str, object] | None:
+    if adapter_id != NATIVE_IMAGE_ADAPTER_ID:
+        return None
+    try:
+        configuration = json.loads(str(configuration_json))
+    except (TypeError, ValueError):
+        return None
+    if isinstance(configuration, dict) and "metal_envelope" in configuration:
+        return configuration
+    return None
+
+
+def _bind_metal_resolved_selection(
+    record: dict[str, object], adapter_id: object, configuration_json: object,
+) -> None:
+    """Match structured Metal evidence and pinned argv paths to the admitted candidate."""
+    selected = _persisted_metal_configuration(adapter_id, configuration_json)
+    is_metal = record["schema_version"] == backend_provenance.METAL_RESOLVED_RECORD_SCHEMA_VERSION
+    if not is_metal and selected is None:
+        return
+    mismatch = "resolved execution does not match the selected Metal configuration"
+    if selected is None or not is_metal:
+        raise BackendEvidenceError(mismatch)
+    if any(
+        record[key] != selected.get(key) for key in (
+            "backend_kind", "invocation_contract", "cli_contract", "candidate_id",
+            "declaration_sha256", "recipe", "adapters", "privacy",
+        )
+    ):
+        raise BackendEvidenceError(mismatch)
+
+    engine = selected.get("engine")
+    observed_engine = record["engine"]
+    if not isinstance(engine, dict) or any(
+        engine.get(key) != value for key, value in observed_engine.items()
+    ):
+        raise BackendEvidenceError(mismatch)
+    executable = engine.get("executable")
+    envelope = selected.get("metal_envelope")
+    if not isinstance(executable, dict) or not isinstance(envelope, dict):
+        raise BackendEvidenceError(mismatch)
+    relative = executable.get("path")
+    executable_parts = Path(relative).parts if isinstance(relative, str) else ()
+    options = envelope.get("argv")
+    argv = record["argv"]
+    if (
+        not executable_parts or not isinstance(options, list) or not options
+        or Path(argv[0]).parts[-len(executable_parts):] != executable_parts
+        or executable.get("sha256") != observed_engine["executable_sha256"]
+        or argv[1:1 + len(options)] != options
+    ):
+        raise BackendEvidenceError(mismatch)
+
+    operations = selected.get("operations")
+    declared = selected.get("components")
+    operation_name = "edit" if record["conditioning"][0]["role"] == "source" else "generate"
+    operation = operations.get(operation_name) if isinstance(operations, dict) else None
+    if not isinstance(operation, dict) or not isinstance(declared, list):
+        raise BackendEvidenceError(mismatch)
+    roles = operation.get("required_roles")
+    components = record["components"]
+    if (
+        [component["role"] for component in components] != roles
+        or any(component not in declared for component in components)
+    ):
+        raise BackendEvidenceError(mismatch)
+    paths = envelope.get("component_paths")
+    if not isinstance(paths, dict):
+        raise BackendEvidenceError(mismatch)
+    for index, component in enumerate(components):
+        selected_path = paths.get(component["role"])
+        parts = Path(selected_path).parts if isinstance(selected_path, str) else ()
+        argument_path = argv[len(options) + 2 + 2 * index]
+        if not parts or Path(argument_path).parts[-len(parts):] != parts:
+            raise BackendEvidenceError(mismatch)
+
+
 _WRITER_GUARDS = (
     ("generation_requests", "INSERT"),
     ("generation_jobs", "INSERT"),
@@ -198,10 +298,12 @@ _EXECUTION_ATTEMPTS_DDL = """CREATE TABLE execution_attempts (
     launch_evidence_at TEXT,
     observation_evidence_json TEXT,
     observation_evidence_at TEXT,
+    recovery_evidence_json TEXT,
     completed_at TEXT,
     CHECK ((launch_evidence_json IS NULL) = (launch_evidence_at IS NULL)),
     CHECK ((observation_evidence_json IS NULL) = (observation_evidence_at IS NULL)),
     CHECK (observation_evidence_json IS NULL OR launch_evidence_json IS NOT NULL),
+    CHECK (recovery_evidence_json IS NULL OR (status != 'running' AND completed_at IS NOT NULL)),
     UNIQUE (job_id, attempt_number),
     UNIQUE (job_id, attempt_id)
 )"""
@@ -667,6 +769,60 @@ BEGIN
     SELECT RAISE(ABORT, 'cancellation evidence is immutable');
 END"""
 
+_EXECUTION_ATTEMPTS_RECOVERY_INSERT_DDL = """CREATE TRIGGER execution_attempts_recovery_insert
+BEFORE INSERT ON execution_attempts
+BEGIN
+    SELECT RAISE(ABORT, 'new attempts cannot carry recovery evidence')
+    WHERE NEW.recovery_evidence_json IS NOT NULL;
+    SELECT RAISE(ABORT, 'recovery evidence is write-once')
+    WHERE EXISTS (
+        SELECT 1 FROM execution_attempts AS attempts
+        WHERE attempts.recovery_evidence_json IS NOT NULL
+          AND (attempts.attempt_id = NEW.attempt_id
+               OR (attempts.job_id = NEW.job_id AND attempts.attempt_number = NEW.attempt_number))
+    );
+END"""
+
+_EXECUTION_ATTEMPTS_RECOVERY_UPDATE_DDL = f"""CREATE TRIGGER execution_attempts_recovery_update
+BEFORE UPDATE OF recovery_evidence_json ON execution_attempts
+WHEN NEW.recovery_evidence_json IS NOT OLD.recovery_evidence_json
+BEGIN
+    SELECT RAISE(ABORT, 'recovery evidence is write-once')
+    WHERE OLD.recovery_evidence_json IS NOT NULL;
+    SELECT RAISE(ABORT, 'invalid restart recovery evidence')
+    WHERE json_valid(NEW.recovery_evidence_json) != 1;
+    SELECT RAISE(ABORT, 'restart recovery evidence does not identify the attempt')
+    WHERE json_extract(NEW.recovery_evidence_json, '$.schema') IS NOT '{_METAL_RESTART_RECOVERY_SCHEMA}'
+       OR json_extract(NEW.recovery_evidence_json, '$.schema_version') IS NOT {_METAL_RESTART_RECOVERY_VERSION}
+       OR json_extract(NEW.recovery_evidence_json, '$.job_id') IS NOT OLD.job_id
+       OR json_extract(NEW.recovery_evidence_json, '$.attempt_id') IS NOT OLD.attempt_id
+       OR json_extract(NEW.recovery_evidence_json, '$.owner_id') IS NOT OLD.owner_id
+       OR json_extract(NEW.recovery_evidence_json, '$.claim_epoch') IS NOT OLD.claim_epoch;
+    SELECT RAISE(ABORT, 'recovery evidence requires the quarantined terminal claim')
+    WHERE {_WRITER_EPOCH_FUNCTION}() != {_WRITER_EPOCH}
+       OR OLD.status = 'running' OR NEW.status IS NOT OLD.status
+       OR NOT EXISTS (
+          SELECT 1 FROM execution_jobs AS jobs
+          JOIN execution_admissions AS admission ON admission.job_id = jobs.job_id
+          JOIN execution_resource AS resource ON resource.id = 1
+          WHERE jobs.job_id = OLD.job_id AND jobs.current_attempt_id = OLD.attempt_id
+            AND jobs.workload_kind = 'generation'
+            AND jobs.status IN ('ambiguous','canceled','failed','succeeded')
+            AND jobs.fence_epoch = json_extract(NEW.recovery_evidence_json, '$.fence_epoch')
+            AND jobs.retry_eligible = 0
+            AND admission.decision = 'quarantined' AND resource.state = 'quarantined'
+            AND resource.job_id = OLD.job_id AND resource.attempt_id = OLD.attempt_id
+            AND resource.owner_id = OLD.owner_id
+       );
+END"""
+
+_EXECUTION_ATTEMPTS_RECOVERY_DELETE_DDL = """CREATE TRIGGER execution_attempts_recovery_delete
+BEFORE DELETE ON execution_attempts
+WHEN OLD.recovery_evidence_json IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'recovery evidence is write-once');
+END"""
+
 _EXECUTION_TABLE_DDL: dict[str, str] = {
     "execution_jobs": _EXECUTION_JOBS_DDL,
     "execution_attempts": _EXECUTION_ATTEMPTS_DDL,
@@ -738,6 +894,9 @@ _STATIC_TRIGGER_DDL: dict[str, str] = {
     "backend_executions_immutable_delete": _BACKEND_EXECUTIONS_IMMUTABLE_DELETE_DDL,
     "execution_cancellations_transition": _EXECUTION_CANCELLATIONS_TRANSITION_DDL,
     "execution_cancellations_immutable_delete": _EXECUTION_CANCELLATIONS_IMMUTABLE_DELETE_DDL,
+    "execution_attempts_recovery_insert": _EXECUTION_ATTEMPTS_RECOVERY_INSERT_DDL,
+    "execution_attempts_recovery_update": _EXECUTION_ATTEMPTS_RECOVERY_UPDATE_DDL,
+    "execution_attempts_recovery_delete": _EXECUTION_ATTEMPTS_RECOVERY_DELETE_DDL,
     "generation_batches_identity_immutable": (
         _GENERATION_BATCHES_IDENTITY_IMMUTABLE_DDL
     ),
@@ -863,6 +1022,7 @@ class SQLiteStore:
         """Open the current schema, with an optional mode that never initializes the file."""
         self.database_path = database_path.expanduser().resolve()
         self.read_only = read_only
+        self._resource_lock_state = local()
         if self.read_only:
             self._validate_existing_database()
         else:
@@ -885,7 +1045,15 @@ class SQLiteStore:
             except BlockingIOError:
                 yield False
                 return
-            yield True
+            self._resource_lock_state.pid = os.getpid()
+            self._resource_lock_state.recovery_evidence = None
+            self._resource_lock_state.recovery_cleanup = None
+            try:
+                yield True
+            finally:
+                self._resource_lock_state.pid = None
+                self._resource_lock_state.recovery_evidence = None
+                self._resource_lock_state.recovery_cleanup = None
         finally:
             os.close(descriptor)
 
@@ -1224,7 +1392,12 @@ class SQLiteStore:
 
         try:
             AdmissionPersistence.validate_persisted(connection)
-        except ValueError as error:
+            for row in connection.execute(
+                "SELECT job_id, attempt_id, recovery_evidence_json FROM execution_attempts "
+                "WHERE recovery_evidence_json IS NOT NULL"
+            ):
+                SQLiteStore._decode_recovery_evidence(connection, row)
+        except (ValueError, BackendEvidenceError) as error:
             raise SQLiteStore._incomplete_schema(str(error)) from error
 
     @staticmethod
@@ -2700,6 +2873,410 @@ END"""
         with self._connection(read_transaction=True) as connection:
             return AdmissionPersistence.inspect(connection, job_id)
 
+    def prepare_metal_restart_recovery(
+        self,
+        *,
+        job_id: str,
+        attempt_id: str,
+        owner_id: str,
+        claim_epoch: int,
+        fence_epoch: int,
+        host_sha256: str,
+        boot_session_sha256: str,
+        timestamp: str,
+    ) -> dict[str, object] | None:
+        """Fence interrupted work and quarantine it before stage cleanup.
+
+        Hold this store's resource lock across prepare, cleanup, and release.
+        The caller supplies live boot identity from the native provider. A
+        current ready journal with unstopped group proof keeps its ordinary
+        publication path. A terminal quarantined attempt keeps its outcome.
+        """
+        self._require_recovery_lock()
+        self._resource_lock_state.recovery_evidence = None
+        self._resource_lock_state.recovery_cleanup = None
+        if (
+            type(claim_epoch) is not int or type(fence_epoch) is not int
+            or not isinstance(timestamp, str) or not timestamp
+        ):
+            return None
+        with self._connection(transaction=True) as connection:
+            row = self._metal_restart_claim(connection, job_id, attempt_id)
+            if (
+                row is None or not owner_id or row["owner_id"] != owner_id
+                or row["claim_epoch"] != claim_epoch or row["fence_epoch"] != fence_epoch
+                or row["retry_eligible"] or fence_epoch < claim_epoch
+                or row["recovery_evidence_json"] is not None
+                or row["resource_job_id"] != job_id
+                or row["resource_attempt_id"] != attempt_id
+                or row["resource_owner_id"] != owner_id
+            ):
+                return None
+            running = row["status"] == "running"
+            if running:
+                if (
+                    row["resource_state"] != "claimed" or row["admission_decision"] != "reserved"
+                    or row["job_status"] not in {"running", "canceled"}
+                    or row["generation_attempt_status"] != "running"
+                    or row["generation_status"] != (
+                        "failed" if row["job_status"] == "canceled" else "running"
+                    )
+                    or fence_epoch not in {claim_epoch, claim_epoch + 1}
+                    or (row["job_status"] == "canceled" and fence_epoch != claim_epoch + 1)
+                ):
+                    return None
+            elif not self._metal_restart_quarantined(row):
+                return None
+            backend = self._generation_backend_execution(connection, job_id, attempt_id)
+            evidence = self._metal_restart_evidence(row, backend, host_sha256, boot_session_sha256)
+            if evidence is None:
+                return None
+            journals = self._metal_restart_journals(connection, row)
+            if journals is None:
+                return None
+            if running:
+                if (
+                    row["job_status"] == "running" and fence_epoch == claim_epoch
+                    and any(journal["state"] == "ready" for journal in journals)
+                    and self._metal_restart_has_ready_proof(backend)
+                ):
+                    return None
+                self._quarantine_interrupted_metal_attempt(connection, row, timestamp)
+                row = self._metal_restart_claim(connection, job_id, attempt_id)
+                assert row is not None
+                evidence = self._metal_restart_evidence(row, backend, host_sha256, boot_session_sha256)
+            connection.execute(
+                """UPDATE artifact_publications SET state = 'abandoned', error = ?
+                   WHERE job_id = ? AND attempt_id = ? AND state IN ('allocated','ready')""",
+                (_METAL_RESTART_RECOVERY_REASON, job_id, attempt_id),
+            )
+        assert evidence is not None
+        self._resource_lock_state.recovery_evidence = evidence.copy()
+        return evidence
+
+    def metal_restart_recovery_publications(
+        self, evidence: dict[str, object]
+    ) -> list[dict[str, object]]:
+        """Return the exact prepared claim's journals for scoped stage cleanup."""
+        self._require_recovery_lock()
+        if self._resource_lock_state.recovery_evidence != evidence:
+            raise BackendEvidenceError("restart cleanup requires evidence prepared under this lock")
+        with self._connection(read_transaction=True) as connection:
+            row = self._match_metal_restart_evidence(connection, evidence)
+            if row is not None and self._metal_restart_quarantined(row):
+                journals = self._metal_restart_journals(connection, row)
+                if journals is not None and all(
+                    journal["state"] in {"abandoned", "committed"} for journal in journals
+                ):
+                    return journals
+        raise BackendEvidenceError("restart cleanup requires a prepared quarantined claim")
+
+    def record_metal_restart_cleanup(self, evidence: dict[str, object], cleanup: Mapping[str, str]) -> None:
+        """Keep the publisher's cleanup results until the resource lock closes."""
+        self._require_recovery_lock()
+        if self._resource_lock_state.recovery_evidence != evidence:
+            raise BackendEvidenceError("restart cleanup requires evidence prepared under this lock")
+        self._resource_lock_state.recovery_cleanup = dict(cleanup)
+
+    def release_metal_restart_recovery(
+        self,
+        *,
+        evidence: dict[str, object],
+        cleanup: Mapping[str, str],
+        timestamp: str,
+    ) -> bool:
+        """Commit restart evidence and release the exact reconciled reservation.
+
+        Pass the cleanup results from the publisher while still holding this
+        store's resource lock. A replay of the committed evidence leaves any
+        successor reservation untouched.
+        """
+        self._require_recovery_lock()
+        if not isinstance(timestamp, str) or not timestamp:
+            return False
+        with self._connection(transaction=True) as connection:
+            row = self._match_metal_restart_evidence(connection, evidence)
+            if row is None:
+                return False
+            previous = self._decode_recovery_evidence(connection, row)
+            if previous is not None:
+                return (
+                    row["admission_decision"] == "released"
+                    and all(previous[key] == value for key, value in evidence.items())
+                )
+            if (
+                self._resource_lock_state.recovery_evidence != evidence
+                or not self._metal_restart_quarantined(row)
+            ):
+                return False
+            journals = self._metal_restart_journals(connection, row)
+            if (
+                journals is None
+                or (journals and self._resource_lock_state.recovery_cleanup != cleanup)
+                or set(cleanup) != {journal["publication_id"] for journal in journals}
+                or any(journal["state"] not in {"abandoned", "committed"} for journal in journals)
+                or any(outcome not in {"removed_owned_stage", "absent"} for outcome in cleanup.values())
+            ):
+                return False
+            connection.execute(
+                """UPDATE execution_attempts SET recovery_evidence_json = ?
+                   WHERE job_id = ? AND attempt_id = ? AND recovery_evidence_json IS NULL""",
+                (backend_canonical_json(dict(evidence, released_at=timestamp)),
+                 row["job_id"], row["attempt_id"]),
+            )
+            if not AdmissionPersistence.release_quarantined(
+                connection, row["job_id"], reason=_METAL_RESTART_RECOVERY_REASON, timestamp=timestamp
+            ):
+                raise RuntimeError("restart recovery admission release was rejected")
+            released = connection.execute(
+                """UPDATE execution_resource
+                   SET state = 'available', job_id = NULL, attempt_id = NULL,
+                       owner_id = NULL, reason = NULL, updated_at = ?
+                   WHERE id = 1 AND state = 'quarantined'
+                     AND job_id = ? AND attempt_id = ? AND owner_id = ?""",
+                (timestamp, row["job_id"], row["attempt_id"], row["owner_id"]),
+            )
+            if released.rowcount != 1:
+                raise RuntimeError("restart recovery resource release was rejected")
+            if row["job_status"] == "canceled":
+                connection.execute(
+                    """UPDATE execution_cancellations
+                       SET state = 'acknowledged', acknowledged_at = ?
+                       WHERE job_id = ? AND attempt_id = ? AND claim_epoch = ? AND state = 'requested'""",
+                    (timestamp, row["job_id"], row["attempt_id"], row["claim_epoch"]),
+                )
+            return True
+
+    def _require_recovery_lock(self) -> None:
+        if getattr(self._resource_lock_state, "pid", None) != os.getpid():
+            raise RuntimeError("restart recovery requires this store's held resource lock")
+
+    @staticmethod
+    def _metal_restart_claim(
+        connection: sqlite3.Connection, job_id: str, attempt_id: str,
+    ) -> sqlite3.Row | None:
+        row = connection.execute(
+            """SELECT attempts.*, jobs.status AS job_status, jobs.fence_epoch,
+                      jobs.retry_eligible, jobs.failure_message,
+                      generation.status AS generation_status,
+                      generated_attempt.status AS generation_attempt_status,
+                      admission.decision AS admission_decision, admission.admission_profile_json,
+                      admission.workload_demand_json, admission.profile_fingerprint,
+                      admission.required_bytes_json, resource.state AS resource_state,
+                      resource.job_id AS resource_job_id, resource.attempt_id AS resource_attempt_id,
+                      resource.owner_id AS resource_owner_id
+               FROM execution_jobs AS jobs
+               JOIN generation_jobs AS generation ON generation.job_id = jobs.job_id
+               JOIN execution_attempts AS attempts
+                 ON attempts.attempt_id = jobs.current_attempt_id AND attempts.job_id = jobs.job_id
+               JOIN generation_attempts AS generated_attempt
+                 ON generated_attempt.attempt_id = attempts.attempt_id
+                AND generated_attempt.job_id = jobs.job_id
+                AND generated_attempt.adapter_id = generation.adapter_id
+               JOIN execution_admissions AS admission ON admission.job_id = jobs.job_id
+               JOIN execution_resource AS resource ON resource.id = 1
+               WHERE jobs.workload_kind = 'generation' AND generation.adapter_id = ?
+                 AND jobs.job_id = ? AND attempts.attempt_id = ?
+                 AND admission.profile_fingerprint IS NOT NULL
+                 AND admission.reserved_bytes_json = admission.required_bytes_json""",
+            (NATIVE_IMAGE_ADAPTER_ID, job_id, attempt_id),
+        ).fetchone()
+        if row is not None:
+            try:
+                AdmissionPersistence.validate_claim_evidence(
+                    row["admission_profile_json"], row["workload_demand_json"],
+                    row["profile_fingerprint"], row["required_bytes_json"], job_id,
+                )
+            except ValueError:
+                return None
+        return row
+
+    @staticmethod
+    def _metal_restart_quarantined(row: sqlite3.Row) -> bool:
+        status = row["job_status"]
+        expected_status = "succeeded" if status == "succeeded" else "failed"
+        return (
+            row["status"] in _METAL_RESTART_TERMINAL_STATES
+            and status in _METAL_RESTART_TERMINAL_STATES
+            and row["generation_status"] == row["generation_attempt_status"] == expected_status
+            and (row["status"] == status or (row["status"] == "failed" and status == "ambiguous"))
+            and row["completed_at"] is not None and not row["retry_eligible"]
+            and row["resource_state"] == row["admission_decision"] == "quarantined"
+            and row["resource_job_id"] == row["job_id"]
+            and row["resource_attempt_id"] == row["attempt_id"]
+            and row["resource_owner_id"] == row["owner_id"]
+        )
+
+    @staticmethod
+    def _metal_restart_evidence(
+        row: sqlite3.Row,
+        backend: dict[str, object] | None,
+        host_sha256: object,
+        boot_session_sha256: object,
+    ) -> dict[str, object] | None:
+        if backend is None:
+            return None
+        resolved = backend["resolved"]
+        assert isinstance(resolved, dict)
+        if resolved["schema_version"] != backend_provenance.METAL_RESOLVED_RECORD_SCHEMA_VERSION:
+            return None
+        runtime = resolved["runtime"]
+        assert isinstance(runtime, dict)
+        prior_boot = runtime.get("boot_session_sha256")
+        if (
+            not _is_digest(host_sha256) or not _is_digest(boot_session_sha256)
+            or not _is_digest(prior_boot) or runtime.get("host_sha256") != host_sha256
+            or boot_session_sha256 == prior_boot
+        ):
+            return None
+        return {
+            "schema": _METAL_RESTART_RECOVERY_SCHEMA,
+            "schema_version": _METAL_RESTART_RECOVERY_VERSION,
+            "job_id": row["job_id"],
+            "attempt_id": row["attempt_id"],
+            "owner_id": row["owner_id"],
+            "claim_epoch": row["claim_epoch"],
+            "fence_epoch": row["fence_epoch"],
+            "job_status": row["job_status"],
+            "attempt_status": row["status"],
+            "attempt_completed_at": row["completed_at"],
+            "host_sha256": host_sha256,
+            "prior_boot_session_sha256": prior_boot,
+            "boot_session_sha256": boot_session_sha256,
+            "resolved_digest": backend["resolved_digest"],
+        }
+
+    @classmethod
+    def _match_metal_restart_evidence(
+        cls, connection: sqlite3.Connection, evidence: dict[str, object],
+    ) -> sqlite3.Row | None:
+        job_id, attempt_id = evidence.get("job_id"), evidence.get("attempt_id")
+        if not isinstance(job_id, str) or not isinstance(attempt_id, str):
+            return None
+        row = cls._metal_restart_claim(connection, job_id, attempt_id)
+        if row is None or row["retry_eligible"]:
+            return None
+        backend = cls._generation_backend_execution(connection, job_id, attempt_id)
+        expected = cls._metal_restart_evidence(
+            row, backend, evidence.get("host_sha256"), evidence.get("boot_session_sha256")
+        )
+        if (
+            expected is None or evidence != expected
+            or type(evidence["schema_version"]) is not int
+            or type(evidence["claim_epoch"]) is not int or type(evidence["fence_epoch"]) is not int
+        ):
+            return None
+        return row
+
+    @classmethod
+    def _decode_recovery_evidence(
+        cls, connection: sqlite3.Connection, attempt: sqlite3.Row,
+    ) -> dict[str, object] | None:
+        raw = attempt["recovery_evidence_json"]
+        if raw is None:
+            return None
+        try:
+            evidence = json.loads(raw)
+        except (TypeError, ValueError) as error:
+            raise BackendEvidenceError("stored restart recovery evidence is invalid JSON") from error
+        subject = None
+        if isinstance(evidence, dict):
+            released_at = evidence.get("released_at")
+            if (
+                isinstance(released_at, str) and released_at
+                and evidence.get("job_id") == attempt["job_id"]
+                and evidence.get("attempt_id") == attempt["attempt_id"]
+            ):
+                prepared = {key: value for key, value in evidence.items() if key != "released_at"}
+                subject = cls._match_metal_restart_evidence(connection, prepared)
+        if subject is None or subject["admission_decision"] != "released":
+            raise BackendEvidenceError("stored restart recovery evidence does not match its release")
+        return evidence
+
+    @staticmethod
+    def _metal_restart_has_ready_proof(backend: dict[str, object] | None) -> bool:
+        observed = None if backend is None else backend["observed"]
+        return (
+            isinstance(observed, dict) and observed["stop_reason"] is None
+            and observed["exit_code"] == 0
+            and observed.get("process_group_terminated") is True
+            and observation_proves_reaped_child(observed)
+        )
+
+    @staticmethod
+    def _metal_restart_journals(
+        connection: sqlite3.Connection, row: sqlite3.Row,
+    ) -> list[dict[str, object]] | None:
+        journals = connection.execute(
+            """SELECT publications.*, authority.job_id AS authority_job_id,
+                      authority.attempt_id AS authority_attempt_id,
+                      authority.owner_id AS authority_owner_id, authority.claim_epoch,
+                      artifact.job_id AS artifact_job_id, artifact.attempt_id AS artifact_attempt_id
+               FROM artifact_publications AS publications
+               LEFT JOIN artifact_publication_authority AS authority USING (publication_id)
+               LEFT JOIN generation_artifacts AS artifact USING (artifact_id)
+               WHERE publications.attempt_id = ? OR authority.attempt_id = ?
+               ORDER BY publications.publication_id""",
+            (row["attempt_id"], row["attempt_id"]),
+        ).fetchall()
+        for journal in journals:
+            if (
+                journal["job_id"] != row["job_id"] or journal["authority_job_id"] != row["job_id"]
+                or journal["attempt_id"] != row["attempt_id"]
+                or journal["authority_attempt_id"] != row["attempt_id"]
+                or journal["authority_owner_id"] != row["owner_id"]
+                or journal["claim_epoch"] != row["claim_epoch"]
+            ):
+                return None
+            if journal["state"] == "committed":
+                if (
+                    row["job_status"] != "succeeded" or journal["artifact_job_id"] != row["job_id"]
+                    or journal["artifact_attempt_id"] != row["attempt_id"]
+                ):
+                    return None
+            elif journal["artifact_job_id"] is not None:
+                return None
+        return [dict(journal) for journal in journals]
+
+    @staticmethod
+    def _quarantine_interrupted_metal_attempt(
+        connection: sqlite3.Connection, row: sqlite3.Row, timestamp: str,
+    ) -> None:
+        job_id, attempt_id = row["job_id"], row["attempt_id"]
+        canceled = row["job_status"] == "canceled"
+        outcome = "canceled" if canceled else "ambiguous"
+        message = "interrupted invocation after verified host restart"
+        connection.execute(
+            """UPDATE execution_jobs
+               SET status = ?, fence_epoch = ?, retry_eligible = 0,
+                   failure_message = ?, updated_at = ? WHERE job_id = ?""",
+            (outcome, row["claim_epoch"] + 1, row["failure_message"] if canceled else message,
+             timestamp, job_id),
+        )
+        connection.execute(
+            """UPDATE execution_attempts SET status = ?, failure_class = ?, completed_at = ?
+               WHERE job_id = ? AND attempt_id = ?""",
+            ("canceled" if canceled else "failed", outcome, timestamp, job_id, attempt_id),
+        )
+        connection.execute(
+            "UPDATE generation_jobs SET status = 'failed', updated_at = ? WHERE job_id = ?",
+            (timestamp, job_id),
+        )
+        connection.execute(
+            """UPDATE generation_attempts SET status = 'failed', finished_at = ?, error_message = ?
+               WHERE job_id = ? AND attempt_id = ?""",
+            (timestamp, message, job_id, attempt_id),
+        )
+        connection.execute(
+            """UPDATE execution_resource SET state = 'quarantined', reason = ?, updated_at = ?
+               WHERE id = 1""",
+            (message, timestamp),
+        )
+        if not AdmissionPersistence.finish(
+            connection, job_id, decision="quarantined", reason=message, timestamp=timestamp
+        ):
+            raise RuntimeError("restart recovery admission quarantine was rejected")
+
     def current_attempt(self, job_id: str) -> dict[str, object] | None:
         """Return private recovery metadata for the current attempt."""
         with self._connection() as connection:
@@ -2859,24 +3436,19 @@ END"""
             if inference["observation_evidence_json"] is None:
                 return False
             observed = json.loads(str(inference["observation_evidence_json"]))
-            validate_observed_record(observed)
+            _validate_legacy_observation(observed)
             return (
                 observed["attempt_id"] == attempt_id
                 and observation_proves_reaped_child(observed)
                 and observed.get("process_group_terminated") is True
             )
-        row = connection.execute(
-            "SELECT observed_json FROM backend_executions "
-            "WHERE job_id = ? AND attempt_id = ? AND state = 'observed'",
-            (job_id, attempt_id),
-        ).fetchone()
-        if row is None or row[0] is None:
+        backend = SQLiteStore._generation_backend_execution(connection, job_id, attempt_id)
+        if backend is None or backend["state"] != "observed":
             return False
-        observed = json.loads(row[0])
-        validate_observed_record(observed)
+        observed = backend["observed"]
+        assert isinstance(observed, dict)
         return (
-            observed["attempt_id"] == attempt_id
-            and observation_proves_reaped_child(observed)
+            observation_proves_reaped_child(observed)
             and observed.get("process_group_terminated") is True
         )
 
@@ -2981,29 +3553,14 @@ END"""
             if observation_json is None:
                 return False
             observed = json.loads(str(observation_json))
-            validate_observed_record(observed)
+            _validate_legacy_observation(observed)
             if observed.get("attempt_id") != attempt_id:
                 raise BackendEvidenceError(
                     "inference observation identifies a different attempt"
                 )
             return observation_proves_reaped_child(observed)
-        row = connection.execute(
-            """SELECT executions.*,
-                      COALESCE(generation.adapter_configuration_json,
-                               inference.adapter_configuration_json)
-                        AS adapter_configuration_json
-               FROM backend_executions AS executions
-               LEFT JOIN generation_jobs AS generation
-                 ON generation.job_id = executions.job_id
-               LEFT JOIN inference_requests AS inference
-                 ON inference.job_id = executions.job_id
-               WHERE executions.job_id = ? AND executions.attempt_id = ?""",
-            (job_id, attempt_id),
-        ).fetchone()
-        if row is None:
-            return False
-        record = SQLiteStore._decode_backend_execution(row)
-        if record["state"] != "observed":
+        record = SQLiteStore._generation_backend_execution(connection, job_id, attempt_id)
+        if record is None or record["state"] != "observed":
             return False
         observed = record["observed"]
         if not isinstance(observed, dict):
@@ -3060,6 +3617,39 @@ END"""
         )
 
     @staticmethod
+    def _generation_backend_execution(
+        connection: sqlite3.Connection, job_id: str, attempt_id: str,
+    ) -> dict[str, object] | None:
+        row = connection.execute(
+            """SELECT executions.*, admitted.adapter_configuration_json, admitted.adapter_id
+               FROM backend_executions AS executions
+               JOIN generation_jobs AS admitted ON admitted.job_id = executions.job_id
+               WHERE executions.job_id = ? AND executions.attempt_id = ?""",
+            (job_id, attempt_id),
+        ).fetchone()
+        return None if row is None else SQLiteStore._decode_backend_execution(row)
+
+    @staticmethod
+    def _generation_selects_metal(connection: sqlite3.Connection, job_id: str) -> bool:
+        row = connection.execute(
+            "SELECT adapter_configuration_json FROM generation_jobs WHERE job_id = ? AND adapter_id = ?",
+            (job_id, NATIVE_IMAGE_ADAPTER_ID),
+        ).fetchone()
+        return row is not None and _persisted_metal_configuration(
+            NATIVE_IMAGE_ADAPTER_ID, row["adapter_configuration_json"],
+        ) is not None
+
+    @staticmethod
+    def _stopped_generation_attempt(
+        connection: sqlite3.Connection, job_id: str, attempt_id: str,
+    ) -> bool:
+        if not SQLiteStore._generation_selects_metal(connection, job_id):
+            return False
+        backend = SQLiteStore._generation_backend_execution(connection, job_id, attempt_id)
+        observed = None if backend is None else backend["observed"]
+        return isinstance(observed, dict) and observed.get("stop_reason") is not None
+
+    @staticmethod
     def _decode_backend_execution(row: sqlite3.Row) -> dict[str, object]:
         """Validate one persisted execution row and return its full records."""
         attempt_id = str(row["attempt_id"])
@@ -3097,6 +3687,9 @@ END"""
             )
         else:
             validate_resolved_record(resolved)
+        _bind_metal_resolved_selection(
+            resolved, row["adapter_id"], row["adapter_configuration_json"],
+        )
         if resolved.get("attempt_id") != attempt_id:
             raise BackendEvidenceError("resolved evidence identifies a different attempt")
         if resolved.get("candidate_id") != str(row["candidate_id"]):
@@ -3125,6 +3718,7 @@ END"""
             if not isinstance(observed, dict):
                 raise BackendEvidenceError("stored observation evidence must be an object")
             validate_observed_record(observed)
+            SQLiteStore._bind_observation_version(resolved, observed)
             if observed.get("attempt_id") != attempt_id:
                 raise BackendEvidenceError(
                     "observation evidence identifies a different attempt"
@@ -3149,6 +3743,18 @@ END"""
             "launch": launch,
             "observed": observed,
         }
+
+    @staticmethod
+    def _bind_observation_version(
+        resolved: dict[str, object], observed: dict[str, object],
+    ) -> None:
+        expected = (
+            backend_provenance.METAL_OBSERVED_RECORD_SCHEMA_VERSION
+            if resolved["schema_version"] == backend_provenance.METAL_RESOLVED_RECORD_SCHEMA_VERSION
+            else backend_provenance.RECORD_SCHEMA_VERSION
+        )
+        if observed["schema_version"] != expected:
+            raise BackendEvidenceError("observation version does not match the resolved execution")
 
     @staticmethod
     def _validate_launch_matches_resolved(
@@ -3198,7 +3804,7 @@ END"""
         with self._connection() as connection:
             if attempt_id is None:
                 row = connection.execute(
-                    """SELECT executions.*,
+                    """SELECT executions.*, admitted.adapter_id,
                               admitted.adapter_configuration_json AS adapter_configuration_json
                        FROM execution_jobs AS jobs
                        JOIN generation_jobs AS admitted
@@ -3218,7 +3824,7 @@ END"""
                         f"attempt {attempt_id} does not belong to job {job_id}"
                     )
                 row = connection.execute(
-                    """SELECT executions.*,
+                    """SELECT executions.*, admitted.adapter_id,
                               admitted.adapter_configuration_json AS adapter_configuration_json
                        FROM backend_executions AS executions
                        JOIN generation_jobs AS admitted
@@ -3296,20 +3902,25 @@ END"""
             self._require_backend_authority(
                 connection, job_id, attempt_id, owner_id, claim_epoch
             )
+            selected = connection.execute(
+                "SELECT adapter_id, adapter_configuration_json FROM generation_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            _bind_metal_resolved_selection(
+                record,
+                None if selected is None else selected["adapter_id"],
+                None if selected is None else selected["adapter_configuration_json"],
+            )
             if (
                 type(record.get("schema_version")) is int
                 and record.get("schema_version") in COMFYUI_RESOLVED_RECORD_SCHEMA_VERSIONS
             ):
-                configuration_row = connection.execute(
-                    "SELECT adapter_configuration_json FROM generation_jobs WHERE job_id = ?",
-                    (job_id,),
-                ).fetchone()
-                if configuration_row is None:
+                if selected is None:
                     raise BackendEvidenceError(
                         "resolved ComfyUI execution has no persisted adapter configuration"
                     )
                 persisted_approval = _persisted_workflow_approval(
-                    configuration_row["adapter_configuration_json"]
+                    selected["adapter_configuration_json"]
                 )
                 validate_resolved_record(
                     record,
@@ -3390,7 +4001,7 @@ END"""
         timestamp: str,
     ) -> None:
         """Persist a reaped-child observation on the shared inference attempt."""
-        validate_observed_record(record)
+        _validate_legacy_observation(record)
         if record.get("attempt_id") != attempt_id:
             raise BackendEvidenceError("observation evidence identifies a different attempt")
         with self._connection(transaction=True) as connection:
@@ -3442,6 +4053,13 @@ END"""
                 connection, job_id, attempt_id, owner_id, claim_epoch,
                 settle_cancellation=True,
             )
+            if self._generation_selects_metal(connection, job_id):
+                backend = self._generation_backend_execution(connection, job_id, attempt_id)
+                if backend is None or backend["state"] != "resolved":
+                    raise BackendEvidenceError(
+                        "backend execution is not resolved; launch evidence was not written"
+                    )
+                self._validate_launch_matches_resolved(backend["resolved"], record)
             updated = connection.execute(
                 """UPDATE backend_executions
                    SET launch_json = ?, launch_at = ?, state = 'launched'
@@ -3472,6 +4090,22 @@ END"""
                 connection, job_id, attempt_id, owner_id, claim_epoch,
                 settle_cancellation=True,
             )
+            row = connection.execute(
+                """SELECT resolved_json FROM backend_executions
+                   WHERE job_id = ? AND attempt_id = ? AND state = 'launched'""",
+                (job_id, attempt_id),
+            ).fetchone()
+            if row is None:
+                raise BackendEvidenceError(
+                    "backend execution was not launched; observation evidence was not written"
+                )
+            try:
+                resolved = json.loads(row["resolved_json"])
+            except (TypeError, ValueError) as error:
+                raise BackendEvidenceError("stored resolved evidence is not valid JSON") from error
+            if not isinstance(resolved, dict) or type(resolved.get("schema_version")) is not int:
+                raise BackendEvidenceError("stored resolved evidence is missing its version")
+            self._bind_observation_version(resolved, record)
             updated = connection.execute(
                 """UPDATE backend_executions
                    SET observed_json = ?, observed_at = ?, state = 'observed'
@@ -3518,6 +4152,8 @@ END"""
                 raise RuntimeError(
                     f"attempt {artifact.attempt_id} for job {artifact.job_id} is not running"
                 )
+            if self._stopped_generation_attempt(connection, artifact.job_id, artifact.attempt_id):
+                raise BackendEvidenceError("stopped attempts cannot publish a generated artifact")
             if self._uses_native_group(connection, artifact.job_id) and not self._native_group_empty(
                 connection, artifact.job_id, artifact.attempt_id
             ):
@@ -4135,6 +4771,8 @@ END"""
         """Record validated publication metadata through an allocated-to-ready transition."""
         with self._connection(transaction=True) as connection:
             self._require_publication_authority(connection, publication_id)
+            if self._publication_attempt_stopped(connection, publication_id):
+                raise BackendEvidenceError("stopped attempts cannot mark a publication ready")
             updated = connection.execute(
                 "UPDATE artifact_publications SET state = 'ready', final_name = ?, "
                 "artifact_json = ? WHERE publication_id = ? AND state = 'allocated'",
@@ -4160,7 +4798,7 @@ END"""
                     raise RuntimeError("publication is not allocated for abandonment")
 
     def revoke_ready_publication(self, publication_id: str, error: str) -> None:
-        """Revoke a ready journal only after its attempt authority has gone stale.
+        """Revoke a ready journal after authority is lost or execution stops.
 
         Recovery uses this transition after cancellation or a fence change has
         made the journal unauthorized but before finalizing the attempt and
@@ -4205,7 +4843,14 @@ END"""
                     int(authority["claim_epoch"]),
                 )
             if current:
-                raise RuntimeError("publication authority is still current")
+                if authority is None or not self._publication_attempt_stopped(
+                    connection, publication_id
+                ):
+                    raise RuntimeError("publication authority is still current")
+                connection.execute(
+                    "UPDATE execution_jobs SET fence_epoch = fence_epoch + 1 WHERE job_id = ?",
+                    (authority["job_id"],),
+                )
 
             connection.execute(
                 "UPDATE artifact_publications SET state = 'abandoned', error = ? "
@@ -4221,6 +4866,20 @@ END"""
             "SELECT * FROM artifact_publication_authority WHERE publication_id = ?",
             (publication_id,),
         ).fetchone()
+
+    @classmethod
+    def _publication_attempt_stopped(
+        cls, connection: sqlite3.Connection, publication_id: str,
+    ) -> bool:
+        authority = cls._publication_authority(connection, publication_id)
+        return authority is not None and cls._stopped_generation_attempt(
+            connection, authority["job_id"], authority["attempt_id"],
+        )
+
+    def publication_attempt_stopped(self, publication_id: str) -> bool:
+        """Return whether a journal belongs to an attempt with a recorded stop."""
+        with self._connection() as connection:
+            return self._publication_attempt_stopped(connection, publication_id)
 
     def _require_publication_authority(
         self, connection: sqlite3.Connection, publication_id: str
@@ -4260,6 +4919,8 @@ END"""
                 str(authority["attempt_id"]),
                 owner_id,
                 int(authority["claim_epoch"]),
+            ) and not self._stopped_generation_attempt(
+                connection, authority["job_id"], authority["attempt_id"],
             )
 
     def publications(self, root: str) -> list[dict[str, object]]:
@@ -4447,7 +5108,7 @@ END"""
                 return False
             job = connection.execute(
                 """SELECT execution.max_attempts, execution.current_attempt_id,
-                execution.fence_epoch, jobs.adapter_id
+                execution.fence_epoch, jobs.adapter_id, jobs.adapter_configuration_json
                 FROM execution_jobs AS execution
                 JOIN generation_jobs AS jobs
                 ON jobs.job_id = execution.job_id
@@ -4496,6 +5157,13 @@ END"""
                 direct_child_termination_proven=direct_child_termination_proven,
                 prelaunch_refusal=prelaunch_refusal,
             )
+            if (
+                failure_class in {"retryable", "crash"}
+                and _persisted_metal_configuration(
+                    job["adapter_id"], job["adapter_configuration_json"],
+                ) is not None
+            ):
+                failure_class = "terminal" if resource_release_proven else "ambiguous"
             retry = (
             resource_release_proven
                 and failure_class in {"retryable", "crash"}
@@ -4675,7 +5343,7 @@ END"""
         return self._artifact_from_row(row)
 
     def get_provenance(self, job_id: str) -> dict[str, object]:
-        """Return job provenance with inference records reduced to public fields."""
+        """Return attempt history and any restart evidence, with inference reduced to public fields."""
         with self._connection() as connection:
             workload = connection.execute(
                 "SELECT workload_kind FROM execution_jobs WHERE job_id = ?",
@@ -4683,7 +5351,7 @@ END"""
             ).fetchone()
         if workload is not None and workload["workload_kind"] == "inference":
             return self.get_public_inference_provenance(job_id)
-        with self._connection() as connection:
+        with self._connection(read_transaction=True) as connection:
             job_row = connection.execute(
                 """SELECT jobs.*, artifacts.artifact_id,
                           execution.status AS execution_status,
@@ -4719,7 +5387,8 @@ resource.reason AS resource_reason
                           execution.heartbeat_at, execution.lease_expires_at,
                           execution.process_contained,
                           execution.containment_contract,
-                          execution.failure_class, execution.termination_proven
+                          execution.failure_class, execution.termination_proven,
+                          execution.recovery_evidence_json
                    FROM generation_attempts AS attempts
                    LEFT JOIN execution_attempts AS execution
                      ON execution.attempt_id = attempts.attempt_id
@@ -4738,7 +5407,13 @@ resource.reason AS resource_reason
             )
             job = self._job_from_row(job_row)
             job_payload = job.to_dict()
-            attempts = tuple(self._attempt_from_row(row) for row in attempt_rows)
+            attempts = []
+            for row in attempt_rows:
+                attempt = self._attempt_from_row(row).to_dict()
+                evidence = self._decode_recovery_evidence(connection, row)
+                if evidence is not None:
+                    attempt["recovery_evidence"] = evidence
+                attempts.append(attempt)
             artifact = None if artifact_row is None else self._artifact_from_row(artifact_row)
             execution_status = (
                 str(job_row["execution_status"])
@@ -4751,7 +5426,7 @@ resource.reason AS resource_reason
             current_attempt_id = job_row["current_attempt_id"]
             if current_attempt_id is not None:
                 execution_row = connection.execute(
-                    """SELECT executions.*,
+                    """SELECT executions.*, admitted.adapter_id,
                               admitted.adapter_configuration_json AS adapter_configuration_json
                        FROM backend_executions AS executions
                        JOIN generation_jobs AS admitted
@@ -4780,8 +5455,8 @@ resource.reason AS resource_reason
                 "output_slot": job.output_slot,
                 "output_slot_id": job.output_slot_id,
                 "effective_parameters": job_payload["effective_parameters"],
-                "attempt": None if not attempts else attempts[-1].to_dict(),
-                "attempts": [attempt.to_dict() for attempt in attempts],
+                "attempt": None if not attempts else attempts[-1],
+                "attempts": attempts,
                 "artifact": None if artifact is None else artifact.to_dict(),
                 "admission": (
                     None if admission_record is None else admission_record.to_dict()
