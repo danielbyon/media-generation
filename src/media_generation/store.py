@@ -39,6 +39,7 @@ from .domain import (
     GenerationArtifact,
     ImportedArtifact,
     ArtifactSource,
+    Project,
     GenerationAttempt,
     GenerationJob,
     GenerationRequest,
@@ -135,7 +136,7 @@ def _persisted_workflow_approval(value: object) -> Mapping[str, object]:
     return configuration["workflow_approval"]
 _WRITER_EPOCH = 10
 _WRITER_EPOCH_FUNCTION = "media_generation_writer_epoch"
-_CURRENT_SCHEMA_VERSION = 12
+_CURRENT_SCHEMA_VERSION = 13
 _METAL_RESTART_RECOVERY_SCHEMA = "media-generation.metal-restart-recovery"
 _METAL_RESTART_RECOVERY_VERSION = 1
 _METAL_RESTART_RECOVERY_REASON = "verified host restart"
@@ -258,6 +259,12 @@ _WRITER_GUARDS = (
 ("generation_batches", "UPDATE"),
 ("generation_batch_slots", "INSERT"),
 ("generation_batch_slots", "UPDATE"),
+    ("projects", "INSERT"),
+    ("project_references", "INSERT"),
+    ("web_owner_credentials", "INSERT"),
+    ("web_owner_credentials", "UPDATE"),
+    ("web_sessions", "INSERT"),
+    ("web_sessions", "DELETE"),
 )
 
 
@@ -515,6 +522,34 @@ _GENERATION_ARTIFACTS_DDL = """CREATE TABLE generation_artifacts (
         REFERENCES generation_attempts(job_id, attempt_id)
 )"""
 
+_PROJECTS_DDL = """CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL CHECK (length(trim(name)) BETWEEN 1 AND 120),
+    created_at TEXT NOT NULL
+)"""
+
+_PROJECT_REFERENCES_DDL = """CREATE TABLE project_references (
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    artifact_id TEXT NOT NULL REFERENCES generation_artifacts(artifact_id),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, artifact_id)
+)"""
+
+_WEB_OWNER_CREDENTIALS_DDL = """CREATE TABLE web_owner_credentials (
+    singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+    password_hash TEXT NOT NULL,
+    credential_version INTEGER NOT NULL CHECK (credential_version >= 1),
+    updated_at TEXT NOT NULL
+)"""
+
+_WEB_SESSIONS_DDL = """CREATE TABLE web_sessions (
+    token_hash TEXT PRIMARY KEY CHECK (length(token_hash) = 64),
+    csrf_token TEXT NOT NULL,
+    credential_version INTEGER NOT NULL CHECK (credential_version >= 1),
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL CHECK (expires_at > created_at)
+)"""
+
 _ARTIFACT_EDGES_DDL = """CREATE TABLE artifact_edges (
     source_id TEXT NOT NULL REFERENCES generation_artifacts(artifact_id),
     target_id TEXT NOT NULL REFERENCES generation_artifacts(artifact_id),
@@ -544,7 +579,15 @@ _ARTIFACT_PUBLICATIONS_DDL = """CREATE TABLE artifact_publications (
     artifact_json TEXT,
     sources_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    error TEXT
+    error TEXT,
+    project_id TEXT REFERENCES projects(project_id),
+    reference_import_id TEXT,
+    request_sha256 TEXT CHECK (
+        request_sha256 IS NULL OR length(request_sha256) = 64
+    ),
+    CHECK ((reference_import_id IS NULL AND request_sha256 IS NULL)
+        OR (project_id IS NOT NULL AND reference_import_id IS NOT NULL
+            AND request_sha256 IS NOT NULL))
 )"""
 
 _ARTIFACT_INTEGRITY_DDL = """CREATE TABLE artifact_integrity (
@@ -599,6 +642,12 @@ _GENERATION_BATCH_SLOTS_DDL = """CREATE TABLE generation_batch_slots (
 
 _GENERATION_ARTIFACTS_JOB_INDEX_DDL = """CREATE INDEX generation_artifacts_job_idx
     ON generation_artifacts(job_id)"""
+
+_PROJECT_REFERENCE_IMPORT_INDEX_DDL = (
+    """CREATE UNIQUE INDEX project_reference_imports_unique_idx
+    ON artifact_publications(project_id, reference_import_id)
+    WHERE project_id IS NOT NULL AND reference_import_id IS NOT NULL"""
+)
 
 _GENERATION_BATCH_SLOTS_ORDER_INDEX_DDL = """CREATE INDEX generation_batch_slots_order_idx
     ON generation_batch_slots(batch_id, ordinal)"""
@@ -835,15 +884,19 @@ _EXECUTION_TABLE_DDL: dict[str, str] = {
 
 
 _CURRENT_TABLE_DDL: dict[str, str] = {
+    "projects": _PROJECTS_DDL,
     "generation_requests": _GENERATION_REQUESTS_DDL,
     "generation_jobs": _GENERATION_JOBS_DDL,
     "generation_attempts": _GENERATION_ATTEMPTS_DDL,
     "inference_requests": _INFERENCE_REQUESTS_DDL,
     "inference_attempt_results": _INFERENCE_ATTEMPT_RESULTS_DDL,
     "generation_artifacts": _GENERATION_ARTIFACTS_DDL,
+    "project_references": _PROJECT_REFERENCES_DDL,
     "artifact_edges": _ARTIFACT_EDGES_DDL,
     "artifact_publications": _ARTIFACT_PUBLICATIONS_DDL,
     "artifact_integrity": _ARTIFACT_INTEGRITY_DDL,
+    "web_owner_credentials": _WEB_OWNER_CREDENTIALS_DDL,
+    "web_sessions": _WEB_SESSIONS_DDL,
     "generation_batches": _GENERATION_BATCHES_DDL,
     "generation_batch_slots": _GENERATION_BATCH_SLOTS_DDL,
     **_EXECUTION_TABLE_DDL,
@@ -853,6 +906,7 @@ _CURRENT_TABLES = frozenset(_CURRENT_TABLE_DDL)
 
 _CURRENT_INDEX_DDL: dict[str, str] = {
     "generation_artifacts_job_idx": _GENERATION_ARTIFACTS_JOB_INDEX_DDL,
+    "project_reference_imports_unique_idx": _PROJECT_REFERENCE_IMPORT_INDEX_DDL,
     "generation_batch_slots_order_idx": _GENERATION_BATCH_SLOTS_ORDER_INDEX_DDL,
     "execution_jobs_queued_idx": _EXECUTION_JOBS_QUEUED_INDEX_DDL,
     "execution_attempts_running_idx": _EXECUTION_ATTEMPTS_RUNNING_INDEX_DDL,
@@ -4700,9 +4754,22 @@ END"""
             raise RuntimeError("publication is not ready for this artifact")
 
     def complete_import(self, artifact: ImportedArtifact, publication_id: str,
-                        sources: tuple[ArtifactSource, ...]) -> None:
-        """Expose an import and all of its lineage in one durable transaction."""
+                        sources: tuple[ArtifactSource, ...], *,
+                        project_id: str | None = None) -> None:
+        """Commit an import, its lineage, its project link, and journal state."""
         with self._connection(transaction=True) as connection:
+            publication = connection.execute(
+                """SELECT project_id, request_sha256 FROM artifact_publications
+                   WHERE publication_id = ? AND state = 'ready'""",
+                (publication_id,),
+            ).fetchone()
+            if publication is None:
+                raise RuntimeError("import publication is not ready")
+            journal_project_id = publication["project_id"]
+            if journal_project_id != project_id:
+                raise RuntimeError("import publication project identity changed")
+            if project_id is not None and publication["request_sha256"] != artifact.sha256:
+                raise RuntimeError("import bytes do not match the durable request identity")
             connection.execute("""INSERT INTO generation_artifacts
                 (artifact_id, path, media_type, image_format, width, height, file_size,
                  sha256, created_at, origin, import_provenance_json)
@@ -4711,6 +4778,12 @@ END"""
                  artifact.width, artifact.height, artifact.file_size, artifact.sha256,
                  artifact.created_at, _json(artifact.to_dict()["import_provenance"])))
             self._insert_sources(connection, artifact.artifact_id, sources)
+            if project_id is not None:
+                connection.execute(
+                    """INSERT INTO project_references
+                       (project_id, artifact_id, created_at) VALUES (?, ?, ?)""",
+                    (project_id, artifact.artifact_id, artifact.created_at),
+                )
             self._commit_publication_row(connection, publication_id, artifact.artifact_id)
 
     def create_publication(
@@ -4971,6 +5044,172 @@ END"""
         with self._connection() as connection:
             return [self._artifact_from_row(row) for row in connection.execute(
                 "SELECT * FROM generation_artifacts ORDER BY created_at, artifact_id")]
+
+    def create_project(self, project: Project) -> None:
+        """Persist a new Project identity."""
+        with self._connection(transaction=True) as connection:
+            connection.execute(
+                "INSERT INTO projects (project_id, name, created_at) VALUES (?, ?, ?)",
+                (project.project_id, project.name, project.created_at),
+            )
+
+    def get_project(self, project_id: str) -> Project:
+        """Load one Project or raise the standard not-found error."""
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT project_id, name, created_at FROM projects WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+        if row is None:
+            raise RecordNotFoundError(f"project not found: {project_id}")
+        return Project(str(row["project_id"]), str(row["name"]), str(row["created_at"]))
+
+    def list_projects(self) -> list[Project]:
+        """List Projects in stable creation order."""
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT project_id, name, created_at FROM projects "
+                "ORDER BY created_at, project_id"
+            ).fetchall()
+        return [
+            Project(str(row["project_id"]), str(row["name"]), str(row["created_at"]))
+            for row in rows
+        ]
+
+    def project_reference_import(
+        self, project_id: str, operation_id: str
+    ) -> dict[str, object] | None:
+        """Find a Project's narrowly scoped reference import operation."""
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT * FROM artifact_publications
+                   WHERE project_id = ? AND reference_import_id = ?""",
+                (project_id, operation_id),
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def project_reference_artifacts(
+        self, project_id: str
+    ) -> list[GenerationArtifact | ImportedArtifact]:
+        """List committed reference artifacts associated with a Project."""
+        self.get_project(project_id)
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT artifacts.* FROM project_references AS project_links
+                   JOIN generation_artifacts AS artifacts
+                     ON artifacts.artifact_id = project_links.artifact_id
+                   WHERE project_links.project_id = ?
+                   ORDER BY project_links.created_at, project_links.artifact_id""",
+                (project_id,),
+            ).fetchall()
+        return [self._artifact_from_row(row) for row in rows]
+
+    def get_project_reference_artifact(
+        self, project_id: str, artifact_id: str
+    ) -> GenerationArtifact | ImportedArtifact:
+        """Load an artifact only when its Project association is committed."""
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT artifacts.* FROM project_references AS project_links
+                   JOIN generation_artifacts AS artifacts
+                     ON artifacts.artifact_id = project_links.artifact_id
+                   WHERE project_links.project_id = ?
+                     AND project_links.artifact_id = ?""",
+                (project_id, artifact_id),
+            ).fetchone()
+        if row is None:
+            raise RecordNotFoundError("Project reference artifact not found")
+        return self._artifact_from_row(row)
+
+    def set_owner_credential(self, password_hash: str, updated_at: str) -> int:
+        """Replace the owner password and revoke sessions in one transaction."""
+        if not password_hash:
+            raise ValueError("password hash must not be empty")
+        with self._connection(transaction=True) as connection:
+            current = connection.execute(
+                "SELECT credential_version FROM web_owner_credentials "
+                "WHERE singleton_id = 1"
+            ).fetchone()
+            version = 1 if current is None else int(current["credential_version"]) + 1
+            connection.execute(
+                """INSERT INTO web_owner_credentials
+                   (singleton_id, password_hash, credential_version, updated_at)
+                   VALUES (1, ?, ?, ?)
+                   ON CONFLICT(singleton_id) DO UPDATE SET
+                       password_hash = excluded.password_hash,
+                       credential_version = excluded.credential_version,
+                       updated_at = excluded.updated_at""",
+                (password_hash, version, updated_at),
+            )
+            connection.execute("DELETE FROM web_sessions")
+        return version
+
+    def owner_credential(self) -> dict[str, object] | None:
+        """Return the current password hash and its revocation version."""
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT password_hash, credential_version, updated_at
+                   FROM web_owner_credentials WHERE singleton_id = 1"""
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def create_session_if_current_version(
+        self,
+        token_hash: str,
+        csrf_token: str,
+        credential_version: int,
+        created_at: str,
+        expires_at: str,
+    ) -> bool:
+        """Insert a session only if its verified password version is current."""
+        with self._connection(transaction=True) as connection:
+            current = connection.execute(
+                "SELECT credential_version FROM web_owner_credentials "
+                "WHERE singleton_id = 1"
+            ).fetchone()
+            if current is None or int(current["credential_version"]) != credential_version:
+                return False
+            connection.execute(
+                """INSERT INTO web_sessions
+                   (token_hash, csrf_token, credential_version, created_at, expires_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (token_hash, csrf_token, credential_version, created_at, expires_at),
+            )
+        return True
+
+    def get_web_session(self, token_hash: str, now: str) -> dict[str, object] | None:
+        """Return a live session only while its credential version is current."""
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT sessions.* FROM web_sessions AS sessions
+                   JOIN web_owner_credentials AS credentials
+                     ON credentials.singleton_id = 1
+                    AND credentials.credential_version = sessions.credential_version
+                   WHERE sessions.token_hash = ? AND sessions.expires_at > ?""",
+                (token_hash, now),
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def revoke_web_session(self, token_hash: str) -> None:
+        """Remove one bearer session by its stored token digest."""
+        with self._connection(transaction=True) as connection:
+            connection.execute(
+                "DELETE FROM web_sessions WHERE token_hash = ?", (token_hash,)
+            )
+
+    def cleanup_expired_web_sessions(self, now: str, *, limit: int = 100) -> int:
+        """Delete at most 100 expired sessions during an authentication request."""
+        if not 1 <= limit <= 100:
+            raise ValueError("session cleanup limit must be between 1 and 100")
+        with self._connection(transaction=True) as connection:
+            result = connection.execute(
+                """DELETE FROM web_sessions WHERE token_hash IN (
+                       SELECT token_hash FROM web_sessions
+                       WHERE expires_at <= ? ORDER BY expires_at LIMIT ?
+                   )""",
+                (now, limit),
+            )
+        return result.rowcount
 
     def record_integrity(self, artifact_id: str, status: str, timestamp: str, detail: str | None) -> None:
         """Keep current observations separately from immutable provenance."""

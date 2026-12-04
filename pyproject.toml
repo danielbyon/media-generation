@@ -7,16 +7,27 @@ name = "media-generation"
 version = "0.1.0"
 description = "A local, engine-neutral media generation and inference service"
 requires-python = ">=3.14"
-dependencies = ["Pillow>=13.0.0", "jsonschema>=4.23,<5"]
+dependencies = [
+    "Pillow>=13.0.0",
+    "jsonschema>=4.23,<5",
+    "fastapi>=0.165.1,<1",
+    "starlette>=1.10.0,<2",
+    "pwdlib[argon2]>=0.2,<1",
+    "python-multipart>=0.0.20,<1",
+    "uvicorn>=0.34,<1",
+]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "httpx2>=2"]
 
 [project.scripts]
 media-generation = "media_generation.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+media_generation = ["web_static/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

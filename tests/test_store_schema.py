@@ -232,7 +232,7 @@ def test_current_schema_contains_batch_tables_and_writer_guards(tmp_path: Path) 
     SQLiteStore(database)
 
     objects = _objects(database)
-    assert _CURRENT_SCHEMA_VERSION == 12
+    assert _CURRENT_SCHEMA_VERSION == 13
     assert {"generation_batches", "generation_batch_slots"} <= objects["table"]
     batch_guards = {
         SQLiteStore._writer_guard_sql(table, operation)[0]
@@ -838,4 +838,39 @@ def test_incompatible_writer_epoch_guard_blocks_mutation(tmp_path: Path) -> None
             connection.execute(
                 "UPDATE generation_jobs SET updated_at = 'stale' WHERE job_id = ?",
                 (queued.job_id,),
+            )
+
+
+def test_writer_epoch_guards_cover_project_and_web_state_writes() -> None:
+    """Every new persistent web table guards its supported mutations."""
+    expected = {
+        ("projects", "INSERT"),
+        ("project_references", "INSERT"),
+        ("web_owner_credentials", "INSERT"),
+        ("web_owner_credentials", "UPDATE"),
+        ("web_sessions", "INSERT"),
+        ("web_sessions", "DELETE"),
+    }
+
+    assert expected <= set(_WRITER_GUARDS)
+
+
+def test_incompatible_writer_epoch_guard_blocks_project_creation(
+    tmp_path: Path,
+) -> None:
+    """A stale writer cannot create Project state in a current database."""
+    database = tmp_path / "studio.sqlite3"
+    SQLiteStore(database)
+
+    with sqlite3.connect(database) as connection:
+        connection.create_function(
+            _WRITER_EPOCH_FUNCTION,
+            0,
+            lambda: _WRITER_EPOCH - 1,
+            deterministic=True,
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="stale media-generation writer"):
+            connection.execute(
+                "INSERT INTO projects (project_id, name, created_at) "
+                "VALUES ('proj_stale', 'Stale Project', '2026-01-01T00:00:00Z')"
             )

@@ -9,7 +9,7 @@ export CLI
 
 LOCK_RUNNER = "$$PYTHON" scripts/with_worktree_lock.py --
 
-.PHONY: help setup install test smoke check clean clean-dry-run clean-deep
+.PHONY: help setup install test smoke check frontend-install frontend-build frontend-check clean clean-dry-run clean-deep
 
 help:
 	@echo "Usage: make <target>"
@@ -20,6 +20,9 @@ help:
 	@echo "  test            Run the full pytest suite."
 	@echo "  smoke           Run the installed media-generation CLI help command."
 	@echo "  check           Run test and smoke as the aggregate validation gate."
+	@echo "  frontend-install Install locked frontend dependencies with npm ci."
+	@echo "  frontend-build   Type-check and build the packaged React frontend."
+	@echo "  frontend-check   Build the frontend and run Playwright against an installed wheel."
 	@echo "  clean           Remove verified regenerable outputs through scripts/clean.py."
 	@echo "  clean-dry-run   Show the cleanup plan without changing files."
 	@echo "  clean-deep      Prompt to remove a validated worktree-local .venv."
@@ -40,6 +43,15 @@ smoke:
 	@cli="$$CLI"; if [ -z "$$cli" ]; then cli="$$(dirname "$$(command -v "$$PYTHON")")/media-generation"; fi; exec $(LOCK_RUNNER) "$$cli" --help
 
 check: test smoke
+
+frontend-install:
+	@cd frontend && npm ci
+
+frontend-build:
+	@cd frontend && npm run typecheck && npm run build
+
+frontend-check: frontend-build
+	@cd frontend && PYTHON="$$(cd .. && "$$PYTHON" -c 'import sys; print(sys.executable)')" npm run test:e2e
 
 clean:
 	@"$$PYTHON" scripts/clean.py
