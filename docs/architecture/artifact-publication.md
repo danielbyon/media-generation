@@ -10,18 +10,24 @@ SQLite.
 
 The current generated-artifact record retains its job, attempt, output slot,
 metadata, identity, and public JSON shape. An imported record has no generation
-job, attempt, or output slot; it retains the explicitly approved source root,
-relative filename, observed source identity and timestamps, and import time.
-The source bytes are copied unchanged, including metadata and orientation.
-Later edits to the source file cannot change the stored artifact.
+job, attempt, or output slot. A CLI import records the approved source root,
+relative filename, observed source identity and timestamps, and import time. A
+browser reference import records its Project, operation ID, and upload digest
+in the publication journal. Both paths publish the original encoded bytes,
+including metadata and orientation. Later edits to the source file or upload
+cannot change the stored artifact.
 
-The current schema is `user_version = 11`. A new database creates artifact,
-lineage, publication, execution, backend-evidence, privacy, admission, and
-batch-coordination structures directly in one transaction. An existing
-database reopens through a read-only connection and must match the complete
-current schema exactly. Older, newer, partial, malformed-current, and nonempty
-unversioned databases are rejected without mutation. There is no migration,
-backfill, historical publication repair, or old-job compatibility path.
+The current schema is `user_version = 13`. A new database creates artifact,
+lineage, publication, Project, Project-reference, owner-credential, browser-
+session, execution, backend-evidence, privacy, admission, and batch-coordination
+structures directly in one transaction. A browser reference publication stores
+its Project ID, operation ID, and upload SHA-256 in the existing publication
+journal. A partial unique index scopes one operation ID to a Project. An
+existing database reopens through a read-only connection and must match the
+complete current schema exactly. Older, newer, partial, malformed-current, and
+nonempty unversioned databases are rejected without mutation. There is no
+migration, backfill, historical publication repair, or old-job compatibility
+path.
 
 Every current generation job has an `execution_jobs` sidecar with non-null
 privacy-compliance evidence and exactly one `execution_admissions` row. The
@@ -51,10 +57,12 @@ disposable development database only after explicit operator acceptance.
 
 The local CLI is an operator interface. `import --approved-root DIR --source NAME`
 explicitly grants read authority beneath DIR for that invocation. This is not a
-network authentication mechanism. A future remote interface must supply its own
-trusted root policy; it must not relay an untrusted user's chosen approved root.
-The Python `import_image` method has the same administrative responsibility.
-Generation requests continue to accept only Artifact IDs.
+network authentication mechanism. The browser interface accepts image bytes
+and a Project ID; it does not accept a client-selected root or source path. The
+Python `import_image` method retains the CLI's administrative responsibility.
+Generation requests continue to accept only Artifact IDs. The browser routes
+use the owner session, exact host and origin checks, CSRF tokens, and the
+publication flow described in [local web deployment](../deployment/local-web.md).
 
 Every source directory component, including ancestors of the approved root, is
 opened relative to a pinned descriptor with `O_NOFOLLOW`; directories also use
@@ -186,12 +194,15 @@ The publication sequence is:
 1. Commit a unique publication intent in SQLite, including destination identity,
    logical artifact identity, stage name, and real generation attribution when
    applicable. SQLite connections use `synchronous=FULL`.
-2. Exclusively create the private stage on the destination filesystem. Attach
-   its unique publication token as an extended attribute and sync it before
-   recording device and inode and syncing the directory. Both adapters and import
-   write directly to the pinned stream; they never reopen its pathname. The
-   recorded identity remains historical evidence and is not updated during
-   recovery.
+2. Exclusively create the private stage on the destination filesystem. Browser
+   multipart data is first spooled beneath the separate private staging path;
+   the durable publication stage and final hard link stay inside the media
+   root. Attach its unique publication token as an extended attribute and sync
+   it before recording device and inode and syncing the directory. Adapters and
+   CLI imports write through the pinned stream. Browser imports copy from the
+   private upload spool into that stream. No publisher reopens its stage by
+   pathname. The recorded identity remains historical evidence and is not
+   updated during recovery.
 3. Validate the complete image and digest, flush and sync the file, and commit
    validated artifact and ordered source descriptions as a `ready` journal.
 4. Hard-link the owned inode into its final name without overwriting an existing
@@ -199,8 +210,10 @@ The publication sequence is:
    and complete content, sync the file and containing directory, and recheck the
    destination identity.
 5. In one SQLite transaction, insert the artifact and edges, claim its output
-   slot, mark its real job and attempt successful if generated, and mark the
-   journal committed. Only this transaction makes the artifact retrievable.
+   slot, add the Project-reference link for a browser import, mark its real job
+   and attempt successful if generated, and mark the journal committed. Only
+   this transaction makes the artifact retrievable and exposes the Project
+   link.
 6. Atomically capture the private link into the owner-only
    `.artifact-cleanup` directory, sync both directories, then validate the
    captured inode and token before unlinking it there. A replacement captured in

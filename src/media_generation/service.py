@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
-import fcntl
+import sqlite3
 import threading
 import uuid
 from collections.abc import Mapping
@@ -37,7 +38,10 @@ from .domain import (
     GenerationJob,
     GenerationPlan,
     GenerationRequest,
+    Project,
+    ReferenceImportResult,
     ResolvedReference,
+    VerifiedImageSnapshot,
 )
 from .darwin import boot_identity
 from .errors import (
@@ -49,9 +53,11 @@ from .errors import (
     ArtifactIntegrityError,
     IdempotencyConflictError,
     InputValidationError,
+    PublicationError,
     PublicationIncompleteError,
     PrivacyComplianceError,
     RecordNotFoundError,
+    ReferenceImportConflictError,
     ResourceBusyError,
     RetryableGenerationError,
     UnsupportedCapabilityError,
@@ -97,6 +103,8 @@ from .supervisor import (
 )
 from .images import ImageInfo, open_approved_source, copy_source
 from .publication import PublicationManager, Checkpoint
+
+MAX_REFERENCE_IMAGE_BYTES = 32 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -367,6 +375,9 @@ class GenerationService:
             self._require_privacy_pass = require_privacy_pass
         self._current_privacy_snapshot()
         self._store = SQLiteStore(database_path)
+        self._project_reference_imports_blocked = threading.Event()
+        # Pair reference-import admission with publication failures and recovery.
+        self._project_reference_import_lock = threading.Lock()
         self.output_directory = output_directory.expanduser().resolve()
         self._lease = timedelta(seconds=lease_seconds)
         self._heartbeat_seconds = heartbeat_seconds
@@ -381,6 +392,11 @@ class GenerationService:
     def admission_profile(self) -> AdmissionProfile | None:
         """Return the validated capacity profile selected for new jobs."""
         return self._admission_profile
+
+    @property
+    def project_reference_imports_blocked(self) -> bool:
+        """Return whether this process must wait for publication recovery."""
+        return self._project_reference_imports_blocked.is_set()
 
     @property
     def execution_identity(self) -> dict[str, object]:
@@ -704,7 +720,7 @@ class GenerationService:
             if state == "quarantined":
                 return self._resource_result("attention_required")
             if state == "available":
-                report = self._publication.reconcile()
+                report = self.reconcile()
                 result = self._resource_result(
                     "attention_required"
                     if report.get("status") == "attention_required"
@@ -822,7 +838,7 @@ class GenerationService:
         if publication is not None and publication["state"] == "ready":
             publication_id = str(publication["publication_id"])
             if self._store.publication_authority_current(publication_id):
-                self._publication.reconcile()
+                self.reconcile()
                 snapshot = self._store.get_provenance(job_id)
                 if snapshot["status"] == "succeeded":
                     return self._resource_result("recovered")
@@ -1822,9 +1838,225 @@ class GenerationService:
         """Inspect ordered parents and children of a logical artifact."""
         return self._store.get_lineage(artifact_id)
 
+    def create_project(self, name: str) -> Project:
+        """Create one Project with a stable local identity."""
+        project = Project(_new_id("proj"), name, _now())
+        self._store.create_project(project)
+        return project
+
+    def get_project(self, project_id: str) -> Project:
+        """Load one Project from the authoritative application store."""
+        return self._store.get_project(project_id)
+
+    def list_projects(self) -> list[Project]:
+        """List Projects in stable creation order."""
+        return self._store.list_projects()
+
+    def project_reference_artifacts(
+        self, project_id: str
+    ) -> list[GenerationArtifact | ImportedArtifact]:
+        """List artifacts attached to one Project."""
+        return self._store.project_reference_artifacts(project_id)
+
+    @staticmethod
+    def _digest_reference_upload(source: BinaryIO) -> tuple[str, int]:
+        """Hash a seekable multipart spool while enforcing the image byte limit."""
+        try:
+            source.seek(0)
+        except (AttributeError, OSError) as error:
+            raise InputValidationError("reference upload must be seekable") from error
+        digest = hashlib.sha256()
+        size = 0
+        while chunk := source.read(256 * 1024):
+            if not isinstance(chunk, bytes):
+                raise InputValidationError("reference upload returned invalid bytes")
+            size += len(chunk)
+            if size > MAX_REFERENCE_IMAGE_BYTES:
+                raise InputValidationError("reference image exceeds the 32 MiB limit")
+            digest.update(chunk)
+        source.seek(0)
+        return digest.hexdigest(), size
+
+    def _reference_import_result(
+        self,
+        project_id: str,
+        operation_id: str,
+        publication: dict[str, object],
+        *,
+        request_sha256: str | None = None,
+    ) -> ReferenceImportResult:
+        if (
+            publication.get("project_id") != project_id
+            or publication.get("reference_import_id") != operation_id
+        ):
+            raise InputValidationError("reference import operation identity changed")
+        if (
+            request_sha256 is not None
+            and publication.get("request_sha256") != request_sha256
+        ):
+            raise ReferenceImportConflictError()
+        state = str(publication["state"])
+        if state == "committed":
+            artifact = self._store.get_artifact(str(publication["artifact_id"]))
+            if not isinstance(artifact, ImportedArtifact):
+                raise InputValidationError("Project reference journal has no imported artifact")
+            return ReferenceImportResult(operation_id, "committed", artifact)
+        if state == "abandoned":
+            return ReferenceImportResult(operation_id, "abandoned")
+        if state in {"allocated", "ready"}:
+            if publication.get("error"):
+                return ReferenceImportResult(operation_id, "unresolved")
+            return ReferenceImportResult(operation_id, "pending")
+        return ReferenceImportResult(operation_id, "unresolved")
+
+    def import_project_reference(
+        self, project_id: str, operation_id: str, source: BinaryIO
+    ) -> ReferenceImportResult:
+        """Publish one browser upload under a Project-scoped operation ID."""
+        if self._project_reference_imports_blocked.is_set():
+            raise PublicationError("reference imports are paused until recovery")
+        self._store.get_project(project_id)
+        try:
+            normalized_operation_id = str(uuid.UUID(operation_id))
+        except (AttributeError, TypeError, ValueError) as error:
+            raise InputValidationError("reference import ID must be a UUID") from error
+        if normalized_operation_id != operation_id:
+            raise InputValidationError("reference import ID must use canonical UUID form")
+        request_sha256, _ = self._digest_reference_upload(source)
+        with self._project_reference_import_lock:
+            if self._project_reference_imports_blocked.is_set():
+                raise PublicationError("reference imports are paused until recovery")
+            return self._publish_project_reference_locked(
+                project_id, operation_id, source, request_sha256
+            )
+
+    def _publish_project_reference_locked(
+        self,
+        project_id: str,
+        operation_id: str,
+        source: BinaryIO,
+        request_sha256: str,
+    ) -> ReferenceImportResult:
+        """Return or publish one upload while reference-import admission is held."""
+        existing = self._store.project_reference_import(project_id, operation_id)
+        if existing is not None:
+            return self._reference_import_result(
+                project_id,
+                operation_id,
+                existing,
+                request_sha256=request_sha256,
+            )
+
+        artifact_id = _new_id("art")
+        provenance = {
+            "source": "project-reference-upload",
+            "project_id": project_id,
+            "reference_import_id": operation_id,
+            "imported_at": _now(),
+        }
+
+        def copy_upload(_destination: Path, staged: BinaryIO) -> None:
+            source.seek(0)
+            digest = hashlib.sha256()
+            size = 0
+            while chunk := source.read(256 * 1024):
+                size += len(chunk)
+                if size > MAX_REFERENCE_IMAGE_BYTES:
+                    raise InputValidationError(
+                        "reference image exceeds the 32 MiB limit"
+                    )
+                digest.update(chunk)
+                staged.write(chunk)
+            if digest.hexdigest() != request_sha256:
+                raise InputValidationError("reference upload changed while being staged")
+
+        def make_artifact(info: ImageInfo, destination: Path) -> ImportedArtifact:
+            return ImportedArtifact(
+                artifact_id=artifact_id,
+                path=str(destination),
+                media_type=info.media_type,
+                image_format=info.image_format,
+                width=info.width,
+                height=info.height,
+                file_size=info.file_size,
+                sha256=info.sha256,
+                created_at=_now(),
+                import_provenance=provenance,
+            )
+
+        try:
+            artifact = self._publication.publish(
+                copy_upload,
+                make_artifact,
+                artifact_id=artifact_id,
+                project_id=project_id,
+                reference_import_id=operation_id,
+                request_sha256=request_sha256,
+            )
+        except sqlite3.IntegrityError:
+            # A concurrent request may have committed the same operation after
+            # the preflight lookup. The unique partial index owns that race.
+            existing = self._store.project_reference_import(project_id, operation_id)
+            if existing is None:
+                raise
+            return self._reference_import_result(
+                project_id,
+                operation_id,
+                existing,
+                request_sha256=request_sha256,
+            )
+        except PublicationError:
+            existing = self._store.project_reference_import(project_id, operation_id)
+            if existing is None:
+                self._project_reference_imports_blocked.set()
+                raise
+            result = self._reference_import_result(
+                project_id,
+                operation_id,
+                existing,
+                request_sha256=request_sha256,
+            )
+            if result.state == "pending":
+                self._store.update_publication(
+                    str(existing["publication_id"]),
+                    error="publication outcome requires reconciliation",
+                )
+                self._project_reference_imports_blocked.set()
+                return ReferenceImportResult(operation_id, "unresolved")
+            if result.state == "unresolved":
+                self._project_reference_imports_blocked.set()
+            return result
+        if not isinstance(artifact, ImportedArtifact):
+            raise InputValidationError("Project reference publication was not an import")
+        return ReferenceImportResult(operation_id, "committed", artifact)
+
+    def get_project_reference_import(
+        self, project_id: str, operation_id: str
+    ) -> ReferenceImportResult | None:
+        """Read one Project reference operation without modifying its state."""
+        self._store.get_project(project_id)
+        publication = self._store.project_reference_import(project_id, operation_id)
+        if publication is None:
+            return None
+        return self._reference_import_result(project_id, operation_id, publication)
+
+    def get_project_reference_image(
+        self, project_id: str, artifact_id: str
+    ) -> VerifiedImageSnapshot:
+        """Read verified bounded bytes for an artifact linked to the Project."""
+        return self._publication.verified_reference_snapshot(
+            project_id, artifact_id, max_bytes=MAX_REFERENCE_IMAGE_BYTES
+        )
+
     def reconcile(self) -> dict[str, object]:
         """Recover owned publications and report unresolved storage conditions."""
-        return self._publication.reconcile()
+        with self._project_reference_import_lock:
+            report = self._publication.reconcile()
+            if report.get("status") == "complete":
+                self._project_reference_imports_blocked.clear()
+            else:
+                self._project_reference_imports_blocked.set()
+            return report
 
     @staticmethod
     def lookup_existing_idempotency_key(

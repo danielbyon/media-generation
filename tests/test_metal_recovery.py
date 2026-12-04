@@ -86,17 +86,17 @@ def _prepare(store, claim, **changes):
     return store.prepare_metal_restart_recovery(**arguments)
 
 
-def test_schema_12_has_write_once_recovery_evidence(tmp_path: Path) -> None:
+def test_schema_13_has_write_once_recovery_evidence(tmp_path: Path) -> None:
     path = tmp_path / "studio.sqlite3"
     SQLiteStore(path)
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (12,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (13,)
         columns = {row[1] for row in connection.execute("PRAGMA table_info(execution_attempts)")}
         assert "recovery_evidence_json" in columns
-        connection.execute("PRAGMA user_version = 11")
+        connection.execute("PRAGMA user_version = 12")
     before = path.read_bytes()
     for read_only in (True, False):
-        with pytest.raises(RuntimeError, match="expected 12"):
+        with pytest.raises(RuntimeError, match="expected 13"):
             SQLiteStore(path, read_only=read_only)
         assert path.read_bytes() == before
 

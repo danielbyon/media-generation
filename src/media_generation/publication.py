@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fcntl
 import errno
+import hashlib
 import json
 import os
 import stat
@@ -20,7 +21,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterator
 
-from .domain import ArtifactSource, GenerationArtifact, ImportedArtifact
+from .domain import (
+    ArtifactSource,
+    GenerationArtifact,
+    ImportedArtifact,
+    VerifiedImageSnapshot,
+)
 from .errors import InputValidationError, PublicationError
 from .images import ImageInfo, validate_image
 from .store import SQLiteStore
@@ -369,7 +375,10 @@ class PublicationManager:
                 *, artifact_id: str, sources: tuple[ArtifactSource, ...] = (),
                job_id: str | None = None, attempt_id: str | None = None,
                attempt_owner_id: str | None = None,
-               claim_epoch: int | None = None) -> Artifact:
+               claim_epoch: int | None = None,
+               project_id: str | None = None,
+               reference_import_id: str | None = None,
+               request_sha256: str | None = None) -> Artifact:
         """Write and publish one image, retaining any uncertain durable publication.
 
         The writer receives a preallocated private file. It must write that file
@@ -377,6 +386,13 @@ class PublicationManager:
         return the committed artifact; uncertain precommit outcomes are left for
         explicit reconciliation and never converted into a failed success.
         """
+        reference_identity = (project_id, reference_import_id, request_sha256)
+        if any(value is not None for value in reference_identity) and (
+            any(value is None for value in reference_identity)
+            or len(str(request_sha256)) != 64
+            or any(character not in "0123456789abcdef" for character in str(request_sha256))
+        ):
+            raise ValueError("Project reference publication identity is incomplete")
         with self._locked(publishing=True) as directory:
             publication_id = 'pub_' + uuid.uuid4().hex
             identity = os.fstat(directory)
@@ -387,6 +403,9 @@ class PublicationManager:
                 'stage_name': f'.{publication_id}.stage', 'state': 'allocated',
                 'job_id': job_id, 'attempt_id': attempt_id,
                 'sources_json': json.dumps([source.to_dict() for source in sources]),
+                'project_id': project_id,
+                'reference_import_id': reference_import_id,
+                'request_sha256': request_sha256,
                 'created_at': now(),
             }
             self.store.create_publication(
@@ -417,6 +436,16 @@ class PublicationManager:
                     self._assert_publication_authority(publication_id)
                     if not self._owned(directory, str(record['stage_name']), record):
                         raise PublicationError('writer replaced its private staging file')
+                    if request_sha256 is not None:
+                        staged.seek(0)
+                        staged_digest = hashlib.sha256()
+                        for chunk in iter(lambda: staged.read(1024 * 1024), b''):
+                            staged_digest.update(chunk)
+                        staged.seek(0)
+                        if staged_digest.hexdigest() != request_sha256:
+                            raise InputValidationError(
+                                'uploaded bytes changed while staging the reference image'
+                            )
                     self.checkpoint('before_validation')
                     self._assert_publication_authority(publication_id)
                     info = validate_image(staged)
@@ -488,6 +517,7 @@ class PublicationManager:
         self, directory: int, name: str, artifact: Artifact, *,
         expected_identity: tuple[int, int] | None = None,
         stage_token: bytes | None = None,
+        max_bytes: int | None = None,
     ) -> Iterator[tuple[BinaryIO, os.stat_result]]:
         """Open and verify one named image relative to an authoritative directory."""
         descriptor = os.open(
@@ -498,6 +528,7 @@ class PublicationManager:
         with os.fdopen(descriptor, 'rb') as content:
             observed = os.fstat(content.fileno())
             if (not stat.S_ISREG(observed.st_mode)
+                    or (max_bytes is not None and observed.st_size > max_bytes)
                     or (expected_identity is not None
                         and not self._matches_recorded_identity(
                             observed,
@@ -526,6 +557,13 @@ class PublicationManager:
         ):
             raise PublicationError('publication belongs to a different destination inode')
         artifact = self._artifact(record)
+        if record.get('request_sha256') is not None and (
+            not isinstance(artifact, ImportedArtifact)
+            or artifact.sha256 != record['request_sha256']
+            or record.get('project_id') is None
+            or record.get('reference_import_id') is None
+        ):
+            raise PublicationError('reference import identity does not match its artifact')
         final_name = str(record['final_name'])
         if final_name != Path(artifact.path).name or Path(artifact.path).parent != self.root:
             raise PublicationError('publication path is not its authoritative destination')
@@ -585,7 +623,60 @@ class PublicationManager:
                     ),
                 )
             else:
-                self.store.complete_import(artifact, str(record['publication_id']), sources)
+                self.store.complete_import(
+                    artifact,
+                    str(record['publication_id']),
+                    sources,
+                    project_id=(
+                        None if record.get('project_id') is None
+                        else str(record['project_id'])
+                    ),
+                )
+
+    def verified_reference_snapshot(
+        self, project_id: str, artifact_id: str, *, max_bytes: int
+    ) -> VerifiedImageSnapshot:
+        """Return bounded verified bytes for an artifact linked to the Project."""
+        artifact = self.store.get_project_reference_artifact(project_id, artifact_id)
+        publication = self.store.publication_for_artifact(artifact_id)
+        if (
+            publication is None
+            or publication['state'] != 'committed'
+            or publication.get('project_id') != project_id
+            or publication.get('request_sha256') != artifact.sha256
+            or Path(str(publication['root'])) != self.root
+            or Path(artifact.path).parent != self.root
+            or Path(artifact.path).name != publication['final_name']
+        ):
+            raise PublicationError('Project reference publication is not authoritative')
+        if artifact.file_size > max_bytes:
+            raise PublicationError('Project reference image exceeds the response limit')
+        with self._locked() as directory:
+            with self._verified_image(
+                directory,
+                str(publication['final_name']),
+                artifact,
+                expected_identity=(publication['stage_dev'], publication['stage_ino']),
+                stage_token=str(publication['publication_id']).encode('ascii'),
+                max_bytes=max_bytes,
+            ) as (content, observed):
+                content.seek(0)
+                data = content.read(max_bytes + 1)
+                current = os.fstat(content.fileno())
+                path_now = os.stat(
+                    str(publication['final_name']),
+                    dir_fd=directory,
+                    follow_symlinks=False,
+                )
+                if (
+                    len(data) != observed.st_size
+                    or len(data) > max_bytes
+                    or not self._same_file_snapshot(observed, current)
+                    or not self._same_file_snapshot(current, path_now)
+                    or hashlib.sha256(data).hexdigest() != artifact.sha256
+                ):
+                    raise PublicationError('Project reference changed while reading')
+        return VerifiedImageSnapshot(data, artifact.media_type, artifact.sha256)
 
     def integrity(self, artifact_id: str) -> dict[str, object]:
         """Observe current content without altering the immutable artifact record."""

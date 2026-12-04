@@ -9,12 +9,13 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Mapping
+from typing import Literal, Mapping
 
 from .errors import InputValidationError
 
 
 _ARTIFACT_ID = re.compile(r"^art_[0-9a-f]{32}$")
+_PROJECT_ID = re.compile(r"^proj_[0-9a-f]{32}$")
 _OUTPUT_SLOT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
@@ -323,6 +324,39 @@ class GenerationArtifact:
 
 
 @dataclass(frozen=True, slots=True)
+class Project:
+    """A named workspace that groups user-selected reference artifacts."""
+
+    project_id: str
+    name: str
+    created_at: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.project_id, str) or not _PROJECT_ID.fullmatch(
+            self.project_id
+        ):
+            raise InputValidationError("project id is invalid")
+        if not isinstance(self.name, str):
+            raise InputValidationError("project name must be a string")
+        normalized_name = unicodedata.normalize("NFC", self.name).strip()
+        if not normalized_name or len(normalized_name) > 120:
+            raise InputValidationError("project name must contain 1 to 120 characters")
+        if any(unicodedata.category(character).startswith("C") for character in normalized_name):
+            raise InputValidationError("project name must not contain control characters")
+        if not isinstance(self.created_at, str) or not self.created_at.strip():
+            raise InputValidationError("project creation time is invalid")
+        object.__setattr__(self, "name", normalized_name)
+
+    def to_dict(self) -> dict[str, str]:
+        """Return the public project identity and display name."""
+        return {
+            "project_id": self.project_id,
+            "name": self.name,
+            "created_at": self.created_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class ImportedArtifact:
     """An independent image identity with operator-approved import provenance."""
 
@@ -349,6 +383,24 @@ class ImportedArtifact:
             "sha256": self.sha256, "created_at": self.created_at,
             "import_provenance": _thaw(self.import_provenance),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class ReferenceImportResult:
+    """Expose the durable state of one Project reference upload operation."""
+
+    operation_id: str
+    state: Literal["committed", "pending", "abandoned", "unresolved"]
+    artifact: ImportedArtifact | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedImageSnapshot:
+    """Hold bounded image bytes verified from one authoritative file descriptor."""
+
+    data: bytes
+    media_type: str
+    sha256: str
 
 
 @dataclass(frozen=True, slots=True)

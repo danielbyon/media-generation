@@ -7,7 +7,7 @@ database and private staging directory on local, access-controlled storage.
 The T05 privacy check verifies the application's effective runtime settings;
 the worker account still has the operating system permissions granted to it.
 
-Schema 11 has no migration from earlier releases. Keep each database,
+Schema 13 has no migration from earlier releases. Keep each database,
 artifact directory, and unresolved attempt record with the release that wrote
 it. Restore those pieces together during rollback. The owner must separately
 authorize retiring an earlier installation or archiving its state.

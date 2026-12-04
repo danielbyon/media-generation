@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import hashlib
+import ipaddress
 import json
 import sqlite3
 import sys
@@ -265,6 +267,41 @@ def _absolute_path_argument(value: str) -> Path:
     return path
 
 
+def _add_protected_qualification_arguments(
+    command: argparse.ArgumentParser,
+) -> None:
+    """Require the owner to identify the existing qualification resources."""
+    command.add_argument(
+        "--protected-qualification-db",
+        required=True,
+        type=_absolute_path_argument,
+        help="existing qualification database path excluded from app storage",
+    )
+    command.add_argument(
+        "--protected-qualification-media-dir",
+        required=True,
+        type=_absolute_path_argument,
+        help="existing qualification media directory excluded from app storage",
+    )
+    command.add_argument(
+        "--protected-qualification-evidence-dir",
+        required=True,
+        type=_absolute_path_argument,
+        help="existing qualification evidence directory excluded from app storage",
+    )
+
+
+def _protected_qualification_paths(options: argparse.Namespace):
+    """Build the explicit owner-provided protection set for web storage."""
+    from .web import ProtectedQualificationPaths
+
+    return ProtectedQualificationPaths(
+        database=options.protected_qualification_db,
+        media=options.protected_qualification_media_dir,
+        evidence=options.protected_qualification_evidence_dir,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the documented local-only command surface."""
     parser = _JsonArgumentParser(
@@ -272,6 +309,31 @@ def build_parser() -> argparse.ArgumentParser:
         description="Submit and inspect local image, text, and vision work.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+
+    web_password = commands.add_parser(
+        "web-password",
+        help="set or reset the local browser owner password interactively",
+    )
+    web_password.add_argument("--db", required=True, type=Path)
+    _add_protected_qualification_arguments(web_password)
+
+    web = commands.add_parser("web", help="run the loopback local web application")
+    web.add_argument("--db", required=True, type=Path)
+    web.add_argument("--media-dir", required=True, type=Path)
+    web.add_argument("--staging-dir", required=True, type=Path)
+    _add_protected_qualification_arguments(web)
+    web.add_argument("--host", default="127.0.0.1")
+    web.add_argument("--port", type=int, default=8000)
+    web.add_argument(
+        "--public-origin",
+        help="canonical HTTPS origin for an owner-managed trusted reverse proxy",
+    )
+    web.add_argument(
+        "--trusted-proxy-ip",
+        action="append",
+        default=[],
+        help="trusted proxy IP or CIDR; repeat for multiple proxy addresses",
+    )
 
     submit = commands.add_parser("submit", help="persist and execute one generation request")
     submit.add_argument("--db", required=True, type=Path, help="SQLite database path")
@@ -583,6 +645,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
     parser = build_parser()
     options = parser.parse_args(arguments)
     try:
+        if options.command == "web-password":
+            return _run_web_password(options)
+        if options.command == "web":
+            return _run_web(options)
         if options.command == "inference":
             return _run_inference(options)
         if options.command == "candidate":
@@ -808,6 +874,101 @@ def main(arguments: Sequence[str] | None = None) -> int:
         return _write_error("admission_validation_error", str(error), 2)
     except (json.JSONDecodeError, UnicodeError, ValueError) as error:
         return _write_error("validation_error", f"invalid request JSON: {error}", 2)
+
+
+def _run_web_password(options: argparse.Namespace) -> int:
+    """Set the owner password without accepting it in process arguments."""
+    if not sys.stdin.isatty():
+        return _write_error(
+            "interactive_required",
+            "web-password must run in an interactive terminal",
+            2,
+        )
+    password = getpass.getpass("New owner password: ")
+    confirmation = getpass.getpass("Confirm new owner password: ")
+    if password != confirmation:
+        return _write_error("password_mismatch", "passwords did not match", 2)
+    from .store import SQLiteStore
+    from .web import prepare_application_database
+    from .web_auth import OwnerAuthenticator, validate_owner_password
+
+    try:
+        validate_owner_password(password)
+    except ValueError as error:
+        return _write_error("invalid_password", str(error), 2)
+
+    protected = _protected_qualification_paths(options)
+    database = prepare_application_database(
+        options.db,
+        protected_qualification_paths=protected,
+    )
+    version = OwnerAuthenticator(SQLiteStore(database)).set_password(password)
+    _write_json(
+        {"status": "updated", "credential_version": version},
+        sys.stdout,
+    )
+    return 0
+
+
+def _run_web(options: argparse.Namespace) -> int:
+    """Run Uvicorn on loopback with explicitly selected proxy trust."""
+    try:
+        bind_address = ipaddress.ip_address(options.host)
+    except ValueError as error:
+        raise InputValidationError("web host must be a loopback IP address") from error
+    if not bind_address.is_loopback:
+        raise InputValidationError("web host must be a loopback IP address")
+    if isinstance(options.port, bool) or not 1 <= options.port <= 65535:
+        raise InputValidationError("web port must be between 1 and 65535")
+    if options.public_origin and not options.public_origin.lower().startswith("https://"):
+        raise InputValidationError("public origin must use HTTPS")
+    if options.trusted_proxy_ip and not options.public_origin:
+        raise InputValidationError("trusted proxies require an HTTPS public origin")
+    trusted_proxies = []
+    for value in options.trusted_proxy_ip:
+        try:
+            network = ipaddress.ip_network(value, strict=False)
+        except ValueError as error:
+            raise InputValidationError(
+                "trusted proxy entries must be IP addresses or CIDRs"
+            ) from error
+        if network.prefixlen == 0:
+            raise InputValidationError("trusted proxy entries must identify a restricted network")
+        trusted_proxies.append(str(network))
+
+    if options.public_origin and not trusted_proxies:
+        raise InputValidationError(
+            "HTTPS proxy mode requires at least one --trusted-proxy-ip"
+        )
+    if options.public_origin is None:
+        host = f"[{options.host}]" if ":" in options.host else options.host
+        public_origin = f"http://{host}:{options.port}"
+    else:
+        public_origin = options.public_origin
+
+    from .web import WebSettings, create_app
+    import uvicorn
+
+    app = create_app(
+        WebSettings(
+            database_path=options.db,
+            media_directory=options.media_dir,
+            staging_directory=options.staging_dir,
+            protected_qualification_paths=_protected_qualification_paths(options),
+            public_origin=public_origin,
+            trusted_proxy_ips=tuple(trusted_proxies),
+        )
+    )
+    uvicorn.run(
+        app,
+        host=options.host,
+        port=options.port,
+        proxy_headers=bool(trusted_proxies),
+        forwarded_allow_ips=",".join(trusted_proxies),
+        workers=1,
+        access_log=True,
+    )
+    return 0
 
 
 def _run_inference(options: argparse.Namespace) -> int:

@@ -45,6 +45,16 @@ class IdempotencyConflictError(GenerationError):
     """An idempotency key is already bound to different request intent."""
 
 
+class ReferenceImportConflictError(GenerationError):
+    """A Project reference operation ID was reused for different upload bytes."""
+
+    def __init__(
+        self,
+        message: str = "reference import operation conflicts with stored content",
+    ) -> None:
+        super().__init__(message, safe_message="reference_import_conflict")
+
+
 class ResourceBusyError(GenerationError):
     """The single local heavyweight resource is occupied by another attempt.
 
