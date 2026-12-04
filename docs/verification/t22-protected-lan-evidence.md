@@ -286,7 +286,7 @@ smoke for final-candidate browser coverage.
 
 | Criterion | Status | Evidence and limit |
 | --- | --- | --- |
-| PAC-1 Owner authentication in a local or protected-LAN browser | PARTIAL | Playwright login and `test_login_requires_exact_origin_and_authenticated_writes_require_csrf` cover local authentication. HTTPS and second-device LAN access remain unverified. |
+| PAC-1 Owner authentication in a local or protected-LAN browser | OWNER-REPORTED PASS | Automated login tests pass. The owner reports Caddy HTTPS without certificate warnings and successful owner authentication from Safari on a physical iPhone (section 9). Automated network evidence remains loopback-only. |
 | PAC-2 Create a Project | VERIFIED | The Playwright flow creates “Night Garden”; `test_project_round_trips_through_the_current_schema` covers SQLite persistence. |
 | PAC-3 Upload a supported reference image into a Project | VERIFIED | Playwright uploads a valid PNG. `test_reference_import_uses_durable_publisher_and_project_association` checks the persisted association. |
 | PAC-4 Retrieve and view the imported image and durable metadata | VERIFIED | Playwright shows the verified preview. `test_media_snapshot_requires_project_membership_and_returns_verified_bytes` covers authorized retrieval. |
@@ -304,17 +304,18 @@ smoke for final-candidate browser coverage.
 | TAC-4 Authentication on protected routes | VERIFIED | `test_login_requires_exact_origin_and_authenticated_writes_require_csrf` and the auth/API tests exercise protected requests. |
 | TAC-5 Session lifecycle and credential handling | VERIFIED | Tests cover Argon2id, stored token digests, password reset revocation, login throttling, expiry cleanup, and stale credential versions. |
 | TAC-6 Origin, CSRF, and Host validation | VERIFIED | API tests check Origin, CSRF, unknown Host, and HTTPS proxy trust. |
-| TAC-7 Protected-LAN deployment and private inference backends | PARTIAL | Loopback binding and explicit HTTPS proxy settings are covered by CLI tests and deployment docs. Real proxy, certificate, second-device, and LAN checks remain unverified. |
+| TAC-7 Protected-LAN deployment and private inference backends | PARTIAL | Loopback binding and explicit HTTPS proxy settings are covered by CLI tests and deployment docs. The owner reports a successful Caddy HTTPS/iPhone check and rejection of direct LAN access to port 8000 (section 9). Private inference-backend network behavior was not part of that report. |
 | TAC-8 Upload bounds and strict image validation | VERIFIED | Authenticated ASGI multipart tests exercise an oversized chunked request without `Content-Length` and a disconnected upload. Both verify Starlette spool-file cleanup and no partial publication; image validation and the browser-side 32 MiB limit are also tested. |
 | TAC-9 Safe artifact retrieval without arbitrary filesystem access | VERIFIED | Tests require Project membership and reject missing, corrupt, regular-file replacement, symlinked, and unassociated media before returning bytes. |
 | TAC-10 Local-only browser assets and network behavior | VERIFIED | The installed wheel served the production HTML, JavaScript, CSS, and API from the app process. Playwright retained redacted request evidence and observed no external attempts in its covered flow. |
 | TAC-11 Current-schema-only persistence | VERIFIED | Fresh schema 13 tests pass. Schema-12 fixtures are rejected without modification, and a byte-preservation test checks an unchanged schema-12 fixture. No migration or legacy compatibility path was added. |
 | TAC-12 Preserve generation, admission, cancellation, privacy, and artifact invariants | VERIFIED | The full Python suite passed, including the existing generation, admission, recovery, privacy, and publication tests. Five platform-specific skips are listed above. |
-| TAC-13 Applicable macOS and Linux automated validation | VERIFIED | The hosted macOS and Linux aggregate jobs and installed-wheel browser job passed on the correction source commit. Both aggregate jobs completed the CLI help smoke and cleanup dry-run. Python 3.11/3.13 cleanup probes remain skipped on Linux, and native Linux O_TMPFILE/APEX checks are skipped on macOS; see section 8. |
+| TAC-13 Applicable macOS and Linux automated validation | PARTIAL | The prior hosted macOS and Linux aggregate jobs and installed-wheel browser job passed on the HTTPX2 correction source commit (section 8). Hosted validation of the Project-selection persistence correction is pending. |
 
-Physical HTTPS/LAN qualification remains **UNVERIFIED**. No owner-managed
-proxy, LAN certificate, or second device was available. PAC-1, TAC-7, and
-TAC-13 retain the limits stated above.
+The owner-reported physical HTTPS/LAN results are recorded in section 9. The
+automated browser run uses loopback and did not exercise Caddy, TLS, the iPhone,
+or LAN reachability. TAC-7 remains partial for private inference-backend
+network behavior, and TAC-13 awaits hosted CI for this correction.
 
 ## 7. Review record
 
@@ -363,7 +364,17 @@ are recorded in section 8.
 
 The exact T22 root is registered and available in the connected GPT Repo MCP
 instance described in section 2; no owner enrollment action is needed for this
-session. Physical HTTPS/LAN acceptance remains unverified.
+session. Owner-reported physical results and their limits are recorded in
+section 9.
+
+The Project-selection persistence correction was independently reviewed by
+agent `01a240d1-eb06-7bb1-8781-faadd80054f5`. The first pass found that updating
+the selected-Project recovery test had removed coverage for an import belonging
+to an unselected Project. A separate regression now keeps Project A selected
+across reload while Project B's import is reconciled, then verifies Project B's
+reference after switching back. The reviewer confirmed that this closes the
+gap and reported no remaining source or test findings. The reviewer did not run
+tests.
 
 ## 8. Hosted CI dependency correction
 
@@ -441,4 +452,56 @@ thread shut down (`OSError: [Errno 9] Bad file descriptor`). The test suite
 still passed; this unrelated ComfyUI test was not changed. macOS skipped five
 native Linux O_TMPFILE/APEX checks.
 
-Physical HTTPS/LAN qualification remains unverified.
+## 9. Project-selection persistence and physical qualification
+
+### Selection persistence regression
+
+Before the application change, the new browser regressions exited `1` with
+three failures and one pass. Selecting Project B and refreshing left Project A
+visible. Creating a Project did not store its ID, and an invalid stored ID was
+not replaced with the first available Project. The unavailable-storage case
+passed on the original app.
+
+The final local check was:
+
+```sh
+make frontend-check PYTHON=/Users/daniel/Projects/media-generation-t22-issue23/.venv/bin/python
+```
+
+It exited `0`. TypeScript checking and the Vite production build passed. The
+launcher built and installed a wheel into its temporary target, verified the
+API and five static assets, and ran 17 Playwright tests; all 17 passed. The
+wheel SHA-256 was
+`a74505d0ab5feaa23322b6ad4c892a370c7fab6f7985feb5fa3bb892aa31a8ad`.
+
+The browser stores only the selected Project ID in `sessionStorage`. After
+authentication, the app validates that ID against the server's Project list;
+it selects the first Project when the stored ID is missing or invalid. Browser
+storage failures do not prevent Project selection. The regression suite covers
+refreshing a non-first Project, restoring a newly created Project, invalid-ID
+fallback, unavailable storage, reference isolation, and selected and
+unselected Project import recovery.
+
+### Owner-reported physical HTTPS/LAN results
+
+The owner report was received 2026-12-04. The owner reports testing the
+application on an M5 Max MacBook Pro through Caddy HTTPS from Safari on a
+physical iPhone.
+
+| Check | Owner-reported result |
+| --- | --- |
+| HTTPS without certificate warnings | PASS |
+| Owner authentication | PASS |
+| Existing Project and reference retrieval | PASS |
+| New Project creation | PASS |
+| Supported reference image upload and preview | PASS |
+| Data persistence after browser refresh | PASS |
+| Direct LAN access to application port 8000 | Rejected as expected |
+
+These results are owner-reported and were not independently captured by the
+automated browser run. Playwright exercised the temporary loopback origin only;
+it did not test Caddy, TLS, the physical iPhone, or LAN reachability. The
+frontend check used a temporary data root and did not target the existing application storage at `~/Library/Application Support/Local AI Creative Studio`. Its database, media, and Caddy configuration were left untouched.
+
+Native HEIC import is deferred to Issue #67 with owner approval. T22 adds no
+HEIC support.

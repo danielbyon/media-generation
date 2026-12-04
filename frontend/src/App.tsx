@@ -32,6 +32,8 @@ type StoredOperation = {
 
 type ImportState = "committed" | "abandoned" | "pending" | "unresolved" | "absent";
 
+const SELECTED_PROJECT_STORAGE_KEY = "media-generation.selected-project-id";
+
 async function responseError(response: Response): Promise<Error> {
   const body = (await response.json().catch(() => null)) as
     | { detail?: string }
@@ -57,6 +59,23 @@ async function referenceImportState(response: Response, allowAbsent = false): Pr
 
 function operationKey(projectId: string): string {
   return `media-generation.reference-operation.${projectId}`;
+}
+
+function readSelectedProjectId(): string {
+  try {
+    return window.sessionStorage.getItem(SELECTED_PROJECT_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeSelectedProjectId(projectId: string): void {
+  try {
+    if (projectId) window.sessionStorage.setItem(SELECTED_PROJECT_STORAGE_KEY, projectId);
+    else window.sessionStorage.removeItem(SELECTED_PROJECT_STORAGE_KEY);
+  } catch {
+    // Project selection remains usable when browser storage is restricted.
+  }
 }
 
 function readOperation(projectId: string): StoredOperation | null {
@@ -105,6 +124,7 @@ function App() {
   const selectProject = useCallback((projectId: string) => {
     // Invalidate requests immediately, before the selection effect runs.
     selectedProjectIdRef.current = projectId;
+    writeSelectedProjectId(projectId);
     referenceRequest.current++;
     setSelectedProjectId(projectId);
     setReferences([]);
@@ -139,10 +159,13 @@ function App() {
       if (!isCurrent()) return;
       setProjects(nextProjects);
       const current = selectedProjectIdRef.current;
+      const stored = readSelectedProjectId();
       selectProject(
         nextProjects.some((project) => project.project_id === current)
           ? current
-          : (nextProjects[0]?.project_id ?? ""),
+          : nextProjects.some((project) => project.project_id === stored)
+            ? stored
+            : (nextProjects[0]?.project_id ?? ""),
       );
     } catch (cause) {
       if (isCurrent()) throw cause;

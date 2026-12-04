@@ -45,7 +45,9 @@ test("recovers a committed import after response loss and reload, then starts a 
   expect(JSON.stringify(stored)).toContain(posts[0].operationId);
   expect(JSON.stringify(stored)).not.toContain("sha256");
   expect(JSON.stringify(stored)).not.toContain(process.env.E2E_OWNER_PASSWORD!);
-  expect(await page.evaluate(() => Object.entries(sessionStorage))).toEqual([]);
+  expect(await page.evaluate(() => Object.entries(sessionStorage))).toEqual([
+    ["media-generation.selected-project-id", posts[0].projectId],
+  ]);
 
   await page.reload();
   await expect(page.getByRole("button", { name: "Check status", exact: true })).toHaveCount(0);
@@ -215,7 +217,7 @@ test("accepts a structured abandoned POST response as a resolved operation", asy
   expect(await page.evaluate(() => localStorage.length)).toBe(0);
 });
 
-test("recovers an outstanding import after reload while a different Project is selected", async ({ page }) => {
+test("restores Project selection and preserves outstanding import recovery across reload", async ({ page }) => {
   let committed = false;
   const posts: string[] = [];
   const queries: string[] = [];
@@ -237,7 +239,10 @@ test("recovers an outstanding import after reload while a different Project is s
       await route.fulfill({ status: 202, json: { operation_id: posts[0], state: "pending", artifact: null } });
     } else if (path.includes("/reference-imports/")) {
       queries.push(path);
-      await route.fulfill({ json: { operation_id: posts[0], state: "committed", artifact } });
+      await route.fulfill({
+        status: committed ? 200 : 202,
+        json: { operation_id: posts[0], state: committed ? "committed" : "pending", artifact: committed ? artifact : null },
+      });
     } else await route.fulfill({ status: 204 });
   });
   await page.goto("/");
@@ -245,14 +250,74 @@ test("recovers an outstanding import after reload while a different Project is s
   await page.getByLabel("Choose image").setInputFiles({ name: "b.png", mimeType: "image/png", buffer: Buffer.from("Project B bytes") });
   await page.getByRole("button", { name: "Upload reference", exact: true }).click();
   await expect(page.getByRole("button", { name: "Check status", exact: true })).toBeEnabled();
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Project B", exact: true })).toBeVisible();
+  await expect.poll(() => queries).toEqual([`/api/projects/project-b/reference-imports/${posts[0]}`]);
+  await expect(page.getByRole("button", { name: "Check status", exact: true })).toBeEnabled();
+  await expect(page.locator(".operation-status[role='status']")).toContainText(`Pending operation ${posts[0].slice(0, 8)}`);
+  await expect.poll(() => page.evaluate(() => localStorage.length)).toBe(1);
+  await expect(page.locator(".reference-card img")).toHaveCount(0);
+
+  committed = true;
+  await page.getByRole("button", { name: "Check status", exact: true }).click();
+  await expect(page.locator(".notice.success[role='status']")).toContainText("Reference import status: committed.");
+  await expect(page.getByRole("img", { name: "Reference image 7 by 2", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Check status", exact: true })).toHaveCount(0);
+  expect(await page.evaluate(() => localStorage.length)).toBe(0);
+  expect(queries).toEqual([
+    `/api/projects/project-b/reference-imports/${posts[0]}`,
+    `/api/projects/project-b/reference-imports/${posts[0]}`,
+  ]);
+  expect(posts).toHaveLength(1);
+});
+
+test("recovers an outstanding import for an unselected Project after reload", async ({ page }) => {
+  let committed = false;
+  const posts: string[] = [];
+  const queries: string[] = [];
+  const artifact = {
+    artifact_id: "b-reference", media_type: "image", format: "PNG", width: 7, height: 2,
+    file_size: 70, sha256: "b".repeat(64), created_at: "2026-01-01T00:00:00Z",
+  };
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === "/api/auth/session") await route.fulfill({ json: { authenticated: true, csrf_token: "csrf-fixture" } });
+    else if (path === "/api/projects") await route.fulfill({ json: [
+      { project_id: "project-a", name: "Project A", created_at: "2026-01-01T00:00:00Z" },
+      { project_id: "project-b", name: "Project B", created_at: "2026-01-02T00:00:00Z" },
+    ] });
+    else if (path.endsWith("/references")) await route.fulfill({ json: committed && path.includes("/project-b/") ? [artifact] : [] });
+    else if (path.endsWith("/reference-imports")) {
+      posts.push(request.headers()["x-reference-import-id"]);
+      await route.fulfill({ status: 202, json: { operation_id: posts[0], state: "pending", artifact: null } });
+    } else if (path.includes("/reference-imports/")) {
+      queries.push(path);
+      await route.fulfill({
+        status: committed ? 200 : 202,
+        json: { operation_id: posts[0], state: committed ? "committed" : "pending", artifact: committed ? artifact : null },
+      });
+    } else await route.fulfill({ status: 204 });
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "Project B" }).click();
+  await page.getByLabel("Choose image").setInputFiles({ name: "b.png", mimeType: "image/png", buffer: Buffer.from("Project B bytes") });
+  await page.getByRole("button", { name: "Upload reference", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Check status", exact: true })).toBeEnabled();
+  await page.getByRole("button", { name: "Project A" }).click();
+  await expect(page.getByRole("heading", { name: "Project A", exact: true })).toBeVisible();
+
   committed = true;
   await page.reload();
   await expect(page.getByRole("heading", { name: "Project A", exact: true })).toBeVisible();
   await expect.poll(() => queries).toEqual([`/api/projects/project-b/reference-imports/${posts[0]}`]);
   await expect.poll(() => page.evaluate(() => localStorage.length)).toBe(0);
-  await expect(page.getByRole("status")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Check status", exact: true })).toHaveCount(0);
   await expect(page.locator(".reference-card img")).toHaveCount(0);
+
   await page.getByRole("button", { name: "Project B" }).click();
+  await expect(page.getByRole("heading", { name: "Project B", exact: true })).toBeVisible();
   await expect(page.getByRole("img", { name: "Reference image 7 by 2", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Check status", exact: true })).toHaveCount(0);
   expect(posts).toHaveLength(1);
