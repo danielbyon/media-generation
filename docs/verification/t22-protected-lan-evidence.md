@@ -310,12 +310,13 @@ smoke for final-candidate browser coverage.
 | TAC-10 Local-only browser assets and network behavior | VERIFIED | The installed wheel served the production HTML, JavaScript, CSS, and API from the app process. Playwright retained redacted request evidence and observed no external attempts in its covered flow. |
 | TAC-11 Current-schema-only persistence | VERIFIED | Fresh schema 13 tests pass. Schema-12 fixtures are rejected without modification, and a byte-preservation test checks an unchanged schema-12 fixture. No migration or legacy compatibility path was added. |
 | TAC-12 Preserve generation, admission, cancellation, privacy, and artifact invariants | VERIFIED | The full Python suite passed, including the existing generation, admission, recovery, privacy, and publication tests. Five platform-specific skips are listed above. |
-| TAC-13 Applicable macOS and Linux automated validation | PARTIAL | The prior hosted macOS and Linux aggregate jobs and installed-wheel browser job passed on the HTTPX2 correction source commit (section 8). Hosted validation of the Project-selection persistence correction is pending. |
+| TAC-13 Applicable macOS and Linux automated validation | VERIFIED | All three required jobs passed for the Project-selection correction. Job results, skipped probes, and the non-failing Linux warning are recorded in section 9. |
 
 The owner-reported physical HTTPS/LAN results are recorded in section 9. The
 automated browser run uses loopback and did not exercise Caddy, TLS, the iPhone,
 or LAN reachability. TAC-7 remains partial for private inference-backend
-network behavior, and TAC-13 awaits hosted CI for this correction.
+network behavior. Hosted CI passed for this correction; its platform skips and
+non-failing Linux warning are listed in section 9.
 
 ## 7. Review record
 
@@ -481,6 +482,27 @@ storage failures do not prevent Project selection. The regression suite covers
 refreshing a non-first Project, restoring a newly created Project, invalid-ID
 fallback, unavailable storage, reference isolation, and selected and
 unselected Project import recovery.
+
+### Hosted CI for this correction
+
+Workflow [run 47327975319](https://github.com/danielbyon/media-generation/actions/runs/47327975319)
+ran for PR head `05da8e8d217a2f884ab4b3e2190dd00cfab787f3`. All three jobs
+checked out integration commit
+`97bfb0edd93a45e130a69df2beb718f8d97d92c2`, the merge of that head into
+`main` at `56791179899152087783b63cbd6ede1e4d704ca9`.
+
+| Job | Result | Evidence |
+| --- | --- | --- |
+| `test (macos-latest)` | Passed: 2,534 passed and 5 skipped in 451.94 seconds. | [macOS job](https://github.com/danielbyon/media-generation/actions/runs/47327975319/job/145023969572) |
+| `test (ubuntu-24.04)` | Passed: 2,535 passed, 4 skipped, and 1 warning in 294.19 seconds. | [Linux job](https://github.com/danielbyon/media-generation/actions/runs/47327975319/job/145023970247) |
+| `web` | Passed: installed-wheel API and 3 static assets verified; Playwright passed 17 tests in 8.9 seconds. Wheel SHA-256: `463bb74f40f9b698dfa2507ae7729cfc60b3a7ab800086670e61cab808930b4f`. | [Browser job](https://github.com/danielbyon/media-generation/actions/runs/47327975319/job/145023970099) |
+
+Both aggregate jobs completed `make check`, including the CLI help smoke, and
+the cleanup dry-run. All three required jobs ran and passed. macOS skipped five
+Linux-only O_TMPFILE/APEX checks. Linux skipped four cleanup probes because
+Python 3.11 and 3.13 were unavailable. Its warning came from the existing
+socket-listener thread in `tests/test_comfyui_adapter.py`, which ended with
+`OSError: [Errno 9] Bad file descriptor`; the aggregate job still passed.
 
 ### Owner-reported physical HTTPS/LAN results
 
