@@ -9,6 +9,7 @@
 | Initial reviewed HEAD | `56791179899152087783b63cbd6ede1e4d704ca9` |
 | Merge base with `main` | `56791179899152087783b63cbd6ede1e4d704ca9` |
 | Published baseline commit | `3b8b5615d0dee5722a287bb589cc32f7a3ce5251` |
+| Correction source commit | `3288170ab7c3c7e09ed9521d62f527be2bb47695` |
 | Development-process release | `2026.11.27` |
 | Development-process revision | `a536fa90a473c346ac5df8b12125a6d2e877ee78` |
 
@@ -309,7 +310,7 @@ smoke for final-candidate browser coverage.
 | TAC-10 Local-only browser assets and network behavior | VERIFIED | The installed wheel served the production HTML, JavaScript, CSS, and API from the app process. Playwright retained redacted request evidence and observed no external attempts in its covered flow. |
 | TAC-11 Current-schema-only persistence | VERIFIED | Fresh schema 13 tests pass. Schema-12 fixtures are rejected without modification, and a byte-preservation test checks an unchanged schema-12 fixture. No migration or legacy compatibility path was added. |
 | TAC-12 Preserve generation, admission, cancellation, privacy, and artifact invariants | VERIFIED | The full Python suite passed, including the existing generation, admission, recovery, privacy, and publication tests. Five platform-specific skips are listed above. |
-| TAC-13 Applicable macOS and Linux automated validation | PARTIAL | The final local macOS suite passed. The first hosted Linux and macOS aggregate jobs failed on the missing `httpx` test import; the installed-wheel browser job passed. Corrected hosted results are recorded in section 8. |
+| TAC-13 Applicable macOS and Linux automated validation | VERIFIED | The hosted macOS and Linux aggregate jobs and installed-wheel browser job passed on the correction source commit. Both aggregate jobs completed the CLI help smoke and cleanup dry-run. Python 3.11/3.13 cleanup probes remain skipped on Linux, and native Linux O_TMPFILE/APEX checks are skipped on macOS; see section 8. |
 
 Physical HTTPS/LAN qualification remains **UNVERIFIED**. No owner-managed
 proxy, LAN certificate, or second device was available. PAC-1, TAC-7, and
@@ -356,8 +357,9 @@ instance and Uvicorn runs one worker. Multiple service instances sharing a
 storage root are outside this task's deployment scope. The directory identity
 scan reads metadata without file contents; its cost for very large trees has
 not been measured. No real mount was created, and path or mount changes during
-storage preflight are not covered. Physical deployment, Linux/hosted-CI, and
-coverage limits remain as stated above.
+storage preflight are not covered. Physical deployment remains unverified and
+coverage remains unmeasured. Hosted CI results and remaining Linux test limits
+are recorded in section 8.
 
 The exact T22 root is registered and available in the connected GPT Repo MCP
 instance described in section 2; no owner enrollment action is needed for this
@@ -411,5 +413,32 @@ error. After the edit, these checks passed:
 | `PYTHONPATH=src:tests /private/tmp/media-generation-t22-httpx2-20261203-a/bin/python3 -m pytest -q tests/test_web_*.py` | Exit `0`; 65 passed in 3.08 seconds. |
 | `/private/tmp/media-generation-t22-httpx2-20261203-a/bin/python3 -m pip check` | Exit `0`; no broken requirements. |
 | `git diff --check` | Exit `0`. |
+
+### Corrected hosted run
+
+Workflow [run 47287381518](https://github.com/danielbyon/media-generation/actions/runs/47287381518)
+completed successfully for PR head
+`3288170ab7c3c7e09ed9521d62f527be2bb47695`, based on
+`56791179899152087783b63cbd6ede1e4d704ca9`. All three jobs checked out the
+GitHub pull-request integration commit
+`80290efe55060dea7ed96a1ef9b75169e1c37f21`; the checkout logs identify it as
+the merge of the correction head into `main`.
+
+| Job | Result | Evidence |
+| --- | --- | --- |
+| `test (ubuntu-24.04)` | Passed: 2,535 passed, 4 skipped, 1 warning in 250.35 seconds. `make check` and the cleanup dry-run step both succeeded. | [Linux job](https://github.com/danielbyon/media-generation/actions/runs/47287381518/job/144887234933) |
+| `test (macos-latest)` | Passed: 2,534 passed, 5 skipped in 564.33 seconds. `make check` and the cleanup dry-run step both succeeded. | [macOS job](https://github.com/danielbyon/media-generation/actions/runs/47287381518/job/144887234393) |
+| `web (ubuntu-24.04)` | Passed. The installed wheel served the API and 3 static assets; Playwright passed 12/12 with no external network attempts. Wheel SHA-256: `289e6179a3ef82195efd2eddde638a0e2b9609337b615c00f6989aadf5a24c10`. | [Installed-wheel browser job](https://github.com/danielbyon/media-generation/actions/runs/47287381518/job/144887234894) |
+
+The aggregate step ran `make check`; its `check` target includes both the test
+suite and the CLI `--help` smoke. The separate cleanup dry-run planned 6
+removals, reported 0 removed and 0 errors, and estimated 9,875,456 bytes on
+both macOS and Linux. No workflow job or required step was skipped.
+
+Linux skipped four cleanup probes because Python 3.11 and 3.13 were unavailable.
+Its one warning came from `tests/test_comfyui_adapter.py` while a socket-listener
+thread shut down (`OSError: [Errno 9] Bad file descriptor`). The test suite
+still passed; this unrelated ComfyUI test was not changed. macOS skipped five
+native Linux O_TMPFILE/APEX checks.
 
 Physical HTTPS/LAN qualification remains unverified.
