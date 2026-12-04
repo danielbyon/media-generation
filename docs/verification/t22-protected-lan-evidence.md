@@ -6,16 +6,19 @@
 | --- | --- |
 | Canonical worktree | `/Users/daniel/Projects/media-generation-t22-issue23` |
 | Branch | `codex/t22-protected-lan-onboarding` |
-| HEAD | `56791179899152087783b63cbd6ede1e4d704ca9` |
+| Initial reviewed HEAD | `56791179899152087783b63cbd6ede1e4d704ca9` |
 | Merge base with `main` | `56791179899152087783b63cbd6ede1e4d704ca9` |
+| Published baseline commit | `3b8b5615d0dee5722a287bb589cc32f7a3ce5251` |
 | Development-process release | `2026.11.27` |
 | Development-process revision | `a536fa90a473c346ac5df8b12125a6d2e877ee78` |
 
-The candidate is the uncommitted worktree diff from the recorded merge base.
-The pinned `docs/PROCESS.md` and `docs/DECISIONS.md` were read from the exact
-development-process revision. No commit, push, merge, or issue update was made.
+At the initial 43-path review, the candidate was the uncommitted diff from its
+merge base. The pinned `docs/PROCESS.md` and `docs/DECISIONS.md` were read from
+the exact development-process revision. That candidate was later committed as
+the published baseline above and opened as draft PR #66. No merge or issue
+closure was made.
 
-The worktree has 43 changed paths: 15 modified and 28 untracked.
+The initial reviewed diff had 43 changed paths: 15 modified and 28 untracked.
 
 ```text
 .github/workflows/python-tests.yml
@@ -251,7 +254,9 @@ remained byte-for-byte intact.
 not change afterward. Coverage was not measurable because
 `/private/tmp/media-generation-t22-venv/bin/python -m coverage --version`
 exited `1` with `No module named coverage`. No coverage percentage is claimed.
-No Linux host run or hosted CI result is available.
+At the time of this initial evidence record, no Linux host run or hosted CI
+result had been obtained. The later hosted run and its results are recorded in
+section 8.
 
 ### Earlier successful validation retained
 
@@ -304,7 +309,7 @@ smoke for final-candidate browser coverage.
 | TAC-10 Local-only browser assets and network behavior | VERIFIED | The installed wheel served the production HTML, JavaScript, CSS, and API from the app process. Playwright retained redacted request evidence and observed no external attempts in its covered flow. |
 | TAC-11 Current-schema-only persistence | VERIFIED | Fresh schema 13 tests pass. Schema-12 fixtures are rejected without modification, and a byte-preservation test checks an unchanged schema-12 fixture. No migration or legacy compatibility path was added. |
 | TAC-12 Preserve generation, admission, cancellation, privacy, and artifact invariants | VERIFIED | The full Python suite passed, including the existing generation, admission, recovery, privacy, and publication tests. Five platform-specific skips are listed above. |
-| TAC-13 Applicable macOS and Linux automated validation | PARTIAL | The final macOS suite passed. Linux-specific tests were skipped on macOS, and no Linux runner or hosted CI result was obtained. |
+| TAC-13 Applicable macOS and Linux automated validation | PARTIAL | The final local macOS suite passed. The first hosted Linux and macOS aggregate jobs failed on the missing `httpx` test import; the installed-wheel browser job passed. Corrected hosted results are recorded in section 8. |
 
 Physical HTTPS/LAN qualification remains **UNVERIFIED**. No owner-managed
 proxy, LAN certificate, or second device was available. PAC-1, TAC-7, and
@@ -329,6 +334,7 @@ the storage-protection and frontend corrections.
 | Final PAC/TAC specification review, agent `01a23e60-74aa-7161-901e-f0ccecd1c614` (Jigglypuff) | Reviewed every PAC-1–7 and TAC-1–13 disposition against the candidate. It found no additional implementation defect and confirmed the then-current partials: PAC-1, TAC-3, TAC-7, and TAC-13. The later ready-state process-interruption regression resolves TAC-3. It noted that restart evidence is source-mode, Linux/hosted CI and coverage are absent, server egress is not measured, and physical HTTPS/LAN checks remain open. |
 | Protected-storage correction-delta review, agent `01a23e7d-6ba8-70f2-9342-071d42c7342a` (Snorlax) | Iterative review found a weak containment assertion, nested-directory mount aliases, a missing-leaf evidence gap, and a single-file Linux mount alias. The test assertions were tightened; directory identities are scanned under the protected media/evidence roots; Linux database mountpoints are rejected before storage creation. The final code review found no defect in the mountpoint guard. Tests and Linux path parsing were not run by the reviewer; this evidence record contains the agent-run test results. |
 | F02-A admission and recovery correction-delta review, agent `01a23eb8-517f-7d13-9fd6-008820bd6edb` (Porygon; platform nickname Darwin) | The first pass found recovery paths that bypassed the service block update, a probe that could release before the second lock attempt, and a per-instance state limitation. Both recovery paths now use `GenerationService.reconcile()`, and the probe confirms a nonblocking acquisition fails while the first import holds the lock. The re-review found no findings and scoped multiple service instances sharing one root outside the approved one-service, one-worker web topology. |
+| HTTPX2 test-client correction-delta review, agent `01a23fdd-8a8f-7800-acb8-5926f5fee21e` (Vulpix) | Reviewed the six-line test-only diff against the published baseline. No findings. Confirmed the test still checks chunked encoding, absent `Content-Length`, HTTP 413, temporary-file cleanup, and absence of a partial publication record. The reviewer did not rerun tests; fresh-environment validation is recorded in section 8. |
 
 Before the fix, the writer-epoch regression failed because a stale connection
 could insert a Project without raising `IntegrityError`. The fix adds guards
@@ -356,3 +362,54 @@ coverage limits remain as stated above.
 The exact T22 root is registered and available in the connected GPT Repo MCP
 instance described in section 2; no owner enrollment action is needed for this
 session. Physical HTTPS/LAN acceptance remains unverified.
+
+## 8. Hosted CI dependency correction
+
+### Original hosted run
+
+Workflow [run 47271977458](https://github.com/danielbyon/media-generation/actions/runs/47271977458)
+tested the published baseline commit `3b8b5615d0dee5722a287bb589cc32f7a3ce5251`.
+All three required jobs ran:
+
+| Job | Result | Evidence |
+| --- | --- | --- |
+| `test (ubuntu-24.04)` | Failed: 1 failed, 2,534 passed, 4 skipped, and 1 warning. The aggregate validation step exited `2`; the later cleanup dry-run step was skipped. | [Linux job](https://github.com/danielbyon/media-generation/actions/runs/47271977458/job/144836491436) |
+| `test (macos-latest)` | Failed: 1 failed, 2,533 passed, 5 skipped. The aggregate validation step exited `2`; the later cleanup dry-run step was skipped. | [macOS job](https://github.com/danielbyon/media-generation/actions/runs/47271977458/job/144836491411) |
+| `web (ubuntu-24.04)` | Passed. The installed wheel served the API and 3 static assets; Playwright passed 12/12 with no external network attempts. Wheel SHA-256: `170a8c3230ece829578e76569e34243c12de7808e77cf97148c28714969018fc`. | [Installed-wheel browser job](https://github.com/danielbyon/media-generation/actions/runs/47271977458/job/144836490970) |
+
+Both aggregate jobs failed in
+`tests/test_web_api.py::test_authenticated_chunked_oversized_multipart_cleans_parser_files`
+at `import httpx` with `ModuleNotFoundError: No module named 'httpx'`. The
+project test extra already declares `httpx2>=2`; the hosted install log shows
+`httpx2` and `httpcore2` were installed. No workflow job was skipped. The
+Linux run skipped four cleanup probes because Python 3.11 and 3.13 were
+unavailable and reported a non-failing socket-listener thread warning
+(`OSError: [Errno 9] Bad file descriptor`) during shutdown. The macOS run
+skipped five Linux-only O_TMPFILE/APEX checks.
+
+### Correction and fresh-environment validation
+
+The test now uses the declared `httpx2.AsyncClient` and
+`httpx2.ASGITransport`. Its chunked request encoding, missing `Content-Length`,
+413 assertion, multipart temporary-file cleanup, and assertion that no partial
+publication record was created are unchanged. No production code or dependency
+metadata changed.
+
+A fresh virtual environment at
+`/private/tmp/media-generation-t22-httpx2-20261203-a` used Python 3.14.4 with
+system site packages disabled. The only project install was
+`/private/tmp/media-generation-t22-httpx2-20261203-a/bin/python3 -m pip install -e '.[test]'`.
+It provided `httpx2` 2.17.1 with both required APIs. The legacy `httpx` module
+and distribution were absent.
+
+Before the edit, the affected test exited `1` with the same missing-module
+error. After the edit, these checks passed:
+
+| Command | Result |
+| --- | --- |
+| `PYTHONPATH=src:tests /private/tmp/media-generation-t22-httpx2-20261203-a/bin/python3 -m pytest -q tests/test_web_api.py::test_authenticated_chunked_oversized_multipart_cleans_parser_files` | Exit `0`; 1 passed in 4.50 seconds. |
+| `PYTHONPATH=src:tests /private/tmp/media-generation-t22-httpx2-20261203-a/bin/python3 -m pytest -q tests/test_web_*.py` | Exit `0`; 65 passed in 3.08 seconds. |
+| `/private/tmp/media-generation-t22-httpx2-20261203-a/bin/python3 -m pip check` | Exit `0`; no broken requirements. |
+| `git diff --check` | Exit `0`. |
+
+Physical HTTPS/LAN qualification remains unverified.

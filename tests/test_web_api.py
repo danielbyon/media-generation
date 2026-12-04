@@ -332,7 +332,7 @@ def test_authenticated_chunked_oversized_multipart_cleans_parser_files(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    import httpx
+    import httpx2
     import tempfile
 
     boundary = "oversized-chunked-body-boundary"
@@ -365,8 +365,8 @@ def test_authenticated_chunked_oversized_multipart_cleans_parser_files(
                 yield chunk
 
         async def send_chunked_request():
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=client.app),
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=client.app),
                 base_url=ORIGIN,
             ) as async_client:
                 request = async_client.build_request(
