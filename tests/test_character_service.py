@@ -4,11 +4,13 @@ from threading import Barrier
 from uuid import uuid4
 
 from PIL import Image
+import pytest
 
 from media_generation.characters import (
     CharacterAttribute,
     CharacterConflictError,
     CharacterReferenceSelection,
+    CharacterSelectionError,
 )
 from media_generation.character_service import CharacterProfileService
 from media_generation.domain import Project
@@ -20,7 +22,7 @@ CREATED_AT = "2026-12-04T12:00:00Z"
 PROJECT_ID = "proj_0123456789abcdef0123456789abcdef"
 
 
-def test_profile_service_creates_and_appends_complete_snapshots(tmp_path) -> None:
+def test_profile_service_rejects_creation_without_a_reference(tmp_path) -> None:
     store = SQLiteStore(tmp_path / "characters.sqlite3")
     store.create_project(
         Project(project_id=PROJECT_ID, name="Project A", created_at=CREATED_AT)
@@ -31,11 +33,46 @@ def test_profile_service_creates_and_appends_complete_snapshots(tmp_path) -> Non
         get_project_reference_image=lambda _project_id, _artifact_id: None,
     )
 
+    with pytest.raises(CharacterSelectionError, match="at least one reference"):
+        profile_service.create_character(
+            project_id=PROJECT_ID,
+            name="Mira",
+            attributes=(CharacterAttribute("species", "fox"),),
+            references=(),
+            operation_key="create-without-reference",
+        )
+
+    assert store.list_characters() == ()
+
+
+def test_profile_service_rejects_case_insensitive_duplicate_attribute_names(
+    tmp_path,
+) -> None:
+    service, profile_service, reference = _profile_service_with_reference(tmp_path)
+
+    with pytest.raises(ValueError, match="duplicate"):
+        profile_service.create_character(
+            project_id=PROJECT_ID,
+            name="Mira",
+            attributes=(
+                CharacterAttribute("Eye Color", "amber"),
+                CharacterAttribute("eye color", "hazel"),
+            ),
+            references=(reference,),
+            operation_key="create-duplicate-attributes",
+        )
+
+    assert service._store.list_characters() == ()
+
+
+def test_profile_service_creates_and_appends_complete_snapshots(tmp_path) -> None:
+    _, profile_service, reference = _profile_service_with_reference(tmp_path)
+
     character, first = profile_service.create_character(
         project_id=PROJECT_ID,
         name="Mira",
         attributes=(CharacterAttribute("species", "fox"),),
-        references=(),
+        references=(reference,),
         operation_key="create-mira",
     )
     second = profile_service.revise_character(
@@ -56,11 +93,8 @@ def test_profile_service_creates_and_appends_complete_snapshots(tmp_path) -> Non
 
 
 def test_concurrent_same_key_creates_one_profile_and_replays_one_revision(tmp_path) -> None:
-    store = SQLiteStore(tmp_path / "characters.sqlite3")
-    store.create_project(
-        Project(project_id=PROJECT_ID, name="Project A", created_at=CREATED_AT)
-    )
-    profile_service = CharacterProfileService(store, lambda _project_id: (), lambda *_: None)
+    service, profile_service, reference = _profile_service_with_reference(tmp_path)
+    store = service._store
     original_find = store.find_character_operation
     barrier = Barrier(2)
 
@@ -76,7 +110,7 @@ def test_concurrent_same_key_creates_one_profile_and_replays_one_revision(tmp_pa
             project_id=PROJECT_ID,
             name="Mira",
             attributes=(CharacterAttribute("species", "fox"),),
-            references=(),
+            references=(reference,),
             operation_key="same-operation",
         )
 
@@ -89,16 +123,13 @@ def test_concurrent_same_key_creates_one_profile_and_replays_one_revision(tmp_pa
 
 
 def test_concurrent_distinct_saves_with_same_head_have_one_winner(tmp_path) -> None:
-    store = SQLiteStore(tmp_path / "characters.sqlite3")
-    store.create_project(
-        Project(project_id=PROJECT_ID, name="Project A", created_at=CREATED_AT)
-    )
-    profile_service = CharacterProfileService(store, lambda _project_id: (), lambda *_: None)
+    service, profile_service, reference = _profile_service_with_reference(tmp_path)
+    store = service._store
     character, first = profile_service.create_character(
         project_id=PROJECT_ID,
         name="Mira",
         attributes=(CharacterAttribute("species", "fox"),),
-        references=(),
+        references=(reference,),
         operation_key="create-operation",
     )
     original_find = store.find_character_operation
@@ -195,3 +226,20 @@ def _png_bytes() -> bytes:
     buffer = BytesIO()
     Image.new("RGB", (2, 2), color=(20, 90, 160)).save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+def _profile_service_with_reference(
+    tmp_path,
+) -> tuple[GenerationService, CharacterProfileService, CharacterReferenceSelection]:
+    service = GenerationService(tmp_path / "studio.sqlite3", tmp_path / "media")
+    service._store.create_project(
+        Project(project_id=PROJECT_ID, name="Project A", created_at=CREATED_AT)
+    )
+    imported = service.import_project_reference(
+        PROJECT_ID, str(uuid4()), BytesIO(_png_bytes())
+    )
+    return (
+        service,
+        service.character_profiles,
+        CharacterReferenceSelection(artifact_id=imported.artifact.artifact_id),
+    )

@@ -46,6 +46,7 @@ from .characters import (
     CharacterRevisionReference,
     ImageCrop,
     ImagePreprocessing,
+    require_character_creation_references,
 )
 from .domain import (
     GenerationArtifact,
@@ -2613,6 +2614,9 @@ END"""
             request, plan, references = self._reconstruct_generation_inputs(
                 str(candidate["request_canonical_json"]),
                 str(candidate["resolved_plan_json"]),
+            )
+            self._validate_character_revision_binding(
+                connection, request, references
             )
 
             last_number = connection.execute(
@@ -6517,6 +6521,8 @@ resource.reason AS resource_reason
             raise ValueError("revision number does not match the save operation")
         if first and revision.operation_kind != "create":
             raise ValueError("first revision must use the create operation kind")
+        if first:
+            require_character_creation_references(revision.references)
         if first and any(
             reference.publication_project_id != project_id
             for reference in revision.references

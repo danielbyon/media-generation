@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from math import isfinite
@@ -73,14 +74,26 @@ class CharacterAttribute:
 
     def __post_init__(self) -> None:
         _require_text(self.key, "attribute key")
-        if not isinstance(self.value, str):
-            raise ValueError("attribute value must be text")
+        _require_text(self.value, "attribute value")
         if not isinstance(self.locked, bool):
             raise ValueError("attribute locked state must be a boolean")
 
     def to_dict(self) -> dict[str, str | bool]:
         """Return the field value and its independent lock state."""
         return {"key": self.key, "value": self.value, "locked": self.locked}
+
+
+def validate_character_attributes(
+    attributes: Sequence[CharacterAttribute],
+) -> tuple[CharacterAttribute, ...]:
+    """Require nonempty values and case-insensitively unique names without renaming them."""
+    values = tuple(attributes)
+    if any(not isinstance(item, CharacterAttribute) for item in values):
+        raise ValueError("attributes must contain CharacterAttribute values")
+    normalized_keys = [item.key.casefold() for item in values]
+    if len(normalized_keys) != len(set(normalized_keys)):
+        raise ValueError("attribute names cannot contain case-insensitive duplicates")
+    return values
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,6 +197,20 @@ class CharacterRevisionReference:
         }
 
 
+def require_character_creation_references(
+    references: Sequence[CharacterRevisionReference],
+) -> tuple[CharacterRevisionReference, ...]:
+    """Require a nonempty ordered reference list for a new character."""
+    values = tuple(references)
+    if not values:
+        raise CharacterSelectionError(
+            "Character creation requires at least one eligible reference"
+        )
+    if any(not isinstance(item, CharacterRevisionReference) for item in values):
+        raise ValueError("references must contain CharacterRevisionReference values")
+    return values
+
+
 @dataclass(frozen=True, slots=True)
 class CharacterRevision:
     """An immutable, ordered snapshot of a character profile."""
@@ -216,10 +243,8 @@ class CharacterRevision:
         _require_digest(self.snapshot_digest, "snapshot_digest")
         _require_digest(self.mutation_request_digest, "mutation_request_digest")
 
-        attributes = tuple(self.attributes)
+        attributes = validate_character_attributes(self.attributes)
         references = tuple(self.references)
-        if any(not isinstance(item, CharacterAttribute) for item in attributes):
-            raise ValueError("attributes must contain CharacterAttribute values")
         if any(not isinstance(item, CharacterRevisionReference) for item in references):
             raise ValueError("references must contain CharacterRevisionReference values")
         artifact_ids = [reference.artifact_id for reference in references]
@@ -227,9 +252,6 @@ class CharacterRevision:
             raise ValueError("revision references cannot contain a duplicate artifact")
         if sum(reference.role == "source" for reference in references) > 1:
             raise ValueError("only one source image may be edited")
-        attribute_keys = [attribute.key for attribute in attributes]
-        if len(attribute_keys) != len(set(attribute_keys)):
-            raise ValueError("revision attributes cannot contain a duplicate key")
         object.__setattr__(self, "attributes", attributes)
         object.__setattr__(self, "references", references)
 

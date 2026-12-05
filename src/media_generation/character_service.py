@@ -19,6 +19,8 @@ from .characters import (
     CharacterRevision,
     CharacterRevisionReference,
     CharacterSelectionError,
+    require_character_creation_references,
+    validate_character_attributes,
 )
 from .domain import GenerationArtifact, ImportedArtifact, VerifiedImageSnapshot
 from .store import SQLiteStore
@@ -82,6 +84,11 @@ class CharacterProfileService:
         Reusing that key for a different command raises an operation conflict.
         """
         self._require_project(project_id)
+        attributes = validate_character_attributes(attributes)
+        if not references:
+            raise CharacterSelectionError(
+                "Character creation requires at least one reference"
+            )
         mutation_digest = mutation_request_digest(
             operation_kind="create",
             project_id=project_id,
@@ -103,6 +110,9 @@ class CharacterProfileService:
                 project_id=project_id,
                 character_id=None,
                 selections=references,
+            )
+            resolved_references = require_character_creation_references(
+                resolved_references
             )
             revision = _revision(
                 revision_id=revision_id,
@@ -148,6 +158,7 @@ class CharacterProfileService:
         Repeating the same operation key and command returns the saved revision.
         A stale head or a key reused for different content raises a conflict.
         """
+        attributes = validate_character_attributes(attributes)
         self._store.get_character(project_id, character_id)
         mutation_digest = mutation_request_digest(
             operation_kind="revise",

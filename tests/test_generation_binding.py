@@ -4,6 +4,8 @@ import hashlib
 import json
 import sqlite3
 from dataclasses import replace
+from io import BytesIO
+from uuid import uuid4
 
 import pytest
 from PIL import Image
@@ -177,6 +179,23 @@ def _publish_reference(store, tmp_path, suffix: str) -> CharacterRevisionReferen
         artifact_id,
         PROJECT_ID,
         digest,
+        "reference",
+    )
+
+
+def _import_reference(
+    service: GenerationService, suffix: str
+) -> CharacterRevisionReference:
+    image = BytesIO()
+    channel = int(suffix[0], 16) * 16
+    Image.new("RGB", (3, 2), (channel, 96, 128)).save(image, format="PNG")
+    artifact = service.import_project_reference(
+        PROJECT_ID, str(uuid4()), BytesIO(image.getvalue())
+    ).artifact
+    return _reference_with_role(
+        artifact.artifact_id,
+        PROJECT_ID,
+        artifact.sha256,
         "reference",
     )
 
@@ -390,7 +409,7 @@ def test_revision_snapshot_digest_includes_reference_role() -> None:
     assert as_reference.snapshot_digest != as_source.snapshot_digest
 
 
-@pytest.mark.parametrize("mismatch", ["project", "digest", "order", "roles"])
+@pytest.mark.parametrize("mismatch", ["project", "digest", "order"])
 def test_bound_admission_rejects_mismatched_revision_identity_or_references(
     tmp_path, mismatch: str
 ) -> None:
@@ -400,7 +419,7 @@ def test_bound_admission_rejects_mismatched_revision_identity_or_references(
         first_base.artifact_id,
         first_base.publication_project_id,
         first_base.artifact_digest,
-        "source",
+        "reference",
     )
     second_base = _publish_reference(store, tmp_path, ARTIFACT_SUFFIXES[1])
     second = _reference_with_role(
@@ -425,8 +444,6 @@ def test_bound_admission_rejects_mismatched_revision_identity_or_references(
     if mismatch == "order":
         ids = tuple(reversed(ids))
         roles = tuple(reversed(roles))
-    elif mismatch == "roles":
-        roles = ("reference", "source")
     request = _request_with_binding(
         binding=binding,
         references=references,
@@ -448,7 +465,7 @@ def test_bound_admission_keeps_old_revision_and_reconstructs_after_retry_and_res
     second = _publish_reference(store, tmp_path, ARTIFACT_SUFFIXES[1])
     references = (
         _reference_with_role(
-            first.artifact_id, first.publication_project_id, first.artifact_digest, "source"
+            first.artifact_id, first.publication_project_id, first.artifact_digest, "reference"
         ),
         _reference_with_role(
             second.artifact_id, second.publication_project_id, second.artifact_digest, "reference"
@@ -509,7 +526,7 @@ def test_retry_claim_rejects_role_drift_from_the_persisted_request(tmp_path) -> 
         artifact.artifact_id,
         artifact.publication_project_id,
         artifact.artifact_digest,
-        "source",
+        "reference",
     )
     revision = _revision((reference,))
     _create_profile(store, revision)
@@ -535,7 +552,7 @@ def test_retry_claim_rejects_role_drift_from_the_persisted_request(tmp_path) -> 
             (queued.job_id,),
         ).fetchone()
         plan = json.loads(str(row["resolved_plan_json"]))
-        plan["references"][0]["role"] = "reference"
+        plan["references"][0]["role"] = "source"
         connection.execute(
             "UPDATE generation_jobs SET resolved_plan_json = ? WHERE job_id = ?",
             (json.dumps(plan, sort_keys=True, separators=(",", ":")), queued.job_id),
@@ -544,3 +561,143 @@ def test_retry_claim_rejects_role_drift_from_the_persisted_request(tmp_path) -> 
 
     with pytest.raises(ValueError, match="persisted generation request"):
         restarted.retry(queued.job_id)
+
+
+def test_character_bound_generation_rejects_source_role(tmp_path) -> None:
+    service, store = _service_and_store(tmp_path)
+    source = _publish_reference(store, tmp_path, ARTIFACT_SUFFIXES[0])
+    source = _reference_with_role(
+        source.artifact_id,
+        source.publication_project_id,
+        source.artifact_digest,
+        "source",
+    )
+    revision = _revision((source,))
+    _create_profile(store, revision)
+
+    with pytest.raises(InputValidationError, match="Character-bound.*reference"):
+        _request_with_binding(
+            binding=_binding(PROJECT_ID, CHARACTER_ID, REVISION_ID, revision.snapshot_digest),
+            references=(source,),
+        )
+
+
+@pytest.mark.parametrize("tamper", ["revision_link", "resolved_reference_digest"])
+def test_claim_revalidates_bound_revision_after_retry_and_restart(
+    tmp_path, tamper: str
+) -> None:
+    service, store = _service_and_store(tmp_path)
+    reference = _publish_reference(store, tmp_path, ARTIFACT_SUFFIXES[0])
+    revision = _revision((reference,))
+    _create_profile(store, revision)
+    binding = _binding(PROJECT_ID, CHARACTER_ID, REVISION_ID, revision.snapshot_digest)
+    queued = service.enqueue(
+        f"claim-binding-{tamper}",
+        _request_with_binding(binding=binding, references=(reference,)),
+        max_attempts=2,
+    )
+    first_claim = _claim_next(service, queued.job_id, f"attempt-before-{tamper}")
+    assert store.fail_execution(
+        queued.job_id,
+        first_claim.attempt_id,
+        "retry after restart",
+        "2026-12-04T12:02:00Z",
+        attempt_owner_id=first_claim.owner_id,
+        claim_epoch=first_claim.claim_epoch,
+        failure_class="retryable",
+        termination_proven=True,
+        prelaunch_refusal=True,
+    )
+    restarted = GenerationService(tmp_path / "studio.sqlite3", tmp_path / "images")
+    restarted.retry(queued.job_id)
+
+    with store._connection(transaction=True) as connection:
+        if tamper == "revision_link":
+            connection.execute(
+                "DELETE FROM project_characters WHERE project_id = ? AND character_id = ?",
+                (PROJECT_ID, CHARACTER_ID),
+            )
+        else:
+            row = connection.execute(
+                "SELECT resolved_plan_json FROM generation_jobs WHERE job_id = ?",
+                (queued.job_id,),
+            ).fetchone()
+            plan = json.loads(str(row["resolved_plan_json"]))
+            plan["references"][0]["content_sha256"] = "0" * 64
+            connection.execute(
+                "UPDATE generation_jobs SET resolved_plan_json = ? WHERE job_id = ?",
+                (json.dumps(plan, sort_keys=True, separators=(",", ":")), queued.job_id),
+            )
+
+    with pytest.raises(ValueError, match="generation binding"):
+        _claim_next(restarted, queued.job_id, f"attempt-after-{tamper}")
+
+    with store._connection() as connection:
+        status = connection.execute(
+            "SELECT status FROM execution_jobs WHERE job_id = ?", (queued.job_id,)
+        ).fetchone()["status"]
+        attempts = connection.execute(
+            "SELECT count(*) FROM execution_attempts WHERE job_id = ?",
+            (queued.job_id,),
+        ).fetchone()[0]
+    assert status == "queued"
+    assert attempts == 1
+
+
+def test_bound_generation_executes_its_pinned_revision_after_head_advances(
+    tmp_path,
+) -> None:
+    service, store = _service_and_store(tmp_path)
+    original_reference = _import_reference(service, ARTIFACT_SUFFIXES[0])
+    later_reference = _import_reference(service, ARTIFACT_SUFFIXES[1])
+    first_revision = _revision((original_reference,))
+    _create_profile(store, first_revision)
+    binding = _binding(
+        PROJECT_ID, CHARACTER_ID, first_revision.revision_id, first_revision.snapshot_digest
+    )
+    queued = service.enqueue(
+        "pinned-revision-execution",
+        _request_with_binding(binding=binding, references=(original_reference,)),
+    )
+    second_revision = _revision(
+        (later_reference,),
+        revision_id="revision-2",
+        revision_number=2,
+        predecessor_revision_id=first_revision.revision_id,
+    )
+    store.append_character_revision(
+        PROJECT_ID, CHARACTER_ID, first_revision.revision_id, second_revision
+    )
+
+    result = service.work(limit=1)
+
+    assert result["status"] == "complete"
+    assert result["processed"] == 1
+    assert result["outcomes"][0]["job_id"] == queued.job_id
+    provenance = service.get_provenance(queued.job_id)
+    assert provenance["status"] == "succeeded", provenance["attempts"][-1]
+    assert result["outcomes"][0]["execution_status"] == "succeeded"
+    assert provenance["request"]["character_binding"]["revision_id"] == "revision-1"
+
+
+def test_unbound_source_edit_still_executes_deterministically(tmp_path) -> None:
+    service, store = _service_and_store(tmp_path)
+    reference = _import_reference(service, ARTIFACT_SUFFIXES[0])
+    request = GenerationRequest(
+        "Retouch this portrait",
+        seed=73,
+        width=12,
+        height=9,
+        reference_ids=(reference.artifact_id,),
+        reference_roles=("source",),
+        operation="edit",
+    )
+
+    queued = service.enqueue("unbound-source-edit", request)
+    result = service.work(limit=1)
+
+    assert request.character_binding is None
+    assert result["status"] == "complete"
+    assert result["outcomes"][0]["job_id"] == queued.job_id
+    provenance = service.get_provenance(queued.job_id)
+    assert provenance["status"] == "succeeded", provenance["attempts"][-1]

@@ -7,17 +7,32 @@ from media_generation.characters import (
     CharacterRevision,
     CharacterRevisionReference,
     CharacterReferenceSelection,
+    CharacterSelectionError,
     ImageCrop,
     ImagePreprocessing,
+    require_character_creation_references,
 )
 
 
 def test_attributes_preserve_free_text_and_default_to_locked() -> None:
-    attribute = CharacterAttribute(key="voice", value="Low, rough; never formal.")
+    attribute = CharacterAttribute(key="Eye Color", value="Amber, not gold.")
 
-    assert attribute.key == "voice"
-    assert attribute.value == "Low, rough; never formal."
+    assert attribute.key == "Eye Color"
+    assert attribute.value == "Amber, not gold."
     assert attribute.locked is True
+
+
+@pytest.mark.parametrize("value", ["", " \t\n"])
+def test_attributes_reject_empty_values(value: str) -> None:
+    with pytest.raises(ValueError, match="attribute value"):
+        CharacterAttribute(key="Eye Color", value=value)
+
+
+def test_creation_requires_at_least_one_resolved_reference() -> None:
+    with pytest.raises(
+        CharacterSelectionError, match="at least one eligible reference"
+    ):
+        require_character_creation_references(())
 
 
 def test_default_preprocessing_means_full_frame_without_transforms() -> None:
@@ -121,7 +136,7 @@ def test_revision_rejects_duplicate_artifact_references() -> None:
         )
 
 
-def test_revision_rejects_duplicate_attribute_keys() -> None:
+def test_revision_rejects_case_insensitive_duplicate_attribute_keys() -> None:
     with pytest.raises(ValueError, match="duplicate"):
         CharacterRevision(
             revision_id="revision-1",
@@ -131,8 +146,8 @@ def test_revision_rejects_duplicate_attribute_keys() -> None:
             creation_project_id="project-a",
             created_at="2026-12-04T12:00:00Z",
             attributes=(
-                CharacterAttribute(key="species", value="fox"),
-                CharacterAttribute(key="species", value="wolf"),
+                CharacterAttribute(key="Eye Color", value="amber"),
+                CharacterAttribute(key="eye color", value="hazel"),
             ),
             references=(),
             snapshot_digest="b" * 64,

@@ -524,6 +524,10 @@ export function CharacterWorkspace({ projectId, csrfToken }: Props) {
       setError("Enter a character name.");
       return;
     }
+    if (createReferences.length === 0) {
+      setError("Select at least one reference image.");
+      return;
+    }
     try {
       const marker = markerFor("create", null, null);
       await postSnapshot(marker, `/api/projects/${encodeURIComponent(projectId)}/characters`, {
@@ -685,6 +689,7 @@ export function CharacterWorkspace({ projectId, csrfToken }: Props) {
 
           <section className="character-create-panel" aria-labelledby="create-character-title">
             <h3 id="create-character-title">Create a character</h3>
+            <p className="muted">Select at least one reference image to create a character.</p>
             <SnapshotEditor
               name={createName}
               onNameChange={setCreateName}
@@ -695,7 +700,7 @@ export function CharacterWorkspace({ projectId, csrfToken }: Props) {
               choices={projectChoices}
               projectId={projectId}
               submitLabel={retryLabel("create", null, "Create character")}
-              disabled={!canSubmit("create", null)}
+              disabled={!canSubmit("create", null) || createReferences.length === 0}
               onSubmit={(event) => void submitCreate(event)}
             />
           </section>

@@ -119,6 +119,16 @@ test("keeps a revision key and expected head after an absent receipt and reload"
 
 test("does not confirm a save from a conflicting operation receipt", async ({ page }) => {
   let receiptReads = 0;
+  const importedReference = {
+    artifact_id: `art_${"c".repeat(32)}`,
+    media_type: "image/png",
+    format: "PNG",
+    width: 1,
+    height: 1,
+    file_size: 68,
+    sha256: "b".repeat(64),
+    created_at: "2026-01-01T00:00:00Z",
+  };
   const previousRevision = {
     ...revision,
     attributes: [{ key: "Private note", value: "Earlier committed value", locked: false }],
@@ -132,7 +142,7 @@ test("does not confirm a save from a conflicting operation receipt", async ({ pa
     } else if (path === "/api/projects" && request.method() === "GET") {
       await route.fulfill({ json: [project] });
     } else if (path === `/api/projects/${project.project_id}/references`) {
-      await route.fulfill({ json: [] });
+      await route.fulfill({ json: [importedReference] });
     } else if (path === `/api/projects/${project.project_id}/characters` && request.method() === "GET") {
       await route.fulfill({ json: [] });
     } else if (path === `/api/projects/${project.project_id}/characters` && request.method() === "POST") {
@@ -150,6 +160,7 @@ test("does not confirm a save from a conflicting operation receipt", async ({ pa
 
   await page.goto("/");
   await page.getByLabel("Character name").fill("New draft");
+  await page.getByLabel(`Use reference ${importedReference.artifact_id}`).check();
   await page.getByRole("button", { name: "Create character" }).click();
 
   await expect(page.getByRole("alert")).toContainText("current changes were not saved");

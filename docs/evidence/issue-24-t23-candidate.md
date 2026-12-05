@@ -9,6 +9,7 @@ This record accompanies the T23 candidate for independent review and CI. It does
 - Branch: `codex/t23-character-revisions`
 - Origin: `git@github.com:danielbyon/media-generation.git`
 - Precommit HEAD and expected baseline: `4592208716bcfce94213f5eb7f5b63b0b57dce6c`
+- Correction base from PR #68: `7b6c35bfdeb3edb2f2a07080f7ea22abcb336e0c`
 - Issue: #24, `[V1 T23] Reusable character profiles and immutable revisions`
 - Governing process revision: [`a536fa90a473c346ac5df8b12125a6d2e877ee78`](https://github.com/danielbyon/development-process/blob/a536fa90a473c346ac5df8b12125a6d2e877ee78/docs/PROCESS.md)
 - Canonical task-root enrollment: `never-enrolled`; work proceeded manually, with codegraph, tokensave, and Serena initialized for the worktree.
@@ -16,6 +17,8 @@ This record accompanies the T23 candidate for independent review and CI. It does
 The primary checkout at `/Users/daniel/Projects/media-generation` remained clean on `main` at the same baseline. The suspended T11 checkout at `/Users/daniel/Projects/media-generation-t11-issue12` remained intact on `codex/t11-repeated-performance-measurements` at `1dfca5418f7f36c08a8a0a00679b817a831de165`. Existing diagnostic registrations were left untouched.
 
 ## 2. Validation results
+
+The first three rows below record checks on the earlier candidate at `7b6c35bf`. The correction results are recorded in section 2.2.
 
 | Check | Result |
 | --- | --- |
@@ -78,6 +81,18 @@ Remaining failed nodes from `tests/test_comfyui_adapter.py`:
 
 No ComfyUI supervisor changes were made for T23, and the full suite was not repeatedly rerun.
 
+### 2.2 Focused correction validation
+
+The corrected candidate's final focused backend run covered the Character domain, service, API, store, schema, and generation-binding suites: **93 passed** in 1.96s, with 1 FastAPI telemetry deprecation warning. A standalone run of the Character and store schema suites passed **38 tests** in 0.60s; these are included in the 93-test count. An earlier broader storage/schema run on this correction branch passed 43 tests. Schema version remains 14. No database reset or migration was performed.
+
+The binding tests cover invalid source roles on bound requests, revision-link and resolved-digest tampering after retry and restart, and successful deterministic execution using the pinned revision after the Character head advances. The latter runs through the worker and publication path. Attribute tests cover empty and whitespace-only values, case-insensitive duplicates at domain/service/API boundaries, and preservation of display spelling. Reference-free creation is rejected in the domain, service, API, and browser.
+
+The corrected candidate's final installed-wheel browser run passed **25 tests** in 13.3s with one worker. The runner verified the installed wheel and all 12 served static assets; wheel SHA-256: `7906907c3d853c0c88341138849e3e89fe2967478d23a4bcf7c2d42c84e6d28c`. Captured external network attempts: `[]`. The real-backend profile test imports media, reloads the workspace so it loads that Project's saved reference, checks default locks, unlocks one attribute, saves a revision, and inspects the historical snapshot.
+
+Earlier browser attempts are retained in the run history: the first parallel run had 22 passes and 3 failures while serving the old compiled bundle; after rebuilding, the new browser flow exposed that the workspace loads reference choices on mount, so the test now reloads after import. A serial run then found an older mocked recovery test creating without a reference; its fixture now selects one. The final serial suite passed, and the two parallel-only strict alert selector failures did not recur.
+
+`npm run build`, `npm run typecheck`, and `git diff --check` passed. No numeric coverage report was produced. Ruff was unavailable in the environment (`./.venv/bin/ruff` is not installed). Linux and physical protected-LAN qualification remain **UNVERIFIED**. The full local check was not rerun because its recorded ComfyUI supervision limitation remains unresolved.
+
 ## 3. Independent review record
 
 Earlier standards and specification reviews led to these candidate corrections:
@@ -93,7 +108,9 @@ Two read-only ChatGPT reviewers then inspected the candidate at the stated basel
 
 One reviewer also found T23-specific fixture values in `tests/test_generation_binding.py`. They were renamed to scenario-based values: `worker_after_restart`, `attempt_before_restart`, `attempt_after_restart`, and `attempt_with_changed_binding`. Task IDs remain only in the branch and task records, where the process allows them.
 
-The initial local Cubic review raised a P1 about create replay if a Project association had been removed after a lost response. Both ChatGPT reviewers checked this path. The create digest includes the Project ID; character, first revision, operation receipt, and Project association are written in one transaction; and replay checks the Project association before returning the Character. The public API adds associations but has no unlink route. Reusing the operation key from another Project conflicts because the Project ID differs. Under supported application transitions, the original association remains available to a retry. An out-of-band database removal fails closed. The P1 therefore does not describe a reachable replay authorization defect. A direct test combining an unlinked Project with a create replay remains a coverage suggestion, not evidence of a reachable defect.
+### Reconciliation of the create-replay Project-association finding
+
+The initial local Cubic review raised a P1 about create replay if a Project association had been removed after a lost response. Both ChatGPT reviewers checked this path. The create digest includes the Project ID; character, first revision, operation receipt, and Project association are written in one transaction; and replay checks the Project association before returning the Character. The public API adds associations but has no unlink route. Reusing the operation key from another Project conflicts because the Project ID differs. Under supported application transitions, the original association remains available to a retry. An out-of-band database removal fails closed. The P1 therefore does not describe a reachable replay authorization defect. A direct test combining an unlinked Project with a create replay remains a coverage suggestion, not evidence of a reachable defect. The correction delta does not change this path, so that reconciliation still applies.
 
 The final independent ChatGPT review retained one P2 recommendation at `frontend/src/CharacterWorkspace.tsx:177`: split the component into focused modules because it exceeds 1,000 lines and combines project loading, save recovery, snapshot editing, reference selection, and revision presentation. This refactor is deferred: it changes architecture beyond the approved T23 scope, and the repository instructions call for discussing architecture changes before implementation. No unrelated component refactor was made.
 
@@ -104,6 +121,18 @@ The reviewers also noted two non-blocking coverage/API questions: the UI lock te
 Task-independent naming was inspected. The implementation uses domain names such as `CharacterWorkspace`, `characterApi`, `character_service`, and `characters`; task numbers appear in the ADR/evidence record and branch metadata, not in production symbols or implementation paths. The task-specific worker and attempt fixture IDs identified in review were removed.
 
 A final independent ChatGPT review inspected the corrected candidate. It confirmed the new insert trigger, its schema-validation registration, and reference-first writes with deferred foreign keys. It found no remaining P0, P1, or P2 behavior defect. The review also confirmed that schema version 14 follows the ADR's strict policy: older database versions are rejected without automatic migration. The retained P2 workspace recommendation, P3 concurrent response-status race, and partial lock/restart/replay regression coverage remain visible for owner review. This final review was read-only and did not run tests or access GitHub.
+
+### Correction-delta independent review
+
+**Standards.** The standards-axis reviewer found that the new attribute and bound-request rules needed clearer code-level documentation. The helper and request docstrings now state the value, name, and role constraints. The reviewer also noted the empty-reference check in both the create-button state and submit handler; those checks protect separate UI and submission paths, so both remain. No task-specific names were found.
+
+An earlier correction-delta Cubic run reported a P2 at `src/media_generation/characters.py` because `.casefold()` assumes a string key. That finding remains disputed: normal `CharacterAttribute` construction calls `_require_text`, which rejects non-string or blank keys, the frozen value object cannot be changed through supported paths, and the API validates the key as a string. It requires a forged invalid instance and does not identify a reachable API or service input, so no defensive code was added for that unsupported state. A later Cubic review of the complete staged diff found no issues; the earlier P2 was not reproduced.
+
+The final standards-axis pass confirmed the documentation updates and found a duplicate success assertion in the deterministic worker test. The redundant assertion was removed; the remaining success assertion includes attempt diagnostics, and the test also checks the execution outcome and pinned revision. No other actionable standards finding remained.
+
+**Specification.** The spec-axis reviewer found the no-reference browser assertion was placed before the name and attributes were valid. It has been moved after those fields are filled, so missing references are the remaining disabled-button condition. The reviewer also noted that the first captured diff omitted untracked files; the complete diff was regenerated after staging and includes the new spec and generated asset. The final pass confirmed both findings were resolved. It found the requested validation, bound-role rules, claim-time binding check, deterministic execution after a head advance, and task-independent naming in place, with no unrelated refactor or schema/supervision scope expansion.
+
+The existing P2 recommendation to split `CharacterWorkspace.tsx` remains deferred. This correction does not refactor that component: the review asks for a maintainability change outside the approved scope, and the repository instructions require an architecture discussion before such a change.
 
 ## 4. Retained raw logs
 
@@ -119,46 +148,54 @@ The local evidence directory is `/Users/daniel/.codex/evidence/media-generation/
 8. `schema-compatibility-final.log`
 9. `cubic-review-final-after-corrections.log`
 
+The correction-delta evidence directory is `/Users/daniel/.codex/evidence/media-generation/issue-24/t23-7b6c35b-corrections/` and contains:
+
+1. `correction-delta.diff` — complete staged correction diff, including new files and the generated frontend bundle.
+2. `backend-correction-suites-final.log` — final 93-test backend run.
+3. `schema-correction-suites-final.log` — final schema-only run.
+4. `installed-wheel-e2e-final.log` — final installed-wheel browser run.
+5. `cubic-review-correction-delta.log`
+6. `cubic-review-correction-delta-final.log` — complete-diff review; no issues found.
+
 ## 5. Complete candidate path inventory
 
-Tracked files modified or removed:
+The correction delta contains 17 status records relative to `7b6c35bfdeb3edb2f2a07080f7ea22abcb336e0c`. The cumulative candidate inventory below is relative to the expected baseline `4592208716bcfce94213f5eb7f5b63b0b57dce6c` and includes all staged files.
 
-1. `GLOSSARY.md`
-2. `docs/architecture/artifact-publication.md`
-3. `frontend/e2e/project-reference-isolation.spec.ts`
-4. `frontend/src/App.tsx`
-5. `frontend/src/styles.css`
-6. `src/media_generation/batch_execution.py`
-7. `src/media_generation/cli.py`
-8. `src/media_generation/domain.py`
-9. `src/media_generation/service.py`
-10. `src/media_generation/store.py`
-11. `src/media_generation/web.py`
-12. `src/media_generation/web_static/assets/index-CHDDDwar.js` (removed)
-13. `src/media_generation/web_static/assets/index-DiAuHaEj.css` (removed)
-14. `src/media_generation/web_static/index.html`
-15. `tests/test_backend_evidence_v3.py`
-16. `tests/test_metal_recovery.py`
-17. `tests/test_store_schema.py`
-18. `tests/test_web_persistence.py`
-
-New files:
-
-1. `docs/adr/0009-character-profiles-and-revisions.md`
-2. `docs/evidence/issue-24-t23-candidate.md`
-3. `frontend/e2e/character-operation-recovery.spec.ts`
-4. `frontend/e2e/character-profiles.spec.ts`
-5. `frontend/e2e/character-project-switch.spec.ts`
-6. `frontend/e2e/character-revisions.spec.ts`
-7. `frontend/src/CharacterWorkspace.tsx`
-8. `frontend/src/characterApi.ts`
-9. `src/media_generation/character_service.py`
-10. `src/media_generation/characters.py`
-11. `src/media_generation/web_static/assets/index-SM0JEEu0.css`
-12. `src/media_generation/web_static/assets/index-nv6aw5ut.js`
-13. `tests/test_character_api.py`
-14. `tests/test_character_profiles.py`
-15. `tests/test_character_schema.py`
-16. `tests/test_character_service.py`
-17. `tests/test_character_store.py`
-18. `tests/test_generation_binding.py`
+| Status | Path |
+| --- | --- |
+| M | `GLOSSARY.md` |
+| A | `docs/adr/0009-character-profiles-and-revisions.md` |
+| M | `docs/architecture/artifact-publication.md` |
+| A | `docs/evidence/issue-24-t23-candidate.md` |
+| A | `frontend/e2e/character-operation-recovery.spec.ts` |
+| A | `frontend/e2e/character-profile-real-backend.spec.ts` |
+| A | `frontend/e2e/character-profiles.spec.ts` |
+| A | `frontend/e2e/character-project-switch.spec.ts` |
+| A | `frontend/e2e/character-revisions.spec.ts` |
+| M | `frontend/e2e/project-reference-isolation.spec.ts` |
+| M | `frontend/src/App.tsx` |
+| A | `frontend/src/CharacterWorkspace.tsx` |
+| A | `frontend/src/characterApi.ts` |
+| M | `frontend/src/styles.css` |
+| M | `src/media_generation/batch_execution.py` |
+| A | `src/media_generation/character_service.py` |
+| A | `src/media_generation/characters.py` |
+| M | `src/media_generation/cli.py` |
+| M | `src/media_generation/domain.py` |
+| M | `src/media_generation/service.py` |
+| M | `src/media_generation/store.py` |
+| M | `src/media_generation/web.py` |
+| A | `src/media_generation/web_static/assets/index-BmUQoQVL.js` |
+| D | `src/media_generation/web_static/assets/index-CHDDDwar.js` |
+| R054 | `src/media_generation/web_static/assets/index-DiAuHaEj.css` → `src/media_generation/web_static/assets/index-SM0JEEu0.css` |
+| M | `src/media_generation/web_static/index.html` |
+| M | `tests/test_backend_evidence_v3.py` |
+| A | `tests/test_character_api.py` |
+| A | `tests/test_character_profiles.py` |
+| A | `tests/test_character_schema.py` |
+| A | `tests/test_character_service.py` |
+| A | `tests/test_character_store.py` |
+| A | `tests/test_generation_binding.py` |
+| M | `tests/test_metal_recovery.py` |
+| M | `tests/test_store_schema.py` |
+| M | `tests/test_web_persistence.py` |

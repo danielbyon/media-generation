@@ -37,6 +37,7 @@ from .characters import (
     CharacterSelectionError,
     ImageCrop,
     ImagePreprocessing,
+    validate_character_attributes,
 )
 from .domain import ImportedArtifact, Project, ReferenceImportResult
 from .errors import (
@@ -113,7 +114,7 @@ class _CharacterAttributeBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     key: str = Field(min_length=1, max_length=100)
-    value: str
+    value: str = Field(min_length=1)
     locked: StrictBool = True
 
 
@@ -150,7 +151,7 @@ class _CharacterCreateBody(BaseModel):
 
     name: str = Field(min_length=1, max_length=120)
     attributes: list[_CharacterAttributeBody] = Field(default_factory=list)
-    references: list[_CharacterReferenceBody] = Field(default_factory=list)
+    references: list[_CharacterReferenceBody] = Field(min_length=1)
 
     @field_validator("name")
     @classmethod
@@ -174,9 +175,11 @@ def _character_command_values(
 ) -> tuple[tuple[CharacterAttribute, ...], tuple[CharacterReferenceSelection, ...]]:
     """Convert validated JSON fields to immutable domain command values."""
     try:
-        attribute_values = tuple(
-            CharacterAttribute(item.key, item.value, item.locked)
-            for item in attributes
+        attribute_values = validate_character_attributes(
+            tuple(
+                CharacterAttribute(item.key, item.value, item.locked)
+                for item in attributes
+            )
         )
         reference_values = tuple(
             CharacterReferenceSelection(
@@ -196,8 +199,6 @@ def _character_command_values(
             )
             for item in references
         )
-        if len({item.key for item in attribute_values}) != len(attribute_values):
-            raise ValueError("revision attributes cannot contain a duplicate key")
         if len({item.artifact_id for item in reference_values}) != len(reference_values):
             raise ValueError("revision references cannot contain a duplicate artifact")
     except ValueError as error:

@@ -26,10 +26,15 @@ def test_character_api_versions_replays_and_scopes_projects(tmp_path) -> None:
         project_c = client.post(
             "/api/projects", headers=write_headers, json={"name": "Project C"}
         ).json()["project_id"]
+        imported = client.app.state.service.import_project_reference(
+            project_a, str(uuid4()), BytesIO(_png_bytes())
+        )
         create_body = {
             "name": "Mira",
             "attributes": [{"key": "species", "value": "fox", "locked": True}],
-            "references": [],
+            "references": [
+                {"artifact_id": imported.artifact.artifact_id, "label": "Mira portrait"}
+            ],
         }
 
         created = client.post(
@@ -113,6 +118,67 @@ def test_character_api_versions_replays_and_scopes_projects(tmp_path) -> None:
             "status": "committed",
             "revision": second,
         }
+
+
+def test_character_api_rejects_reference_free_creation_and_invalid_attributes(
+    tmp_path,
+) -> None:
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        write_headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        project_id = client.post(
+            "/api/projects", headers=write_headers, json={"name": "Project A"}
+        ).json()["project_id"]
+        imported = client.app.state.service.import_project_reference(
+            project_id, str(uuid4()), BytesIO(_png_bytes())
+        )
+        reference = [{"artifact_id": imported.artifact.artifact_id}]
+
+        reference_free = client.post(
+            f"/api/projects/{project_id}/characters",
+            headers={**write_headers, "Idempotency-Key": "empty-references"},
+            json={"name": "Mira", "attributes": [], "references": []},
+        )
+        duplicate_names = client.post(
+            f"/api/projects/{project_id}/characters",
+            headers={**write_headers, "Idempotency-Key": "duplicate-names"},
+            json={
+                "name": "Mira",
+                "attributes": [
+                    {"key": "Eye Color", "value": "amber"},
+                    {"key": "eye color", "value": "hazel"},
+                ],
+                "references": reference,
+            },
+        )
+        empty_value = client.post(
+            f"/api/projects/{project_id}/characters",
+            headers={**write_headers, "Idempotency-Key": "empty-value"},
+            json={
+                "name": "Mira",
+                "attributes": [{"key": "Eye Color", "value": " \t"}],
+                "references": reference,
+            },
+        )
+
+        assert reference_free.status_code == 422
+        assert duplicate_names.status_code == 422
+        assert empty_value.status_code == 422
+        assert client.get(f"/api/projects/{project_id}/characters").json() == []
+
+        valid = client.post(
+            f"/api/projects/{project_id}/characters",
+            headers={**write_headers, "Idempotency-Key": "preserved-display-name"},
+            json={
+                "name": "Mira",
+                "attributes": [{"key": "Eye Color", "value": "amber"}],
+                "references": reference,
+            },
+        )
+        assert valid.status_code == 201
+        assert valid.json()["revision"]["attributes"] == [
+            {"key": "Eye Color", "value": "amber", "locked": True}
+        ]
 
 
 def test_character_reference_history_and_receipt_replay_survive_media_loss(tmp_path) -> None:

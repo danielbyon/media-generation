@@ -90,6 +90,8 @@ class GenerationRequest:
 
     Request fields deliberately describe the desired image and stable logical
     references. They never accept adapter syntax or caller-provided file paths.
+    Character-bound requests use reference roles only; source and edit requests
+    remain unbound.
     """
 
     prompt: str
@@ -172,6 +174,14 @@ class GenerationRequest:
             raise InputValidationError(
                 "character_binding must be a CharacterRevisionBinding"
             )
+        if self.character_binding is not None:
+            effective_roles = roles or tuple("reference" for _ in references)
+            if self.operation == "edit" or any(
+                role != "reference" for role in effective_roles
+            ):
+                raise InputValidationError(
+                    "Character-bound generation requests require reference roles"
+                )
 
     @classmethod
     def from_dict(cls, value: object) -> GenerationRequest:

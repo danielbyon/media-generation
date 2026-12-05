@@ -121,6 +121,7 @@ def test_create_and_load_character_with_first_revision(tmp_path) -> None:
         number=1,
         predecessor=None,
         operation_key="operation-1",
+        references=(_publish_reference(store, tmp_path),),
     )
     character = Character("character-1", "Mira", CREATED_AT, revision.revision_id)
 
@@ -194,6 +195,7 @@ def test_append_advances_head_and_stale_head_conflicts(tmp_path) -> None:
         number=1,
         predecessor=None,
         operation_key="operation-1",
+        references=(_publish_reference(store, tmp_path),),
     )
     store.create_character_profile(
         PROJECT_ID,
@@ -236,6 +238,7 @@ def test_operation_key_replays_saved_revision_after_head_advances(tmp_path) -> N
         number=1,
         predecessor=None,
         operation_key="operation-1",
+        references=(_publish_reference(store, tmp_path),),
     )
     store.create_character_profile(
         PROJECT_ID,

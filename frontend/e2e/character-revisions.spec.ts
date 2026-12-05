@@ -152,6 +152,7 @@ test("links a discovered character, previews an old revision, and saves a new or
   await characterPanel.getByLabel("Use reference active-reference").check();
   await characterPanel.getByLabel("Label for active-reference").fill("alternate pose");
   await characterPanel.getByLabel("Crop x for active-reference").fill("0.25");
+  await characterPanel.getByLabel("Crop width for active-reference").fill("0.75");
   await characterPanel.getByLabel("Rotation for active-reference").selectOption("180");
   await characterPanel.getByLabel("Flip horizontally for active-reference").check();
   await characterPanel.getByRole("button", { name: "Move active-reference up" }).click();
@@ -169,7 +170,7 @@ test("links a discovered character, previews an old revision, and saves a new or
         label: "alternate pose",
           role: "reference",
         preprocessing: {
-          crop: { x: 0.25, y: 0, width: 1, height: 1 },
+      crop: { x: 0.25, y: 0, width: 0.75, height: 1 },
           rotation_degrees: 180,
           flip_horizontal: true,
         },
