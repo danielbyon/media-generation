@@ -10,7 +10,7 @@ import re
 import stat
 import sys
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,9 +64,6 @@ MAX_MULTIPART_OVERHEAD = 64 * 1024
 MAX_SMALL_REQUEST_BYTES = 64 * 1024
 MAX_CONCURRENT_TRANSFERS = 2
 _REFERENCE_UPLOAD_PATH = re.compile(r"^/api/projects/[^/]+/reference-imports$")
-_REFERENCE_MEDIA_PATH = re.compile(
-    r"^/api/projects/[^/]+/references/[^/]+/image$"
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -531,7 +528,7 @@ async def _send_boundary_error(
 
 
 class _WebBoundaryMiddleware:
-    """Validate the external origin and cap request and media concurrency."""
+    """Validate request boundaries and cap upload and image transfers."""
 
     def __init__(
         self,
@@ -539,11 +536,16 @@ class _WebBoundaryMiddleware:
         *,
         expected_authority: str,
         expected_scheme: str,
+        transfer_slots: asyncio.Semaphore | None = None,
     ) -> None:
         self.app = app
         self.expected_authority = expected_authority.casefold()
         self.expected_scheme = expected_scheme
-        self._transfer_slots = asyncio.Semaphore(MAX_CONCURRENT_TRANSFERS)
+        self._transfer_slots = (
+            transfer_slots
+            if transfer_slots is not None
+            else asyncio.Semaphore(MAX_CONCURRENT_TRANSFERS)
+        )
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -562,7 +564,6 @@ class _WebBoundaryMiddleware:
         path = str(scope["path"])
         method = str(scope["method"]).upper()
         is_reference_upload = method == "POST" and _REFERENCE_UPLOAD_PATH.fullmatch(path)
-        is_reference_media = method == "GET" and _REFERENCE_MEDIA_PATH.fullmatch(path)
         body_limit = (
             MAX_REFERENCE_IMAGE_BYTES + MAX_MULTIPART_OVERHEAD
             if is_reference_upload
@@ -581,8 +582,8 @@ class _WebBoundaryMiddleware:
                 await _send_boundary_error(send, 413)
                 return
 
-        needs_slot = bool(is_reference_upload or is_reference_media)
-        if needs_slot:
+        slot_acquired = False
+        if is_reference_upload:
             if self._transfer_slots.locked():
                 await _send_boundary_error(
                     send,
@@ -591,6 +592,7 @@ class _WebBoundaryMiddleware:
                 )
                 return
             await self._transfer_slots.acquire()
+            slot_acquired = True
         received = 0
         response_started = False
 
@@ -634,7 +636,7 @@ class _WebBoundaryMiddleware:
             if not response_started:
                 await _send_boundary_error(send, 413)
         finally:
-            if needs_slot:
+            if slot_acquired:
                 self._transfer_slots.release()
 
 
@@ -680,6 +682,7 @@ def create_app(settings: WebSettings) -> FastAPI:
     service = GenerationService(database, media)
     character_profiles = service.character_profiles
     authenticator = OwnerAuthenticator(store)
+    transfer_slots = asyncio.Semaphore(MAX_CONCURRENT_TRANSFERS)
     secure_cookie = public_origin.startswith("https://")
 
     @asynccontextmanager
@@ -745,12 +748,14 @@ def create_app(settings: WebSettings) -> FastAPI:
 
     app.state.service = service
     app.state.authenticator = authenticator
+    app.state.transfer_slots = transfer_slots
     app.state.reconciliation = {"status": "starting", "imports_blocked": True}
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=[hostname])
     app.add_middleware(
         _WebBoundaryMiddleware,
         expected_authority=authority,
         expected_scheme="https" if secure_cookie else "http",
+        transfer_slots=transfer_slots,
     )
 
     @app.exception_handler(RequestValidationError)
@@ -777,6 +782,16 @@ def create_app(settings: WebSettings) -> FastAPI:
         if session is None:
             raise HTTPException(status_code=401, detail="authentication required")
         return session
+
+    async def acquire_reference_media_slot(
+        _: dict[str, object] = Depends(current_session),
+    ) -> AsyncIterator[None]:
+        """Hold image capacity through response delivery after owner authentication."""
+        await transfer_slots.acquire()
+        try:
+            yield
+        finally:
+            transfer_slots.release()
 
     def mutation_session(request: Request) -> dict[str, object]:
         session = current_session(request)
@@ -998,7 +1013,7 @@ def create_app(settings: WebSettings) -> FastAPI:
         character_id: str,
         revision_id: str,
         artifact_id: str,
-        _: dict[str, object] = Depends(current_session),
+        _: None = Depends(acquire_reference_media_slot),
     ) -> Response:
         image = character_profiles.get_reference_image(
             project_id, character_id, revision_id, artifact_id
@@ -1122,7 +1137,7 @@ def create_app(settings: WebSettings) -> FastAPI:
     async def get_reference_image(
         project_id: str,
         artifact_id: str,
-        _: dict[str, object] = Depends(current_session),
+        _: None = Depends(acquire_reference_media_slot),
     ) -> Response:
         try:
             snapshot = await run_in_threadpool(

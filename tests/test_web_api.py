@@ -2,9 +2,11 @@
 
 from io import BytesIO
 import asyncio
+import concurrent.futures
 import os
 from pathlib import Path
 import sqlite3
+import threading
 import pytest
 from uuid import uuid4
 
@@ -31,9 +33,9 @@ PASSWORD = "correct horse battery staple 2026"
 ORIGIN = "http://127.0.0.1"
 
 
-def _png_bytes() -> bytes:
+def _png_bytes(color: tuple[int, int, int] = (24, 48, 72)) -> bytes:
     output = BytesIO()
-    Image.new("RGB", (3, 2), (24, 48, 72)).save(output, format="PNG")
+    Image.new("RGB", (3, 2), color).save(output, format="PNG")
     return output.getvalue()
 
 
@@ -730,6 +732,169 @@ def test_mountinfo_path_parser_decodes_escaped_mountpoint() -> None:
 
     assert web._mountinfo_contains_path(protected_file, mount_info)
     assert not web._mountinfo_contains_path(Path("/tmp/other.sqlite3"), mount_info)
+
+
+@pytest.mark.parametrize(
+    "same_content",
+    [True, False],
+    ids=["identical-image-bytes", "different-image-bytes"],
+)
+def test_project_and_character_reference_routes_share_transfer_capacity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    same_content: bool,
+) -> None:
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        project = client.post(
+            "/api/projects",
+            headers=headers,
+            json={"name": "Shared media"},
+        ).json()
+        project_id = project["project_id"]
+        first_bytes = _png_bytes()
+        second_bytes = first_bytes if same_content else _png_bytes((90, 60, 30))
+        operation_ids = [str(uuid4()), str(uuid4())]
+        artifacts = []
+        for operation_id, content in zip(operation_ids, (first_bytes, second_bytes)):
+            response = client.post(
+                f"/api/projects/{project_id}/reference-imports",
+                headers={
+                    **headers,
+                    "X-Reference-Import-ID": operation_id,
+                },
+                files={"file": ("reference.png", content, "image/png")},
+            )
+            assert response.status_code == 201
+            artifacts.append(response.json()["artifact"])
+
+        assert operation_ids[0] != operation_ids[1]
+        assert artifacts[0]["artifact_id"] != artifacts[1]["artifact_id"]
+        if same_content:
+            assert artifacts[0]["sha256"] == artifacts[1]["sha256"]
+        else:
+            assert artifacts[0]["sha256"] != artifacts[1]["sha256"]
+
+        created_character = client.post(
+            f"/api/projects/{project_id}/characters",
+            headers={**headers, "Idempotency-Key": "create-character"},
+            json={
+                "name": "Mira",
+                "attributes": [],
+                "references": [
+                    {
+                        "artifact_id": artifacts[0]["artifact_id"],
+                        "label": "Source portrait",
+                        "role": "reference",
+                    }
+                ],
+            },
+        )
+        assert created_character.status_code == 201
+        character = created_character.json()["character"]
+        revision = created_character.json()["revision"]
+        character_image_url = (
+            f"/api/projects/{project_id}/characters/{character['character_id']}/"
+            f"revisions/{revision['revision_id']}/references/"
+            f"{artifacts[0]['artifact_id']}/image"
+        )
+
+        service = client.app.state.service
+        original_read = service.get_project_reference_image
+        both_transfers_active = threading.Event()
+        slot_wait_requested = threading.Event()
+        release_transfers = threading.Event()
+        active_lock = threading.Lock()
+        active_transfers = 0
+        maximum_active_transfers = 0
+        queued_acquisitions = 0
+
+        def block_image_read(project_id: str, artifact_id: str):
+            nonlocal active_transfers, maximum_active_transfers
+            with active_lock:
+                active_transfers += 1
+                maximum_active_transfers = max(
+                    maximum_active_transfers, active_transfers
+                )
+                if active_transfers == web.MAX_CONCURRENT_TRANSFERS:
+                    both_transfers_active.set()
+            try:
+                if not release_transfers.wait(timeout=5):
+                    raise TimeoutError("test did not release image reads")
+                return original_read(project_id, artifact_id)
+            finally:
+                with active_lock:
+                    active_transfers -= 1
+
+        monkeypatch.setattr(service, "get_project_reference_image", block_image_read)
+        boundary = client.app.middleware_stack
+        while not isinstance(boundary, _WebBoundaryMiddleware):
+            boundary = boundary.app
+        slots = client.app.state.transfer_slots
+        assert boundary._transfer_slots is slots
+        original_acquire = slots.acquire
+
+        async def observe_waiting_acquire() -> bool:
+            nonlocal queued_acquisitions
+            if slots.locked():
+                queued_acquisitions += 1
+                slot_wait_requested.set()
+            return await original_acquire()
+
+        monkeypatch.setattr(slots, "acquire", observe_waiting_acquire)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as workers:
+                first_request = workers.submit(
+                    client.get,
+                    f"/api/projects/{project_id}/references/"
+                    f"{artifacts[0]['artifact_id']}/image",
+                )
+                second_request = workers.submit(
+                    client.get,
+                    f"/api/projects/{project_id}/references/"
+                    f"{artifacts[1]['artifact_id']}/image",
+                )
+                both_active = both_transfers_active.wait(timeout=5)
+                unauthenticated_response = client.get(
+                    f"/api/projects/{project_id}/references/"
+                    f"{artifacts[0]['artifact_id']}/image",
+                    headers={"Cookie": ""},
+                )
+                unauthenticated_character_response = client.get(
+                    character_image_url,
+                    headers={"Cookie": ""},
+                )
+                unauthenticated_waits = queued_acquisitions
+                third_request = workers.submit(
+                    client.get,
+                    character_image_url,
+                )
+                queued = slot_wait_requested.wait(timeout=2)
+                release_transfers.set()
+                responses = [
+                    first_request.result(timeout=5),
+                    second_request.result(timeout=5),
+                    third_request.result(timeout=5),
+                ]
+        finally:
+            release_transfers.set()
+
+        assert both_active
+        statuses = [response.status_code for response in responses]
+        assert queued, f"third image request returned HTTP {statuses[2]}"
+        assert statuses == [200, 200, 200]
+        assert unauthenticated_response.status_code == 401
+        assert unauthenticated_character_response.status_code == 401
+        assert unauthenticated_waits == 0
+        assert queued_acquisitions == 1
+        assert slots._value == web.MAX_CONCURRENT_TRANSFERS
+        assert [response.content for response in responses] == [
+            first_bytes,
+            second_bytes,
+            first_bytes,
+        ]
+        assert maximum_active_transfers == web.MAX_CONCURRENT_TRANSFERS
 
 
 def test_exhausted_transfer_capacity_returns_retryable_overload() -> None:
