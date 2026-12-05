@@ -22,6 +22,8 @@ test("ignores a Project list response that arrives after Project creation", asyn
       await route.fulfill({ json: [] });
     } else if (path === "/api/projects" && request.method() === "POST") {
       await route.fulfill({ status: 201, json: project });
+      } else if (/^\/api\/projects\/[^/]+\/characters$/.test(path) && request.method() === "GET") {
+        await route.fulfill({ json: [] });
     } else if (path.endsWith("/references")) {
       await route.fulfill({ json: [] });
     } else {
@@ -58,6 +60,7 @@ for (const lateResponse of ["references", "committed", "pending", "transport-fai
         { project_id: "project-b", name: "Project B", created_at: "2026-01-01T00:00:00Z" },
       ] });
       else if (path.endsWith("/image")) await route.fulfill({ status: 204 });
+      else if (/^\/api\/projects\/[^/]+\/characters$/.test(path) && request.method() === "GET") await route.fulfill({ json: [] });
       else if (path === "/api/projects/project-b/references") await route.fulfill({ json: [reference("b-reference", 7)] });
       else if (path === "/api/projects/project-a/references") {
         if (lateResponse === "references") { notify(); await held; }

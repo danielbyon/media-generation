@@ -31,6 +31,7 @@ from .admission import (
     parse_workload_demand,
 )
 from .admission_store import AdmissionInspection, PendingAdmission
+from .character_service import CharacterProfileService
 from .domain import (
     GenerationArtifact,
     ImportedArtifact,
@@ -2046,6 +2047,15 @@ class GenerationService:
         """Read verified bounded bytes for an artifact linked to the Project."""
         return self._publication.verified_reference_snapshot(
             project_id, artifact_id, max_bytes=MAX_REFERENCE_IMAGE_BYTES
+        )
+
+    @property
+    def character_profiles(self) -> CharacterProfileService:
+        """Return profile operations backed by this service's Project and media stores."""
+        return CharacterProfileService(
+            self._store,
+            self.project_reference_artifacts,
+            self.get_project_reference_image,
         )
 
     def reconcile(self) -> dict[str, object]:

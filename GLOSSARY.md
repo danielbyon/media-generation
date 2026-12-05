@@ -4,6 +4,34 @@ Language for character-centered image creation, structured scenes, generation, a
 
 ## Language
 
+**Character**:
+A reusable creative identity linked to one or more Projects. Its revision history is shared across those Projects.
+_Avoid_: current profile as the contents of a historical request.
+
+**CharacterRevision**:
+An immutable snapshot of a Character's attributes, lock states, ordered reference images, roles, and preprocessing intent. A later save creates a new revision and leaves earlier snapshots intact.
+_Avoid_: latest revision as the identity of a historical request.
+
+**Character reference**:
+An image included in a CharacterRevision with an ordered position, role, label, and preprocessing settings. The saved membership grants access through that revision; an artifact ID by itself does not.
+_Avoid_: artifact ID as authorization.
+
+**Reference role**:
+`reference` marks an image supplied for conditioning; `source` marks the image being edited. The role belongs to the saved Character reference.
+_Avoid_: lineage role as a substitute.
+
+**Reference preprocessing**:
+Revision-specific crop, rotation, and flip settings for a Character reference. They record intended treatment and leave the original image bytes unchanged.
+_Avoid_: transformed artifact.
+
+**Identity lock**:
+A per-attribute setting that records whether the value should remain fixed as creative intent. It does not guarantee that generated pixels will match the attribute.
+_Avoid_: guarantee of visual fidelity.
+
+**Character-bound request**:
+A generation request that names one explicit CharacterRevision and uses that revision's ordered reference images. Later profile edits do not change the request's recorded intent.
+_Avoid_: current Character head as historical request identity.
+
 **Scene**:
 A persistent unit of structured creative intent, including character, activity, location, camera, lighting, and mood. A scene can inherit defaults from a parent scene and supply explicit overrides.
 _Avoid_: prompt, artifact, video shot as substitutes for a scene.

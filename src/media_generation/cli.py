@@ -1250,12 +1250,13 @@ def _parse_request(source: str) -> GenerationRequest:
         "reference_roles",
         "output_slot",
         "operation",
+        "character_binding",
     }
     unknown_fields = sorted(set(payload) - allowed_fields)
     if unknown_fields:
         raise InputValidationError(f"unsupported request fields: {', '.join(unknown_fields)}")
     try:
-        return GenerationRequest(**payload)
+        return GenerationRequest.from_dict(payload)
     except TypeError as error:
         raise InputValidationError(f"invalid request fields: {error}") from error
 
