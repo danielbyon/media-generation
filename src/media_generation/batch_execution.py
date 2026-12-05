@@ -82,7 +82,10 @@ def _request_document(request: GenerationRequest) -> dict[str, object]:
     if not isinstance(request, GenerationRequest):
         raise InputValidationError("batch requests must be GenerationRequest values")
     try:
-        return json.loads(_canonical_json(asdict(request)))
+        document = asdict(request)
+        if request.character_binding is None:
+            document.pop("character_binding")
+        return json.loads(_canonical_json(document))
     except (TypeError, ValueError, RecursionError) as error:
         raise InputValidationError("batch request is not strict JSON") from error
 
@@ -461,7 +464,7 @@ class GenerationBatchService:
             ):
                 raise RuntimeError("persisted batch slot identity is inconsistent")
             try:
-                request = GenerationRequest(**item["request"])
+                request = GenerationRequest.from_dict(item["request"])
             except (TypeError, ValueError) as error:
                 raise RuntimeError("persisted batch request is invalid") from error
             if request.digest() != str(slot["request_digest"]):
@@ -503,7 +506,9 @@ class GenerationBatchService:
                     "canceled",
                 }:
                     continue
-                request = GenerationRequest(**json.loads(str(slot["request_json"])))
+                request = GenerationRequest.from_dict(
+                    json.loads(str(slot["request_json"]))
+                )
                 stop_after_current = self._run_slot(
                     batch_id,
                     slot,

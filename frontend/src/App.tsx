@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
+import { CharacterWorkspace } from "./CharacterWorkspace";
 
 // Reject oversized files before sending them to the server.
 const MAX_REFERENCE_IMAGE_BYTES = 32 * 1024 * 1024;
@@ -610,6 +611,13 @@ function App() {
             )}
           </section>
         </div>
+        {selectedProject && (
+          <CharacterWorkspace
+            key={selectedProjectId}
+            projectId={selectedProjectId}
+            csrfToken={csrfToken}
+          />
+        )}
       </main>
     </div>
   );

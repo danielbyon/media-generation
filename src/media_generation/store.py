@@ -1,4 +1,4 @@
-"""SQLite persistence for immutable requests and durable execution records."""
+"""SQLite persistence for profiles, projects, and execution records."""
 from __future__ import annotations
 
 import json
@@ -35,6 +35,18 @@ from .admission_store import (
     AdmissionPersistence,
     PendingAdmission,
 )
+from .characters import (
+    Character,
+    CharacterAttribute,
+    CharacterConflictError,
+    CharacterMediaIntegrityError,
+    CharacterNotFoundError,
+    CharacterOperationConflictError,
+    CharacterRevision,
+    CharacterRevisionReference,
+    ImageCrop,
+    ImagePreprocessing,
+)
 from .domain import (
     GenerationArtifact,
     ImportedArtifact,
@@ -42,6 +54,7 @@ from .domain import (
     Project,
     GenerationAttempt,
     GenerationJob,
+    CharacterRevisionBinding,
     GenerationRequest,
     GenerationRequestRecord,
     ResolvedReference,
@@ -136,7 +149,7 @@ def _persisted_workflow_approval(value: object) -> Mapping[str, object]:
     return configuration["workflow_approval"]
 _WRITER_EPOCH = 10
 _WRITER_EPOCH_FUNCTION = "media_generation_writer_epoch"
-_CURRENT_SCHEMA_VERSION = 13
+_CURRENT_SCHEMA_VERSION = 14
 _METAL_RESTART_RECOVERY_SCHEMA = "media-generation.metal-restart-recovery"
 _METAL_RESTART_RECOVERY_VERSION = 1
 _METAL_RESTART_RECOVERY_REASON = "verified host restart"
@@ -236,6 +249,18 @@ def _bind_metal_resolved_selection(
 
 
 _WRITER_GUARDS = (
+    ("characters", "INSERT"),
+    ("characters", "UPDATE"),
+    ("characters", "DELETE"),
+    ("character_revisions", "INSERT"),
+    ("character_revisions", "UPDATE"),
+    ("character_revisions", "DELETE"),
+    ("character_revision_references", "INSERT"),
+    ("character_revision_references", "UPDATE"),
+    ("character_revision_references", "DELETE"),
+    ("project_characters", "INSERT"),
+    ("project_characters", "UPDATE"),
+    ("project_characters", "DELETE"),
     ("generation_requests", "INSERT"),
     ("generation_jobs", "INSERT"),
     ("generation_jobs", "UPDATE"),
@@ -883,8 +908,99 @@ _EXECUTION_TABLE_DDL: dict[str, str] = {
 }
 
 
+_CHARACTERS_DDL = """CREATE TABLE characters (
+    character_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL CHECK (length(trim(name)) BETWEEN 1 AND 120),
+    created_at TEXT NOT NULL,
+    current_revision_id TEXT NOT NULL,
+    FOREIGN KEY (character_id, current_revision_id)
+        REFERENCES character_revisions(character_id, revision_id)
+        DEFERRABLE INITIALLY DEFERRED
+)"""
+
+_CHARACTER_REVISIONS_DDL = """CREATE TABLE character_revisions (
+    revision_id TEXT PRIMARY KEY,
+    character_id TEXT NOT NULL REFERENCES characters(character_id),
+    revision_number INTEGER NOT NULL CHECK (revision_number > 0),
+    predecessor_revision_id TEXT,
+    creation_project_id TEXT NOT NULL REFERENCES projects(project_id),
+    created_at TEXT NOT NULL,
+    attributes_json TEXT NOT NULL CHECK (json_valid(attributes_json)),
+    snapshot_digest TEXT NOT NULL CHECK (
+        length(snapshot_digest) = 64 AND snapshot_digest NOT GLOB '*[^0-9a-f]*'
+    ),
+    operation_key TEXT NOT NULL UNIQUE,
+    operation_kind TEXT NOT NULL CHECK (operation_kind IN ('create', 'revise')),
+    mutation_request_digest TEXT NOT NULL CHECK (
+        length(mutation_request_digest) = 64
+        AND mutation_request_digest NOT GLOB '*[^0-9a-f]*'
+    ),
+    CHECK (
+        (revision_number = 1 AND predecessor_revision_id IS NULL)
+        OR (revision_number > 1 AND predecessor_revision_id IS NOT NULL)
+    ),
+    UNIQUE (character_id, revision_number),
+    UNIQUE (character_id, revision_id),
+    FOREIGN KEY (character_id, predecessor_revision_id)
+        REFERENCES character_revisions(character_id, revision_id)
+        DEFERRABLE INITIALLY DEFERRED
+)"""
+
+_CHARACTER_REVISION_REFERENCES_DDL = """CREATE TABLE character_revision_references (
+    revision_id TEXT NOT NULL REFERENCES character_revisions(revision_id),
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+    artifact_id TEXT NOT NULL REFERENCES generation_artifacts(artifact_id),
+    publication_project_id TEXT NOT NULL REFERENCES projects(project_id),
+    artifact_digest TEXT NOT NULL CHECK (
+        length(artifact_digest) = 64 AND artifact_digest NOT GLOB '*[^0-9a-f]*'
+    ),
+    role TEXT NOT NULL DEFAULT 'reference'
+        CHECK (role IN ('reference', 'source')),
+    label TEXT NOT NULL CHECK (length(trim(label)) > 0),
+    preprocessing_json TEXT NOT NULL CHECK (json_valid(preprocessing_json)),
+    PRIMARY KEY (revision_id, ordinal),
+    UNIQUE (revision_id, artifact_id)
+)"""
+
+_PROJECT_CHARACTERS_DDL = """CREATE TABLE project_characters (
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    character_id TEXT NOT NULL REFERENCES characters(character_id),
+    linked_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, character_id)
+)"""
+
+_CHARACTER_REVISION_REFERENCES_ORIGIN_INDEX_DDL = """CREATE INDEX character_revision_references_origin_idx
+ON character_revision_references(publication_project_id, artifact_id)"""
+_PROJECT_CHARACTERS_CHARACTER_INDEX_DDL = """CREATE INDEX project_characters_character_idx
+ON project_characters(character_id, project_id)"""
+
+_CHARACTER_REVISIONS_IMMUTABLE_UPDATE_DDL = """CREATE TRIGGER character_revisions_immutable_update
+BEFORE UPDATE ON character_revisions
+BEGIN
+    SELECT RAISE(ABORT, 'character revisions are immutable');
+END"""
+_CHARACTER_REVISIONS_IMMUTABLE_DELETE_DDL = """CREATE TRIGGER character_revisions_immutable_delete
+BEFORE DELETE ON character_revisions
+BEGIN
+    SELECT RAISE(ABORT, 'character revisions are immutable');
+END"""
+_CHARACTER_REVISION_REFERENCES_IMMUTABLE_UPDATE_DDL = """CREATE TRIGGER character_revision_references_immutable_update
+BEFORE UPDATE ON character_revision_references
+BEGIN
+    SELECT RAISE(ABORT, 'character revision references are immutable');
+END"""
+_CHARACTER_REVISION_REFERENCES_IMMUTABLE_DELETE_DDL = """CREATE TRIGGER character_revision_references_immutable_delete
+BEFORE DELETE ON character_revision_references
+BEGIN
+    SELECT RAISE(ABORT, 'character revision references are immutable');
+END"""
+
 _CURRENT_TABLE_DDL: dict[str, str] = {
     "projects": _PROJECTS_DDL,
+    "characters": _CHARACTERS_DDL,
+    "character_revisions": _CHARACTER_REVISIONS_DDL,
+    "character_revision_references": _CHARACTER_REVISION_REFERENCES_DDL,
+    "project_characters": _PROJECT_CHARACTERS_DDL,
     "generation_requests": _GENERATION_REQUESTS_DDL,
     "generation_jobs": _GENERATION_JOBS_DDL,
     "generation_attempts": _GENERATION_ATTEMPTS_DDL,
@@ -905,6 +1021,10 @@ _CURRENT_TABLE_DDL: dict[str, str] = {
 _CURRENT_TABLES = frozenset(_CURRENT_TABLE_DDL)
 
 _CURRENT_INDEX_DDL: dict[str, str] = {
+    "character_revision_references_origin_idx": (
+        _CHARACTER_REVISION_REFERENCES_ORIGIN_INDEX_DDL
+    ),
+    "project_characters_character_idx": _PROJECT_CHARACTERS_CHARACTER_INDEX_DDL,
     "generation_artifacts_job_idx": _GENERATION_ARTIFACTS_JOB_INDEX_DDL,
     "project_reference_imports_unique_idx": _PROJECT_REFERENCE_IMPORT_INDEX_DDL,
     "generation_batch_slots_order_idx": _GENERATION_BATCH_SLOTS_ORDER_INDEX_DDL,
@@ -914,7 +1034,32 @@ _CURRENT_INDEX_DDL: dict[str, str] = {
     "backend_executions_job_idx": _BACKEND_EXECUTIONS_JOB_INDEX_DDL,
 }
 
+_CHARACTER_REVISION_REFERENCES_IMMUTABLE_INSERT_DDL = """CREATE TRIGGER character_revision_references_immutable_insert
+BEFORE INSERT ON character_revision_references
+WHEN EXISTS (
+    SELECT 1 FROM character_revisions WHERE revision_id = NEW.revision_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'character revision references are immutable');
+END"""
+
+
 _STATIC_TRIGGER_DDL: dict[str, str] = {
+    "character_revisions_immutable_update": (
+        _CHARACTER_REVISIONS_IMMUTABLE_UPDATE_DDL
+    ),
+    "character_revisions_immutable_delete": (
+        _CHARACTER_REVISIONS_IMMUTABLE_DELETE_DDL
+    ),
+    "character_revision_references_immutable_update": (
+        _CHARACTER_REVISION_REFERENCES_IMMUTABLE_UPDATE_DDL
+    ),
+    "character_revision_references_immutable_delete": (
+        _CHARACTER_REVISION_REFERENCES_IMMUTABLE_DELETE_DDL
+    ),
+    "character_revision_references_immutable_insert": (
+        _CHARACTER_REVISION_REFERENCES_IMMUTABLE_INSERT_DDL
+    ),
     "generation_requests_immutable_update": (
         _GENERATION_REQUESTS_IMMUTABLE_UPDATE_DDL
     ),
@@ -1014,6 +1159,7 @@ class ExecutionClaim:
     process_contained: bool
     containment_contract: str | None
     lease_expires_at: str
+    character_binding: CharacterRevisionBinding | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1554,6 +1700,41 @@ END"""
             }
         )
 
+    @staticmethod
+    def _reconstruct_generation_inputs(
+        request_canonical_json: str,
+        resolved_plan_json: str,
+    ) -> tuple[
+        GenerationRequest,
+        dict[str, object],
+        tuple[ResolvedReference, ...],
+    ]:
+        """Rebuild a persisted request and its frozen references for execution."""
+        request = GenerationRequest.from_dict(json.loads(request_canonical_json))
+        plan = json.loads(resolved_plan_json)
+        references = tuple(
+            ResolvedReference(
+                artifact_id=str(item["artifact_id"]),
+                content_sha256=str(item["content_sha256"]),
+                path=Path(str(item["path"])),
+                role=str(item.get("role", "reference")),
+            )
+            for item in plan["references"]
+        )
+        if request.character_binding is not None:
+            request_roles = request.reference_roles or tuple(
+                "reference" for _ in request.reference_ids
+            )
+            if (
+                tuple(reference.artifact_id for reference in references)
+                != request.reference_ids
+                or tuple(reference.role for reference in references) != request_roles
+            ):
+                raise ValueError(
+                    "persisted generation request does not match its resolved execution plan"
+                )
+        return request, plan, references
+
     def find_idempotency_key(self, idempotency_key: str) -> tuple[str, str] | None:
         """Return an idempotency match through a read-only database connection."""
         connection = sqlite3.connect(
@@ -1973,6 +2154,9 @@ END"""
             references = self._resolve_references(
                 connection, request.reference_ids, request.reference_roles
             )
+            self._validate_character_revision_binding(
+                connection, request, references
+            )
             parameters = json.loads(effective_parameters_json)
             parameters[_RESOLVED_OUTPUT_DIRECTORY_KEY] = str(
                 Path(resolved_output_directory).expanduser().resolve()
@@ -2221,6 +2405,62 @@ END"""
             )
         return tuple(references)
 
+    @staticmethod
+    def _validate_character_revision_binding(
+        connection: sqlite3.Connection,
+        request: GenerationRequest,
+        references: tuple[ResolvedReference, ...],
+    ) -> None:
+        """Require a bound request and its resolved inputs to match one saved revision."""
+        binding = request.character_binding
+        if binding is None:
+            return
+        revision = connection.execute(
+            """SELECT revisions.snapshot_digest
+               FROM project_characters AS links
+               JOIN character_revisions AS revisions
+                 ON revisions.character_id = links.character_id
+               WHERE links.project_id = ? AND links.character_id = ?
+                 AND revisions.revision_id = ?""",
+            (binding.project_id, binding.character_id, binding.revision_id),
+        ).fetchone()
+        if revision is None:
+            raise ValueError(
+                "generation binding does not identify a revision linked to this Project"
+            )
+        if str(revision["snapshot_digest"]) != binding.revision_digest:
+            raise ValueError("generation binding revision digest does not match")
+
+        membership_rows = connection.execute(
+            """SELECT artifact_id, role, artifact_digest
+               FROM character_revision_references
+               WHERE revision_id = ? ORDER BY ordinal""",
+            (binding.revision_id,),
+        ).fetchall()
+        memberships = tuple(
+            (
+                str(row["artifact_id"]),
+                str(row["role"]),
+                str(row["artifact_digest"]),
+            )
+            for row in membership_rows
+        )
+        request_roles = request.reference_roles or tuple(
+            "reference" for _ in request.reference_ids
+        )
+        request_memberships = tuple(zip(request.reference_ids, request_roles))
+        if request_memberships != tuple((item[0], item[1]) for item in memberships):
+            raise ValueError(
+                "generation binding reference IDs or roles do not match the saved revision"
+            )
+        resolved_memberships = tuple(
+            (item.artifact_id, item.role, item.content_sha256) for item in references
+        )
+        if resolved_memberships != memberships:
+            raise ValueError(
+                "generation binding resolved references do not match the saved revision"
+            )
+
     def create_pending_execution(
         self,
         *,
@@ -2291,6 +2531,7 @@ END"""
                 execution.max_attempts, execution.fence_epoch,
                 execution.containment_contract,
                 execution.privacy_compliance_json,
+                requests.canonical_json AS request_canonical_json,
                 admission.decision AS admission_decision,
                 admission.decision_reason AS admission_reason,
         admission.admission_profile_json AS admission_profile_json,
@@ -2298,6 +2539,8 @@ END"""
                admission.profile_fingerprint AS admission_profile_fingerprint,
                 admission.required_bytes_json AS admission_required_bytes_json
                 FROM generation_jobs AS jobs
+                JOIN generation_requests AS requests
+                  ON requests.request_id = jobs.request_id
                 JOIN execution_jobs AS execution
                   ON execution.job_id = jobs.job_id
                 JOIN execution_admissions AS admission
@@ -2367,6 +2610,11 @@ END"""
                     )
                 return None
 
+            request, plan, references = self._reconstruct_generation_inputs(
+                str(candidate["request_canonical_json"]),
+                str(candidate["resolved_plan_json"]),
+            )
+
             last_number = connection.execute(
                 "SELECT max(attempt_number) FROM execution_attempts WHERE job_id = ?",
                 (candidate["job_id"],),
@@ -2435,16 +2683,6 @@ END"""
                 required_bytes_json=str(candidate["admission_required_bytes_json"]),
             ):
                 raise RuntimeError("admission reservation transition was rejected")
-            plan = json.loads(str(candidate["resolved_plan_json"]))
-            references = tuple(
-                ResolvedReference(
-                    artifact_id=str(item["artifact_id"]),
-                    content_sha256=str(item["content_sha256"]),
-                    path=Path(str(item["path"])),
-                    role=str(item.get("role", "reference")),
-                )
-                for item in plan["references"]
-            )
             return ExecutionClaim(
                 job_id=str(candidate["job_id"]),
                 attempt_id=attempt_id,
@@ -2465,6 +2703,7 @@ END"""
                 process_contained=process_contained,
                 containment_contract=containment_contract,
                 lease_expires_at=lease_expires_at,
+                character_binding=request.character_binding,
             )
 
     @staticmethod
@@ -2865,15 +3104,21 @@ END"""
         """Acknowledge an eligible bounded retry, requeueing it only if needed."""
         with self._connection(transaction=True) as connection:
             row = connection.execute(
-                """SELECT execution.status, execution.retry_eligible,
+                """SELECT execution.workload_kind, execution.status, execution.retry_eligible,
                           execution.max_attempts, resource.state AS resource_state,
                           admission.decision AS admission_decision,
+                          requests.canonical_json AS request_canonical_json,
+                          jobs.resolved_plan_json,
                           (SELECT count(*) FROM execution_attempts
                            WHERE job_id = ?) AS attempt_count
                    FROM execution_jobs AS execution
                    JOIN execution_resource AS resource ON resource.id = 1
                 JOIN execution_admissions AS admission
                      ON admission.job_id = execution.job_id
+                LEFT JOIN generation_jobs AS jobs
+                  ON jobs.job_id = execution.job_id
+                LEFT JOIN generation_requests AS requests
+                  ON requests.request_id = jobs.request_id
                    WHERE execution.job_id = ?""",
                 (job_id, job_id),
             ).fetchone()
@@ -2887,6 +3132,11 @@ END"""
                 or row["admission_decision"] is None
             ):
                 return False
+            if row["workload_kind"] == "generation":
+                self._reconstruct_generation_inputs(
+                    str(row["request_canonical_json"]),
+                    str(row["resolved_plan_json"]),
+                )
             if row["status"] == "failed":
                 updated = connection.execute(
                     """UPDATE execution_jobs
@@ -5531,7 +5781,7 @@ END"""
         payload = json.loads(str(row["canonical_json"]))
         return GenerationRequestRecord(
             request_id=str(row["request_id"]),
-            request=GenerationRequest(**payload),
+            request=GenerationRequest.from_dict(payload),
             request_digest=str(row["request_digest"]),
             created_at=str(row["created_at"]),
         )
@@ -5640,7 +5890,7 @@ resource.reason AS resource_reason
             request_payload = json.loads(str(request_row["canonical_json"]))
             request = GenerationRequestRecord(
                 request_id=str(request_row["request_id"]),
-                request=GenerationRequest(**request_payload),
+                request=GenerationRequest.from_dict(request_payload),
                 request_digest=str(request_row["request_digest"]),
                 created_at=str(request_row["created_at"]),
             )
@@ -6015,6 +6265,490 @@ resource.reason AS resource_reason
             file_size=int(row["file_size"]),
             sha256=str(row["sha256"]),
             created_at=str(row["created_at"]),
+        )
+
+    def list_characters(self) -> tuple[Character, ...]:
+        """List profile metadata without exposing revision contents."""
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM characters ORDER BY name COLLATE NOCASE, character_id"
+            ).fetchall()
+        return tuple(self._character_from_row(row) for row in rows)
+
+    def list_project_characters(self, project_id: str) -> tuple[Character, ...]:
+        """List profiles linked to one Project."""
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT characters.* FROM characters
+                   JOIN project_characters USING (character_id)
+                   WHERE project_characters.project_id = ?
+                   ORDER BY characters.name COLLATE NOCASE, characters.character_id""",
+                (project_id,),
+            ).fetchall()
+        return tuple(self._character_from_row(row) for row in rows)
+
+    def get_character(self, project_id: str, character_id: str) -> Character:
+        """Load a profile only when it is linked to the requested Project."""
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT characters.* FROM characters
+                   JOIN project_characters USING (character_id)
+                   WHERE project_characters.project_id = ?
+                     AND characters.character_id = ?""",
+                (project_id, character_id),
+            ).fetchone()
+            if row is None:
+                raise CharacterNotFoundError("Character was not found in this Project")
+            return self._character_from_row(row)
+
+    def list_character_revisions(
+        self, project_id: str, character_id: str
+    ) -> tuple[CharacterRevision, ...]:
+        """List immutable snapshots for a linked Character."""
+        with self._connection() as connection:
+            self._require_project_character(connection, project_id, character_id)
+            rows = connection.execute(
+                """SELECT * FROM character_revisions
+                   WHERE character_id = ? ORDER BY revision_number""",
+                (character_id,),
+            ).fetchall()
+            return tuple(self._revision_from_row(connection, row) for row in rows)
+
+    def get_character_revision(
+        self, project_id: str, character_id: str, revision_id: str
+    ) -> CharacterRevision:
+        """Load one snapshot through a Project's Character association."""
+        with self._connection() as connection:
+            self._require_project_character(connection, project_id, character_id)
+            row = connection.execute(
+                """SELECT * FROM character_revisions
+                   WHERE character_id = ? AND revision_id = ?""",
+                (character_id, revision_id),
+            ).fetchone()
+            if row is None:
+                raise CharacterNotFoundError("Character revision was not found")
+            return self._revision_from_row(connection, row)
+
+    def get_character_revision_reference(
+        self,
+        project_id: str,
+        character_id: str,
+        revision_id: str,
+        artifact_id: str,
+    ) -> CharacterRevisionReference:
+        """Load a reference only when it belongs to the selected revision."""
+        with self._connection() as connection:
+            self._require_project_character(connection, project_id, character_id)
+            row = connection.execute(
+                """SELECT revision_refs.* FROM character_revision_references AS revision_refs
+                   JOIN character_revisions USING (revision_id)
+                   WHERE character_revisions.character_id = ?
+                     AND character_revisions.revision_id = ?
+                     AND revision_refs.artifact_id = ?""",
+                (character_id, revision_id, artifact_id),
+            ).fetchone()
+            if row is None:
+                raise CharacterNotFoundError("Reference was not found in this revision")
+            return self._character_reference_from_row(row)
+
+    def get_character_history_reference(
+        self, project_id: str, character_id: str, artifact_id: str
+    ) -> CharacterRevisionReference | None:
+        """Find the latest saved provenance for an artifact in this Character's history."""
+        with self._connection() as connection:
+            self._require_project_character(connection, project_id, character_id)
+            row = connection.execute(
+                """SELECT revision_refs.* FROM character_revision_references AS revision_refs
+                   JOIN character_revisions USING (revision_id)
+                   WHERE character_revisions.character_id = ?
+                     AND revision_refs.artifact_id = ?
+                   ORDER BY character_revisions.revision_number DESC
+                   LIMIT 1""",
+                (character_id, artifact_id),
+            ).fetchone()
+            return None if row is None else self._character_reference_from_row(row)
+
+    def find_character_operation(self, operation_key: str) -> CharacterRevision | None:
+        """Find a committed receipt by its globally unique operation key."""
+        with self._connection() as connection:
+            return self._find_character_operation(connection, operation_key)
+
+    def get_character_operation(
+        self, project_id: str, operation_key: str
+    ) -> CharacterRevision | None:
+        """Return a receipt only to the Project that submitted the operation."""
+        with self._connection() as connection:
+            project = connection.execute(
+                "SELECT 1 FROM projects WHERE project_id = ?", (project_id,)
+            ).fetchone()
+            if project is None:
+                raise CharacterNotFoundError("Project was not found")
+            row = connection.execute(
+                """SELECT * FROM character_revisions
+                   WHERE operation_key = ? AND creation_project_id = ?""",
+                (operation_key, project_id),
+            ).fetchone()
+            return None if row is None else self._revision_from_row(connection, row)
+
+    def associate_character(
+        self, project_id: str, character_id: str, linked_at: str
+    ) -> None:
+        """Link an existing Character to a Project without copying its history."""
+        with self._connection(transaction=True) as connection:
+            project = connection.execute(
+                "SELECT 1 FROM projects WHERE project_id = ?", (project_id,)
+            ).fetchone()
+            character = connection.execute(
+                "SELECT 1 FROM characters WHERE character_id = ?", (character_id,)
+            ).fetchone()
+            if project is None or character is None:
+                raise CharacterNotFoundError("Project or Character was not found")
+            connection.execute(
+                """INSERT INTO project_characters (project_id, character_id, linked_at)
+                   VALUES (?, ?, ?) ON CONFLICT (project_id, character_id) DO NOTHING""",
+                (project_id, character_id, linked_at),
+            )
+
+    def create_character_profile(
+        self, project_id: str, character: Character, revision: CharacterRevision
+    ) -> CharacterRevision:
+        """Create the stable profile, first snapshot, and Project link atomically."""
+        self._validate_character_revision(character, revision, project_id, first=True)
+        with self._connection(transaction=True) as connection:
+            project = connection.execute(
+                "SELECT 1 FROM projects WHERE project_id = ?", (project_id,)
+            ).fetchone()
+            if project is None:
+                raise CharacterNotFoundError("Project was not found")
+            existing = self._find_character_operation(connection, revision.operation_key)
+            if existing is not None:
+                self._require_project_character(
+                    connection, project_id, existing.character_id
+                )
+                return self._replay_character_operation(existing, revision)
+            self._verify_character_reference_metadata(
+                connection, project_id, revision.references
+            )
+            connection.execute(
+                """INSERT INTO characters (
+                    character_id, name, created_at, current_revision_id
+                ) VALUES (?, ?, ?, ?)""",
+                (
+                    character.character_id,
+                    character.name,
+                    character.created_at,
+                    character.current_revision_id,
+                ),
+            )
+            self._insert_character_revision(connection, revision)
+            connection.execute(
+                """INSERT INTO project_characters (project_id, character_id, linked_at)
+                   VALUES (?, ?, ?)""",
+                (project_id, character.character_id, character.created_at),
+            )
+        return revision
+
+    def append_character_revision(
+        self,
+        project_id: str,
+        character_id: str,
+        expected_current_revision_id: str,
+        revision: CharacterRevision,
+    ) -> CharacterRevision:
+        """Append a snapshot only when the linked profile still has the expected head."""
+        if revision.character_id != character_id:
+            raise ValueError("revision belongs to another Character")
+        if revision.creation_project_id != project_id:
+            raise ValueError("revision creation Project does not match the save Project")
+        if revision.operation_kind != "revise":
+            raise ValueError("appended revision must use the revise operation kind")
+        with self._connection(transaction=True) as connection:
+            self._require_project_character(connection, project_id, character_id)
+            existing = self._find_character_operation(connection, revision.operation_key)
+            if existing is not None:
+                return self._replay_character_operation(existing, revision)
+            character_row = connection.execute(
+                "SELECT * FROM characters WHERE character_id = ?", (character_id,)
+            ).fetchone()
+            if character_row is None:
+                raise CharacterNotFoundError("Character was not found")
+            if character_row["current_revision_id"] != expected_current_revision_id:
+                raise CharacterConflictError("Character revision head has changed")
+            previous = connection.execute(
+                """SELECT revision_number FROM character_revisions
+                   WHERE character_id = ? AND revision_id = ?""",
+                (character_id, expected_current_revision_id),
+            ).fetchone()
+            if (
+                previous is None
+                or revision.predecessor_revision_id != expected_current_revision_id
+                or revision.revision_number != int(previous["revision_number"]) + 1
+            ):
+                raise CharacterConflictError("Character revision head has changed")
+            self._verify_character_reference_metadata(
+                connection, project_id, revision.references, character_id=character_id
+            )
+            self._insert_character_revision(connection, revision)
+            changed = connection.execute(
+                """UPDATE characters SET current_revision_id = ?
+                   WHERE character_id = ? AND current_revision_id = ?""",
+                (revision.revision_id, character_id, expected_current_revision_id),
+            ).rowcount
+            if changed != 1:
+                raise CharacterConflictError("Character revision head has changed")
+        return revision
+
+    @staticmethod
+    def _validate_character_revision(
+        character: Character,
+        revision: CharacterRevision,
+        project_id: str,
+        *,
+        first: bool,
+    ) -> None:
+        if revision.character_id != character.character_id:
+            raise ValueError("revision belongs to another Character")
+        if character.current_revision_id != revision.revision_id:
+            raise ValueError("Character head must point to its saved revision")
+        if revision.creation_project_id != project_id:
+            raise ValueError("revision creation Project does not match the save Project")
+        expected_number = 1 if first else 2
+        if revision.revision_number != expected_number:
+            raise ValueError("revision number does not match the save operation")
+        if first and revision.operation_kind != "create":
+            raise ValueError("first revision must use the create operation kind")
+        if first and any(
+            reference.publication_project_id != project_id
+            for reference in revision.references
+        ):
+            raise CharacterMediaIntegrityError(
+                "Initial references must be published by the active Project"
+            )
+
+    @staticmethod
+    def _require_project_character(
+        connection: sqlite3.Connection, project_id: str, character_id: str
+    ) -> None:
+        row = connection.execute(
+            """SELECT 1 FROM project_characters
+               WHERE project_id = ? AND character_id = ?""",
+            (project_id, character_id),
+        ).fetchone()
+        if row is None:
+            raise CharacterNotFoundError("Character was not found in this Project")
+
+    @staticmethod
+    def _find_character_operation(
+        connection: sqlite3.Connection, operation_key: str
+    ) -> CharacterRevision | None:
+        row = connection.execute(
+            "SELECT * FROM character_revisions WHERE operation_key = ?",
+            (operation_key,),
+        ).fetchone()
+        return None if row is None else SQLiteStore._revision_from_row(connection, row)
+
+    @staticmethod
+    def _replay_character_operation(
+        existing: CharacterRevision, requested: CharacterRevision
+    ) -> CharacterRevision:
+        if (
+            existing.mutation_request_digest != requested.mutation_request_digest
+            or existing.operation_kind != requested.operation_kind
+            or (
+                requested.operation_kind == "revise"
+                and existing.character_id != requested.character_id
+            )
+        ):
+            raise CharacterOperationConflictError(
+                "Idempotency key was already used for a different Character command"
+            )
+        return existing
+
+    @staticmethod
+    def _verify_character_reference_metadata(
+        connection: sqlite3.Connection,
+        project_id: str,
+        references: tuple[CharacterRevisionReference, ...],
+        *,
+        character_id: str | None = None,
+    ) -> None:
+        for reference in references:
+            publication = connection.execute(
+                """SELECT artifacts.sha256 AS artifact_digest, artifacts.origin,
+                          publications.state, publications.project_id,
+                          publications.request_sha256
+                   FROM generation_artifacts AS artifacts
+                   LEFT JOIN artifact_publications AS publications
+                     ON publications.artifact_id = artifacts.artifact_id
+                   WHERE artifacts.artifact_id = ?""",
+                (reference.artifact_id,),
+            ).fetchone()
+            if (
+                publication is None
+                or str(publication["origin"]) != "imported"
+                or str(publication["artifact_digest"]) != reference.artifact_digest
+                or publication["state"] != "committed"
+                or publication["project_id"] != reference.publication_project_id
+                or publication["request_sha256"] != reference.artifact_digest
+            ):
+                raise CharacterMediaIntegrityError(
+                    "Reference no longer matches its committed publication"
+                )
+
+            active_project_reference = (
+                reference.publication_project_id == project_id
+                and connection.execute(
+                    """SELECT 1 FROM project_references
+                       WHERE project_id = ? AND artifact_id = ?""",
+                    (project_id, reference.artifact_id),
+                ).fetchone()
+                is not None
+            )
+            historical_character_reference = False
+            if character_id is not None and not active_project_reference:
+                historical_character_reference = connection.execute(
+                    """SELECT 1
+                       FROM character_revision_references AS revision_refs
+                       JOIN character_revisions AS revisions
+                         ON revisions.revision_id = revision_refs.revision_id
+                       WHERE revisions.character_id = ?
+                         AND revision_refs.artifact_id = ?
+                         AND revision_refs.publication_project_id = ?
+                         AND revision_refs.artifact_digest = ?
+                       LIMIT 1""",
+                    (
+                        character_id,
+                        reference.artifact_id,
+                        reference.publication_project_id,
+                        reference.artifact_digest,
+                    ),
+                ).fetchone() is not None
+            if not active_project_reference and not historical_character_reference:
+                raise CharacterMediaIntegrityError(
+                    "Reference is neither linked to this Project nor in this Character's history"
+                )
+
+    @staticmethod
+    def _insert_character_revision(
+        connection: sqlite3.Connection, revision: CharacterRevision
+    ) -> None:
+        attributes_json = json.dumps(
+            [
+                {"key": item.key, "value": item.value, "locked": item.locked}
+                for item in revision.attributes
+            ],
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        # The insert trigger seals references when the revision row appears.
+        # Defer its foreign key until both writes are in the transaction.
+        connection.execute("PRAGMA defer_foreign_keys = ON")
+        for ordinal, reference in enumerate(revision.references):
+            preprocessing_json = json.dumps(
+                reference.preprocessing.to_dict(),
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            connection.execute(
+                """INSERT INTO character_revision_references (
+                    revision_id, ordinal, artifact_id, publication_project_id,
+                    artifact_digest, role, label, preprocessing_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    revision.revision_id,
+                    ordinal,
+                    reference.artifact_id,
+                    reference.publication_project_id,
+                    reference.artifact_digest,
+                    reference.role,
+                    reference.label,
+                    preprocessing_json,
+                ),
+            )
+        connection.execute(
+            """INSERT INTO character_revisions (
+                revision_id, character_id, revision_number, predecessor_revision_id,
+                creation_project_id, created_at, attributes_json, snapshot_digest,
+                operation_key, operation_kind, mutation_request_digest
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                revision.revision_id,
+                revision.character_id,
+                revision.revision_number,
+                revision.predecessor_revision_id,
+                revision.creation_project_id,
+                revision.created_at,
+                attributes_json,
+                revision.snapshot_digest,
+                revision.operation_key,
+                revision.operation_kind,
+                revision.mutation_request_digest,
+            ),
+        )
+
+    @staticmethod
+    def _character_from_row(row: sqlite3.Row) -> Character:
+        return Character(
+            character_id=str(row["character_id"]),
+            name=str(row["name"]),
+            created_at=str(row["created_at"]),
+            current_revision_id=str(row["current_revision_id"]),
+        )
+
+    @staticmethod
+    def _character_reference_from_row(row: sqlite3.Row) -> CharacterRevisionReference:
+        preprocessing = json.loads(str(row["preprocessing_json"]))
+        crop = preprocessing["crop"]
+        return CharacterRevisionReference(
+            artifact_id=str(row["artifact_id"]),
+            publication_project_id=str(row["publication_project_id"]),
+            artifact_digest=str(row["artifact_digest"]),
+            label=str(row["label"]),
+            role=str(row["role"]),
+            preprocessing=ImagePreprocessing(
+                crop=ImageCrop(
+                    x=crop["x"],
+                    y=crop["y"],
+                    width=crop["width"],
+                    height=crop["height"],
+                ),
+                rotation_degrees=preprocessing["rotation_degrees"],
+                flip_horizontal=preprocessing["flip_horizontal"],
+            ),
+        )
+
+    @staticmethod
+    def _revision_from_row(
+        connection: sqlite3.Connection, row: sqlite3.Row
+    ) -> CharacterRevision:
+        attribute_values = json.loads(str(row["attributes_json"]))
+        reference_rows = connection.execute(
+            """SELECT * FROM character_revision_references
+               WHERE revision_id = ? ORDER BY ordinal""",
+            (str(row["revision_id"]),),
+        ).fetchall()
+        return CharacterRevision(
+            revision_id=str(row["revision_id"]),
+            character_id=str(row["character_id"]),
+            revision_number=int(row["revision_number"]),
+            predecessor_revision_id=(
+                None
+                if row["predecessor_revision_id"] is None
+                else str(row["predecessor_revision_id"])
+            ),
+            creation_project_id=str(row["creation_project_id"]),
+            created_at=str(row["created_at"]),
+            attributes=tuple(CharacterAttribute(**value) for value in attribute_values),
+            references=tuple(
+                SQLiteStore._character_reference_from_row(reference_row)
+                for reference_row in reference_rows
+            ),
+            snapshot_digest=str(row["snapshot_digest"]),
+            operation_key=str(row["operation_key"]),
+            operation_kind=str(row["operation_kind"]),
+            mutation_request_digest=str(row["mutation_request_digest"]),
         )
 
 
