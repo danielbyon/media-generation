@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from math import isfinite
 import re
+from typing import Literal
 
 
 class CharacterNotFoundError(LookupError):
@@ -149,31 +150,31 @@ class ImagePreprocessing:
 
 @dataclass(frozen=True, slots=True)
 class CharacterReferenceSelection:
-    """A client-selected artifact and its role, label, and preprocessing settings."""
+    """A Character command's selected reference and its display metadata."""
 
     artifact_id: str
     label: str = "reference"
     preprocessing: ImagePreprocessing = field(default_factory=ImagePreprocessing)
-    role: str = "reference"
+    role: Literal["reference"] = "reference"
 
     def __post_init__(self) -> None:
         _require_text(self.artifact_id, "artifact_id")
         _require_text(self.label, "label")
         if not isinstance(self.preprocessing, ImagePreprocessing):
             raise ValueError("preprocessing must be an ImagePreprocessing")
-        if not isinstance(self.role, str) or self.role not in {"reference", "source"}:
-            raise ValueError("role must be 'reference' or 'source'")
+        if self.role != "reference":
+            raise ValueError("role must be 'reference'")
 
 @dataclass(frozen=True, slots=True)
 class CharacterRevisionReference:
-    """An ordered revision reference with its publication project, role, and preprocessing."""
+    """A stored revision reference, including roles retained from older snapshots."""
 
     artifact_id: str
     publication_project_id: str
     artifact_digest: str
     label: str = "reference"
     preprocessing: ImagePreprocessing = field(default_factory=ImagePreprocessing)
-    role: str = "reference"
+    role: Literal["reference", "source"] = "reference"
 
     def __post_init__(self) -> None:
         _require_text(self.artifact_id, "artifact_id")

@@ -332,14 +332,14 @@ def test_cli_request_parser_preserves_unbound_request_shape() -> None:
     assert "character_binding" not in parsed.to_dict()
 
 
-def test_character_reference_roles_round_trip_and_stay_immutable(tmp_path) -> None:
+def test_historical_source_role_round_trips_and_stays_immutable(tmp_path) -> None:
     service, store = _service_and_store(tmp_path)
-    source = _publish_reference(store, tmp_path, ARTIFACT_SUFFIXES[0])
+    legacy_source = _publish_reference(store, tmp_path, ARTIFACT_SUFFIXES[0])
     detail = _publish_reference(store, tmp_path, ARTIFACT_SUFFIXES[1])
-    source = _reference_with_role(
-        source.artifact_id,
-        source.publication_project_id,
-        source.artifact_digest,
+    legacy_source = _reference_with_role(
+        legacy_source.artifact_id,
+        legacy_source.publication_project_id,
+        legacy_source.artifact_digest,
         "source",
         preprocessing=ImagePreprocessing(
             crop=ImageCrop(0.1, 0.2, 0.6, 0.7),
@@ -347,12 +347,12 @@ def test_character_reference_roles_round_trip_and_stay_immutable(tmp_path) -> No
             flip_horizontal=True,
         ),
     )
-    revision = _revision((source, detail))
+    revision = _revision((legacy_source, detail))
 
     _create_profile(store, revision)
 
     loaded = store.get_character_revision(PROJECT_ID, CHARACTER_ID, REVISION_ID)
-    assert loaded.references == (source, detail)
+    assert loaded.references == (legacy_source, detail)
     assert [reference.role for reference in loaded.references] == ["source", "reference"]
     assert loaded.snapshot_digest == revision.snapshot_digest
     with sqlite3.connect(service.database_path) as connection:
@@ -366,7 +366,7 @@ def test_character_reference_roles_round_trip_and_stay_immutable(tmp_path) -> No
             )
 
 
-def test_character_revision_allows_only_one_source_reference(tmp_path) -> None:
+def test_historical_revision_keeps_its_source_role_limit(tmp_path) -> None:
     _, store = _service_and_store(tmp_path)
     first = _publish_reference(store, tmp_path, ARTIFACT_SUFFIXES[0])
     second = _publish_reference(store, tmp_path, ARTIFACT_SUFFIXES[1])
@@ -387,9 +387,10 @@ def test_character_reference_roles_use_the_generation_vocabulary() -> None:
     artifact_id = f"art_{ARTIFACT_SUFFIXES[0]}"
 
     assert CharacterReferenceSelection(artifact_id).role == "reference"
-    assert _selection_with_role(artifact_id, "source").role == "source"
     assert _reference_with_role(artifact_id, PROJECT_ID, "a" * 64, "reference").role == "reference"
 
+    with pytest.raises(ValueError, match="role"):
+        _selection_with_role(artifact_id, "source")
     with pytest.raises(ValueError, match="role"):
         _selection_with_role(artifact_id, "edit")
     with pytest.raises(ValueError, match="role"):

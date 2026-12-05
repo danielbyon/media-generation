@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { CharacterWorkspace } from "./CharacterWorkspace";
+import type { ProjectReference } from "./characterApi";
 
 // Reject oversized files before sending them to the server.
 const MAX_REFERENCE_IMAGE_BYTES = 32 * 1024 * 1024;
@@ -8,17 +9,6 @@ const MAX_REFERENCE_IMAGE_BYTES = 32 * 1024 * 1024;
 type Project = {
   project_id: string;
   name: string;
-  created_at: string;
-};
-
-type Reference = {
-  artifact_id: string;
-  media_type: string;
-  format: string;
-  width: number;
-  height: number;
-  file_size: number;
-  sha256: string;
   created_at: string;
 };
 
@@ -109,7 +99,7 @@ function App() {
   const [password, setPassword] = useState("");
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState("");
-  const [references, setReferences] = useState<Reference[]>([]);
+  const [references, setReferences] = useState<ProjectReference[]>([]);
   const [projectName, setProjectName] = useState("");
   const [operation, setOperation] = useState<StoredOperation | null>(null);
   const [operationState, setOperationState] = useState<ImportState | null>(null);
@@ -181,7 +171,7 @@ function App() {
       { credentials: "same-origin" },
     );
     if (!response.ok) throw await responseError(response);
-    const nextReferences = (await response.json()) as Reference[];
+    const nextReferences = (await response.json()) as ProjectReference[];
     if (selectedProjectIdRef.current === projectId && referenceRequest.current === request) {
       setReferences(nextReferences);
     }
@@ -616,6 +606,7 @@ function App() {
             key={selectedProjectId}
             projectId={selectedProjectId}
             csrfToken={csrfToken}
+            references={references}
           />
         )}
       </main>

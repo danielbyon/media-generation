@@ -17,13 +17,28 @@ export type ImagePreprocessing = {
   flip_horizontal: boolean;
 };
 
+export type ProjectReference = {
+  artifact_id: string;
+  media_type: string;
+  format: string;
+  width: number;
+  height: number;
+  file_size: number;
+  sha256: string;
+  created_at: string;
+};
+
 export type CharacterReference = {
   artifact_id: string;
   label: string;
-  role: "reference" | "source";
+  role: "reference";
   preprocessing: ImagePreprocessing;
   publication_project_id?: string;
   artifact_digest?: string;
+};
+
+export type CharacterRevisionReference = Omit<CharacterReference, "role"> & {
+  role: "reference" | "source";
 };
 
 export type CharacterRevisionSummary = {
@@ -38,7 +53,7 @@ export type CharacterRevisionSummary = {
 export type CharacterRevision = CharacterRevisionSummary & {
   creation_project_id: string;
   attributes: CharacterAttribute[];
-  references: CharacterReference[];
+  references: CharacterRevisionReference[];
 };
 
 export type CharacterOperationKind = "create" | "revise";
@@ -169,7 +184,7 @@ export function unwrapRevision(value: unknown): CharacterRevision {
       }
       return { key: item.key, value: item.value, locked: item.locked !== false };
     }),
-    references: candidate.references.map((item): CharacterReference => {
+    references: candidate.references.map((item): CharacterRevisionReference => {
       if (!isRecord(item) || typeof item.artifact_id !== "string") {
         throw new Error("The server returned an invalid character reference.");
       }

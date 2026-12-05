@@ -140,7 +140,7 @@ class _CharacterReferenceBody(BaseModel):
 
     artifact_id: str = Field(min_length=1, max_length=200)
     label: str = Field(default="reference", min_length=1, max_length=120)
-    role: Literal["reference", "source"] = "reference"
+    role: Literal["reference"] = "reference"
     preprocessing: _CharacterPreprocessingBody = Field(
         default_factory=_CharacterPreprocessingBody
     )

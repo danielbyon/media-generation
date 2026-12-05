@@ -6,10 +6,14 @@ shared current head and append-only revisions. Each revision freezes ordered
 artifact membership, role, label, preprocessing intent, attributes, locks, and
 verified publication provenance. A bound generation request pins a Project,
 Character, revision, and digest. Admission checks its ordered artifact IDs,
-roles, and content digests against that revision. Because the existing request
-contract allows one source image at most, a revision also allows at most one
-`source` role. Unbound requests and batch manifests keep their current
-serialization.
+roles, and content digests against that revision. Character creation and
+revision inputs accept only the `reference` role, while labels remain
+descriptive text. This matches the Character-bound generation contract.
+Unbound requests retain the `source` role used for editing, and batch manifests
+keep their current serialization. Schema 14 may contain older immutable
+revisions with a `source` role, so readers preserve those snapshots and their
+digests. Editing one of those snapshots records the selected artifact as a
+`reference` in the new revision without changing the older revision.
 
 Character revision creation verifies image bytes outside SQLite write
 transactions, then rechecks the operation receipt, Project association, artifact

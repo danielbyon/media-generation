@@ -157,6 +157,15 @@ The correction-delta evidence directory is `/Users/daniel/.codex/evidence/media-
 5. `cubic-review-correction-delta.log`
 6. `cubic-review-correction-delta-final.log` — complete-diff review; no issues found.
 
+The final reference workflow evidence directory is `/Users/daniel/.codex/evidence/media-generation/issue-24/t23-final-reference-workflow-20261204/` and contains:
+
+1. `backend-schema-final.log`
+2. `frontend-build.log`
+3. `frontend-typecheck.log`
+4. `installed-wheel-e2e-final.log`
+5. `git-diff-check.log`
+6. `cubic-review-final.log`
+
 ## 5. Complete candidate path inventory
 
 The correction delta contains 17 status records relative to `7b6c35bfdeb3edb2f2a07080f7ea22abcb336e0c`. The cumulative candidate inventory below is relative to the expected baseline `4592208716bcfce94213f5eb7f5b63b0b57dce6c` and includes all staged files.
@@ -199,3 +208,48 @@ The correction delta contains 17 status records relative to `7b6c35bfdeb3edb2f2a
 | M | `tests/test_metal_recovery.py` |
 | M | `tests/test_store_schema.py` |
 | M | `tests/test_web_persistence.py` |
+
+## 6. Final reference workflow correction
+
+This correction was prepared from the verified PR #68 candidate `db3b0f80a6451208f0791ff44430405654edafa3`.
+
+The App remains the owner of the selected Project's reference list. After a resolved import, it refreshes that list and passes it to `CharacterWorkspace`. The workspace no longer fetches or stores a second copy. Project selection still clears the parent's list and keys the workspace by Project ID; import recovery remains in the App. The installed-wheel browser suite continues to cover project-switch isolation and import recovery.
+
+The real-backend browser test now begins with an unsaved Character draft, imports two images into that Project, and selects each image as soon as it appears. It checks that the import does not change the URL or discard the draft, that the first selection's order, label, rotation, and flip survive the second import, and that the saved revision can be read from history. The test also checks default locks, independently unlocks one attribute, and confirms that all selected references use the fixed reference role.
+
+New Character commands now accept only the `reference` role in the domain and API. The editor has no role selector and emits `reference` for each selected artifact. Labels remain descriptive text, including labels that contain the word “source”. Existing schema-14 revisions with a stored `source` role remain readable with their original digest; selecting one for a new edit emits `reference` in the new draft. Unbound source-image editing retains its prior behavior. Schema version remains 14; no migration or database reset was added.
+
+The final local validation ran against the correction working tree:
+
+| Check | Result |
+| --- | --- |
+| Character, service, API, store, generation-binding, and schema suites | **91 passed**, 1 FastAPI telemetry deprecation warning, 2.05s |
+| Frontend production build | Passed; emitted the current Vite bundle |
+| Frontend typecheck | Passed |
+| Installed-wheel browser suite | **25 passed**, 15.0s; installed wheel SHA-256 `ec95d66792cf4cce9acf6806d0f1ac4360f1ef47466b7ff8a91dfb7d3d6e0560`; 13 static assets verified; external network attempts: `[]` |
+| `git diff --check` | Passed |
+| Numeric coverage | Not emitted |
+
+The first browser attempt used the previously built static bundle, so it could not see the new workspace prop. After rebuilding the frontend, the real-backend flow passed; that run exposed an older mocked test that still selected the removed source-role option. The fixture now expects `reference`, and the final 25-test run passed. The full local `make check` was not rerun. Its earlier 2,548 passed, 5 skipped, and 33 failed results remain as recorded in section 2.1; six exact nodes were reproduced on the clean baseline and 27 remain inferred common-cause failures. Linux and physical protected-LAN qualification remain **UNVERIFIED**.
+
+The final correction delta relative to `db3b0f80a6451208f0791ff44430405654edafa3` contains these 15 status records:
+
+| Status | Path |
+| --- | --- |
+| M | `docs/adr/0009-character-profiles-and-revisions.md` |
+| M | `docs/evidence/issue-24-t23-candidate.md` |
+| M | `frontend/e2e/character-profile-real-backend.spec.ts` |
+| M | `frontend/e2e/character-profiles.spec.ts` |
+| M | `frontend/src/App.tsx` |
+| M | `frontend/src/CharacterWorkspace.tsx` |
+| M | `frontend/src/characterApi.ts` |
+| M | `src/media_generation/characters.py` |
+| M | `src/media_generation/web.py` |
+| D | `src/media_generation/web_static/assets/index-BmUQoQVL.js` |
+| M | `src/media_generation/web_static/index.html` |
+| A | `src/media_generation/web_static/assets/index-CpA4-C4j.js` |
+| M | `tests/test_character_api.py` |
+| M | `tests/test_character_profiles.py` |
+| M | `tests/test_generation_binding.py` |
+
+Two independent read-only reviews of the correction found no actionable issues. They covered reference synchronization and recovery, role validation and historical reads, tests, ADR wording, generated assets, and task-independent naming. The final local Cubic review also found no issues; Cubic reported that repository-specific review context was unavailable. The previously retained P2 recommendation to split `CharacterWorkspace.tsx` remains deferred because it is a separate architecture change outside T23. No component refactor was made.

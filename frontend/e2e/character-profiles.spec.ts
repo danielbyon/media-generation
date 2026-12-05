@@ -38,7 +38,7 @@ test("retries a character snapshot with the same key and head after an absent re
     references: [{
       artifact_id: activeReference.artifact_id,
       label: "portrait",
-    role: "source",
+      role: "reference",
       preprocessing: {
         crop: { x: 0.1, y: 0, width: 0.7, height: 1 },
         rotation_degrees: 90,
@@ -99,7 +99,6 @@ test("retries a character snapshot with the same key and head after an absent re
   await page.getByLabel("Attribute value 1").fill("Water");
   await page.getByLabel("Use reference active-reference").check();
   await page.getByLabel("Label for active-reference").fill("portrait");
-await page.getByLabel("Role for active-reference").selectOption("source");
   await page.getByLabel("Crop x for active-reference").fill("0.1");
   await page.getByLabel("Crop width for active-reference").fill("0.7");
   await page.getByLabel("Rotation for active-reference").selectOption("90");
@@ -116,7 +115,7 @@ await page.getByLabel("Role for active-reference").selectOption("source");
     references: [{
       artifact_id: activeReference.artifact_id,
       label: "portrait",
-    role: "source",
+      role: "reference",
       preprocessing: {
         crop: { x: 0.1, y: 0, width: 0.7, height: 1 },
         rotation_degrees: 90,
@@ -148,7 +147,6 @@ await page.getByLabel("Role for active-reference").selectOption("source");
   await page.getByLabel("Attribute value 1").fill("Water");
   await page.getByLabel("Use reference active-reference").check();
   await page.getByLabel("Label for active-reference").fill("portrait");
-await page.getByLabel("Role for active-reference").selectOption("source");
   await page.getByLabel("Crop x for active-reference").fill("0.1");
   await page.getByLabel("Crop width for active-reference").fill("0.7");
   await page.getByLabel("Rotation for active-reference").selectOption("90");
@@ -156,9 +154,9 @@ await page.getByLabel("Role for active-reference").selectOption("source");
   await page.getByRole("button", { name: "Retry character save" }).click();
 
   await expect(page.getByRole("heading", { name: "Misty" })).toBeVisible();
-await expect(
-  page.getByRole("region", { name: "Misty" }).getByLabel("Role for active-reference"),
-).toHaveValue("source");
+  const characterRegion = page.getByRole("region", { name: "Misty" });
+  await expect(characterRegion.getByText("Role: Reference image")).toBeVisible();
+  await expect(characterRegion.getByLabel(/^Role for /)).toHaveCount(0);
   expect(requests).toHaveLength(2);
   expect(requests[1].key).toBe(firstKey);
   expect(requests[1].body).toEqual(requests[0].body);

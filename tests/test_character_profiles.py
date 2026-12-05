@@ -199,24 +199,32 @@ def test_revision_public_document_omits_operation_receipt_internals() -> None:
     assert "mutation_request_digest" not in document
 
 
-@pytest.mark.parametrize("role", ["reference", "source"])
-def test_reference_role_is_validated_and_round_trips(role: str) -> None:
-    selection = CharacterReferenceSelection(artifact_id="artifact-1", role=role)
+def test_reference_selection_rejects_source_role_and_keeps_descriptive_labels() -> None:
+    selection = CharacterReferenceSelection(
+        artifact_id="artifact-1", label="Mira source portrait"
+    )
+
+    assert selection.role == "reference"
+    assert selection.label == "Mira source portrait"
+
+    with pytest.raises(ValueError, match="role"):
+        CharacterReferenceSelection(artifact_id="artifact-2", role="source")
+    with pytest.raises(ValueError, match="role"):
+        CharacterReferenceSelection(artifact_id="artifact-3", role="style")
+
+
+def test_revision_reference_preserves_legacy_source_role() -> None:
     revision_reference = CharacterRevisionReference(
         artifact_id="artifact-1",
         publication_project_id="project-a",
         artifact_digest="a" * 64,
-        role=role,
+        role="source",
     )
 
-    assert selection.role == role
-    assert revision_reference.to_dict()["role"] == role
-
-    with pytest.raises(ValueError, match="role"):
-        CharacterReferenceSelection(artifact_id="artifact-2", role="style")
+    assert revision_reference.to_dict()["role"] == "source"
 
 
-def test_revision_allows_at_most_one_source_reference() -> None:
+def test_historical_character_revision_allows_at_most_one_source_reference() -> None:
     source_references = (
         CharacterRevisionReference(
             artifact_id="artifact-1",

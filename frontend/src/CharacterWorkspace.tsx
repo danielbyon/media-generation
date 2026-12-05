@@ -13,30 +13,22 @@ import type {
   CharacterOperationKind,
   CharacterOperationMarker,
   CharacterReference,
+  CharacterRevisionReference,
   CharacterRevision,
   CharacterRevisionSummary,
   CharacterSummary,
   ImagePreprocessing,
+  ProjectReference,
 } from "./characterApi";
 
 type Props = {
   projectId: string;
   csrfToken: string;
-};
-
-type ProjectReference = {
-  artifact_id: string;
-  media_type: string;
-  format: string;
-  width: number;
-  height: number;
-  file_size: number;
-  sha256: string;
-  created_at: string;
+  references: ProjectReference[];
 };
 
 type ReferenceChoice = {
-  reference: CharacterReference;
+  reference: CharacterRevisionReference;
   source: "project" | "history";
   revisionId?: string;
   revisionNumber?: number;
@@ -71,35 +63,6 @@ function defaultPreprocessing(): ImagePreprocessing {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function listPayload(value: unknown, key: string): unknown[] {
-  if (Array.isArray(value)) return value;
-  if (isRecord(value) && Array.isArray(value[key])) return value[key];
-  throw new Error("The server returned an invalid list response.");
-}
-
-function parseProjectReferences(value: unknown): ProjectReference[] {
-  return listPayload(value, "references").map((item) => {
-    if (
-      !isRecord(item) ||
-      typeof item.artifact_id !== "string" ||
-      typeof item.format !== "string" ||
-      typeof item.sha256 !== "string"
-    ) {
-      throw new Error("The server returned an invalid Project reference.");
-    }
-    return {
-      artifact_id: item.artifact_id,
-      media_type: typeof item.media_type === "string" ? item.media_type : "image",
-      format: item.format,
-      width: typeof item.width === "number" ? item.width : 0,
-      height: typeof item.height === "number" ? item.height : 0,
-      file_size: typeof item.file_size === "number" ? item.file_size : 0,
-      sha256: item.sha256,
-      created_at: typeof item.created_at === "string" ? item.created_at : "",
-    };
-  });
 }
 
 async function requestJson(path: string, init: RequestInit = {}): Promise<unknown> {
@@ -157,11 +120,11 @@ function projectImageUrl(projectId: string, artifactId: string): string {
   return `/api/projects/${encodeURIComponent(projectId)}/references/${encodeURIComponent(artifactId)}/image`;
 }
 
-function snapshotReferences(value: CharacterReference[]): CharacterReference[] {
+function snapshotReferences(value: readonly CharacterRevisionReference[]): CharacterReference[] {
   return value.map((reference) => ({
     artifact_id: reference.artifact_id,
     label: reference.label,
-    role: reference.role,
+    role: "reference",
     preprocessing: {
       crop: { ...reference.preprocessing.crop },
       rotation_degrees: reference.preprocessing.rotation_degrees,
@@ -174,7 +137,7 @@ function snapshotAttributes(value: CharacterAttribute[]): CharacterAttribute[] {
   return value.map(({ key, value: attributeValue, locked }) => ({ key, value: attributeValue, locked }));
 }
 
-export function CharacterWorkspace({ projectId, csrfToken }: Props) {
+export function CharacterWorkspace({ projectId, csrfToken, references: projectReferences }: Props) {
   const initialMarker = useRef(readCharacterOperation(projectId));
   const markerRef = useRef<CharacterOperationMarker | null>(initialMarker.current);
   const activeProjectRef = useRef(projectId);
@@ -183,7 +146,6 @@ export function CharacterWorkspace({ projectId, csrfToken }: Props) {
   const characterRequest = useRef(0);
   const operationRequest = useRef(0);
 
-  const [activeReferences, setActiveReferences] = useState<ProjectReference[]>([]);
   const [linkedCharacters, setLinkedCharacters] = useState<CharacterSummary[]>([]);
   const [selectedCharacterId, setSelectedCharacterId] = useState("");
   const [selectedCharacter, setSelectedCharacter] = useState<CharacterSummary | null>(null);
@@ -221,14 +183,9 @@ export function CharacterWorkspace({ projectId, csrfToken }: Props) {
   async function refreshProjectData(): Promise<CharacterSummary[]> {
     const request = ++projectRequest.current;
     const projectPath = `/api/projects/${encodeURIComponent(projectId)}`;
-    const [rawReferences, rawCharacters] = await Promise.all([
-      requestJson(`${projectPath}/references`),
-      requestJson(`${projectPath}/characters`),
-    ]);
+    const rawCharacters = await requestJson(`${projectPath}/characters`);
     if (!isCurrentProject() || request !== projectRequest.current) return [];
-    const nextReferences = parseProjectReferences(rawReferences);
     const nextCharacters = characterList(rawCharacters);
-    setActiveReferences(nextReferences);
     setLinkedCharacters(nextCharacters);
     return nextCharacters;
   }
@@ -376,7 +333,7 @@ export function CharacterWorkspace({ projectId, csrfToken }: Props) {
   }, [projectId]);
 
   const historyChoices = useMemo(() => {
-    const seen = new Set(activeReferences.map((reference) => reference.artifact_id));
+    const seen = new Set(projectReferences.map((reference) => reference.artifact_id));
     const choices: ReferenceChoice[] = [];
     for (const revision of revisions) {
       const detail = revisionDetails[revision.revision_id];
@@ -393,9 +350,9 @@ export function CharacterWorkspace({ projectId, csrfToken }: Props) {
       }
     }
     return choices;
-  }, [activeReferences, revisions, revisionDetails]);
+  }, [projectReferences, revisions, revisionDetails]);
 
-  const projectChoices = useMemo<ReferenceChoice[]>(() => activeReferences.map((reference) => ({
+  const projectChoices = useMemo<ReferenceChoice[]>(() => projectReferences.map((reference) => ({
     source: "project",
     reference: {
       artifact_id: reference.artifact_id,
@@ -405,7 +362,7 @@ export function CharacterWorkspace({ projectId, csrfToken }: Props) {
       publication_project_id: projectId,
       artifact_digest: reference.sha256,
     },
-  })), [activeReferences, projectId]);
+  })), [projectReferences, projectId]);
 
   async function discoverCharacters(): Promise<void> {
     setDiscoveryOpen(true);
@@ -783,6 +740,7 @@ function SnapshotEditor({
       if (references.some((reference) => reference.artifact_id === choice.reference.artifact_id)) return;
       onReferencesChange([...references, {
         ...choice.reference,
+        role: "reference",
         preprocessing: {
           crop: { ...choice.reference.preprocessing.crop },
           rotation_degrees: choice.reference.preprocessing.rotation_degrees,
@@ -922,26 +880,7 @@ function SnapshotEditor({
                         required
                       />
                     </label>
-                    <label>
-                      Role
-                      <select
-                        aria-label={`Role for ${reference.artifact_id}`}
-                        value={reference.role}
-                        onChange={(event) => updateReference(index, {
-                          role: event.target.value as CharacterReference["role"],
-                        })}
-                      >
-                        <option value="reference">Reference image</option>
-                        <option
-                          value="source"
-                          disabled={references.some(
-                            (candidate, current) => current !== index && candidate.role === "source",
-                          )}
-                        >
-                          Source image
-                        </option>
-                      </select>
-                    </label>
+                    <span className="muted">Role: Reference image</span>
                     <div className="character-crop-fields">
                       {(["x", "y", "width", "height"] as const).map((key) => (
                         <label key={key}>

@@ -204,17 +204,14 @@ def test_character_reference_history_and_receipt_replay_survive_media_loss(tmp_p
         }
         publisher_id, linked_id, unrelated_id = projects
         published_reference = references[publisher_id]
-        second_reference = service.import_project_reference(
-            publisher_id, str(uuid4()), BytesIO(_png_bytes())
-        )
         create_body = {
             "name": "Mira",
             "attributes": [],
             "references": [
             {
                 "artifact_id": published_reference.artifact_id,
-                "label": "portrait",
-                "role": "source",
+                "label": "Mira source portrait",
+                "role": "reference",
             }
             ],
         }
@@ -228,24 +225,25 @@ def test_character_reference_history_and_receipt_replay_survive_media_loss(tmp_p
         character = created.json()["character"]
         first = created.json()["revision"]
         character_id = character["character_id"]
-        assert first["references"][0]["role"] == "source"
+        assert first["references"][0]["role"] == "reference"
+        assert first["references"][0]["label"] == "Mira source portrait"
 
-        changed_role_body = {
+        changed_label_body = {
             **create_body,
             "references": [
                 {
                     "artifact_id": published_reference.artifact_id,
-                    "label": "portrait",
+                    "label": "Changed portrait description",
                     "role": "reference",
                 }
             ],
         }
-        role_conflict = client.post(
+        request_conflict = client.post(
             f"/api/projects/{publisher_id}/characters",
             headers={**write_headers, "Idempotency-Key": "create-with-image"},
-            json=changed_role_body,
+            json=changed_label_body,
         )
-        assert role_conflict.status_code == 409
+        assert request_conflict.status_code == 409
 
         invalid_role_response = client.post(
             f"/api/projects/{publisher_id}/characters",
@@ -263,11 +261,11 @@ def test_character_reference_history_and_receipt_replay_survive_media_loss(tmp_p
         )
         assert invalid_role_response.status_code == 422
 
-        multiple_sources = client.post(
+        source_creation = client.post(
             f"/api/projects/{publisher_id}/characters",
             headers={
                 **write_headers,
-                "Idempotency-Key": "multiple-source-references",
+                "Idempotency-Key": "source-role-create",
             },
             json={
                 "name": "Invalid source profile",
@@ -277,14 +275,10 @@ def test_character_reference_history_and_receipt_replay_survive_media_loss(tmp_p
                         "artifact_id": published_reference.artifact_id,
                         "role": "source",
                     },
-                    {
-                        "artifact_id": second_reference.artifact.artifact_id,
-                        "role": "source",
-                    },
                 ],
             },
         )
-        assert multiple_sources.status_code == 422
+        assert source_creation.status_code == 422
 
         assert client.post(
             f"/api/projects/{linked_id}/characters/{character_id}/association",
@@ -305,8 +299,8 @@ def test_character_reference_history_and_receipt_replay_survive_media_loss(tmp_p
             "references": [
             {
                 "artifact_id": published_reference.artifact_id,
-                "label": "portrait",
-                "role": "source",
+                "label": "Mira source portrait",
+                "role": "reference",
             }
             ],
         }
@@ -319,7 +313,23 @@ def test_character_reference_history_and_receipt_replay_survive_media_loss(tmp_p
         assert revised.json()["revision"]["references"][0][
             "publication_project_id"
         ] == publisher_id
-        assert revised.json()["revision"]["references"][0]["role"] == "source"
+        assert revised.json()["revision"]["references"][0]["role"] == "reference"
+
+        source_revision = client.post(
+            f"/api/projects/{linked_id}/characters/{character_id}/revisions",
+            headers={**write_headers, "Idempotency-Key": "source-role-revision"},
+            json={
+                "expected_current_revision_id": revised.json()["revision"]["revision_id"],
+                "attributes": [],
+                "references": [
+                    {
+                        "artifact_id": published_reference.artifact_id,
+                        "role": "source",
+                    }
+                ],
+            },
+        )
+        assert source_revision.status_code == 422
 
         unrelated_reference = references[unrelated_id]
         rejected = client.post(
