@@ -111,7 +111,7 @@ for (const initialState of ["pending", "unresolved"] as const) {
       await expect(page.getByRole("button", { name: "Upload reference", exact: true })).toBeDisabled();
       state = "transport-failure";
       await check.click();
-      await expect(page.getByRole("alert")).toBeVisible();
+      await expect(page.getByRole("main").locator(":scope > p.notice.error[role='alert']")).toBeVisible();
       expect(await page.evaluate(() => Object.entries(localStorage))).toEqual(outstanding);
       state = "abandoned";
       await check.click();
@@ -176,7 +176,7 @@ test("keeps an absent operation for a same-ID retry before a later upload", asyn
   await page.goto("/");
   await page.getByLabel("Choose image").setInputFiles({ name: "first.png", mimeType: "image/png", buffer: Buffer.from("first bytes") });
   await page.getByRole("button", { name: "Upload reference", exact: true }).click();
-  await expect(page.getByRole("alert")).toBeVisible();
+  await expect(page.getByRole("main").locator(":scope > p.notice.error[role='alert']")).toBeVisible();
   const stored = await page.evaluate(() => Object.entries(localStorage));
   expect(stored).toHaveLength(1);
 

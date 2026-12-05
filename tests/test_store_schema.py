@@ -232,7 +232,7 @@ def test_current_schema_contains_batch_tables_and_writer_guards(tmp_path: Path) 
     SQLiteStore(database)
 
     objects = _objects(database)
-    assert _CURRENT_SCHEMA_VERSION == 13
+    assert _CURRENT_SCHEMA_VERSION == 14
     assert {"generation_batches", "generation_batch_slots"} <= objects["table"]
     batch_guards = {
         SQLiteStore._writer_guard_sql(table, operation)[0]
@@ -241,6 +241,24 @@ def test_current_schema_contains_batch_tables_and_writer_guards(tmp_path: Path) 
     }
     assert batch_guards
     assert batch_guards <= objects["trigger"]
+    character_guards = {
+        SQLiteStore._writer_guard_sql(table, operation)[0]
+        for table, operation in _WRITER_GUARDS
+        if table in {
+            "characters",
+            "character_revisions",
+            "character_revision_references",
+            "project_characters",
+        }
+    }
+    assert len(character_guards) == 12
+    assert character_guards <= objects["trigger"]
+    assert {
+        "character_revisions_immutable_update",
+        "character_revisions_immutable_delete",
+        "character_revision_references_immutable_update",
+        "character_revision_references_immutable_delete",
+    } <= objects["trigger"]
 
 
 def test_shared_execution_roots_own_generation_job_and_attempt_identity(

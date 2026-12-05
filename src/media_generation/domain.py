@@ -38,11 +38,60 @@ def _thaw(value: object) -> object:
 
 
 @dataclass(frozen=True, slots=True)
+class CharacterRevisionBinding:
+    """Pins a generation request to one saved character revision."""
+
+    project_id: str
+    character_id: str
+    revision_id: str
+    revision_digest: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.project_id, str) or not _PROJECT_ID.fullmatch(self.project_id):
+            raise InputValidationError("character binding requires a stable Project ID")
+        if not isinstance(self.character_id, str) or not self.character_id.strip():
+            raise InputValidationError("character binding requires a Character ID")
+        if not isinstance(self.revision_id, str) or not self.revision_id.strip():
+            raise InputValidationError("character binding requires a CharacterRevision ID")
+        if (
+            not isinstance(self.revision_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", self.revision_digest) is None
+        ):
+            raise InputValidationError(
+                "character binding revision_digest must be a lowercase SHA-256 digest"
+            )
+
+    def to_dict(self) -> dict[str, str]:
+        """Return the stable identity fields saved with the request."""
+        return {
+            "project_id": self.project_id,
+            "character_id": self.character_id,
+            "revision_id": self.revision_id,
+            "revision_digest": self.revision_digest,
+        }
+
+    @classmethod
+    def from_dict(cls, value: object) -> CharacterRevisionBinding:
+        """Rebuild a binding from its persisted identity fields."""
+        fields = {"project_id", "character_id", "revision_id", "revision_digest"}
+        if not isinstance(value, Mapping) or set(value) != fields:
+            raise InputValidationError("character binding must contain its four identity fields")
+        return cls(
+            project_id=value["project_id"],
+            character_id=value["character_id"],
+            revision_id=value["revision_id"],
+            revision_digest=value["revision_digest"],
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class GenerationRequest:
     """Canonical engine-neutral image intent supplied to the service.
 
     Request fields deliberately describe the desired image and stable logical
     references. They never accept adapter syntax or caller-provided file paths.
+    Character-bound requests use reference roles only; source and edit requests
+    remain unbound.
     """
 
     prompt: str
@@ -53,6 +102,7 @@ class GenerationRequest:
     reference_roles: tuple[str, ...] = ()
     output_slot: str = "primary"
     operation: str | None = None
+    character_binding: CharacterRevisionBinding | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.prompt, str):
@@ -118,6 +168,56 @@ class GenerationRequest:
             raise InputValidationError("edit requests require exactly one source image")
         if self.operation == "generate" and "source" in roles:
             raise InputValidationError("generate requests cannot include a source image")
+        if self.character_binding is not None and not isinstance(
+            self.character_binding, CharacterRevisionBinding
+        ):
+            raise InputValidationError(
+                "character_binding must be a CharacterRevisionBinding"
+            )
+        if self.character_binding is not None:
+            effective_roles = roles or tuple("reference" for _ in references)
+            if self.operation == "edit" or any(
+                role != "reference" for role in effective_roles
+            ):
+                raise InputValidationError(
+                    "Character-bound generation requests require reference roles"
+                )
+
+    @classmethod
+    def from_dict(cls, value: object) -> GenerationRequest:
+        """Rebuild a request from its persisted JSON fields."""
+        if not isinstance(value, Mapping):
+            raise InputValidationError("generation request must be an object")
+        fields = {
+            "prompt",
+            "seed",
+            "width",
+            "height",
+            "reference_ids",
+            "reference_roles",
+            "output_slot",
+            "operation",
+            "character_binding",
+        }
+        if set(value) - fields:
+            raise InputValidationError("generation request contains unknown fields")
+        binding_value = value.get("character_binding")
+        binding = (
+            None
+            if binding_value is None
+            else CharacterRevisionBinding.from_dict(binding_value)
+        )
+        return cls(
+            prompt=value.get("prompt"),
+            seed=value.get("seed"),
+            width=value.get("width", 64),
+            height=value.get("height", 64),
+            reference_ids=value.get("reference_ids", ()),
+            reference_roles=value.get("reference_roles", ()),
+            output_slot=value.get("output_slot", "primary"),
+            operation=value.get("operation"),
+            character_binding=binding,
+        )
 
     def to_dict(self) -> dict[str, object]:
         """Return the stable, JSON-compatible representation used for hashing."""
@@ -131,6 +231,8 @@ class GenerationRequest:
         }
         if any(role != "reference" for role in self.reference_roles):
             payload["reference_roles"] = list(self.reference_roles)
+        if self.character_binding is not None:
+            payload["character_binding"] = self.character_binding.to_dict()
         return payload
 
     def canonical_json(self) -> str:

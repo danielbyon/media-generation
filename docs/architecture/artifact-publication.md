@@ -313,6 +313,19 @@ Artifact creation and all its edges commit together. A sealing trigger prevents
 appending parents to an artifact after that transaction. Lineage is inspectable in
 both directions across restarts; it is unrelated to scene hierarchy.
 
+### Character revision references
+
+A CharacterRevision stores an ordered reference membership with its artifact ID,
+role, label, preprocessing intent, original publication Project, and verified
+content digest. New references can come from the active Project's imported
+reference set or from that Character's earlier revisions. A linked Project can
+retrieve an image only through a reference listed in the requested revision.
+The reader then verifies the artifact through its original publication Project
+and checks the saved digest; an artifact ID by itself never grants access.
+Crop, rotation, and flip settings stay with the revision and do not alter the
+original bytes. Character reference roles use the existing generation terms:
+`reference` for conditioning and `source` for the image being edited.
+
 ## 6. Validation and limits
 
 Tests create fresh current-schema databases directly. They verify atomic
