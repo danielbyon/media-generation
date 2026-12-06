@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { CharacterWorkspace } from "./CharacterWorkspace";
+import { SceneWorkspace } from "./SceneWorkspace";
 import type { ProjectReference } from "./characterApi";
 
 // Reject oversized files before sending them to the server.
@@ -100,6 +101,7 @@ function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState("");
   const [references, setReferences] = useState<ProjectReference[]>([]);
+  const [characterRevisionRefreshVersion, setCharacterRevisionRefreshVersion] = useState(0);
   const [projectName, setProjectName] = useState("");
   const [operation, setOperation] = useState<StoredOperation | null>(null);
   const [operationState, setOperationState] = useState<ImportState | null>(null);
@@ -607,6 +609,17 @@ function App() {
             projectId={selectedProjectId}
             csrfToken={csrfToken}
             references={references}
+            onCharacterRevisionsChanged={() =>
+              setCharacterRevisionRefreshVersion((version) => version + 1)
+            }
+          />
+        )}
+        {selectedProject && (
+          <SceneWorkspace
+            key={`scenes-${selectedProjectId}`}
+            projectId={selectedProjectId}
+            csrfToken={csrfToken}
+            characterRevisionRefreshVersion={characterRevisionRefreshVersion}
           />
         )}
       </main>

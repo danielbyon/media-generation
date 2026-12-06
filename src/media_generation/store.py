@@ -59,6 +59,14 @@ from .domain import (
     GenerationRequest,
     GenerationRequestRecord,
     ResolvedReference,
+    SceneRevisionBinding,
+)
+from .scenes import (
+    Scene,
+    SceneConflictError,
+    SceneNotFoundError,
+    SceneOperationConflictError,
+    SceneRevision,
 )
 from .errors import (
     BackendEvidenceError,
@@ -150,7 +158,7 @@ def _persisted_workflow_approval(value: object) -> Mapping[str, object]:
     return configuration["workflow_approval"]
 _WRITER_EPOCH = 10
 _WRITER_EPOCH_FUNCTION = "media_generation_writer_epoch"
-_CURRENT_SCHEMA_VERSION = 14
+_CURRENT_SCHEMA_VERSION = 15
 _METAL_RESTART_RECOVERY_SCHEMA = "media-generation.metal-restart-recovery"
 _METAL_RESTART_RECOVERY_VERSION = 1
 _METAL_RESTART_RECOVERY_REASON = "verified host restart"
@@ -250,6 +258,15 @@ def _bind_metal_resolved_selection(
 
 
 _WRITER_GUARDS = (
+    ("scenes", "INSERT"),
+    ("scenes", "UPDATE"),
+    ("scenes", "DELETE"),
+    ("scene_revisions", "INSERT"),
+    ("scene_revisions", "UPDATE"),
+    ("scene_revisions", "DELETE"),
+    ("generation_scene_bindings", "INSERT"),
+    ("generation_scene_bindings", "UPDATE"),
+    ("generation_scene_bindings", "DELETE"),
     ("characters", "INSERT"),
     ("characters", "UPDATE"),
     ("characters", "DELETE"),
@@ -970,6 +987,124 @@ _PROJECT_CHARACTERS_DDL = """CREATE TABLE project_characters (
     PRIMARY KEY (project_id, character_id)
 )"""
 
+_SCENES_DDL = """CREATE TABLE scenes (
+    scene_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    created_at TEXT NOT NULL,
+    current_revision_id TEXT NOT NULL,
+    UNIQUE (project_id, scene_id),
+    FOREIGN KEY (scene_id, current_revision_id)
+        REFERENCES scene_revisions(scene_id, revision_id)
+        DEFERRABLE INITIALLY DEFERRED
+)"""
+
+_SCENE_REVISIONS_DDL = """CREATE TABLE scene_revisions (
+    revision_id TEXT PRIMARY KEY,
+    scene_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    revision_number INTEGER NOT NULL CHECK (revision_number > 0),
+    predecessor_revision_id TEXT,
+    character_id TEXT NOT NULL,
+    character_revision_id TEXT NOT NULL,
+    character_revision_digest TEXT NOT NULL CHECK (
+        length(character_revision_digest) = 64
+        AND character_revision_digest NOT GLOB '*[^0-9a-f]*'
+    ),
+    created_at TEXT NOT NULL,
+    activity TEXT CHECK (activity IS NULL OR length(trim(activity)) > 0),
+    location TEXT CHECK (location IS NULL OR length(trim(location)) > 0),
+    camera TEXT CHECK (camera IS NULL OR length(trim(camera)) > 0),
+    lighting TEXT CHECK (lighting IS NULL OR length(trim(lighting)) > 0),
+    mood TEXT CHECK (mood IS NULL OR length(trim(mood)) > 0),
+    snapshot_digest TEXT NOT NULL CHECK (
+        length(snapshot_digest) = 64 AND snapshot_digest NOT GLOB '*[^0-9a-f]*'
+    ),
+    operation_key TEXT NOT NULL UNIQUE,
+    operation_kind TEXT NOT NULL CHECK (operation_kind IN ('create', 'revise')),
+    mutation_request_digest TEXT NOT NULL CHECK (
+        length(mutation_request_digest) = 64
+        AND mutation_request_digest NOT GLOB '*[^0-9a-f]*'
+    ),
+    CHECK (
+        (revision_number = 1 AND predecessor_revision_id IS NULL
+            AND operation_kind = 'create')
+        OR (revision_number > 1 AND predecessor_revision_id IS NOT NULL
+            AND operation_kind = 'revise')
+    ),
+    UNIQUE (scene_id, revision_number),
+    UNIQUE (scene_id, revision_id),
+    FOREIGN KEY (project_id, scene_id)
+        REFERENCES scenes(project_id, scene_id)
+        DEFERRABLE INITIALLY DEFERRED,
+    FOREIGN KEY (project_id, character_id)
+        REFERENCES project_characters(project_id, character_id),
+    FOREIGN KEY (character_id, character_revision_id)
+        REFERENCES character_revisions(character_id, revision_id),
+    FOREIGN KEY (scene_id, predecessor_revision_id)
+        REFERENCES scene_revisions(scene_id, revision_id)
+        DEFERRABLE INITIALLY DEFERRED
+)"""
+
+_GENERATION_SCENE_BINDINGS_DDL = """CREATE TABLE generation_scene_bindings (
+    request_id TEXT PRIMARY KEY REFERENCES generation_requests(request_id),
+    project_id TEXT NOT NULL,
+    scene_id TEXT NOT NULL,
+    scene_revision_id TEXT NOT NULL,
+    scene_revision_digest TEXT NOT NULL CHECK (
+        length(scene_revision_digest) = 64
+        AND scene_revision_digest NOT GLOB '*[^0-9a-f]*'
+    ),
+    FOREIGN KEY (project_id, scene_id)
+        REFERENCES scenes(project_id, scene_id),
+    FOREIGN KEY (scene_id, scene_revision_id)
+        REFERENCES scene_revisions(scene_id, revision_id)
+)"""
+
+_SCENES_PROJECT_INDEX_DDL = """CREATE INDEX scenes_project_order_idx
+ON scenes(project_id, created_at, scene_id)"""
+
+_GENERATION_SCENE_BINDINGS_PROJECT_INDEX_DDL = """CREATE INDEX generation_scene_bindings_project_idx
+ON generation_scene_bindings(project_id, scene_id, scene_revision_id)"""
+
+_SCENES_IDENTITY_IMMUTABLE_UPDATE_DDL = """CREATE TRIGGER scenes_identity_immutable_update
+BEFORE UPDATE ON scenes
+WHEN OLD.scene_id != NEW.scene_id
+    OR OLD.project_id != NEW.project_id
+    OR OLD.created_at != NEW.created_at
+BEGIN
+    SELECT RAISE(ABORT, 'scene identity is immutable');
+END"""
+
+_SCENES_IMMUTABLE_DELETE_DDL = """CREATE TRIGGER scenes_immutable_delete
+BEFORE DELETE ON scenes
+BEGIN
+    SELECT RAISE(ABORT, 'scene identity is immutable');
+END"""
+
+_SCENE_REVISIONS_IMMUTABLE_UPDATE_DDL = """CREATE TRIGGER scene_revisions_immutable_update
+BEFORE UPDATE ON scene_revisions
+BEGIN
+    SELECT RAISE(ABORT, 'scene revisions are immutable');
+END"""
+
+_SCENE_REVISIONS_IMMUTABLE_DELETE_DDL = """CREATE TRIGGER scene_revisions_immutable_delete
+BEFORE DELETE ON scene_revisions
+BEGIN
+    SELECT RAISE(ABORT, 'scene revisions are immutable');
+END"""
+
+_GENERATION_SCENE_BINDINGS_IMMUTABLE_UPDATE_DDL = """CREATE TRIGGER generation_scene_bindings_immutable_update
+BEFORE UPDATE ON generation_scene_bindings
+BEGIN
+    SELECT RAISE(ABORT, 'generation scene bindings are immutable');
+END"""
+
+_GENERATION_SCENE_BINDINGS_IMMUTABLE_DELETE_DDL = """CREATE TRIGGER generation_scene_bindings_immutable_delete
+BEFORE DELETE ON generation_scene_bindings
+BEGIN
+    SELECT RAISE(ABORT, 'generation scene bindings are immutable');
+END"""
+
 _CHARACTER_REVISION_REFERENCES_ORIGIN_INDEX_DDL = """CREATE INDEX character_revision_references_origin_idx
 ON character_revision_references(publication_project_id, artifact_id)"""
 _PROJECT_CHARACTERS_CHARACTER_INDEX_DDL = """CREATE INDEX project_characters_character_idx
@@ -998,11 +1133,14 @@ END"""
 
 _CURRENT_TABLE_DDL: dict[str, str] = {
     "projects": _PROJECTS_DDL,
+    "scenes": _SCENES_DDL,
+    "scene_revisions": _SCENE_REVISIONS_DDL,
     "characters": _CHARACTERS_DDL,
     "character_revisions": _CHARACTER_REVISIONS_DDL,
     "character_revision_references": _CHARACTER_REVISION_REFERENCES_DDL,
     "project_characters": _PROJECT_CHARACTERS_DDL,
     "generation_requests": _GENERATION_REQUESTS_DDL,
+    "generation_scene_bindings": _GENERATION_SCENE_BINDINGS_DDL,
     "generation_jobs": _GENERATION_JOBS_DDL,
     "generation_attempts": _GENERATION_ATTEMPTS_DDL,
     "inference_requests": _INFERENCE_REQUESTS_DDL,
@@ -1022,6 +1160,10 @@ _CURRENT_TABLE_DDL: dict[str, str] = {
 _CURRENT_TABLES = frozenset(_CURRENT_TABLE_DDL)
 
 _CURRENT_INDEX_DDL: dict[str, str] = {
+    "scenes_project_order_idx": _SCENES_PROJECT_INDEX_DDL,
+    "generation_scene_bindings_project_idx": (
+        _GENERATION_SCENE_BINDINGS_PROJECT_INDEX_DDL
+    ),
     "character_revision_references_origin_idx": (
         _CHARACTER_REVISION_REFERENCES_ORIGIN_INDEX_DDL
     ),
@@ -1046,6 +1188,16 @@ END"""
 
 
 _STATIC_TRIGGER_DDL: dict[str, str] = {
+    "scenes_identity_immutable_update": _SCENES_IDENTITY_IMMUTABLE_UPDATE_DDL,
+    "scenes_immutable_delete": _SCENES_IMMUTABLE_DELETE_DDL,
+    "scene_revisions_immutable_update": _SCENE_REVISIONS_IMMUTABLE_UPDATE_DDL,
+    "scene_revisions_immutable_delete": _SCENE_REVISIONS_IMMUTABLE_DELETE_DDL,
+    "generation_scene_bindings_immutable_update": (
+        _GENERATION_SCENE_BINDINGS_IMMUTABLE_UPDATE_DDL
+    ),
+    "generation_scene_bindings_immutable_delete": (
+        _GENERATION_SCENE_BINDINGS_IMMUTABLE_DELETE_DDL
+    ),
     "character_revisions_immutable_update": (
         _CHARACTER_REVISIONS_IMMUTABLE_UPDATE_DDL
     ),
@@ -2158,6 +2310,7 @@ END"""
             self._validate_character_revision_binding(
                 connection, request, references
             )
+            self._validate_scene_revision_binding(connection, request)
             parameters = json.loads(effective_parameters_json)
             parameters[_RESOLVED_OUTPUT_DIRECTORY_KEY] = str(
                 Path(resolved_output_directory).expanduser().resolve()
@@ -2168,10 +2321,25 @@ END"""
                 "(request_id, canonical_json, request_digest, created_at) VALUES (?, ?, ?, ?)",
                 (request_id, request.canonical_json(), request_digest, timestamp),
             )
+            if request.scene_revision_binding is not None:
+                scene_binding = request.scene_revision_binding
+                connection.execute(
+                    """INSERT INTO generation_scene_bindings (
+                        request_id, project_id, scene_id, scene_revision_id,
+                        scene_revision_digest
+                    ) VALUES (?, ?, ?, ?, ?)""",
+                    (
+                        request_id,
+                        scene_binding.project_id,
+                        scene_binding.scene_id,
+                        scene_binding.revision_id,
+                        scene_binding.revision_digest,
+                    ),
+                )
             plan_json = self._resolved_plan_json(
                 {
                     "effective_parameters_json": frozen_parameters_json,
-                    "resolved_prompt": request.prompt,
+                "resolved_prompt": request.effective_prompt,
                     "resolved_seed": resolved_seed,
                     "output_slot": request.output_slot,
                     "output_slot_id": output_slot_id,
@@ -2207,7 +2375,7 @@ END"""
                     request_digest,
                     adapter_id,
                     adapter_configuration_json,
-                    request.prompt,
+                        request.effective_prompt,
                     resolved_seed,
                     _json(request.reference_ids),
                     request.output_slot,
@@ -2460,6 +2628,43 @@ END"""
         if resolved_memberships != memberships:
             raise ValueError(
                 "generation binding resolved references do not match the saved revision"
+            )
+
+    @staticmethod
+    def _validate_scene_revision_binding(
+        connection: sqlite3.Connection,
+        request: GenerationRequest,
+    ) -> None:
+        binding = request.scene_revision_binding
+        if binding is None:
+            return
+        character_binding = request.character_binding
+        if character_binding is None:
+            raise ValueError(
+                "SceneRevision binding requires its CharacterRevision binding"
+            )
+        row = connection.execute(
+            """SELECT character_id, character_revision_id,
+                      character_revision_digest, snapshot_digest
+               FROM scene_revisions
+               WHERE project_id = ? AND scene_id = ? AND revision_id = ?""",
+            (binding.project_id, binding.scene_id, binding.revision_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError(
+                "SceneRevision binding does not identify a saved revision in this Project"
+            )
+        if str(row["snapshot_digest"]) != binding.revision_digest:
+            raise ValueError("SceneRevision binding digest does not match")
+        if (
+            str(row["character_id"]) != character_binding.character_id
+            or str(row["character_revision_id"]) != character_binding.revision_id
+            or str(row["character_revision_digest"])
+            != character_binding.revision_digest
+            or binding.project_id != character_binding.project_id
+        ):
+            raise ValueError(
+                "generation CharacterRevision does not match the SceneRevision binding"
             )
 
     def create_pending_execution(
@@ -6501,6 +6706,373 @@ resource.reason AS resource_reason
             if changed != 1:
                 raise CharacterConflictError("Character revision head has changed")
         return revision
+
+    def create_scene(
+        self, project_id: str, scene: Scene, revision: SceneRevision
+    ) -> SceneRevision:
+        """Create a Project-owned Scene and its first revision atomically."""
+        self._validate_scene_revision(scene, project_id, revision, first=True)
+        with self._connection(transaction=True) as connection:
+            project = connection.execute(
+                "SELECT 1 FROM projects WHERE project_id = ?", (project_id,)
+            ).fetchone()
+            if project is None:
+                raise SceneNotFoundError("Project was not found")
+            existing = self._find_scene_operation(connection, revision.operation_key)
+            if existing is not None:
+                return self._replay_scene_operation(existing, revision)
+            self._validate_scene_character_binding(
+                connection, project_id, revision.character_binding
+            )
+            connection.execute(
+                "INSERT INTO scenes (scene_id, project_id, created_at, current_revision_id) "
+                "VALUES (?, ?, ?, ?)",
+                (scene.scene_id, project_id, scene.created_at, revision.revision_id),
+            )
+            self._insert_scene_revision(connection, revision)
+        return revision
+
+    def append_scene_revision(
+        self,
+        project_id: str,
+        scene_id: str,
+        expected_current_revision_id: str,
+        revision: SceneRevision,
+    ) -> SceneRevision:
+        """Append a saved snapshot only when the Scene still has the expected head."""
+        self._validate_scene_revision(
+            Scene(scene_id, project_id, revision.created_at, expected_current_revision_id),
+            project_id,
+            revision,
+            first=False,
+        )
+        with self._connection(transaction=True) as connection:
+            existing = self._find_scene_operation(connection, revision.operation_key)
+            if existing is not None:
+                return self._replay_scene_operation(existing, revision)
+            scene_row = connection.execute(
+                "SELECT * FROM scenes WHERE project_id = ? AND scene_id = ?",
+                (project_id, scene_id),
+            ).fetchone()
+            if scene_row is None:
+                raise SceneNotFoundError("Scene was not found in this Project")
+            if scene_row["current_revision_id"] != expected_current_revision_id:
+                raise SceneConflictError("Scene revision head has changed")
+            previous = connection.execute(
+                """SELECT revision_number FROM scene_revisions
+                   WHERE scene_id = ? AND revision_id = ?""",
+                (scene_id, expected_current_revision_id),
+            ).fetchone()
+            if (
+                previous is None
+                or revision.predecessor_revision_id != expected_current_revision_id
+                or revision.revision_number != int(previous["revision_number"]) + 1
+            ):
+                raise SceneConflictError("Scene revision head has changed")
+            self._validate_scene_character_binding(
+                connection, project_id, revision.character_binding
+            )
+            self._insert_scene_revision(connection, revision)
+            changed = connection.execute(
+                """UPDATE scenes SET current_revision_id = ?
+                   WHERE project_id = ? AND scene_id = ? AND current_revision_id = ?""",
+                (revision.revision_id, project_id, scene_id, expected_current_revision_id),
+            ).rowcount
+            if changed != 1:
+                raise SceneConflictError("Scene revision head has changed")
+        return revision
+
+    def list_project_scenes(self, project_id: str) -> tuple[Scene, ...]:
+        """List stable Scene identities owned by a Project."""
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT * FROM scenes WHERE project_id = ?
+                   ORDER BY created_at, scene_id""",
+                (project_id,),
+            ).fetchall()
+        return tuple(self._scene_from_row(row) for row in rows)
+
+    def get_scene(self, project_id: str, scene_id: str) -> Scene:
+        """Load one Scene through its owning Project."""
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM scenes WHERE project_id = ? AND scene_id = ?",
+                (project_id, scene_id),
+            ).fetchone()
+        if row is None:
+            raise SceneNotFoundError("Scene was not found in this Project")
+        return self._scene_from_row(row)
+
+    def list_scene_revisions(
+        self, project_id: str, scene_id: str
+    ) -> tuple[SceneRevision, ...]:
+        """Return a Scene's immutable history in revision order."""
+        self.get_scene(project_id, scene_id)
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT * FROM scene_revisions
+                   WHERE project_id = ? AND scene_id = ?
+                   ORDER BY revision_number""",
+                (project_id, scene_id),
+            ).fetchall()
+        return tuple(self._scene_revision_from_row(row) for row in rows)
+
+    def get_scene_revision(
+        self, project_id: str, scene_id: str, revision_id: str
+    ) -> SceneRevision:
+        """Load one saved snapshot through the Scene's Project association."""
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT * FROM scene_revisions
+                   WHERE project_id = ? AND scene_id = ? AND revision_id = ?""",
+                (project_id, scene_id, revision_id),
+            ).fetchone()
+        if row is None:
+            raise SceneNotFoundError("SceneRevision was not found in this Project")
+        return self._scene_revision_from_row(row)
+
+    def get_scene_operation(
+        self, project_id: str, operation_key: str
+    ) -> SceneRevision | None:
+        """Look up a saved scene operation without exposing other Projects."""
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT revisions.* FROM scene_revisions AS revisions
+                   JOIN scenes ON scenes.scene_id = revisions.scene_id
+                   WHERE scenes.project_id = ? AND revisions.operation_key = ?""",
+                (project_id, operation_key),
+            ).fetchone()
+        return None if row is None else self._scene_revision_from_row(row)
+
+    def get_scene_generation_operation(
+        self, project_id: str, operation_key: str
+    ) -> tuple[GenerationRequestRecord, GenerationJob] | None:
+        """Read one admitted generation receipt through its Project binding."""
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT jobs.request_id, jobs.job_id
+                   FROM generation_jobs AS jobs
+                   JOIN generation_scene_bindings AS bindings
+                     ON bindings.request_id = jobs.request_id
+                   JOIN scene_revisions AS revisions
+                     ON revisions.project_id = bindings.project_id
+                    AND revisions.scene_id = bindings.scene_id
+                    AND revisions.revision_id = bindings.scene_revision_id
+                    AND revisions.snapshot_digest = bindings.scene_revision_digest
+                   WHERE bindings.project_id = ? AND jobs.idempotency_key = ?""",
+                (project_id, operation_key),
+            ).fetchone()
+        if row is None:
+            return None
+        return (
+            self.get_request(str(row["request_id"])),
+            self.get_job(str(row["job_id"])),
+        )
+
+    def list_scene_generations(
+        self, project_id: str, scene_id: str
+    ) -> tuple[tuple[GenerationRequestRecord, GenerationJob], ...]:
+        """List admitted generations whose immutable bindings target a Scene."""
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT jobs.request_id, jobs.job_id
+                   FROM generation_jobs AS jobs
+                   JOIN generation_scene_bindings AS bindings
+                     ON bindings.request_id = jobs.request_id
+                   JOIN scene_revisions AS revisions
+                     ON revisions.project_id = bindings.project_id
+                    AND revisions.scene_id = bindings.scene_id
+                    AND revisions.revision_id = bindings.scene_revision_id
+                    AND revisions.snapshot_digest = bindings.scene_revision_digest
+                   WHERE bindings.project_id = ? AND bindings.scene_id = ?
+                   ORDER BY jobs.created_at, jobs.job_id""",
+                (project_id, scene_id),
+            ).fetchall()
+        return tuple(
+            (self.get_request(str(row["request_id"])), self.get_job(str(row["job_id"])))
+            for row in rows
+        )
+
+    def get_scene_generation_artifact(
+        self, project_id: str, scene_id: str, artifact_id: str
+    ) -> GenerationArtifact:
+        """Resolve a successful image only through its saved SceneRevision lineage."""
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT artifacts.*
+                   FROM generation_artifacts AS artifacts
+                   JOIN generation_jobs AS jobs ON jobs.job_id = artifacts.job_id
+                   JOIN execution_jobs AS execution ON execution.job_id = jobs.job_id
+                   JOIN generation_scene_bindings AS bindings
+                     ON bindings.request_id = jobs.request_id
+                   JOIN scene_revisions AS revisions
+                     ON revisions.project_id = bindings.project_id
+                    AND revisions.scene_id = bindings.scene_id
+                    AND revisions.revision_id = bindings.scene_revision_id
+                    AND revisions.snapshot_digest = bindings.scene_revision_digest
+                   WHERE bindings.project_id = ? AND bindings.scene_id = ?
+                     AND artifacts.artifact_id = ?
+                     AND jobs.status = 'succeeded'
+                     AND execution.status = 'succeeded'""",
+                (project_id, scene_id, artifact_id),
+            ).fetchone()
+        if row is None:
+            raise RecordNotFoundError("generated image was not found for this Scene")
+        artifact = self._artifact_from_row(row)
+        if not isinstance(artifact, GenerationArtifact):
+            raise RecordNotFoundError("generated image was not found for this Scene")
+        return artifact
+
+    @staticmethod
+    def _validate_scene_revision(
+        scene: Scene,
+        project_id: str,
+        revision: SceneRevision,
+        *,
+        first: bool,
+    ) -> None:
+        if revision.project_id != project_id or scene.project_id != project_id:
+            raise ValueError("SceneRevision belongs to another Project")
+        if revision.scene_id != scene.scene_id:
+            raise ValueError("SceneRevision belongs to another Scene")
+        if first and scene.current_revision_id != revision.revision_id:
+            raise ValueError("Scene head must point to its saved SceneRevision")
+        if (first and revision.revision_number != 1) or (
+            not first and revision.revision_number < 2
+        ):
+            raise ValueError("SceneRevision number does not match the save operation")
+        expected_kind = "create" if first else "revise"
+        if revision.operation_kind != expected_kind:
+            raise ValueError(f"Scene operation kind must be {expected_kind}")
+        if first and revision.predecessor_revision_id is not None:
+            raise ValueError("first SceneRevision cannot have a predecessor")
+        if not first and not revision.predecessor_revision_id:
+            raise ValueError("appended SceneRevision must have a predecessor")
+
+    @staticmethod
+    def _validate_scene_character_binding(
+        connection: sqlite3.Connection,
+        project_id: str,
+        binding: CharacterRevisionBinding,
+    ) -> None:
+        row = connection.execute(
+            """SELECT revisions.snapshot_digest
+               FROM project_characters AS links
+               JOIN character_revisions AS revisions
+                 ON revisions.character_id = links.character_id
+               WHERE links.project_id = ? AND links.character_id = ?
+                 AND revisions.revision_id = ?""",
+            (project_id, binding.character_id, binding.revision_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError(
+                "SceneRevision CharacterRevision is not linked to this Project"
+            )
+        if str(row["snapshot_digest"]) != binding.revision_digest:
+            raise ValueError("SceneRevision CharacterRevision digest does not match")
+
+    @staticmethod
+    def _find_scene_operation(
+        connection: sqlite3.Connection, operation_key: str
+    ) -> SceneRevision | None:
+        row = connection.execute(
+            "SELECT * FROM scene_revisions WHERE operation_key = ?",
+            (operation_key,),
+        ).fetchone()
+        return None if row is None else SQLiteStore._scene_revision_from_row(row)
+
+    @staticmethod
+    def _replay_scene_operation(
+        existing: SceneRevision, candidate: SceneRevision
+    ) -> SceneRevision:
+        if (
+            existing.project_id != candidate.project_id
+            or existing.mutation_request_digest != candidate.mutation_request_digest
+            or existing.operation_kind != candidate.operation_kind
+            or (
+                candidate.operation_kind == "revise"
+                and existing.scene_id != candidate.scene_id
+            )
+        ):
+            raise SceneOperationConflictError(
+                "Idempotency key was already used for different scene intent"
+            )
+        return existing
+
+    @staticmethod
+    def _scene_from_row(row: sqlite3.Row) -> Scene:
+        return Scene(
+            scene_id=str(row["scene_id"]),
+            project_id=str(row["project_id"]),
+            created_at=str(row["created_at"]),
+            current_revision_id=str(row["current_revision_id"]),
+        )
+
+    @staticmethod
+    def _scene_revision_from_row(row: sqlite3.Row) -> SceneRevision:
+        binding = CharacterRevisionBinding(
+            project_id=str(row["project_id"]),
+            character_id=str(row["character_id"]),
+            revision_id=str(row["character_revision_id"]),
+            revision_digest=str(row["character_revision_digest"]),
+        )
+        return SceneRevision(
+            revision_id=str(row["revision_id"]),
+            scene_id=str(row["scene_id"]),
+            project_id=str(row["project_id"]),
+            revision_number=int(row["revision_number"]),
+            predecessor_revision_id=(
+                None
+                if row["predecessor_revision_id"] is None
+                else str(row["predecessor_revision_id"])
+            ),
+            character_binding=binding,
+            created_at=str(row["created_at"]),
+            activity=None if row["activity"] is None else str(row["activity"]),
+            location=None if row["location"] is None else str(row["location"]),
+            camera=None if row["camera"] is None else str(row["camera"]),
+            lighting=None if row["lighting"] is None else str(row["lighting"]),
+            mood=None if row["mood"] is None else str(row["mood"]),
+            snapshot_digest=str(row["snapshot_digest"]),
+            operation_key=str(row["operation_key"]),
+            operation_kind=str(row["operation_kind"]),
+            mutation_request_digest=str(row["mutation_request_digest"]),
+        )
+
+    @staticmethod
+    def _insert_scene_revision(
+        connection: sqlite3.Connection, revision: SceneRevision
+    ) -> None:
+        binding = revision.character_binding
+        connection.execute(
+            """INSERT INTO scene_revisions (
+                revision_id, scene_id, project_id, revision_number,
+                predecessor_revision_id, character_id, character_revision_id,
+                character_revision_digest, created_at, activity, location, camera,
+                lighting, mood, snapshot_digest, operation_key, operation_kind,
+                mutation_request_digest
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                revision.revision_id,
+                revision.scene_id,
+                revision.project_id,
+                revision.revision_number,
+                revision.predecessor_revision_id,
+                binding.character_id,
+                binding.revision_id,
+                binding.revision_digest,
+                revision.created_at,
+                revision.activity,
+                revision.location,
+                revision.camera,
+                revision.lighting,
+                revision.mood,
+                revision.snapshot_digest,
+                revision.operation_key,
+                revision.operation_kind,
+                revision.mutation_request_digest,
+            ),
+        )
 
     @staticmethod
     def _validate_character_revision(

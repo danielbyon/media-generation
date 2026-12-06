@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from media_generation import cli, engine
+from media_generation import backend_provenance, cli, engine
 from media_generation.adapters import (
     BACKEND_EXECUTION_CONTRACT_VERSION,
     AdapterCapabilities,
@@ -242,6 +242,26 @@ def test_generate_argv_orders_components_and_references(tmp_path: Path) -> None:
         "LaunchFact",
         "ProcessObservation",
     ]
+
+
+def test_exact_prompt_override_reaches_sd_cpp_invocation_and_provenance(tmp_path: Path) -> None:
+    override = "  Exact 雪\r\nsecond line  "
+    bundle = build_bundle(tmp_path)
+    report = tmp_path / "report.json"
+    bundle.set_mode(report_path=str(report))
+    adapter = _adapter(bundle, tmp_path / "images")
+    prepared = adapter.resolve_execution(_plan(resolved_prompt=override))
+    try:
+        argv = list(prepared.argv)
+        assert argv[argv.index("-p") + 1] == override
+        assert prepared.resolved_record["prompt"] == override
+        backend_provenance.validate_resolved_record(prepared.resolved_record)
+
+        observation, _ = _run(prepared)
+        assert observation.exit_code == 0  # type: ignore[attr-defined]
+        assert json.loads(report.read_text())["prompt"] == override
+    finally:
+        adapter.cleanup_execution(prepared)
 
 
 def test_vision_component_maps_to_llm_vision_argument(tmp_path: Path) -> None:

@@ -16,14 +16,22 @@ test("ignores a Project list response that arrives after Project creation", asyn
     const path = new URL(request.url()).pathname;
     if (path === "/api/auth/session") {
       await route.fulfill({ json: { authenticated: true, csrf_token: "csrf-fixture" } });
+    } else if (/^\/api\/projects\/[^/]+\/scene-runtime$/.test(path)) {
+      await route.fulfill({ json: {
+        adapter_id: "deterministic-cpu-png-v1",
+        display_name: "Deterministic CPU test adapter",
+        backend_prompt_template: "none",
+      } });
     } else if (path === "/api/projects" && request.method() === "GET") {
       notifyListStarted();
       await heldList;
       await route.fulfill({ json: [] });
     } else if (path === "/api/projects" && request.method() === "POST") {
       await route.fulfill({ status: 201, json: project });
-      } else if (/^\/api\/projects\/[^/]+\/characters$/.test(path) && request.method() === "GET") {
-        await route.fulfill({ json: [] });
+    } else if (/^\/api\/projects\/[^/]+\/scenes$/.test(path) && request.method() === "GET") {
+      await route.fulfill({ json: [] });
+    } else if (/^\/api\/projects\/[^/]+\/characters$/.test(path) && request.method() === "GET") {
+      await route.fulfill({ json: [] });
     } else if (path.endsWith("/references")) {
       await route.fulfill({ json: [] });
     } else {
@@ -55,10 +63,16 @@ for (const lateResponse of ["references", "committed", "pending", "transport-fai
       const request = route.request();
       const path = new URL(request.url()).pathname;
       if (path === "/api/auth/session") await route.fulfill({ json: { authenticated: true, csrf_token: "csrf-fixture" } });
+      else if (/^\/api\/projects\/[^/]+\/scene-runtime$/.test(path)) await route.fulfill({ json: {
+        adapter_id: "deterministic-cpu-png-v1",
+        display_name: "Deterministic CPU test adapter",
+        backend_prompt_template: "none",
+      } });
       else if (path === "/api/projects") await route.fulfill({ json: [
         { project_id: "project-a", name: "Project A", created_at: "2026-01-01T00:00:00Z" },
         { project_id: "project-b", name: "Project B", created_at: "2026-01-01T00:00:00Z" },
       ] });
+      else if (/^\/api\/projects\/[^/]+\/scenes$/.test(path) && request.method() === "GET") await route.fulfill({ json: [] });
       else if (path.endsWith("/image")) await route.fulfill({ status: 204 });
       else if (/^\/api\/projects\/[^/]+\/characters$/.test(path) && request.method() === "GET") await route.fulfill({ json: [] });
       else if (path === "/api/projects/project-b/references") await route.fulfill({ json: [reference("b-reference", 7)] });

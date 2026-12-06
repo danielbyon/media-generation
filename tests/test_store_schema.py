@@ -232,8 +232,13 @@ def test_current_schema_contains_batch_tables_and_writer_guards(tmp_path: Path) 
     SQLiteStore(database)
 
     objects = _objects(database)
-    assert _CURRENT_SCHEMA_VERSION == 14
+    assert _CURRENT_SCHEMA_VERSION == 15
     assert {"generation_batches", "generation_batch_slots"} <= objects["table"]
+    assert {"scenes", "scene_revisions"} <= objects["table"]
+    assert {"scenes", "scene_revisions"} <= {
+        table for table, _operation in _WRITER_GUARDS
+    }
+
     batch_guards = {
         SQLiteStore._writer_guard_sql(table, operation)[0]
         for table, operation in _WRITER_GUARDS
@@ -259,6 +264,16 @@ def test_current_schema_contains_batch_tables_and_writer_guards(tmp_path: Path) 
         "character_revision_references_immutable_update",
         "character_revision_references_immutable_delete",
     } <= objects["trigger"]
+
+
+def test_schema_14_database_is_rejected_without_mutation(tmp_path: Path) -> None:
+    database = tmp_path / "schema-14.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE retained_data (value TEXT NOT NULL)")
+        connection.execute("INSERT INTO retained_data VALUES ('keep')")
+        connection.execute("PRAGMA user_version = 14")
+
+    _assert_rejected_without_mutation(database, "unsupported database schema version 14")
 
 
 def test_shared_execution_roots_own_generation_job_and_attempt_identity(

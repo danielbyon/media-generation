@@ -8,6 +8,8 @@ if (!baseURL || !process.env.E2E_INSTALLED_ROOT || !process.env.E2E_OWNER_PASSWO
 export default defineConfig({
   testDir: "./e2e",
   fullyParallel: false,
+  // Keep parallel sign-ins within the app's two-slot Argon2 work budget.
+  workers: 2,
   reporter: "list",
   use: {
     baseURL,

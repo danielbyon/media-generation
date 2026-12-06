@@ -270,3 +270,114 @@ input:focus { border-color: #77947d; box-shadow: 0 0 0 3px #3c684e1a; }
   .reference-card img { height: 120px; }
   .reference-meta { padding: 9px; }
 }
+
+.secondary-button {
+  border: 1px solid #d7d8d0;
+  border-radius: 9px;
+  padding: 10px 14px;
+  color: #424640;
+  background: #fffefa;
+  font-size: 12px;
+  font-weight: 700;
+}
+.secondary-button:hover:not(:disabled) { border-color: #9baa9b; background: #f8faf6; }
+.scene-workspace {
+  display: grid;
+  gap: 18px;
+  grid-column: 1 / -1;
+  min-width: 0;
+  padding: 28px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+.scene-workspace-heading,
+.scene-editor-heading,
+.scene-generation-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+.scene-workspace-heading { margin-bottom: 0; }
+.scene-workspace-heading h2 { font-size: 22px; }
+.scene-workspace-heading .muted,
+.scene-editor-heading .muted { margin: 6px 0 0; font-size: 12px; }
+.scene-layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); align-items: start; gap: 18px; }
+.scene-list-panel,
+.scene-editor,
+.scene-history {
+  display: grid;
+  min-width: 0;
+  gap: 15px;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+}
+.scene-list-panel { background: #fbfaf6; }
+.scene-list-panel > label,
+.scene-form-grid > label,
+.scene-generation-options > label,
+.scene-override-label {
+  display: grid;
+  gap: 6px;
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 650;
+}
+.scene-list-panel select,
+.scene-form-grid select,
+.scene-form-grid input,
+.scene-generation-options input,
+.scene-editor textarea {
+  width: 100%;
+  min-height: 38px;
+  border: 1px solid #d9d8d1;
+  border-radius: 8px;
+  padding: 8px 10px;
+  color: var(--ink);
+  background: #fff;
+}
+.scene-editor-heading { margin-bottom: 2px; }
+.scene-editor-heading h3 { margin-bottom: 0; font-size: 16px; }
+.scene-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.scene-prompt-preview { border: 1px solid var(--line); border-radius: 9px; padding: 11px 13px; color: var(--muted); font-size: 11px; }
+.scene-prompt-preview summary,
+.scene-generation-list summary { color: var(--green); font-weight: 700; cursor: pointer; }
+.scene-prompt-preview pre,
+.scene-generation-list pre {
+  max-height: 220px;
+  overflow: auto;
+  margin: 10px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: #424640;
+  font: 11px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.scene-editor textarea { resize: vertical; min-height: 110px; font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.scene-override-label { display: block; margin-bottom: -9px; }
+.scene-override-label .muted { font-weight: 450; }
+.scene-generation-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.scene-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
+.scene-recovery { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 18px; padding: 15px; border: 1px solid #e4d2a8; border-radius: 11px; background: #fff9e9; }
+.scene-recovery strong { font-size: 12px; }
+.scene-recovery p { margin: 5px 0 0; font-size: 11px; line-height: 1.5; }
+.scene-recovery small { grid-column: 1 / -1; color: var(--muted); font-size: 10px; }
+.scene-generation-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 13px; margin: 0; padding: 0; list-style: none; }
+.scene-generation-list > li { display: grid; align-content: start; gap: 10px; min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: #fffefa; }
+.scene-generation-heading strong { font-size: 12px; }
+.scene-generation-list img { display: block; width: 100%; max-height: 260px; border-radius: 7px; object-fit: contain; background: #f2f1ed; }
+.scene-generation-list small { overflow-wrap: anywhere; color: var(--muted); font-size: 10px; }
+.scene-history > .reference-list-heading { margin: 0; }
+@media (max-width: 760px) {
+  .scene-workspace { padding: 21px 16px; }
+  .scene-layout { grid-template-columns: 1fr; }
+  .scene-recovery { grid-template-columns: 1fr; }
+  .scene-recovery small { grid-column: auto; }
+}
+@media (max-width: 520px) {
+  .scene-form-grid { grid-template-columns: 1fr; }
+  .scene-generation-options { grid-template-columns: 1fr 1fr; }
+  .scene-workspace-heading { align-items: flex-start; }
+  .scene-actions > button { flex: 1 1 140px; }
+}

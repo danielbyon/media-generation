@@ -57,11 +57,21 @@ def test_pinned_metal_candidate_resolves_exact_local_invocation(
     monkeypatch.setenv("ROCM_PATH", "/opt/rocm")
     monkeypatch.setenv("DYLD_LIBRARY_PATH", "/untrusted")
     reference = _reference(tmp_path, "conditioning.png", role)
-    resolved = adapter.resolve_execution(_plan(width=512, height=512, references=(reference,)))
+    override = "  exact Metal override  "
+    resolved = adapter.resolve_execution(
+        _plan(
+            resolved_prompt=override,
+            width=512,
+            height=512,
+            references=(reference,),
+        )
+    )
     try:
         assert "ROCM_PATH" not in resolved.environment
         assert "DYLD_LIBRARY_PATH" not in resolved.environment
         argv = list(resolved.argv)
+        assert argv[argv.index("-p") + 1] == override
+        assert resolved.resolved_record["prompt"] == override
         assert argv[1:8] == [
             "--backend", "metal", "--params-backend", "metal", "--auto-fit", "off", "--verbose"
         ]

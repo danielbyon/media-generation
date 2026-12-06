@@ -1,0 +1,958 @@
+import { useEffect, useRef, useState } from "react";
+import type { ChangeEvent } from "react";
+import type { CharacterRevision, CharacterSummary } from "./characterApi";
+import {
+  getSceneRuntimeInfo,
+  getScene,
+  getSceneRevision,
+  listCharacterRevisions,
+  listProjectCharacters,
+  listSceneGenerations,
+  listSceneRevisions,
+  listScenes,
+  registerSceneOperationTab,
+} from "./sceneApi";
+import { useSceneRecovery } from "./useSceneRecovery";
+import type {
+  SceneEnvelope,
+  SceneFields,
+  SceneGenerationPayload,
+  SceneGenerationReceipt,
+  SceneRuntimeInfo,
+  SceneSaveContinuation,
+  SceneRevision,
+} from "./sceneApi";
+
+type Props = {
+  projectId: string;
+  csrfToken: string;
+  characterRevisionRefreshVersion: number;
+};
+
+type CharacterRevisionMap = Record<string, CharacterRevision[]>;
+
+const EMPTY_FIELDS: SceneFields = {
+  activity: "",
+  location: "",
+  camera: "",
+  lighting: "",
+  mood: "",
+};
+
+const FIELD_LABELS: { key: keyof SceneFields; label: string }[] = [
+  { key: "activity", label: "Activity" },
+  { key: "location", label: "Location" },
+  { key: "camera", label: "Camera" },
+  { key: "lighting", label: "Lighting" },
+  { key: "mood", label: "Mood" },
+];
+
+function fieldsFromRevision(revision: SceneRevision): SceneFields {
+  return Object.fromEntries(
+    FIELD_LABELS.map(({ key }) => [key, revision[key] ?? ""]),
+  ) as SceneFields;
+}
+
+function sameFields(first: SceneFields, second: SceneFields): boolean {
+  return FIELD_LABELS.every(({ key }) => first[key] === second[key]);
+}
+
+function optionalFields(fields: SceneFields): Record<string, string | null> {
+  return Object.fromEntries(
+    FIELD_LABELS.map(({ key }) => [key, fields[key].trim() === "" ? null : fields[key]]),
+  );
+}
+
+function upsertGeneration(
+  current: SceneGenerationReceipt[],
+  receipt: SceneGenerationReceipt,
+): SceneGenerationReceipt[] {
+  const identity = receipt.job_id ?? receipt.request_id;
+  return [
+    receipt,
+    ...current.filter((item) => (item.job_id ?? item.request_id) !== identity),
+  ];
+}
+
+function formatScene(envelope: SceneEnvelope): string {
+  const description = envelope.revision.activity || envelope.revision.location;
+  return description
+    ? `Revision ${envelope.revision.revision_number} · ${description}`
+    : `Scene ${envelope.revision.revision_number}`;
+}
+
+export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshVersion }: Props) {
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [scenes, setScenes] = useState<SceneEnvelope[]>([]);
+  const [characters, setCharacters] = useState<CharacterSummary[]>([]);
+  const [characterRevisions, setCharacterRevisions] = useState<CharacterRevisionMap>({});
+  const [sceneEnvelope, setSceneEnvelope] = useState<SceneEnvelope | null>(null);
+  const [sceneRevisions, setSceneRevisions] = useState<SceneRevision[]>([]);
+  const [selectedRevision, setSelectedRevision] = useState<SceneRevision | null>(null);
+  const [compiledPrompt, setCompiledPrompt] = useState("");
+  const [draft, setDraft] = useState<SceneFields>(EMPTY_FIELDS);
+  const [characterId, setCharacterId] = useState("");
+  const [characterRevisionId, setCharacterRevisionId] = useState("");
+  const [promptOverride, setPromptOverride] = useState("");
+  const [seed, setSeed] = useState("");
+  const [width, setWidth] = useState(64);
+  const [height, setHeight] = useState(64);
+  const [history, setHistory] = useState<SceneGenerationReceipt[]>([]);
+  const [runtimeInfo, setRuntimeInfo] = useState<SceneRuntimeInfo | null>(null);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const observedCharacterRevisionVersion = useRef(characterRevisionRefreshVersion);
+  const currentProjectIdRef = useRef(projectId);
+  const sceneSelectionInitializedRef = useRef(false);
+  const displayedSceneIdRef = useRef<string | null>(null);
+  const selectedRevisionIdRef = useRef<string | null>(null);
+  const pendingGenerationReceiptsRef = useRef<Array<{
+    receipt: SceneGenerationReceipt;
+    restoreInputs: boolean;
+  }>>([]);
+  currentProjectIdRef.current = projectId;
+
+  function applyGenerationInputs(receipt: SceneGenerationReceipt): void {
+    setPromptOverride(receipt.prompt_override ?? "");
+    setSeed(receipt.seed === null || receipt.seed === undefined ? "" : String(receipt.seed));
+    if (receipt.width) setWidth(receipt.width);
+    if (receipt.height) setHeight(receipt.height);
+  }
+
+  function handleGenerationReceipt(receipt: SceneGenerationReceipt, restoreInputs: boolean): void {
+    if (receipt.project_id !== projectId) return;
+    const selectedSceneId = displayedSceneIdRef.current;
+    if (selectedSceneId === null || receipt.scene_id !== selectedSceneId) {
+      pendingGenerationReceiptsRef.current.push({
+        receipt,
+        restoreInputs: restoreInputs && selectedSceneId === null && !sceneSelectionInitializedRef.current,
+      });
+      return;
+    }
+    setHistory((current) => upsertGeneration(current, receipt));
+    if (restoreInputs && receipt.scene_revision_id === selectedRevisionIdRef.current) {
+      applyGenerationInputs(receipt);
+    }
+  }
+
+  const recovery = useSceneRecovery({
+    projectId,
+    csrfToken,
+    setError,
+    setMessage,
+    onSceneSaved: applySavedScene,
+    onGenerationAccepted: (receipt) => handleGenerationReceipt(receipt, true),
+    onGenerationReconciled: (receipt) => handleGenerationReceipt(receipt, false),
+    buildGenerationPayload,
+  });
+  const {
+    operationMarker,
+    recoveryState,
+    sceneMutationMarker,
+    sceneMutationRecoveryState,
+  } = recovery;
+
+  const isNewScene = sceneEnvelope === null;
+  const dirty = isNewScene || selectedRevision === null ||
+    !sameFields(draft, fieldsFromRevision(selectedRevision)) ||
+    characterId !== selectedRevision.character_binding.character_id ||
+    characterRevisionId !== selectedRevision.character_binding.revision_id;
+  const recoveryBlocksEditing =
+    (operationMarker !== null && recoveryState !== null) ||
+    (sceneMutationMarker !== null && sceneMutationRecoveryState !== null);
+  const currentCharacterRevisions = characterRevisions[characterId] ?? [];
+  const selectedCharacterRevision = currentCharacterRevisions.find(
+    (revision) => revision.revision_id === characterRevisionId,
+  );
+
+  useEffect(() => registerSceneOperationTab(), []);
+
+  function applySceneData(
+    envelope: SceneEnvelope,
+    revisions: SceneRevision[],
+    generations: SceneGenerationReceipt[],
+  ): void {
+    sceneSelectionInitializedRef.current = true;
+    displayedSceneIdRef.current = envelope.scene.scene_id;
+    selectedRevisionIdRef.current = envelope.revision.revision_id;
+    const recoveredReceipts = pendingGenerationReceiptsRef.current.filter(
+      ({ receipt }) => receipt.project_id === projectId && receipt.scene_id === envelope.scene.scene_id,
+    );
+    pendingGenerationReceiptsRef.current = pendingGenerationReceiptsRef.current.filter(
+      ({ receipt }) => receipt.project_id !== projectId || receipt.scene_id !== envelope.scene.scene_id,
+    );
+    setSceneEnvelope(envelope);
+    setSceneRevisions(revisions);
+    setSelectedRevision(envelope.revision);
+    setCompiledPrompt(envelope.compiled_prompt);
+    setDraft(fieldsFromRevision(envelope.revision));
+    setCharacterId(envelope.revision.character_binding.character_id);
+    setCharacterRevisionId(envelope.revision.character_binding.revision_id);
+    setHistory(recoveredReceipts.reduce(
+      (current, { receipt }) => upsertGeneration(current, receipt),
+      generations,
+    ));
+    for (const { receipt, restoreInputs } of recoveredReceipts) {
+      if (restoreInputs && receipt.scene_revision_id === envelope.revision.revision_id) {
+        applyGenerationInputs(receipt);
+      }
+    }
+  }
+
+  async function refreshScene(sceneId: string): Promise<void> {
+    const requestedProjectId = projectId;
+    const [envelope, revisions, generations] = await Promise.all([
+      getScene(projectId, sceneId),
+      listSceneRevisions(projectId, sceneId),
+      listSceneGenerations(projectId, sceneId),
+    ]);
+    if (currentProjectIdRef.current !== requestedProjectId) return;
+    applySceneData(envelope, revisions, generations);
+    setScenes((current) => {
+      const next = current.filter((item) => item.scene.scene_id !== sceneId);
+      return [...next, envelope];
+    });
+  }
+
+  function beginNewScene(): void {
+    const firstCharacter = characters[0];
+    const firstRevision = firstCharacter
+      ? characterRevisions[firstCharacter.character_id]?.find(
+          (item) => item.revision_id === firstCharacter.current_revision_id,
+        ) ?? characterRevisions[firstCharacter.character_id]?.[0]
+      : undefined;
+    sceneSelectionInitializedRef.current = true;
+    displayedSceneIdRef.current = null;
+    selectedRevisionIdRef.current = null;
+    setSceneEnvelope(null);
+    setSceneRevisions([]);
+    setSelectedRevision(null);
+    setCompiledPrompt("");
+    setDraft({ ...EMPTY_FIELDS });
+    setCharacterId(firstCharacter?.character_id ?? "");
+    setCharacterRevisionId(firstRevision?.revision_id ?? "");
+    setPromptOverride("");
+    setSeed("");
+    setWidth(64);
+    setHeight(64);
+    setHistory([]);
+    setError("");
+    setMessage("");
+  }
+
+  useEffect(() => {
+    let active = true;
+    const isCurrent = () => active && currentProjectIdRef.current === projectId;
+    async function initialize(): Promise<void> {
+      setLoading(true);
+      setBusy(false);
+      const recovered = await recovery.restoreOperations(isCurrent);
+      if (!isCurrent()) return;
+      const { recoverySceneId, recoveredEnvelope } = recovered;
+
+      try {
+        const [nextScenes, nextCharacters, nextRuntime] = await Promise.all([
+          listScenes(projectId),
+          listProjectCharacters(projectId),
+          getSceneRuntimeInfo(projectId),
+        ]);
+        const revisionEntries = await Promise.all(
+          nextCharacters.map(async (character) => [
+            character.character_id,
+            await listCharacterRevisions(projectId, character.character_id),
+          ] as const),
+        );
+        if (!isCurrent()) return;
+        const revisionMap = Object.fromEntries(revisionEntries);
+        setScenes(nextScenes);
+        setCharacters(nextCharacters);
+        setCharacterRevisions(revisionMap);
+        setRuntimeInfo(nextRuntime);
+        const desiredSceneId = recoverySceneId ?? nextScenes[0]?.scene.scene_id;
+        const initialScene = nextScenes.find(
+          (item) => item.scene.scene_id === desiredSceneId,
+        );
+        if (initialScene) {
+          const [envelope, revisions, generations] = await Promise.all([
+            recoveredEnvelope?.scene.scene_id === initialScene.scene.scene_id
+              ? Promise.resolve(recoveredEnvelope)
+              : getScene(projectId, initialScene.scene.scene_id),
+            listSceneRevisions(projectId, initialScene.scene.scene_id),
+            listSceneGenerations(projectId, initialScene.scene.scene_id),
+          ]);
+          if (!isCurrent()) return;
+          applySceneData(envelope, revisions, generations);
+        } else {
+          const firstCharacter = nextCharacters[0];
+          const firstRevision = firstCharacter
+            ? revisionMap[firstCharacter.character_id]?.find(
+                (item: CharacterRevision) => item.revision_id === firstCharacter.current_revision_id,
+              ) ?? revisionMap[firstCharacter.character_id]?.[0]
+            : undefined;
+          sceneSelectionInitializedRef.current = true;
+          displayedSceneIdRef.current = null;
+          selectedRevisionIdRef.current = null;
+          setSceneEnvelope(null);
+          setCharacterId(firstCharacter?.character_id ?? "");
+          setCharacterRevisionId(firstRevision?.revision_id ?? "");
+        }
+      } catch (cause) {
+        if (!isCurrent()) return;
+        setError(cause instanceof Error ? cause.message : "Could not load scenes.");
+      } finally {
+        if (isCurrent()) setLoading(false);
+      }
+    }
+    void initialize();
+    return () => { active = false; };
+  }, [projectId, recovery.restoreOperations]);
+
+  useEffect(() => {
+    if (observedCharacterRevisionVersion.current === characterRevisionRefreshVersion) return;
+    observedCharacterRevisionVersion.current = characterRevisionRefreshVersion;
+    let active = true;
+    async function refreshCharacters(): Promise<void> {
+      try {
+        const nextCharacters = await listProjectCharacters(projectId);
+        const revisionEntries = await Promise.all(
+          nextCharacters.map(async (character) => [
+            character.character_id,
+            await listCharacterRevisions(projectId, character.character_id),
+          ] as const),
+        );
+        if (!active) return;
+        setCharacters(nextCharacters);
+        setCharacterRevisions(Object.fromEntries(revisionEntries));
+      } catch (cause) {
+        if (active) setError(cause instanceof Error ? cause.message : "Could not refresh Character revisions.");
+      }
+    }
+    void refreshCharacters();
+    return () => { active = false; };
+  }, [characterRevisionRefreshVersion, projectId]);
+
+  async function chooseScene(sceneId: string): Promise<void> {
+    if (!sceneId) {
+      beginNewScene();
+      return;
+    }
+    const requestedProjectId = projectId;
+    setBusy(true);
+    setError("");
+    try {
+      await refreshScene(sceneId);
+      if (currentProjectIdRef.current !== requestedProjectId) return;
+      setPromptOverride("");
+      setSeed("");
+      setMessage("");
+    } catch (cause) {
+      if (currentProjectIdRef.current !== requestedProjectId) return;
+      setError(cause instanceof Error ? cause.message : "Could not load this Scene.");
+    } finally {
+      if (currentProjectIdRef.current === requestedProjectId) setBusy(false);
+    }
+  }
+
+  async function chooseRevision(revisionId: string): Promise<void> {
+    if (!sceneEnvelope || !revisionId) return;
+    const requestedProjectId = projectId;
+    setBusy(true);
+    setError("");
+    try {
+      const detail = await getSceneRevision(
+        projectId,
+        sceneEnvelope.scene.scene_id,
+        revisionId,
+      );
+      if (currentProjectIdRef.current !== requestedProjectId) return;
+      selectedRevisionIdRef.current = detail.revision.revision_id;
+      setSelectedRevision(detail.revision);
+      setCompiledPrompt(detail.compiled_prompt);
+      setDraft(fieldsFromRevision(detail.revision));
+      setCharacterId(detail.revision.character_binding.character_id);
+      setCharacterRevisionId(detail.revision.character_binding.revision_id);
+      setPromptOverride("");
+      setSeed("");
+      setMessage("");
+    } catch (cause) {
+      if (currentProjectIdRef.current !== requestedProjectId) return;
+      setError(cause instanceof Error ? cause.message : "Could not load this saved revision.");
+    } finally {
+      if (currentProjectIdRef.current === requestedProjectId) setBusy(false);
+    }
+  }
+
+  function changeField(key: keyof SceneFields, value: string): void {
+    setDraft((current) => ({ ...current, [key]: value }));
+  }
+
+  function applySavedScene(envelope: SceneEnvelope): void {
+    const sameScene = sceneEnvelope?.scene.scene_id === envelope.scene.scene_id;
+    const revisions = sameScene
+      ? [envelope.revision, ...sceneRevisions.filter((item) => item.revision_id !== envelope.revision.revision_id)]
+      : [envelope.revision];
+    applySceneData(envelope, revisions, sameScene ? history : []);
+    setScenes((current) => [
+      ...current.filter((item) => item.scene.scene_id !== envelope.scene.scene_id),
+      envelope,
+    ]);
+  }
+
+  function buildSceneSavePayload(): Record<string, unknown> {
+    if (!characterId || !characterRevisionId) {
+      throw new Error("Choose a Character and its saved revision before saving.");
+    }
+    const body: Record<string, unknown> = {
+      character_id: characterId,
+      character_revision_id: characterRevisionId,
+      ...optionalFields(draft),
+    };
+    if (sceneEnvelope) body.expected_current_revision_id = sceneEnvelope.scene.current_revision_id;
+    return body;
+  }
+
+  async function saveDraft(
+    continuation: SceneSaveContinuation | null = null,
+  ): Promise<SceneEnvelope> {
+    return recovery.saveRevision(
+      sceneEnvelope?.scene.scene_id ?? null,
+      buildSceneSavePayload(),
+      continuation,
+    );
+  }
+
+  function buildGenerationPayload(
+    revision: SceneRevision,
+    continuation: SceneSaveContinuation | null = null,
+  ): SceneGenerationPayload {
+    const parsedSeed = continuation
+      ? continuation.seed
+      : seed.trim() === "" ? null : Number(seed);
+    if (parsedSeed !== null && (!Number.isInteger(parsedSeed) || parsedSeed < 0 || parsedSeed > 4_294_967_295)) {
+      throw new Error("Seed must be a whole number from 0 to 4294967295.");
+    }
+    return {
+      scene_revision_id: revision.revision_id,
+      prompt_override: continuation
+        ? continuation.prompt_override
+        : promptOverride === "" ? null : promptOverride,
+      seed: parsedSeed,
+      width: continuation?.width ?? width,
+      height: continuation?.height ?? height,
+    };
+  }
+
+  function startGeneration(
+    revision: SceneRevision,
+    continuation: SceneSaveContinuation | null = null,
+  ): Promise<void> {
+    return recovery.startGeneration(
+      revision,
+      buildGenerationPayload(revision, continuation),
+      continuation?.operation_key,
+    );
+  }
+
+  function validatePromptOverride(): void {
+    if (promptOverride !== "" && !promptOverride.trim()) {
+      throw new Error("The exact prompt override must contain non-whitespace text.");
+    }
+  }
+
+  async function saveOnly(): Promise<void> {
+    if (recoveryBlocksEditing) return;
+    setBusy(true);
+    setError("");
+    try {
+      await saveDraft();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not save this Scene revision.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function generateSelected(): Promise<void> {
+    if (recoveryBlocksEditing) return;
+    if (dirty || !selectedRevision) {
+      setError("Save or discard structured changes before generating.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      validatePromptOverride();
+      await startGeneration(selectedRevision);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not prepare this generation request.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveAndGenerate(): Promise<void> {
+    if (recoveryBlocksEditing) return;
+    setBusy(true);
+    setError("");
+    try {
+      validatePromptOverride();
+      const parsedSeed = seed.trim() === "" ? null : Number(seed);
+      if (parsedSeed !== null && (!Number.isInteger(parsedSeed) || parsedSeed < 0 || parsedSeed > 4_294_967_295)) {
+        throw new Error("Seed must be a whole number from 0 to 4294967295.");
+      }
+      const continuation: SceneSaveContinuation = {
+        operation_key: crypto.randomUUID(),
+        prompt_override: promptOverride === "" ? null : promptOverride,
+        seed: parsedSeed,
+        width,
+        height,
+      };
+      if (isNewScene || dirty) {
+        await recovery.saveAndGenerate(
+          sceneEnvelope?.scene.scene_id ?? null,
+          buildSceneSavePayload(),
+          continuation,
+        );
+      } else {
+        if (!selectedRevision) throw new Error("Choose a saved SceneRevision before generating.");
+        await startGeneration(selectedRevision);
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not save and generate this Scene.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runRecoveryAction(action: () => Promise<void>): Promise<void> {
+    setBusy(true);
+    try {
+      await action();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function replayOriginal(): Promise<void> {
+    return runRecoveryAction(() => recovery.replayOriginal());
+  }
+
+  function checkReceipt(): Promise<void> {
+    return runRecoveryAction(() => recovery.checkReceipt());
+  }
+
+  function reconcileMissingPayload(): Promise<void> {
+    return runRecoveryAction(() => recovery.reconcileMissingPayload());
+  }
+
+  function reconcileUnverifiedGeneration(): Promise<void> {
+    return runRecoveryAction(() => recovery.reconcileUnverifiedGeneration());
+  }
+
+  function dismissGenerationConflict(): void {
+    recovery.dismissGenerationConflict();
+  }
+
+  function replaySceneMutation(): Promise<void> {
+    return runRecoveryAction(() => recovery.replaySceneMutation());
+  }
+
+  function checkSceneMutationReceipt(): Promise<void> {
+    return runRecoveryAction(() => recovery.checkSceneMutationReceipt());
+  }
+
+  function reconcileUnverifiedSceneMutation(): Promise<void> {
+    return runRecoveryAction(() => recovery.reconcileUnverifiedSceneMutation());
+  }
+
+  function reconcileMissingSceneMutation(): Promise<void> {
+    return runRecoveryAction(() => recovery.reconcileMissingSceneMutation());
+  }
+
+  function dismissSceneMutationConflict(): void {
+    recovery.dismissSceneMutationConflict();
+  }
+
+  function discardDraft(): void {
+    if (!selectedRevision) {
+      beginNewScene();
+      return;
+    }
+    setDraft(fieldsFromRevision(selectedRevision));
+    setCharacterId(selectedRevision.character_binding.character_id);
+    setCharacterRevisionId(selectedRevision.character_binding.revision_id);
+    setMessage("Unsaved structured changes were discarded.");
+    setError("");
+  }
+
+  function updateDimension(
+    setter: (value: number) => void,
+    event: ChangeEvent<HTMLInputElement>,
+  ): void {
+    const parsed = Number(event.target.value);
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 8192) setter(parsed);
+  }
+
+  if (loading) {
+    return <section className="scene-workspace" aria-label="Scenes">Loading saved Scenes…</section>;
+  }
+
+  return (
+    <section className="scene-workspace" aria-labelledby="scene-workspace-title">
+      <header className="scene-workspace-heading">
+        <div>
+          <p className="eyebrow">SCENE REVISIONS</p>
+          <h2 id="scene-workspace-title">Scenes</h2>
+          <p className="muted">Save structured intent as a revision, then generate from the saved version you select.</p>
+        </div>
+        <button className="secondary-button" type="button" onClick={beginNewScene} disabled={busy || recoveryBlocksEditing}>
+          New Scene
+        </button>
+      </header>
+
+      {runtimeInfo && (
+        <aside className="notice" aria-label="Active generation adapter">
+          <strong>Active adapter: {runtimeInfo.display_name}</strong>
+          <p className="muted">Adapter ID: {runtimeInfo.adapter_id}</p>
+          <p className="muted">
+            {runtimeInfo.backend_prompt_template === "none"
+              ? "No backend prompt template applies; the adapter uses the submitted effective prompt directly."
+              : "Backend prompt formatting is managed by the active adapter."}
+          </p>
+        </aside>
+      )}
+
+      {error && <p className="notice error" role="alert">{error}</p>}
+      {message && <p className="notice success" role="status">{message}</p>}
+
+      {sceneMutationMarker && sceneMutationRecoveryState && (
+        <section className="scene-recovery" aria-label="Scene save recovery">
+          <div>
+            <strong>Scene save needs confirmation</strong>
+            <p className="muted">
+              {sceneMutationRecoveryState === "checking" && "Checking the server receipt before offering a replay…"}
+              {sceneMutationRecoveryState === "replay" && "No receipt exists. The original Scene save is available for exact replay."}
+              {sceneMutationRecoveryState === "missing" && "No receipt is visible and the temporary Scene save payload is unavailable. Reconcile the operation before continuing."}
+              {sceneMutationRecoveryState === "unverified" && "The server confirms this operation identity, but the original Scene save contents cannot be verified."}
+              {sceneMutationRecoveryState === "conflict" && "The server receipt differs from the local Scene save. Do not replay it."}
+              {sceneMutationRecoveryState === "check_failed" && "The Scene save receipt could not be checked. Replay is disabled until the receipt can be confirmed absent."}
+            </p>
+          </div>
+          <div className="scene-actions">
+            {sceneMutationRecoveryState === "replay" && (
+              <button className="primary-button" type="button" onClick={replaySceneMutation} disabled={busy}>
+                Replay exact Scene save
+              </button>
+            )}
+            {sceneMutationRecoveryState === "missing" && (
+              <button className="primary-button" type="button" onClick={reconcileMissingSceneMutation} disabled={busy}>
+                Reconcile missing save
+              </button>
+            )}
+            {sceneMutationRecoveryState === "unverified" && (
+              <button className="primary-button" type="button" onClick={reconcileUnverifiedSceneMutation} disabled={busy}>
+                Confirm saved Scene revision
+              </button>
+            )}
+            {sceneMutationRecoveryState === "conflict" && (
+              <button className="secondary-button" type="button" onClick={dismissSceneMutationConflict} disabled={busy}>
+                Dismiss local conflict marker
+              </button>
+            )}
+            <button className="secondary-button" type="button" onClick={checkSceneMutationReceipt} disabled={busy}>
+              Check Scene receipt
+            </button>
+          </div>
+          <small>
+            {sceneMutationMarker.operation_kind} · operation {sceneMutationMarker.operation_key.slice(0, 8)}
+            {sceneMutationMarker.scene_id ? ` · Scene ${sceneMutationMarker.scene_id}` : " · new Scene"}
+          </small>
+        </section>
+      )}
+
+      {operationMarker && recoveryState && (
+        <section className="scene-recovery" aria-label="Generation recovery">
+          <div>
+            <strong>Generation operation needs confirmation</strong>
+            <p className="muted">
+              {recoveryState === "checking" && "Checking the server receipt before offering replay…"}
+              {recoveryState === "replay" && "No receipt exists. The original request is available for exact replay."}
+              {recoveryState === "missing" && "No receipt is visible and the temporary request payload is unavailable. Keep this marker for reconciliation."}
+              {recoveryState === "unverified" && "The server confirms this operation identity, but its original request contents are unavailable."}
+              {recoveryState === "conflict" && "The receipt does not match this operation marker. Do not replay it."}
+              {recoveryState === "check_failed" && "The server receipt could not be checked. Replay is disabled until the receipt can be confirmed absent."}
+            </p>
+          </div>
+          <div className="scene-actions">
+            {recoveryState === "replay" && (
+              <button className="primary-button" type="button" onClick={replayOriginal} disabled={busy}>
+                Replay exact request
+              </button>
+            )}
+            {recoveryState === "missing" && (
+              <button className="primary-button" type="button" onClick={reconcileMissingPayload} disabled={busy}>
+                Reconcile missing payload
+              </button>
+            )}
+            {recoveryState === "unverified" && (
+              <button className="primary-button" type="button" onClick={reconcileUnverifiedGeneration} disabled={busy}>
+                Confirm receipt identity
+              </button>
+            )}
+            {recoveryState === "conflict" && (
+              <button className="secondary-button" type="button" onClick={dismissGenerationConflict} disabled={busy}>
+                Dismiss local conflict marker
+              </button>
+            )}
+            <button className="secondary-button" type="button" onClick={checkReceipt} disabled={busy}>
+              Check receipt
+            </button>
+          </div>
+          <small>Operation {operationMarker.operation_key.slice(0, 8)} · revision {operationMarker.scene_revision_id}</small>
+        </section>
+      )}
+
+      {characters.length === 0 ? (
+        <div className="empty-state">
+          <h3>Create or link a Character first</h3>
+          <p className="muted">A SceneRevision pins one saved CharacterRevision.</p>
+        </div>
+      ) : (
+        <div className="scene-layout">
+          <aside className="scene-list-panel" aria-label="Saved Scenes">
+            <label htmlFor="scene-selection">Saved Scenes</label>
+            <select
+              id="scene-selection"
+              value={sceneEnvelope?.scene.scene_id ?? ""}
+              onChange={(event) => { void chooseScene(event.target.value); }}
+              disabled={busy || recoveryBlocksEditing}
+            >
+              <option value="">New Scene</option>
+              {scenes.map((item) => (
+                <option key={item.scene.scene_id} value={item.scene.scene_id}>
+                  {formatScene(item)}
+                </option>
+              ))}
+            </select>
+            {sceneEnvelope && sceneRevisions.length > 0 && (
+              <>
+                <label htmlFor="scene-revision-selection">Saved revision</label>
+                <select
+                  id="scene-revision-selection"
+                  value={selectedRevision?.revision_id ?? ""}
+                  onChange={(event) => { void chooseRevision(event.target.value); }}
+                  disabled={busy || recoveryBlocksEditing}
+                >
+                  {sceneRevisions.map((revision) => (
+                    <option key={revision.revision_id} value={revision.revision_id}>
+                      Revision {revision.revision_number} · {new Date(revision.created_at).toLocaleString()}
+                    </option>
+                  ))}
+                </select>
+                <p className="muted">Current head: revision {sceneRevisions.find((item) => item.revision_id === sceneEnvelope.scene.current_revision_id)?.revision_number ?? "unknown"}</p>
+              </>
+            )}
+          </aside>
+
+          <div className="scene-editor">
+            <div className="scene-editor-heading">
+              <div>
+                <h3>{isNewScene ? "New Scene draft" : `Scene · revision ${selectedRevision?.revision_number ?? ""}`}</h3>
+                <p className="muted">Saving creates a new immutable revision. It does not accept generated output.</p>
+              </div>
+              {dirty && <span className="count-pill">Unsaved changes</span>}
+            </div>
+
+            <div className="scene-form-grid">
+              <label>
+                Character
+                <select
+                  value={characterId}
+                  onChange={(event) => {
+                    const nextId = event.target.value;
+                    setCharacterId(nextId);
+                    const profile = characters.find((item) => item.character_id === nextId);
+                    const revisions = characterRevisions[nextId] ?? [];
+                    setCharacterRevisionId(
+                      revisions.find((item) => item.revision_id === profile?.current_revision_id)?.revision_id ??
+                      revisions[0]?.revision_id ?? "",
+                    );
+                  }}
+                  disabled={busy || recoveryBlocksEditing}
+                >
+                  {characters.map((character) => (
+                    <option key={character.character_id} value={character.character_id}>{character.name}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Character revision
+                <select
+                  value={characterRevisionId}
+                  onChange={(event) => setCharacterRevisionId(event.target.value)}
+                  disabled={busy || recoveryBlocksEditing}
+                >
+                  {currentCharacterRevisions.map((revision) => (
+                    <option key={revision.revision_id} value={revision.revision_id}>
+                      Revision {revision.revision_number} · {new Date(revision.created_at).toLocaleString()}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            {selectedCharacterRevision && (
+              <details className="scene-prompt-preview" open>
+                <summary>
+                  Pinned CharacterRevision {selectedCharacterRevision.revision_number} attributes
+                </summary>
+                {selectedCharacterRevision.attributes.length === 0 ? (
+                  <p className="muted">This revision has no attributes.</p>
+                ) : (
+                  <ul aria-label="Pinned CharacterRevision attributes">
+                    {selectedCharacterRevision.attributes.map((attribute) => (
+                      <li key={attribute.key}>
+                        <strong>{attribute.key}:</strong> {attribute.value} · {attribute.locked ? "Locked" : "Unlocked"}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </details>
+            )}
+              {FIELD_LABELS.map(({ key, label }) => (
+                <label key={key}>
+                  {label}
+                  <input
+                    value={draft[key]}
+                    onChange={(event) => changeField(key, event.target.value)}
+                    maxLength={4000}
+                    disabled={busy || recoveryBlocksEditing}
+                  />
+                </label>
+              ))}
+            </div>
+
+            {!isNewScene && (
+              <details className="scene-prompt-preview">
+                <summary>Compiled structured prompt for selected saved revision</summary>
+                <pre>{compiledPrompt || "No structured prompt text. Add a descriptor or use an exact prompt override."}</pre>
+              </details>
+            )}
+
+            <label className="scene-override-label" htmlFor="scene-prompt-override">
+              Exact prompt override <span className="muted">(optional, saved with this generation request only)</span>
+            </label>
+            <textarea
+              id="scene-prompt-override"
+              value={promptOverride}
+              onChange={(event) => setPromptOverride(event.target.value)}
+              rows={5}
+              maxLength={48_000}
+              disabled={busy || recoveryBlocksEditing}
+              placeholder="Leave blank to use the compiled prompt. Whitespace and line breaks are preserved."
+            />
+
+            <details className="scene-prompt-preview" open>
+              <summary>Effective prompt for the next request</summary>
+              <pre data-testid="scene-effective-prompt">
+                {promptOverride !== ""
+                  ? promptOverride
+                  : dirty
+                    ? "The structured draft has not been compiled yet."
+                    : compiledPrompt || "No structured prompt text. Add a descriptor or use an exact prompt override."}
+              </pre>
+              <p className="muted">
+                {promptOverride !== ""
+                  ? dirty
+                    ? "The exact override will be submitted after Save & Generate saves this draft."
+                    : "The exact override will be submitted; the saved structured intent is unchanged."
+                  : dirty
+                    ? isNewScene
+                      ? "This new Scene draft is not compiled yet. Save Revision to inspect its prompt before Generate, or use Save & Generate."
+                      : "The saved preview above is for the selected revision, not these unsaved edits. Save Revision to compile and inspect them before Generate, or use Save & Generate."
+                    : "The compiled structured prompt will be submitted."}
+              </p>
+            </details>
+
+            <div className="scene-generation-options">
+              <label>
+                Seed
+                <input
+                  type="number"
+                  min="0"
+                  max="4294967295"
+                  step="1"
+                  value={seed}
+                  onChange={(event) => setSeed(event.target.value)}
+                  disabled={busy || recoveryBlocksEditing}
+                />
+              </label>
+              <label>
+                Width
+                <input type="number" min="1" max="8192" step="1" value={width} onChange={(event) => updateDimension(setWidth, event)} disabled={busy || recoveryBlocksEditing} />
+              </label>
+              <label>
+                Height
+                <input type="number" min="1" max="8192" step="1" value={height} onChange={(event) => updateDimension(setHeight, event)} disabled={busy || recoveryBlocksEditing} />
+              </label>
+            </div>
+
+            <div className="scene-actions">
+              <button className="secondary-button" type="button" onClick={saveOnly} disabled={busy || recoveryBlocksEditing || !characterRevisionId}>
+                Save Revision
+              </button>
+              <button className="secondary-button" type="button" onClick={discardDraft} disabled={busy || recoveryBlocksEditing || !dirty}>
+                Discard draft
+              </button>
+              <button className="primary-button" type="button" onClick={generateSelected} disabled={busy || recoveryBlocksEditing || dirty || !selectedRevision}>
+                Generate
+              </button>
+              <button className="primary-button" type="button" onClick={saveAndGenerate} disabled={busy || recoveryBlocksEditing || !characterRevisionId}>
+                Save &amp; Generate
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {sceneEnvelope && (
+        <section className="scene-history" aria-labelledby="scene-history-title">
+          <div className="reference-list-heading">
+            <h3 id="scene-history-title">Generation history</h3>
+            <span className="muted">{history.length} requests</span>
+          </div>
+          {history.length === 0 ? (
+            <p className="muted">No images have been generated from this Scene yet.</p>
+          ) : (
+            <ul className="scene-generation-list">
+              {history.map((item) => (
+                <li key={item.job_id ?? item.request_id}>
+                  <div className="scene-generation-heading">
+                    <strong>Revision {sceneRevisions.find((revision) => revision.revision_id === item.scene_revision_id)?.revision_number ?? "unknown"}</strong>
+                    <span className="count-pill">{item.status}</span>
+                  </div>
+                  <details>
+                    <summary>Prompt details</summary>
+                    <p><strong>Compiled prompt</strong></p>
+                    <pre>{item.compiled_prompt ?? "Prompt unavailable"}</pre>
+                    <p><strong>Prompt override</strong></p>
+                    <pre>{item.prompt_override ?? "None; the compiled prompt was used."}</pre>
+                    <p><strong>Effective prompt</strong></p>
+                    <pre>{item.effective_prompt ?? "Prompt unavailable"}</pre>
+                  </details>
+                  {item.artifact_id && (
+                    <img
+                      src={`/api/projects/${encodeURIComponent(projectId)}/scenes/${encodeURIComponent(sceneEnvelope.scene.scene_id)}/artifacts/${encodeURIComponent(item.artifact_id)}/image`}
+                      alt={`Generated image from Scene revision ${item.scene_revision_id}`}
+                      loading="lazy"
+                    />
+                  )}
+                  <small>{item.job_id ? `Job ${item.job_id}` : "Admission pending"}</small>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+    </section>
+  );
+}

@@ -19,6 +19,13 @@ _PROJECT_ID = re.compile(r"^proj_[0-9a-f]{32}$")
 _OUTPUT_SLOT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
+def normalize_prompt_text(value: str) -> str:
+    """Apply the prompt normalization shared by previews and admitted requests."""
+    return unicodedata.normalize(
+        "NFC", value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    )
+
+
 def _freeze(value: object) -> object:
     """Copy nested JSON-like values into recursively immutable containers."""
     if isinstance(value, Mapping):
@@ -85,13 +92,63 @@ class CharacterRevisionBinding:
 
 
 @dataclass(frozen=True, slots=True)
+class SceneRevisionBinding:
+    """Pins a generation request to one saved, Project-owned SceneRevision."""
+
+    project_id: str
+    scene_id: str
+    revision_id: str
+    revision_digest: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.project_id, str) or not _PROJECT_ID.fullmatch(self.project_id):
+            raise InputValidationError("scene binding requires a stable Project ID")
+        if not isinstance(self.scene_id, str) or not self.scene_id.strip():
+            raise InputValidationError("scene binding requires a Scene ID")
+        if not isinstance(self.revision_id, str) or not self.revision_id.strip():
+            raise InputValidationError("scene binding requires a SceneRevision ID")
+        if (
+            not isinstance(self.revision_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", self.revision_digest) is None
+        ):
+            raise InputValidationError(
+                "scene binding revision_digest must be a lowercase SHA-256 digest"
+            )
+
+    def to_dict(self) -> dict[str, str]:
+        """Return the four stable identity values stored with the request."""
+        return {
+            "project_id": self.project_id,
+            "scene_id": self.scene_id,
+            "revision_id": self.revision_id,
+            "revision_digest": self.revision_digest,
+        }
+
+    @classmethod
+    def from_dict(cls, value: object) -> SceneRevisionBinding:
+        """Rebuild a scene pin from its persisted identity fields."""
+        fields = {"project_id", "scene_id", "revision_id", "revision_digest"}
+        if not isinstance(value, Mapping) or set(value) != fields:
+            raise InputValidationError("scene binding must contain its four identity fields")
+        return cls(
+            project_id=value["project_id"],
+            scene_id=value["scene_id"],
+            revision_id=value["revision_id"],
+            revision_digest=value["revision_digest"],
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class GenerationRequest:
     """Canonical engine-neutral image intent supplied to the service.
 
     Request fields deliberately describe the desired image and stable logical
     references. They never accept adapter syntax or caller-provided file paths.
     Character-bound requests use reference roles only; source and edit requests
-    remain unbound.
+    remain unbound. ``prompt`` retains the compiled structured prompt, while an
+    optional ``prompt_override`` is preserved exactly for the model-facing prompt
+    field. The effective value is validated once and then carried through admission
+    and execution without rebuilding it from mutable scene state.
     """
 
     prompt: str
@@ -103,18 +160,26 @@ class GenerationRequest:
     output_slot: str = "primary"
     operation: str | None = None
     character_binding: CharacterRevisionBinding | None = None
+    prompt_override: str | None = None
+    scene_revision_binding: SceneRevisionBinding | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.prompt, str):
             raise InputValidationError("prompt must be a string")
-        normalized_prompt = unicodedata.normalize(
-            "NFC", self.prompt.replace("\r\n", "\n").replace("\r", "\n").strip()
-        )
-        if not normalized_prompt:
-            raise InputValidationError("prompt must not be empty")
+        normalized_prompt = normalize_prompt_text(self.prompt)
         if "\x00" in normalized_prompt:
             raise InputValidationError("prompt must not contain NUL bytes")
         object.__setattr__(self, "prompt", normalized_prompt)
+
+        if self.prompt_override is not None:
+            if not isinstance(self.prompt_override, str):
+                raise InputValidationError("prompt_override must be a string")
+            if not self.prompt_override.strip():
+                raise InputValidationError("prompt_override must not be blank")
+            if "\x00" in self.prompt_override:
+                raise InputValidationError("prompt_override must not contain NUL bytes")
+        elif not normalized_prompt:
+            raise InputValidationError("prompt must not be empty")
 
         if self.seed is not None and (
             isinstance(self.seed, bool)
@@ -182,6 +247,19 @@ class GenerationRequest:
                 raise InputValidationError(
                     "Character-bound generation requests require reference roles"
                 )
+        if self.scene_revision_binding is not None:
+            if not isinstance(self.scene_revision_binding, SceneRevisionBinding):
+                raise InputValidationError(
+                    "scene_revision_binding must be a SceneRevisionBinding"
+                )
+            if self.character_binding is None:
+                raise InputValidationError(
+                    "SceneRevision-bound generation requires its CharacterRevision binding"
+                )
+            if self.scene_revision_binding.project_id != self.character_binding.project_id:
+                raise InputValidationError(
+                    "SceneRevision and CharacterRevision bindings must use one Project"
+                )
 
     @classmethod
     def from_dict(cls, value: object) -> GenerationRequest:
@@ -198,6 +276,8 @@ class GenerationRequest:
             "output_slot",
             "operation",
             "character_binding",
+            "prompt_override",
+            "scene_revision_binding",
         }
         if set(value) - fields:
             raise InputValidationError("generation request contains unknown fields")
@@ -206,6 +286,12 @@ class GenerationRequest:
             None
             if binding_value is None
             else CharacterRevisionBinding.from_dict(binding_value)
+        )
+        scene_binding_value = value.get("scene_revision_binding")
+        scene_binding = (
+            None
+            if scene_binding_value is None
+            else SceneRevisionBinding.from_dict(scene_binding_value)
         )
         return cls(
             prompt=value.get("prompt"),
@@ -217,6 +303,8 @@ class GenerationRequest:
             output_slot=value.get("output_slot", "primary"),
             operation=value.get("operation"),
             character_binding=binding,
+            prompt_override=value.get("prompt_override"),
+            scene_revision_binding=scene_binding,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -233,7 +321,16 @@ class GenerationRequest:
             payload["reference_roles"] = list(self.reference_roles)
         if self.character_binding is not None:
             payload["character_binding"] = self.character_binding.to_dict()
+        if self.prompt_override is not None:
+            payload["prompt_override"] = self.prompt_override
+        if self.scene_revision_binding is not None:
+            payload["scene_revision_binding"] = self.scene_revision_binding.to_dict()
         return payload
+
+    @property
+    def effective_prompt(self) -> str:
+        """Return the exact prompt selected for adapter admission and execution."""
+        return self.prompt if self.prompt_override is None else self.prompt_override
 
     def canonical_json(self) -> str:
         """Serialize intent with stable key ordering and no insignificant space."""

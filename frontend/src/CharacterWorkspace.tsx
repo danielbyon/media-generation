@@ -25,6 +25,7 @@ type Props = {
   projectId: string;
   csrfToken: string;
   references: ProjectReference[];
+  onCharacterRevisionsChanged: () => void;
 };
 
 type ReferenceChoice = {
@@ -137,7 +138,7 @@ function snapshotAttributes(value: CharacterAttribute[]): CharacterAttribute[] {
   return value.map(({ key, value: attributeValue, locked }) => ({ key, value: attributeValue, locked }));
 }
 
-export function CharacterWorkspace({ projectId, csrfToken, references: projectReferences }: Props) {
+export function CharacterWorkspace({ projectId, csrfToken, references: projectReferences, onCharacterRevisionsChanged }: Props) {
   const initialMarker = useRef(readCharacterOperation(projectId));
   const markerRef = useRef<CharacterOperationMarker | null>(initialMarker.current);
   const activeProjectRef = useRef(projectId);
@@ -241,6 +242,7 @@ export function CharacterWorkspace({ projectId, csrfToken, references: projectRe
     if (markerRef.current?.operation_key === marker.operation_key) updateMarker(null);
     setOperationState(null);
     setMessage("Character save confirmed.");
+  onCharacterRevisionsChanged();
     const characterId = operationCharacterId(result) ?? marker.character_id;
     try {
       const nextCharacters = await refreshProjectData();
