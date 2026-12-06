@@ -1,40 +1,34 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import type { CharacterRevision, CharacterSummary } from "./characterApi";
 import {
-  SceneApiError,
-  clearSceneGenerationOperation,
-  createScene,
+  getSceneRuntimeInfo,
   getScene,
-  getSceneGenerationOperation,
   getSceneRevision,
   listCharacterRevisions,
   listProjectCharacters,
   listSceneGenerations,
   listSceneRevisions,
   listScenes,
-  readSceneGenerationMarker,
-  readSceneGenerationPayload,
-  saveSceneRevision,
-  submitSceneGeneration,
-  writeSceneGenerationOperation,
+  registerSceneOperationTab,
 } from "./sceneApi";
+import { useSceneRecovery } from "./useSceneRecovery";
 import type {
   SceneEnvelope,
   SceneFields,
-  SceneGenerationMarker,
   SceneGenerationPayload,
   SceneGenerationReceipt,
+  SceneRuntimeInfo,
+  SceneSaveContinuation,
   SceneRevision,
-  StoredSceneGeneration,
 } from "./sceneApi";
 
 type Props = {
   projectId: string;
   csrfToken: string;
+  characterRevisionRefreshVersion: number;
 };
 
-type RecoveryState = "checking" | "replay" | "missing" | "conflict" | "check_failed" | null;
 type CharacterRevisionMap = Record<string, CharacterRevision[]>;
 
 const EMPTY_FIELDS: SceneFields = {
@@ -65,39 +59,19 @@ function sameFields(first: SceneFields, second: SceneFields): boolean {
 
 function optionalFields(fields: SceneFields): Record<string, string | null> {
   return Object.fromEntries(
-    FIELD_LABELS.map(({ key }) => [key, fields[key] === "" ? null : fields[key]]),
+    FIELD_LABELS.map(({ key }) => [key, fields[key].trim() === "" ? null : fields[key]]),
   );
 }
 
-function isDurableReceipt(
-  value: SceneGenerationReceipt | { status: "absent" },
-): value is SceneGenerationReceipt {
-  return "durable_admission" in value && value.durable_admission === true;
-}
-
-function receiptMatches(
-  marker: SceneGenerationMarker,
+function upsertGeneration(
+  current: SceneGenerationReceipt[],
   receipt: SceneGenerationReceipt,
-  stored: StoredSceneGeneration | null,
-): boolean {
-  if (
-    receipt.project_id !== marker.project_id ||
-    receipt.scene_id !== marker.scene_id ||
-    receipt.scene_revision_id !== marker.scene_revision_id
-  ) return false;
-  if (stored === null) return true;
-  try {
-    const payload = JSON.parse(stored.body) as SceneGenerationPayload;
-    return (
-      payload.scene_revision_id === receipt.scene_revision_id &&
-      payload.prompt_override === (receipt.prompt_override ?? null) &&
-      payload.seed === (receipt.seed ?? null) &&
-      payload.width === receipt.width &&
-      payload.height === receipt.height
-    );
-  } catch {
-    return false;
-  }
+): SceneGenerationReceipt[] {
+  const identity = receipt.job_id ?? receipt.request_id;
+  return [
+    receipt,
+    ...current.filter((item) => (item.job_id ?? item.request_id) !== identity),
+  ];
 }
 
 function formatScene(envelope: SceneEnvelope): string {
@@ -107,7 +81,7 @@ function formatScene(envelope: SceneEnvelope): string {
     : `Scene ${envelope.revision.revision_number}`;
 }
 
-export function SceneWorkspace({ projectId, csrfToken }: Props) {
+export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshVersion }: Props) {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [scenes, setScenes] = useState<SceneEnvelope[]>([]);
@@ -125,18 +99,51 @@ export function SceneWorkspace({ projectId, csrfToken }: Props) {
   const [width, setWidth] = useState(64);
   const [height, setHeight] = useState(64);
   const [history, setHistory] = useState<SceneGenerationReceipt[]>([]);
-  const [operationMarker, setOperationMarker] = useState<SceneGenerationMarker | null>(null);
-  const [recoveryState, setRecoveryState] = useState<RecoveryState>(null);
+  const [runtimeInfo, setRuntimeInfo] = useState<SceneRuntimeInfo | null>(null);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const observedCharacterRevisionVersion = useRef(characterRevisionRefreshVersion);
+  const currentProjectIdRef = useRef(projectId);
+  currentProjectIdRef.current = projectId;
+  const recovery = useSceneRecovery({
+    projectId,
+    csrfToken,
+    setError,
+    setMessage,
+    onSceneSaved: applySavedScene,
+    onGenerationAccepted(receipt) {
+      setPromptOverride(receipt.prompt_override ?? "");
+      setSeed(receipt.seed === null || receipt.seed === undefined ? "" : String(receipt.seed));
+      if (receipt.width) setWidth(receipt.width);
+      if (receipt.height) setHeight(receipt.height);
+      setHistory((current) => upsertGeneration(current, receipt));
+    },
+    onGenerationReconciled(receipt) {
+      setHistory((current) => upsertGeneration(current, receipt));
+    },
+    buildGenerationPayload,
+  });
+  const {
+    operationMarker,
+    recoveryState,
+    sceneMutationMarker,
+    sceneMutationRecoveryState,
+  } = recovery;
 
   const isNewScene = sceneEnvelope === null;
   const dirty = isNewScene || selectedRevision === null ||
     !sameFields(draft, fieldsFromRevision(selectedRevision)) ||
     characterId !== selectedRevision.character_binding.character_id ||
     characterRevisionId !== selectedRevision.character_binding.revision_id;
-  const recoveryBlocksEditing = operationMarker !== null && recoveryState !== null;
+  const recoveryBlocksEditing =
+    (operationMarker !== null && recoveryState !== null) ||
+    (sceneMutationMarker !== null && sceneMutationRecoveryState !== null);
   const currentCharacterRevisions = characterRevisions[characterId] ?? [];
+  const selectedCharacterRevision = currentCharacterRevisions.find(
+    (revision) => revision.revision_id === characterRevisionId,
+  );
+
+  useEffect(() => registerSceneOperationTab(), []);
 
   function applySceneData(
     envelope: SceneEnvelope,
@@ -154,11 +161,13 @@ export function SceneWorkspace({ projectId, csrfToken }: Props) {
   }
 
   async function refreshScene(sceneId: string): Promise<void> {
+    const requestedProjectId = projectId;
     const [envelope, revisions, generations] = await Promise.all([
       getScene(projectId, sceneId),
       listSceneRevisions(projectId, sceneId),
       listSceneGenerations(projectId, sceneId),
     ]);
+    if (currentProjectIdRef.current !== requestedProjectId) return;
     applySceneData(envelope, revisions, generations);
     setScenes((current) => {
       const next = current.filter((item) => item.scene.scene_id !== sceneId);
@@ -189,81 +198,21 @@ export function SceneWorkspace({ projectId, csrfToken }: Props) {
     setMessage("");
   }
 
-  async function inspectOperation(marker: SceneGenerationMarker): Promise<void> {
-    setRecoveryState("checking");
-    setError("");
-    const receipt = await getSceneGenerationOperation(
-      marker.project_id,
-      marker.operation_key,
-    );
-    if (isDurableReceipt(receipt)) {
-      const stored = readSceneGenerationPayload(marker);
-      if (!receiptMatches(marker, receipt, stored)) {
-        setRecoveryState("conflict");
-        setError("The saved operation key has a receipt for different request content. Reconcile it before continuing.");
-        return;
-      }
-      clearSceneGenerationOperation(marker);
-      setOperationMarker(null);
-      setRecoveryState(null);
-      setPromptOverride(receipt.prompt_override ?? "");
-      setSeed(receipt.seed === null || receipt.seed === undefined ? "" : String(receipt.seed));
-      if (receipt.width) setWidth(receipt.width);
-      if (receipt.height) setHeight(receipt.height);
-      setMessage(`The request is durably recorded with status “${receipt.status}”.`);
-      if (marker.scene_id === sceneEnvelope?.scene.scene_id) {
-        setHistory(await listSceneGenerations(projectId, marker.scene_id));
-      }
-      return;
-    }
-    setRecoveryState(readSceneGenerationPayload(marker) ? "replay" : "missing");
-  }
-
   useEffect(() => {
     let active = true;
+    const isCurrent = () => active && currentProjectIdRef.current === projectId;
     async function initialize(): Promise<void> {
       setLoading(true);
-      let marker = readSceneGenerationMarker(projectId);
-      const recoverySceneId = marker?.scene_id;
-      setOperationMarker(marker);
-      if (marker) {
-        setRecoveryState("checking");
-        try {
-          const receipt = await getSceneGenerationOperation(
-            projectId,
-            marker.operation_key,
-          );
-          if (!active) return;
-          if (isDurableReceipt(receipt)) {
-            const stored = readSceneGenerationPayload(marker);
-            if (!receiptMatches(marker, receipt, stored)) {
-              setRecoveryState("conflict");
-              setError("The saved operation key has a receipt for different request content. Reconcile it before continuing.");
-            } else {
-              clearSceneGenerationOperation(marker);
-              setOperationMarker(null);
-              setRecoveryState(null);
-              setPromptOverride(receipt.prompt_override ?? "");
-              setSeed(receipt.seed === null || receipt.seed === undefined ? "" : String(receipt.seed));
-              if (receipt.width) setWidth(receipt.width);
-              if (receipt.height) setHeight(receipt.height);
-              setMessage(`The request is durably recorded with status “${receipt.status}”.`);
-              marker = null;
-            }
-          } else {
-            setRecoveryState(readSceneGenerationPayload(marker) ? "replay" : "missing");
-          }
-        } catch (cause) {
-          if (!active) return;
-          setRecoveryState("check_failed");
-          setError(cause instanceof Error ? cause.message : "Could not check the generation receipt.");
-        }
-      }
+      setBusy(false);
+      const recovered = await recovery.restoreOperations(isCurrent);
+      if (!isCurrent()) return;
+      const { recoverySceneId, recoveredEnvelope } = recovered;
 
       try {
-        const [nextScenes, nextCharacters] = await Promise.all([
+        const [nextScenes, nextCharacters, nextRuntime] = await Promise.all([
           listScenes(projectId),
           listProjectCharacters(projectId),
+          getSceneRuntimeInfo(projectId),
         ]);
         const revisionEntries = await Promise.all(
           nextCharacters.map(async (character) => [
@@ -271,22 +220,25 @@ export function SceneWorkspace({ projectId, csrfToken }: Props) {
             await listCharacterRevisions(projectId, character.character_id),
           ] as const),
         );
-        if (!active) return;
+        if (!isCurrent()) return;
         const revisionMap = Object.fromEntries(revisionEntries);
         setScenes(nextScenes);
         setCharacters(nextCharacters);
         setCharacterRevisions(revisionMap);
-        const desiredSceneId = marker?.scene_id ?? recoverySceneId ?? nextScenes[0]?.scene.scene_id;
+        setRuntimeInfo(nextRuntime);
+        const desiredSceneId = recoverySceneId ?? nextScenes[0]?.scene.scene_id;
         const initialScene = nextScenes.find(
           (item) => item.scene.scene_id === desiredSceneId,
         );
         if (initialScene) {
           const [envelope, revisions, generations] = await Promise.all([
-            getScene(projectId, initialScene.scene.scene_id),
+            recoveredEnvelope?.scene.scene_id === initialScene.scene.scene_id
+              ? Promise.resolve(recoveredEnvelope)
+              : getScene(projectId, initialScene.scene.scene_id),
             listSceneRevisions(projectId, initialScene.scene.scene_id),
             listSceneGenerations(projectId, initialScene.scene.scene_id),
           ]);
-          if (!active) return;
+          if (!isCurrent()) return;
           applySceneData(envelope, revisions, generations);
         } else {
           const firstCharacter = nextCharacters[0];
@@ -300,37 +252,65 @@ export function SceneWorkspace({ projectId, csrfToken }: Props) {
           setCharacterRevisionId(firstRevision?.revision_id ?? "");
         }
       } catch (cause) {
-        if (!active) return;
+        if (!isCurrent()) return;
         setError(cause instanceof Error ? cause.message : "Could not load scenes.");
       } finally {
-        if (active) setLoading(false);
+        if (isCurrent()) setLoading(false);
       }
     }
     void initialize();
     return () => { active = false; };
-  }, [projectId]);
+  }, [projectId, recovery.restoreOperations]);
+
+  useEffect(() => {
+    if (observedCharacterRevisionVersion.current === characterRevisionRefreshVersion) return;
+    observedCharacterRevisionVersion.current = characterRevisionRefreshVersion;
+    let active = true;
+    async function refreshCharacters(): Promise<void> {
+      try {
+        const nextCharacters = await listProjectCharacters(projectId);
+        const revisionEntries = await Promise.all(
+          nextCharacters.map(async (character) => [
+            character.character_id,
+            await listCharacterRevisions(projectId, character.character_id),
+          ] as const),
+        );
+        if (!active) return;
+        setCharacters(nextCharacters);
+        setCharacterRevisions(Object.fromEntries(revisionEntries));
+      } catch (cause) {
+        if (active) setError(cause instanceof Error ? cause.message : "Could not refresh Character revisions.");
+      }
+    }
+    void refreshCharacters();
+    return () => { active = false; };
+  }, [characterRevisionRefreshVersion, projectId]);
 
   async function chooseScene(sceneId: string): Promise<void> {
     if (!sceneId) {
       beginNewScene();
       return;
     }
+    const requestedProjectId = projectId;
     setBusy(true);
     setError("");
     try {
       await refreshScene(sceneId);
+      if (currentProjectIdRef.current !== requestedProjectId) return;
       setPromptOverride("");
       setSeed("");
       setMessage("");
     } catch (cause) {
+      if (currentProjectIdRef.current !== requestedProjectId) return;
       setError(cause instanceof Error ? cause.message : "Could not load this Scene.");
     } finally {
-      setBusy(false);
+      if (currentProjectIdRef.current === requestedProjectId) setBusy(false);
     }
   }
 
   async function chooseRevision(revisionId: string): Promise<void> {
     if (!sceneEnvelope || !revisionId) return;
+    const requestedProjectId = projectId;
     setBusy(true);
     setError("");
     try {
@@ -339,6 +319,7 @@ export function SceneWorkspace({ projectId, csrfToken }: Props) {
         sceneEnvelope.scene.scene_id,
         revisionId,
       );
+      if (currentProjectIdRef.current !== requestedProjectId) return;
       setSelectedRevision(detail.revision);
       setCompiledPrompt(detail.compiled_prompt);
       setDraft(fieldsFromRevision(detail.revision));
@@ -348,9 +329,10 @@ export function SceneWorkspace({ projectId, csrfToken }: Props) {
       setSeed("");
       setMessage("");
     } catch (cause) {
+      if (currentProjectIdRef.current !== requestedProjectId) return;
       setError(cause instanceof Error ? cause.message : "Could not load this saved revision.");
     } finally {
-      setBusy(false);
+      if (currentProjectIdRef.current === requestedProjectId) setBusy(false);
     }
   }
 
@@ -358,149 +340,77 @@ export function SceneWorkspace({ projectId, csrfToken }: Props) {
     setDraft((current) => ({ ...current, [key]: value }));
   }
 
-  async function saveDraft(): Promise<SceneEnvelope> {
+  function applySavedScene(envelope: SceneEnvelope): void {
+    const sameScene = sceneEnvelope?.scene.scene_id === envelope.scene.scene_id;
+    const revisions = sameScene
+      ? [envelope.revision, ...sceneRevisions.filter((item) => item.revision_id !== envelope.revision.revision_id)]
+      : [envelope.revision];
+    applySceneData(envelope, revisions, sameScene ? history : []);
+    setScenes((current) => [
+      ...current.filter((item) => item.scene.scene_id !== envelope.scene.scene_id),
+      envelope,
+    ]);
+  }
+
+  function buildSceneSavePayload(): Record<string, unknown> {
     if (!characterId || !characterRevisionId) {
       throw new Error("Choose a Character and its saved revision before saving.");
     }
-    const operationKey = crypto.randomUUID();
     const body: Record<string, unknown> = {
       character_id: characterId,
       character_revision_id: characterRevisionId,
       ...optionalFields(draft),
     };
-    const saved = sceneEnvelope
-      ? await saveSceneRevision(
-          projectId,
-          sceneEnvelope.scene.scene_id,
-          csrfToken,
-          operationKey,
-          {
-            ...body,
-            expected_current_revision_id: sceneEnvelope.scene.current_revision_id,
-          },
-        )
-      : await createScene(projectId, csrfToken, operationKey, body);
-    const savedSceneId = saved.scene.scene_id;
-    const currentScene = sceneEnvelope?.scene.scene_id === savedSceneId;
-    const revisions = currentScene
-      ? [saved.revision, ...sceneRevisions.filter((item) => item.revision_id !== saved.revision.revision_id)]
-      : [saved.revision];
-    applySceneData(saved, revisions, currentScene ? history : []);
-    setScenes((current) => [
-      ...current.filter((item) => item.scene.scene_id !== savedSceneId),
-      saved,
-    ]);
-    setMessage(`Saved Scene revision ${saved.revision.revision_number}. Saving records intent; it does not accept an image.`);
-    return saved;
+    if (sceneEnvelope) body.expected_current_revision_id = sceneEnvelope.scene.current_revision_id;
+    return body;
   }
 
-  function buildGenerationPayload(revision: SceneRevision): SceneGenerationPayload {
-    const parsedSeed = seed.trim() === "" ? null : Number(seed);
+  async function saveDraft(
+    continuation: SceneSaveContinuation | null = null,
+  ): Promise<SceneEnvelope> {
+    return recovery.saveRevision(
+      sceneEnvelope?.scene.scene_id ?? null,
+      buildSceneSavePayload(),
+      continuation,
+    );
+  }
+
+  function buildGenerationPayload(
+    revision: SceneRevision,
+    continuation: SceneSaveContinuation | null = null,
+  ): SceneGenerationPayload {
+    const parsedSeed = continuation
+      ? continuation.seed
+      : seed.trim() === "" ? null : Number(seed);
     if (parsedSeed !== null && (!Number.isInteger(parsedSeed) || parsedSeed < 0 || parsedSeed > 4_294_967_295)) {
       throw new Error("Seed must be a whole number from 0 to 4294967295.");
     }
     return {
       scene_revision_id: revision.revision_id,
-      prompt_override: promptOverride === "" ? null : promptOverride,
+      prompt_override: continuation
+        ? continuation.prompt_override
+        : promptOverride === "" ? null : promptOverride,
       seed: parsedSeed,
-      width,
-      height,
+      width: continuation?.width ?? width,
+      height: continuation?.height ?? height,
     };
   }
 
-  async function acceptReceipt(
-    marker: SceneGenerationMarker,
-    receipt: SceneGenerationReceipt,
-    stored: StoredSceneGeneration | null,
-  ): Promise<boolean> {
-    if (!receiptMatches(marker, receipt, stored)) {
-      setOperationMarker(marker);
-      setRecoveryState("conflict");
-      setError("The saved operation key has a receipt for different request content. Reconcile it before continuing.");
-      return false;
-    }
-    clearSceneGenerationOperation(marker);
-    setOperationMarker(null);
-    setRecoveryState(null);
-    setPromptOverride(receipt.prompt_override ?? "");
-    setSeed(receipt.seed === null || receipt.seed === undefined ? "" : String(receipt.seed));
-    if (receipt.width) setWidth(receipt.width);
-    if (receipt.height) setHeight(receipt.height);
-    setMessage(`The request is durably recorded with status “${receipt.status}”.`);
-    if (marker.scene_id === sceneEnvelope?.scene.scene_id) {
-      setHistory(await listSceneGenerations(projectId, marker.scene_id));
-    }
-    return true;
-  }
-
-  async function submitStored(
-    marker: SceneGenerationMarker,
-    body: string,
+  function startGeneration(
+    revision: SceneRevision,
+    continuation: SceneSaveContinuation | null = null,
   ): Promise<void> {
-    setOperationMarker(marker);
-    setRecoveryState("checking");
-    setError("");
-    setMessage("");
-    try {
-      const receipt = await submitSceneGeneration(
-        projectId,
-        marker.scene_id,
-        csrfToken,
-        marker.operation_key,
-        body,
-      );
-      if (!receipt.durable_admission) {
-        throw new Error("The server did not confirm durable admission.");
-      }
-      await acceptReceipt(marker, receipt, readSceneGenerationPayload(marker));
-      return;
-    } catch (cause) {
-      let receipt: SceneGenerationReceipt | { status: "absent" };
-      try {
-        receipt = await getSceneGenerationOperation(
-          marker.project_id,
-          marker.operation_key,
-        );
-      } catch {
-        setRecoveryState("check_failed");
-        setError("Submission outcome is unknown. Check the server receipt before replaying.");
-        return;
-      }
-      if (isDurableReceipt(receipt)) {
-        await acceptReceipt(marker, receipt, readSceneGenerationPayload(marker));
-        return;
-      }
-      if (cause instanceof SceneApiError && cause.status === 409) {
-        setRecoveryState("conflict");
-        setError("The operation key was rejected because it conflicts with stored content. Reconcile before creating a new request.");
-        return;
-      }
-      if (cause instanceof SceneApiError && cause.status === 422) {
-        clearSceneGenerationOperation(marker);
-        setOperationMarker(null);
-        setRecoveryState(null);
-        setError("The generation request was rejected before admission.");
-        return;
-      }
-      setRecoveryState(readSceneGenerationPayload(marker) ? "replay" : "missing");
-      setError("No server receipt is visible. Replay is available only with the original saved payload.");
-    }
+    return recovery.startGeneration(
+      revision,
+      buildGenerationPayload(revision, continuation),
+      continuation?.operation_key,
+    );
   }
 
-  async function startGeneration(revision: SceneRevision): Promise<void> {
-    const payload = buildGenerationPayload(revision);
-    const marker: SceneGenerationMarker = {
-      project_id: projectId,
-      scene_id: revision.scene_id,
-      scene_revision_id: revision.revision_id,
-      operation_key: crypto.randomUUID(),
-      created_at: new Date().toISOString(),
-    };
-    const body = JSON.stringify(payload);
-    writeSceneGenerationOperation(marker, body);
-    setOperationMarker(marker);
-    setRecoveryState("checking");
-    await submitStored(marker, body);
+  function validatePromptOverride(): void {
+    if (promptOverride !== "" && !promptOverride.trim()) {
+      throw new Error("The exact prompt override must contain non-whitespace text.");
+    }
   }
 
   async function saveOnly(): Promise<void> {
@@ -525,6 +435,7 @@ export function SceneWorkspace({ projectId, csrfToken }: Props) {
     setBusy(true);
     setError("");
     try {
+      validatePromptOverride();
       await startGeneration(selectedRevision);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not prepare this generation request.");
@@ -538,11 +449,28 @@ export function SceneWorkspace({ projectId, csrfToken }: Props) {
     setBusy(true);
     setError("");
     try {
-      const revision = isNewScene || dirty
-        ? (await saveDraft()).revision
-        : selectedRevision;
-      if (!revision) throw new Error("Choose a saved SceneRevision before generating.");
-      await startGeneration(revision);
+      validatePromptOverride();
+      const parsedSeed = seed.trim() === "" ? null : Number(seed);
+      if (parsedSeed !== null && (!Number.isInteger(parsedSeed) || parsedSeed < 0 || parsedSeed > 4_294_967_295)) {
+        throw new Error("Seed must be a whole number from 0 to 4294967295.");
+      }
+      const continuation: SceneSaveContinuation = {
+        operation_key: crypto.randomUUID(),
+        prompt_override: promptOverride === "" ? null : promptOverride,
+        seed: parsedSeed,
+        width,
+        height,
+      };
+      if (isNewScene || dirty) {
+        await recovery.saveAndGenerate(
+          sceneEnvelope?.scene.scene_id ?? null,
+          buildSceneSavePayload(),
+          continuation,
+        );
+      } else {
+        if (!selectedRevision) throw new Error("Choose a saved SceneRevision before generating.");
+        await startGeneration(selectedRevision);
+      }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not save and generate this Scene.");
     } finally {
@@ -550,58 +478,53 @@ export function SceneWorkspace({ projectId, csrfToken }: Props) {
     }
   }
 
-  async function replayOriginal(): Promise<void> {
-    if (!operationMarker || recoveryState !== "replay") return;
-    const stored = readSceneGenerationPayload(operationMarker);
-    if (!stored) {
-      setRecoveryState("missing");
-      setError("The exact session payload is no longer available. Reconcile the operation before continuing.");
-      return;
-    }
+  async function runRecoveryAction(action: () => Promise<void>): Promise<void> {
     setBusy(true);
     try {
-      await submitStored(operationMarker, stored.body);
+      await action();
     } finally {
       setBusy(false);
     }
   }
 
-  async function checkReceipt(): Promise<void> {
-    if (!operationMarker) return;
-    setBusy(true);
-    try {
-      await inspectOperation(operationMarker);
-    } catch (cause) {
-      setRecoveryState("check_failed");
-      setError(cause instanceof Error ? cause.message : "Could not check the server receipt.");
-    } finally {
-      setBusy(false);
-    }
+  function replayOriginal(): Promise<void> {
+    return runRecoveryAction(() => recovery.replayOriginal());
   }
 
-  async function reconcileMissingPayload(): Promise<void> {
-    if (!operationMarker || recoveryState !== "missing") return;
-    setBusy(true);
-    setError("");
-    try {
-      const receipt = await getSceneGenerationOperation(
-        operationMarker.project_id,
-        operationMarker.operation_key,
-      );
-      if (isDurableReceipt(receipt)) {
-        await acceptReceipt(operationMarker, receipt, null);
-        return;
-      }
-      clearSceneGenerationOperation(operationMarker);
-      setOperationMarker(null);
-      setRecoveryState(null);
-      setMessage("The server confirms no receipt exists. The unavailable payload was not replayed; reconciliation is complete.");
-    } catch (cause) {
-      setRecoveryState("check_failed");
-      setError(cause instanceof Error ? cause.message : "Could not reconcile the missing request payload.");
-    } finally {
-      setBusy(false);
-    }
+  function checkReceipt(): Promise<void> {
+    return runRecoveryAction(() => recovery.checkReceipt());
+  }
+
+  function reconcileMissingPayload(): Promise<void> {
+    return runRecoveryAction(() => recovery.reconcileMissingPayload());
+  }
+
+  function reconcileUnverifiedGeneration(): Promise<void> {
+    return runRecoveryAction(() => recovery.reconcileUnverifiedGeneration());
+  }
+
+  function dismissGenerationConflict(): void {
+    recovery.dismissGenerationConflict();
+  }
+
+  function replaySceneMutation(): Promise<void> {
+    return runRecoveryAction(() => recovery.replaySceneMutation());
+  }
+
+  function checkSceneMutationReceipt(): Promise<void> {
+    return runRecoveryAction(() => recovery.checkSceneMutationReceipt());
+  }
+
+  function reconcileUnverifiedSceneMutation(): Promise<void> {
+    return runRecoveryAction(() => recovery.reconcileUnverifiedSceneMutation());
+  }
+
+  function reconcileMissingSceneMutation(): Promise<void> {
+    return runRecoveryAction(() => recovery.reconcileMissingSceneMutation());
+  }
+
+  function dismissSceneMutationConflict(): void {
+    recovery.dismissSceneMutationConflict();
   }
 
   function discardDraft(): void {
@@ -641,8 +564,65 @@ export function SceneWorkspace({ projectId, csrfToken }: Props) {
         </button>
       </header>
 
+      {runtimeInfo && (
+        <aside className="notice" aria-label="Active generation adapter">
+          <strong>Active adapter: {runtimeInfo.display_name}</strong>
+          <p className="muted">Adapter ID: {runtimeInfo.adapter_id}</p>
+          <p className="muted">
+            {runtimeInfo.backend_prompt_template === "none"
+              ? "No backend prompt template applies; the adapter uses the submitted effective prompt directly."
+              : "Backend prompt formatting is managed by the active adapter."}
+          </p>
+        </aside>
+      )}
+
       {error && <p className="notice error" role="alert">{error}</p>}
       {message && <p className="notice success" role="status">{message}</p>}
+
+      {sceneMutationMarker && sceneMutationRecoveryState && (
+        <section className="scene-recovery" aria-label="Scene save recovery">
+          <div>
+            <strong>Scene save needs confirmation</strong>
+            <p className="muted">
+              {sceneMutationRecoveryState === "checking" && "Checking the server receipt before offering a replay…"}
+              {sceneMutationRecoveryState === "replay" && "No receipt exists. The original Scene save is available for exact replay."}
+              {sceneMutationRecoveryState === "missing" && "No receipt is visible and the temporary Scene save payload is unavailable. Reconcile the operation before continuing."}
+              {sceneMutationRecoveryState === "unverified" && "The server confirms this operation identity, but the original Scene save contents cannot be verified."}
+              {sceneMutationRecoveryState === "conflict" && "The server receipt differs from the local Scene save. Do not replay it."}
+              {sceneMutationRecoveryState === "check_failed" && "The Scene save receipt could not be checked. Replay is disabled until the receipt can be confirmed absent."}
+            </p>
+          </div>
+          <div className="scene-actions">
+            {sceneMutationRecoveryState === "replay" && (
+              <button className="primary-button" type="button" onClick={replaySceneMutation} disabled={busy}>
+                Replay exact Scene save
+              </button>
+            )}
+            {sceneMutationRecoveryState === "missing" && (
+              <button className="primary-button" type="button" onClick={reconcileMissingSceneMutation} disabled={busy}>
+                Reconcile missing save
+              </button>
+            )}
+            {sceneMutationRecoveryState === "unverified" && (
+              <button className="primary-button" type="button" onClick={reconcileUnverifiedSceneMutation} disabled={busy}>
+                Confirm saved Scene revision
+              </button>
+            )}
+            {sceneMutationRecoveryState === "conflict" && (
+              <button className="secondary-button" type="button" onClick={dismissSceneMutationConflict} disabled={busy}>
+                Dismiss local conflict marker
+              </button>
+            )}
+            <button className="secondary-button" type="button" onClick={checkSceneMutationReceipt} disabled={busy}>
+              Check Scene receipt
+            </button>
+          </div>
+          <small>
+            {sceneMutationMarker.operation_kind} · operation {sceneMutationMarker.operation_key.slice(0, 8)}
+            {sceneMutationMarker.scene_id ? ` · Scene ${sceneMutationMarker.scene_id}` : " · new Scene"}
+          </small>
+        </section>
+      )}
 
       {operationMarker && recoveryState && (
         <section className="scene-recovery" aria-label="Generation recovery">
@@ -652,6 +632,7 @@ export function SceneWorkspace({ projectId, csrfToken }: Props) {
               {recoveryState === "checking" && "Checking the server receipt before offering replay…"}
               {recoveryState === "replay" && "No receipt exists. The original request is available for exact replay."}
               {recoveryState === "missing" && "No receipt is visible and the temporary request payload is unavailable. Keep this marker for reconciliation."}
+              {recoveryState === "unverified" && "The server confirms this operation identity, but its original request contents are unavailable."}
               {recoveryState === "conflict" && "The receipt does not match this operation marker. Do not replay it."}
               {recoveryState === "check_failed" && "The server receipt could not be checked. Replay is disabled until the receipt can be confirmed absent."}
             </p>
@@ -664,7 +645,17 @@ export function SceneWorkspace({ projectId, csrfToken }: Props) {
             )}
             {recoveryState === "missing" && (
               <button className="primary-button" type="button" onClick={reconcileMissingPayload} disabled={busy}>
-                Mark reconciled and continue
+                Reconcile missing payload
+              </button>
+            )}
+            {recoveryState === "unverified" && (
+              <button className="primary-button" type="button" onClick={reconcileUnverifiedGeneration} disabled={busy}>
+                Confirm receipt identity
+              </button>
+            )}
+            {recoveryState === "conflict" && (
+              <button className="secondary-button" type="button" onClick={dismissGenerationConflict} disabled={busy}>
+                Dismiss local conflict marker
               </button>
             )}
             <button className="secondary-button" type="button" onClick={checkReceipt} disabled={busy}>
@@ -762,6 +753,24 @@ export function SceneWorkspace({ projectId, csrfToken }: Props) {
                   ))}
                 </select>
               </label>
+            {selectedCharacterRevision && (
+              <details className="scene-prompt-preview" open>
+                <summary>
+                  Pinned CharacterRevision {selectedCharacterRevision.revision_number} attributes
+                </summary>
+                {selectedCharacterRevision.attributes.length === 0 ? (
+                  <p className="muted">This revision has no attributes.</p>
+                ) : (
+                  <ul aria-label="Pinned CharacterRevision attributes">
+                    {selectedCharacterRevision.attributes.map((attribute) => (
+                      <li key={attribute.key}>
+                        <strong>{attribute.key}:</strong> {attribute.value} · {attribute.locked ? "Locked" : "Unlocked"}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </details>
+            )}
               {FIELD_LABELS.map(({ key, label }) => (
                 <label key={key}>
                   {label}
@@ -777,7 +786,7 @@ export function SceneWorkspace({ projectId, csrfToken }: Props) {
 
             {!isNewScene && (
               <details className="scene-prompt-preview">
-                <summary>Compiled prompt for selected saved revision</summary>
+                <summary>Compiled structured prompt for selected saved revision</summary>
                 <pre>{compiledPrompt || "No structured prompt text. Add a descriptor or use an exact prompt override."}</pre>
               </details>
             )}
@@ -794,6 +803,20 @@ export function SceneWorkspace({ projectId, csrfToken }: Props) {
               disabled={busy || recoveryBlocksEditing}
               placeholder="Leave blank to use the compiled prompt. Whitespace and line breaks are preserved."
             />
+
+            <details className="scene-prompt-preview" open>
+              <summary>Effective prompt for the next request</summary>
+              <pre data-testid="scene-effective-prompt">
+                {promptOverride === ""
+                  ? compiledPrompt || "No structured prompt text. Add a descriptor or use an exact prompt override."
+                  : promptOverride}
+              </pre>
+              <p className="muted">
+                {promptOverride === ""
+                  ? "The compiled structured prompt will be submitted."
+                  : "The exact override will be submitted; the saved structured intent is unchanged."}
+              </p>
+            </details>
 
             <div className="scene-generation-options">
               <label>
@@ -853,8 +876,13 @@ export function SceneWorkspace({ projectId, csrfToken }: Props) {
                     <span className="count-pill">{item.status}</span>
                   </div>
                   <details>
-                    <summary>Prompt used</summary>
-                    <pre>{item.effective_prompt ?? item.compiled_prompt ?? "Prompt unavailable"}</pre>
+                    <summary>Prompt details</summary>
+                    <p><strong>Compiled prompt</strong></p>
+                    <pre>{item.compiled_prompt ?? "Prompt unavailable"}</pre>
+                    <p><strong>Prompt override</strong></p>
+                    <pre>{item.prompt_override ?? "None; the compiled prompt was used."}</pre>
+                    <p><strong>Effective prompt</strong></p>
+                    <pre>{item.effective_prompt ?? "Prompt unavailable"}</pre>
                   </details>
                   {item.artifact_id && (
                     <img

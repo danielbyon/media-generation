@@ -16,6 +16,13 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
+def _normalize_descriptor(value: str | None) -> str | None:
+    """Store whitespace-only optional scene descriptors as absent values."""
+    if value is None or not value.strip():
+        return None
+    return value
+
+
 def _mutation_digest(
     *,
     operation_kind: str,
@@ -105,6 +112,10 @@ class SceneService:
     ) -> SceneRevision:
         """Create a Scene with its first saved structured revision."""
         operation_key = _validate_operation_key(operation_key)
+        activity, location, camera, lighting, mood = (
+            _normalize_descriptor(value)
+            for value in (activity, location, camera, lighting, mood)
+        )
         character_revision = self._store.get_character_revision(
             project_id, character_id, character_revision_id
         )
@@ -163,6 +174,10 @@ class SceneService:
     ) -> SceneRevision:
         """Append a revision from editor fields and an explicitly selected pin."""
         operation_key = _validate_operation_key(operation_key)
+        activity, location, camera, lighting, mood = (
+            _normalize_descriptor(value)
+            for value in (activity, location, camera, lighting, mood)
+        )
         character_revision = self._store.get_character_revision(
             project_id, character_id, character_revision_id
         )

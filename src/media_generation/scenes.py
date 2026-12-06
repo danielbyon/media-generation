@@ -9,7 +9,7 @@ import json
 import re
 
 from .characters import CharacterRevision
-from .domain import CharacterRevisionBinding
+from .domain import CharacterRevisionBinding, normalize_prompt_text
 
 
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
@@ -208,4 +208,4 @@ def compile_scene_prompt(
         value = getattr(scene_revision, name)
         if value is not None:
             parts.append(f"{name.title()}: {value}")
-    return "\n".join(parts)
+    return normalize_prompt_text("\n".join(parts))

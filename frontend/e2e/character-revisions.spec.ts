@@ -82,6 +82,12 @@ test("links a discovered character, previews an old revision, and saves a new or
     const path = new URL(request.url()).pathname;
     if (path === "/api/auth/session") {
       await route.fulfill({ json: { authenticated: true, csrf_token: "csrf-fixture" } });
+    } else if (/^\/api\/projects\/[^/]+\/scene-runtime$/.test(path)) {
+      await route.fulfill({ json: {
+        adapter_id: "deterministic-cpu-png-v1",
+        display_name: "Deterministic CPU test adapter",
+        backend_prompt_template: "none",
+      } });
     } else if (path === "/api/projects" && request.method() === "GET") {
       await route.fulfill({ json: [project] });
     } else if (path === `/api/projects/${project.project_id}/scenes` && request.method() === "GET") {
@@ -214,6 +220,12 @@ test("reloads a stale head without merging the rejected draft", async ({ page })
     const path = new URL(request.url()).pathname;
     if (path === "/api/auth/session") {
       await route.fulfill({ json: { authenticated: true, csrf_token: "csrf-fixture" } });
+    } else if (/^\/api\/projects\/[^/]+\/scene-runtime$/.test(path)) {
+      await route.fulfill({ json: {
+        adapter_id: "deterministic-cpu-png-v1",
+        display_name: "Deterministic CPU test adapter",
+        backend_prompt_template: "none",
+      } });
     } else if (path === "/api/projects" && request.method() === "GET") {
       await route.fulfill({ json: [project] });
     } else if (path === `/api/projects/${project.project_id}/scenes` && request.method() === "GET") {

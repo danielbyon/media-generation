@@ -193,8 +193,10 @@ class _SceneFieldsBody(BaseModel):
     @field_validator("activity", "location", "camera", "lighting", "mood")
     @classmethod
     def _validate_scene_text(cls, value: str | None) -> str | None:
-        if value is not None and (not value.strip() or "\x00" in value):
-            raise ValueError("scene fields must contain non-whitespace text without NUL")
+        if value is not None and "\x00" in value:
+            raise ValueError("scene fields must not contain NUL")
+        if value is not None and not value.strip():
+            return None
         return value
 
 
@@ -727,6 +729,7 @@ def _scene_generation_response(
         "scene_revision_id": binding.revision_id,
         "request_id": request_id,
         "job_id": job_id,
+        "request_digest": request.digest(),
         "status": status,
         "output_slot_id": output_slot_id,
         "artifact_id": artifact_id,
@@ -1277,6 +1280,25 @@ def create_app(settings: WebSettings) -> FastAPI:
             "status": "committed",
             "scene": scene_profiles.get_scene(project_id, revision.scene_id).to_dict(),
             "revision": revision.to_dict(),
+            "compiled_prompt": scene_profiles.compile_prompt(
+                project_id, revision.scene_id, revision.revision_id
+            ),
+        }
+
+    @app.get("/api/projects/{project_id}/scene-runtime")
+    def get_scene_runtime_info(
+        project_id: str,
+        _: dict[str, object] = Depends(current_session),
+    ) -> dict[str, str]:
+        service.get_project(project_id)
+        adapter_id = service.adapter.adapter_id
+        is_deterministic = adapter_id == "deterministic-cpu-png-v1"
+        return {
+            "adapter_id": adapter_id,
+            "display_name": (
+                "Deterministic CPU test adapter" if is_deterministic else adapter_id
+            ),
+            "backend_prompt_template": "none" if is_deterministic else "adapter-managed",
         }
 
     @app.post("/api/projects/{project_id}/scenes/{scene_id}/generations")
@@ -1331,30 +1353,36 @@ def create_app(settings: WebSettings) -> FastAPI:
                 service.submit, operation_key, request
             )
         except GenerationError as error:
-            receipt = service.get_scene_generation_operation(
-                project_id, operation_key
-            )
-            if (
-                receipt is not None
-                and receipt[0].request.scene_revision_binding is not None
-                and receipt[0].request.scene_revision_binding.scene_id == scene_id
-            ):
-                request_record, job = receipt
-                return JSONResponse(
-                    status_code=202,
-                    content=_scene_generation_response(
-                        request_record.request,
-                        request_id=request_record.request_id,
-                        job_id=job.job_id,
-                        status=job.execution_status or job.status,
-                        output_slot_id=job.output_slot_id,
-                        artifact_id=job.artifact_id,
-                    ),
-                )
             if isinstance(error, IdempotencyConflictError):
                 raise HTTPException(
                     status_code=409,
                     detail="operation key conflicts with stored request content",
+                ) from error
+            receipt = service.get_scene_generation_operation(
+                project_id, operation_key
+            )
+            if receipt is not None:
+                request_record, job = receipt
+                if (
+                    request_record.request_digest == request.digest()
+                    and request_record.request == request
+                    and request_record.request.scene_revision_binding
+                    == request.scene_revision_binding
+                ):
+                    return JSONResponse(
+                        status_code=202,
+                        content=_scene_generation_response(
+                            request_record.request,
+                            request_id=request_record.request_id,
+                            job_id=job.job_id,
+                            status=job.execution_status or job.status,
+                            output_slot_id=job.output_slot_id,
+                            artifact_id=job.artifact_id,
+                        ),
+                    )
+                raise HTTPException(
+                    status_code=409,
+                    detail="operation key receipt does not match the submitted request",
                 ) from error
             if isinstance(
                 error,

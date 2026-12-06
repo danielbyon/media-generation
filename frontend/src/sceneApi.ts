@@ -16,7 +16,12 @@ export type Scene = {
   current_revision_id: string;
 };
 
-export type SceneRevision = SceneFields & {
+export type SceneRevision = {
+  activity: string | null;
+  location: string | null;
+  camera: string | null;
+  lighting: string | null;
+  mood: string | null;
   revision_id: string;
   scene_id: string;
   project_id: string;
@@ -58,6 +63,7 @@ export type SceneGenerationReceipt = {
   scene_id?: string;
   scene_revision_id?: string;
   request_id?: string;
+  request_digest?: string;
   job_id?: string;
   artifact_id?: string | null;
   compiled_prompt?: string;
@@ -80,8 +86,53 @@ export type StoredSceneGeneration = SceneGenerationMarker & {
   body: string;
 };
 
+export type SceneMutationMarker = {
+  project_id: string;
+  scene_id: string | null;
+  operation_kind: "create" | "revise";
+  operation_key: string;
+  created_at: string;
+  has_generation_continuation: boolean;
+};
+
+export type SceneSaveContinuation = {
+  operation_key: string;
+  prompt_override: string | null;
+  seed: number | null;
+  width: number;
+  height: number;
+};
+
+export type StoredSceneMutation = SceneMutationMarker & {
+  body: string;
+  continuation: SceneSaveContinuation | null;
+};
+
+export type SceneOperationReceipt =
+  | { status: "absent" }
+  | {
+      status: "committed";
+      scene: Scene;
+      revision: SceneRevision;
+      compiled_prompt: string;
+    };
+
+export type SceneRuntimeInfo = {
+  adapter_id: string;
+  display_name: string;
+  backend_prompt_template: "none" | "adapter-managed";
+};
+
 const OPERATION_PREFIX = "media-generation.scene-generation-operation.";
 const PAYLOAD_PREFIX = "media-generation.scene-generation-payload.";
+const OPERATION_OWNER_PREFIX = "media-generation.scene-generation-owner.";
+const SCENE_MUTATION_PREFIX = "media-generation.scene-mutation-operation.";
+const SCENE_MUTATION_PAYLOAD_PREFIX = "media-generation.scene-mutation-payload.";
+const SCENE_MUTATION_OWNER_PREFIX = "media-generation.scene-mutation-owner.";
+const SCENE_TAB_ID_KEY = "media-generation.scene-tab-id";
+const SCENE_TAB_ACTIVITY_PREFIX = "media-generation.scene-tab-activity.";
+const SCENE_TAB_HEARTBEAT_INTERVAL_MS = 15_000;
+const SCENE_TAB_LEASE_MS = 60_000;
 
 export class SceneApiError extends Error {
   constructor(message: string, readonly status: number) {
@@ -203,6 +254,41 @@ export async function saveSceneRevision(
   return unwrapSceneEnvelope(value);
 }
 
+export async function getSceneOperation(
+  projectId: string,
+  operationKey: string,
+): Promise<SceneOperationReceipt> {
+  const value = await requestJson(
+    `/api/projects/${encodeURIComponent(projectId)}/scene-operations/${encodeURIComponent(operationKey)}`,
+  );
+  if (!isRecord(value)) throw new Error("The server returned an invalid Scene operation receipt.");
+  if (value.status === "absent") return { status: "absent" };
+  if (
+    value.status !== "committed" ||
+    typeof value.compiled_prompt !== "string"
+  ) throw new Error("The server returned an invalid Scene operation receipt.");
+  return {
+    status: "committed",
+    scene: unwrapScene(value.scene),
+    revision: unwrapSceneRevision(value.revision),
+    compiled_prompt: value.compiled_prompt,
+  };
+}
+
+export async function getSceneRuntimeInfo(projectId: string): Promise<SceneRuntimeInfo> {
+  const value = await requestJson(
+    `/api/projects/${encodeURIComponent(projectId)}/scene-runtime`,
+  );
+  if (
+    !isRecord(value) ||
+    typeof value.adapter_id !== "string" ||
+    typeof value.display_name !== "string" ||
+    (value.backend_prompt_template !== "none" &&
+      value.backend_prompt_template !== "adapter-managed")
+  ) throw new Error("The server returned invalid Scene runtime information.");
+  return value as SceneRuntimeInfo;
+}
+
 export async function listSceneGenerations(
   projectId: string,
   sceneId: string,
@@ -244,38 +330,161 @@ export async function submitSceneGeneration(
   return value as SceneGenerationReceipt;
 }
 
+function sceneOperationTabId(): string {
+  const existing = window.sessionStorage.getItem(SCENE_TAB_ID_KEY);
+  if (existing) return existing;
+  const tabId = crypto.randomUUID();
+  window.sessionStorage.setItem(SCENE_TAB_ID_KEY, tabId);
+  return tabId;
+}
+
+function sceneTabActivityKey(tabId: string): string {
+  return `${SCENE_TAB_ACTIVITY_PREFIX}${tabId}`;
+}
+
+function markSceneTabActive(tabId: string): void {
+  try {
+    const activityKey = sceneTabActivityKey(tabId);
+    if (hasSceneOperationOwner()) {
+      window.localStorage.setItem(activityKey, String(Date.now()));
+    } else {
+      window.localStorage.removeItem(activityKey);
+    }
+  } catch {
+    // The operation marker remains authoritative if activity metadata cannot be written.
+  }
+}
+
+function isSceneTabActive(tabId: unknown): boolean {
+  if (typeof tabId !== "string" || !tabId) return false;
+  try {
+    const lastActive = Number(window.localStorage.getItem(sceneTabActivityKey(tabId)));
+    return Number.isFinite(lastActive) && Date.now() - lastActive < SCENE_TAB_LEASE_MS;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Marks this tab only while it owns pending session-scoped operation payloads.
+ * pagehide clears the lease, pageshow restores it after a cached navigation, and the
+ * one-minute expiry covers a browser process that exits without a lifecycle event.
+ */
+export function registerSceneOperationTab(): () => void {
+  let tabId: string | null = null;
+  let pageHidden = false;
+  const markActive = () => {
+    if (pageHidden || !hasSceneOperationOwner()) return;
+    try {
+      tabId ??= sceneOperationTabId();
+      markSceneTabActive(tabId);
+    } catch {
+      // Operation recovery remains available if this browser cannot store tab metadata.
+    }
+  };
+  let heartbeat: number | null = null;
+  const markInactive = () => {
+    pageHidden = true;
+    if (heartbeat !== null) {
+      window.clearInterval(heartbeat);
+      heartbeat = null;
+    }
+    try {
+      const inactiveTabId = tabId ?? window.sessionStorage.getItem(SCENE_TAB_ID_KEY);
+      if (inactiveTabId) window.localStorage.removeItem(sceneTabActivityKey(inactiveTabId));
+    } catch {
+      // A stale lease expires without changing any operation payload.
+    }
+  };
+  const startHeartbeat = () => {
+    markActive();
+    if (heartbeat === null) {
+      heartbeat = window.setInterval(markActive, SCENE_TAB_HEARTBEAT_INTERVAL_MS);
+    }
+  };
+  window.addEventListener("pagehide", markInactive);
+  window.addEventListener("pageshow", startHeartbeat);
+  document.addEventListener("visibilitychange", markActive);
+  startHeartbeat();
+
+  return () => {
+    window.removeEventListener("pagehide", markInactive);
+    window.removeEventListener("pageshow", startHeartbeat);
+    document.removeEventListener("visibilitychange", markActive);
+    markInactive();
+  };
+}
+
+function operationKeysFromSession(ownerPrefix: string): Set<string> {
+  const keys = new Set<string>();
+  for (let index = 0; index < window.sessionStorage.length; index++) {
+    const key = window.sessionStorage.key(index);
+    if (key?.startsWith(ownerPrefix)) keys.add(key.slice(ownerPrefix.length));
+  }
+  return keys;
+}
+
+function hasSceneOperationOwner(): boolean {
+  try {
+    return operationKeysFromSession(OPERATION_OWNER_PREFIX).size > 0 ||
+      operationKeysFromSession(SCENE_MUTATION_OWNER_PREFIX).size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function operationKeysFromLocalStorage(metadataPrefix: string): Set<string> {
+  const keys = new Set<string>();
+  for (let index = 0; index < window.localStorage.length; index++) {
+    const key = window.localStorage.key(index);
+    if (key?.startsWith(metadataPrefix)) keys.add(key.slice(metadataPrefix.length));
+  }
+  return keys;
+}
+
 export function readSceneGenerationMarker(projectId: string): SceneGenerationMarker | null {
   try {
-    const prefix = operationStoragePrefix(projectId);
+    const ownedOperationKeys = operationKeysFromSession(operationOwnerStoragePrefix(projectId));
+    const candidateKeys = ownedOperationKeys.size > 0
+      ? ownedOperationKeys
+      : operationKeysFromLocalStorage(operationStoragePrefix(projectId));
     const markers: SceneGenerationMarker[] = [];
-    for (let index = 0; index < window.localStorage.length; index++) {
-      const key = window.localStorage.key(index);
-      if (!key?.startsWith(prefix)) continue;
-      const raw = window.localStorage.getItem(key);
-      const value: unknown = raw === null ? null : JSON.parse(raw);
-      if (
-        !isRecord(value) ||
-        value.project_id !== projectId ||
-        typeof value.scene_id !== "string" ||
-        !value.scene_id ||
-        typeof value.scene_revision_id !== "string" ||
-        !value.scene_revision_id ||
-        typeof value.operation_key !== "string" ||
-        !value.operation_key ||
-        key !== operationStorageKey(projectId, value.operation_key) ||
-        typeof value.created_at !== "string" ||
-        Number.isNaN(Date.parse(value.created_at))
-      ) continue;
-      markers.push({
-        project_id: value.project_id,
-        scene_id: value.scene_id,
-        scene_revision_id: value.scene_revision_id,
-        operation_key: value.operation_key,
-        created_at: value.created_at,
-      });
+    for (const operationKey of candidateKeys) {
+      try {
+        if (!operationKey) continue;
+        const key = operationStorageKey(projectId, operationKey);
+        const raw = window.localStorage.getItem(key);
+        const value: unknown = raw === null ? null : JSON.parse(raw);
+        if (
+          !isRecord(value) ||
+          value.project_id !== projectId ||
+          typeof value.scene_id !== "string" ||
+          !value.scene_id ||
+          typeof value.scene_revision_id !== "string" ||
+          !value.scene_revision_id ||
+          typeof value.operation_key !== "string" ||
+          value.operation_key !== operationKey ||
+          key !== operationStorageKey(projectId, value.operation_key) ||
+          typeof value.created_at !== "string" ||
+          Number.isNaN(Date.parse(value.created_at))
+        ) continue;
+        if (
+          !ownedOperationKeys.has(operationKey) &&
+          isSceneTabActive(value.owner_tab_id)
+        ) continue;
+        markers.push({
+          project_id: value.project_id,
+          scene_id: value.scene_id,
+          scene_revision_id: value.scene_revision_id,
+          operation_key: value.operation_key,
+          created_at: value.created_at,
+        });
+      } catch {
+        continue;
+      }
     }
     markers.sort((first, second) => Date.parse(second.created_at) - Date.parse(first.created_at));
-    return markers.find((marker) => readSceneGenerationPayload(marker) !== null) ?? markers[0] ?? null;
+    return markers[0] ?? null;
   } catch {
     return null;
   }
@@ -287,11 +496,19 @@ export function writeSceneGenerationOperation(
 ): void {
   const stored: StoredSceneGeneration = { ...marker, body };
   try {
+    const ownerTabId = sceneOperationTabId();
     window.sessionStorage.setItem(payloadStorageKey(marker), JSON.stringify(stored));
-    window.localStorage.setItem(operationStorageKey(marker.project_id, marker.operation_key), JSON.stringify(marker));
+    window.sessionStorage.setItem(operationOwnerStorageKey(marker.project_id, marker.operation_key), "1");
+    window.localStorage.setItem(
+      operationStorageKey(marker.project_id, marker.operation_key),
+      JSON.stringify({ ...marker, owner_tab_id: ownerTabId }),
+    );
+    markSceneTabActive(ownerTabId);
   } catch (error) {
     try {
       window.sessionStorage.removeItem(payloadStorageKey(marker));
+      window.sessionStorage.removeItem(operationOwnerStorageKey(marker.project_id, marker.operation_key));
+      markSceneTabActive(sceneOperationTabId());
     } catch { /* Browser storage can be unavailable in restricted contexts. */ }
     throw new Error("The exact request could not be saved for recovery; nothing was submitted.", {
       cause: error,
@@ -324,6 +541,7 @@ export function readSceneGenerationPayload(
 export function clearSceneGenerationOperation(marker: SceneGenerationMarker): void {
   try {
     window.sessionStorage.removeItem(payloadStorageKey(marker));
+    window.sessionStorage.removeItem(operationOwnerStorageKey(marker.project_id, marker.operation_key));
     const key = operationStorageKey(marker.project_id, marker.operation_key);
     const raw = window.localStorage.getItem(key);
     const stored: unknown = raw === null ? null : JSON.parse(raw);
@@ -335,8 +553,157 @@ export function clearSceneGenerationOperation(marker: SceneGenerationMarker): vo
   }
 }
 
+export function readSceneMutationMarker(projectId: string): SceneMutationMarker | null {
+  try {
+    const ownedOperationKeys = operationKeysFromSession(sceneMutationOwnerStoragePrefix(projectId));
+    const candidateKeys = ownedOperationKeys.size > 0
+      ? ownedOperationKeys
+      : operationKeysFromLocalStorage(sceneMutationStoragePrefix(projectId));
+    const markers: SceneMutationMarker[] = [];
+    for (const operationKey of candidateKeys) {
+      try {
+        if (!operationKey) continue;
+        const key = sceneMutationStorageKey(projectId, operationKey);
+        const raw = window.localStorage.getItem(key);
+        const value: unknown = raw === null ? null : JSON.parse(raw);
+        if (
+          !isRecord(value) ||
+          value.project_id !== projectId ||
+          (value.scene_id !== null && typeof value.scene_id !== "string") ||
+          (value.operation_kind !== "create" && value.operation_kind !== "revise") ||
+          typeof value.operation_key !== "string" ||
+          value.operation_key !== operationKey ||
+          key !== sceneMutationStorageKey(projectId, value.operation_key) ||
+          typeof value.created_at !== "string" ||
+          Number.isNaN(Date.parse(value.created_at)) ||
+          typeof value.has_generation_continuation !== "boolean"
+        ) continue;
+        if (
+          !ownedOperationKeys.has(operationKey) &&
+          isSceneTabActive(value.owner_tab_id)
+        ) continue;
+        markers.push(value as SceneMutationMarker);
+      } catch {
+        continue;
+      }
+    }
+    markers.sort((first, second) => Date.parse(second.created_at) - Date.parse(first.created_at));
+    return markers[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeSceneMutationOperation(
+  marker: SceneMutationMarker,
+  body: string,
+  continuation: SceneSaveContinuation | null,
+): void {
+  const stored: StoredSceneMutation = { ...marker, body, continuation };
+  try {
+    const ownerTabId = sceneOperationTabId();
+    window.sessionStorage.setItem(sceneMutationPayloadStorageKey(marker), JSON.stringify(stored));
+    window.sessionStorage.setItem(sceneMutationOwnerStorageKey(marker.project_id, marker.operation_key), "1");
+    window.localStorage.setItem(
+      sceneMutationStorageKey(marker.project_id, marker.operation_key),
+      JSON.stringify({ ...marker, owner_tab_id: ownerTabId }),
+    );
+    markSceneTabActive(ownerTabId);
+  } catch (error) {
+    try {
+      window.sessionStorage.removeItem(sceneMutationPayloadStorageKey(marker));
+      window.sessionStorage.removeItem(sceneMutationOwnerStorageKey(marker.project_id, marker.operation_key));
+      markSceneTabActive(sceneOperationTabId());
+    } catch { /* Storage may be unavailable in restricted browser contexts. */ }
+    throw new Error("The exact Scene save could not be saved for recovery; nothing was submitted.", {
+      cause: error,
+    });
+  }
+}
+
+export function readSceneMutationPayload(
+  marker: SceneMutationMarker,
+): StoredSceneMutation | null {
+  try {
+    const raw = window.sessionStorage.getItem(sceneMutationPayloadStorageKey(marker));
+    const value: unknown = raw === null ? null : JSON.parse(raw);
+    if (
+      !isRecord(value) ||
+      value.project_id !== marker.project_id ||
+      value.scene_id !== marker.scene_id ||
+      value.operation_kind !== marker.operation_kind ||
+      value.operation_key !== marker.operation_key ||
+      typeof value.body !== "string" ||
+      (value.continuation !== null && !isSceneSaveContinuation(value.continuation))
+    ) return null;
+    const body: unknown = JSON.parse(value.body);
+    if (!isRecord(body)) return null;
+    return {
+      ...marker,
+      body: value.body,
+      continuation: value.continuation as SceneSaveContinuation | null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearSceneMutationOperation(marker: SceneMutationMarker): void {
+  try {
+    window.sessionStorage.removeItem(sceneMutationPayloadStorageKey(marker));
+    window.sessionStorage.removeItem(sceneMutationOwnerStorageKey(marker.project_id, marker.operation_key));
+    const key = sceneMutationStorageKey(marker.project_id, marker.operation_key);
+    const raw = window.localStorage.getItem(key);
+    const stored: unknown = raw === null ? null : JSON.parse(raw);
+    if (isRecord(stored) && stored.operation_key === marker.operation_key) {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Keep the marker when storage cannot confirm that both records were cleared.
+  }
+}
+
 function operationStoragePrefix(projectId: string): string {
   return `${OPERATION_PREFIX}${projectId}.`;
+}
+
+function operationOwnerStoragePrefix(projectId: string): string {
+  return `${OPERATION_OWNER_PREFIX}${projectId}.`;
+}
+
+function operationOwnerStorageKey(projectId: string, operationKey: string): string {
+  return `${operationOwnerStoragePrefix(projectId)}${operationKey}`;
+}
+
+function sceneMutationStoragePrefix(projectId: string): string {
+  return `${SCENE_MUTATION_PREFIX}${projectId}.`;
+}
+
+function sceneMutationOwnerStoragePrefix(projectId: string): string {
+  return `${SCENE_MUTATION_OWNER_PREFIX}${projectId}.`;
+}
+
+function sceneMutationOwnerStorageKey(projectId: string, operationKey: string): string {
+  return `${sceneMutationOwnerStoragePrefix(projectId)}${operationKey}`;
+}
+
+function sceneMutationStorageKey(projectId: string, operationKey: string): string {
+  return `${sceneMutationStoragePrefix(projectId)}${operationKey}`;
+}
+
+function sceneMutationPayloadStorageKey(marker: SceneMutationMarker): string {
+  return `${SCENE_MUTATION_PAYLOAD_PREFIX}${marker.project_id}.${marker.operation_key}`;
+}
+
+function isSceneSaveContinuation(value: unknown): value is SceneSaveContinuation {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.operation_key === "string" &&
+    (value.prompt_override === null || typeof value.prompt_override === "string") &&
+    (value.seed === null || typeof value.seed === "number") &&
+    typeof value.width === "number" &&
+    typeof value.height === "number"
+  );
 }
 
 function operationStorageKey(projectId: string, operationKey: string): string {

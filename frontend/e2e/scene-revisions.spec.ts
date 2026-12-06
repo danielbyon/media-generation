@@ -6,6 +6,11 @@ const project = {
   name: "Project A",
   created_at: "2026-01-01T00:00:00Z",
 };
+const otherProject = {
+  project_id: "project-b",
+  name: "Project B",
+  created_at: "2026-01-05T00:00:00Z",
+};
 
 const character = {
   character_id: "character-eevee",
@@ -28,7 +33,10 @@ const characterRevision = {
 
 type MockStudio = {
   requests: { key: string; body: string }[];
+  sceneRequests: { key: string; body: string }[];
   operationLookups: number;
+  operationLookupKeys: string[];
+  sceneOperationLookups: number;
   sceneSaves: number;
   setDurableReceipt: (receipt: Record<string, unknown> | null) => void;
 };
@@ -38,9 +46,19 @@ async function mockStudio(
   options: {
     withScene?: boolean;
     withSecondScene?: boolean;
+    withSecondProject?: boolean;
     admitOnFirstPost?: boolean;
     rejectSceneReadAfterSave?: boolean;
+    loseFirstSceneSaveBeforeCommit?: boolean;
+    commitFirstSceneSaveBeforeLostResponse?: boolean;
+    failFirstSceneReceiptLookup?: boolean;
+    rejectFirstSceneSaveStatus?: number;
+    rejectFirstSceneRevisionStatus?: number;
     rejectFirstGenerationStatus?: number;
+    fulfillFirstGeneration?: boolean;
+    beforeGenerationOperationLookup?: (lookup: number, operationKey: string) => Promise<void>;
+    beforeSceneOperationLookup?: (lookup: number) => Promise<void>;
+    beforeSceneRead?: (sceneId: string) => Promise<void>;
   } = {},
 ): Promise<MockStudio> {
   let sceneEnvelopes: Record<string, any>[] = options.withScene
@@ -53,10 +71,18 @@ async function mockStudio(
     ];
   }
   const generationHistory = new Map<string, Record<string, unknown>[]>();
+  const sceneRevisionHistory = new Map<string, Record<string, unknown>[]>();
+  for (const envelope of sceneEnvelopes) {
+    sceneRevisionHistory.set(envelope.scene.scene_id, [envelope.revision]);
+  }
+  const sceneOperations = new Map<string, Record<string, any>>();
   let durableReceipt: Record<string, unknown> | null = null;
   let operationLookups = 0;
+  const operationLookupKeys: string[] = [];
+  let sceneOperationLookups = 0;
   let sceneSaves = 0;
   const requests: { key: string; body: string }[] = [];
+  const sceneRequests: { key: string; body: string }[] = [];
 
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -64,7 +90,7 @@ async function mockStudio(
     if (path === "/api/auth/session") {
       await route.fulfill({ json: { authenticated: true, csrf_token: "csrf-fixture" } });
     } else if (path === "/api/projects" && request.method() === "GET") {
-      await route.fulfill({ json: [project] });
+      await route.fulfill({ json: options.withSecondProject ? [project, otherProject] : [project] });
     } else if (path === `/api/projects/${project.project_id}`) {
       await route.fulfill({ json: project });
     } else if (path === `/api/projects/${project.project_id}/references`) {
@@ -77,19 +103,103 @@ async function mockStudio(
       await route.fulfill({ json: { character, current_revision: characterRevision } });
     } else if (path === `/api/projects/${project.project_id}/characters/${character.character_id}/revisions`) {
       await route.fulfill({ json: [characterRevision] });
+  } else if (path === `/api/projects/${project.project_id}/scene-runtime`) {
+    await route.fulfill({ json: {
+      adapter_id: "deterministic-cpu-png-v1",
+      display_name: "Deterministic CPU test adapter",
+      backend_prompt_template: "none",
+    } });
     } else if (path === `/api/projects/${project.project_id}/scenes` && request.method() === "GET") {
       await route.fulfill({ json: sceneEnvelopes });
     } else if (path === `/api/projects/${project.project_id}/scenes` && request.method() === "POST") {
-      const body = request.postDataJSON() as Record<string, unknown>;
-      const saved = makeSceneEnvelope(body);
-      sceneEnvelopes = [...sceneEnvelopes, saved];
-      sceneSaves++;
-      await route.fulfill({ status: 201, json: saved });
+      const key = request.headers()["idempotency-key"] ?? "";
+      const requestBody = request.postData() ?? "";
+      sceneRequests.push({ key, body: requestBody });
+      const existing = sceneOperations.get(key);
+      if (existing) {
+        await route.fulfill({ status: 200, json: existing });
+      } else if (options.rejectFirstSceneSaveStatus && sceneRequests.length === 1) {
+        await route.fulfill({
+          status: options.rejectFirstSceneSaveStatus,
+          json: { detail: "The saved Scene head has changed" },
+        });
+      } else if (options.loseFirstSceneSaveBeforeCommit && sceneRequests.length === 1) {
+        await route.abort("failed");
+      } else {
+        const body = JSON.parse(requestBody) as Record<string, unknown>;
+        const saved = makeSceneEnvelope(body);
+        sceneEnvelopes = [...sceneEnvelopes, saved];
+        sceneRevisionHistory.set(saved.scene.scene_id, [saved.revision]);
+        sceneOperations.set(key, saved);
+        sceneSaves++;
+        if (options.commitFirstSceneSaveBeforeLostResponse && sceneRequests.length === 1) {
+          await route.abort("failed");
+        } else {
+          await route.fulfill({ status: 201, json: saved });
+        }
+      }
+    } else if (path.startsWith(`/api/projects/${project.project_id}/scene-operations/`)) {
+      sceneOperationLookups++;
+      await options.beforeSceneOperationLookup?.(sceneOperationLookups);
+      if (options.failFirstSceneReceiptLookup && sceneOperationLookups === 1) {
+        await route.fulfill({ status: 503, json: { detail: "Receipt store unavailable" } });
+      } else {
+        const key = path.split("/").at(-1) ?? "";
+        const saved = sceneOperations.get(key);
+        await route.fulfill({
+          json: saved ? { status: "committed", ...saved } : { status: "absent" },
+        });
+      }
     } else if (path.startsWith(`/api/projects/${project.project_id}/scenes/`)) {
       const sceneId = path.split("/")[5];
       const envelope = sceneEnvelopes.find((item) => item.scene.scene_id === sceneId);
       if (path.endsWith("/revisions")) {
-        await route.fulfill({ json: envelope ? [envelope.revision] : [] });
+        if (request.method() === "GET") {
+          await route.fulfill({ json: sceneRevisionHistory.get(sceneId) ?? [] });
+        } else if (options.rejectFirstSceneRevisionStatus && sceneRequests.length === 0) {
+          const key = request.headers()["idempotency-key"] ?? "";
+          sceneRequests.push({ key, body: request.postData() ?? "" });
+          await route.fulfill({
+            status: options.rejectFirstSceneRevisionStatus,
+            json: { detail: "The saved Scene head has changed" },
+          });
+        } else {
+          const key = request.headers()["idempotency-key"] ?? "";
+          const requestBody = request.postData() ?? "";
+          sceneRequests.push({ key, body: requestBody });
+          const existing = sceneOperations.get(key);
+          if (existing) {
+            await route.fulfill({ status: 200, json: existing });
+          } else if (options.loseFirstSceneSaveBeforeCommit && sceneRequests.length === 1) {
+            await route.abort("failed");
+          } else if (!envelope) {
+            await route.fulfill({ status: 404, json: { detail: "Scene not found" } });
+          } else {
+            const body = JSON.parse(requestBody) as Record<string, unknown>;
+            const revisionNumber = envelope.revision.revision_number + 1;
+            const saved = makeSceneEnvelope(
+              body,
+              sceneId,
+              `scene-rev-${revisionNumber}`,
+              revisionNumber,
+              envelope.revision.revision_id,
+            );
+            sceneEnvelopes = sceneEnvelopes.map((item) =>
+              item.scene.scene_id === sceneId ? saved : item,
+            );
+            sceneRevisionHistory.set(sceneId, [
+              ...(sceneRevisionHistory.get(sceneId) ?? []),
+              saved.revision,
+            ]);
+            sceneOperations.set(key, saved);
+            sceneSaves++;
+            if (options.commitFirstSceneSaveBeforeLostResponse && sceneRequests.length === 1) {
+              await route.abort("failed");
+            } else {
+              await route.fulfill({ status: 201, json: saved });
+            }
+          }
+        }
       } else if (path.endsWith("/generations") && request.method() === "GET") {
         await route.fulfill({ json: generationHistory.get(sceneId) ?? [] });
       } else if (path.endsWith("/generations") && request.method() === "POST") {
@@ -101,6 +211,10 @@ async function mockStudio(
             status: options.rejectFirstGenerationStatus,
             json: { detail: "The operation key conflicts with stored content" },
           });
+      } else if (requests.length === 1 && options.fulfillFirstGeneration) {
+        durableReceipt = receipt;
+        generationHistory.set(sceneId, [receipt]);
+        await route.fulfill({ status: 200, json: receipt });
         } else if (requests.length === 1 && !options.admitOnFirstPost) {
           await route.abort("failed");
         } else if (requests.length === 1) {
@@ -118,6 +232,7 @@ async function mockStudio(
         } else if (options.rejectSceneReadAfterSave && sceneSaves > 0) {
           await route.fulfill({ status: 503, json: { detail: "Scene detail unavailable" } });
         } else {
+          await options.beforeSceneRead?.(sceneId);
           await route.fulfill({ json: envelope });
         }
       } else {
@@ -125,11 +240,35 @@ async function mockStudio(
       }
     } else if (path.startsWith(`/api/projects/${project.project_id}/generation-operations/`)) {
       operationLookups++;
+      const operationKey = decodeURIComponent(path.slice(path.lastIndexOf("/") + 1));
+      operationLookupKeys.push(operationKey);
+      await options.beforeGenerationOperationLookup?.(operationLookups, operationKey);
       const receiptVisible = durableReceipt &&
         (!options.admitOnFirstPost || operationLookups > 1);
       await route.fulfill({ json: receiptVisible ? durableReceipt : { status: "absent" } });
     } else if (path.endsWith("/image")) {
       await route.fulfill({ status: 204 });
+    } else if (options.withSecondProject && path.startsWith(`/api/projects/${otherProject.project_id}/`)) {
+      if (path.endsWith("/scene-runtime")) {
+        await route.fulfill({ json: {
+          adapter_id: "deterministic-cpu-png-v1",
+          display_name: "Deterministic CPU test adapter",
+          backend_prompt_template: "none",
+        } });
+      } else if (
+        path.endsWith("/references") ||
+        path.endsWith("/characters") ||
+        path.endsWith("/scenes")
+      ) {
+        await route.fulfill({ json: [] });
+      } else if (
+        path.includes("/scene-operations/") ||
+        path.includes("/generation-operations/")
+      ) {
+        await route.fulfill({ json: { status: "absent" } });
+      } else {
+        await route.abort();
+      }
     } else {
       await route.abort();
     }
@@ -137,7 +276,10 @@ async function mockStudio(
 
   return {
     requests,
+    sceneRequests,
     get operationLookups() { return operationLookups; },
+    operationLookupKeys,
+    get sceneOperationLookups() { return sceneOperationLookups; },
     get sceneSaves() { return sceneSaves; },
     setDurableReceipt(receipt) { durableReceipt = receipt; },
   };
@@ -147,13 +289,15 @@ function makeSceneEnvelope(
   fields: Record<string, unknown>,
   sceneId = "scene-a",
   revisionId = "scene-rev-1",
+  revisionNumber = 1,
+  predecessorRevisionId: string | null = null,
 ) {
   const revision = {
     revision_id: revisionId,
     scene_id: sceneId,
     project_id: project.project_id,
-    revision_number: 1,
-    predecessor_revision_id: null,
+    revision_number: revisionNumber,
+    predecessor_revision_id: predecessorRevisionId,
     character_binding: {
       project_id: project.project_id,
       character_id: character.character_id,
@@ -190,6 +334,7 @@ function makeReceipt(payload: Record<string, unknown>, sceneId = "scene-a") {
     scene_revision_id: payload.scene_revision_id,
     request_id: "request-a",
     job_id: "job-a",
+    request_digest: "d".repeat(64),
     status: "succeeded",
     output_slot_id: "slot-a",
     artifact_id: "artifact-a",
@@ -207,14 +352,15 @@ function seedOperation(
   sceneId: string,
   revisionId: string,
   operationKey: string,
-  promptOverride: string,
+  promptOverride: string | null,
+  createdAt = "2026-01-04T00:00:00Z",
 ): Promise<void> {
   const marker = {
     project_id: project.project_id,
     scene_id: sceneId,
     scene_revision_id: revisionId,
     operation_key: operationKey,
-    created_at: "2026-01-04T00:00:00Z",
+    created_at: createdAt,
   };
   const body = JSON.stringify({
     scene_revision_id: revisionId,
@@ -224,13 +370,59 @@ function seedOperation(
     height: 64,
   });
   return page.addInitScript(({ savedMarker, savedBody }) => {
+    const tabIdKey = "media-generation.scene-tab-id";
+    const ownerTabId = sessionStorage.getItem(tabIdKey) ?? crypto.randomUUID();
+    sessionStorage.setItem(tabIdKey, ownerTabId);
+    localStorage.setItem(`media-generation.scene-tab-activity.${ownerTabId}`, String(Date.now()));
     localStorage.setItem(
       `media-generation.scene-generation-operation.${savedMarker.project_id}.${savedMarker.operation_key}`,
-      JSON.stringify(savedMarker),
+      JSON.stringify({ ...savedMarker, owner_tab_id: ownerTabId }),
     );
     sessionStorage.setItem(
       `media-generation.scene-generation-payload.${savedMarker.project_id}.${savedMarker.operation_key}`,
       JSON.stringify({ ...savedMarker, body: savedBody }),
+    );
+    sessionStorage.setItem(
+      `media-generation.scene-generation-owner.${savedMarker.project_id}.${savedMarker.operation_key}`,
+      "1",
+    );
+  }, { savedMarker: marker, savedBody: body });
+}
+
+function seedSceneSaveOperation(page: Page): Promise<void> {
+  const marker = {
+    project_id: project.project_id,
+    scene_id: null,
+    operation_kind: "create",
+    operation_key: "scene-save-project-a",
+    created_at: "2026-01-04T00:00:00Z",
+    has_generation_continuation: false,
+  };
+  const body = JSON.stringify({
+    character_id: character.character_id,
+    character_revision_id: characterRevision.revision_id,
+    activity: "project-a draft",
+    location: null,
+    camera: null,
+    lighting: null,
+    mood: null,
+  });
+  return page.addInitScript(({ savedMarker, savedBody }) => {
+    const tabIdKey = "media-generation.scene-tab-id";
+    const ownerTabId = sessionStorage.getItem(tabIdKey) ?? crypto.randomUUID();
+    sessionStorage.setItem(tabIdKey, ownerTabId);
+    localStorage.setItem(`media-generation.scene-tab-activity.${ownerTabId}`, String(Date.now()));
+    localStorage.setItem(
+      `media-generation.scene-mutation-operation.${savedMarker.project_id}.${savedMarker.operation_key}`,
+      JSON.stringify({ ...savedMarker, owner_tab_id: ownerTabId }),
+    );
+    sessionStorage.setItem(
+      `media-generation.scene-mutation-payload.${savedMarker.project_id}.${savedMarker.operation_key}`,
+      JSON.stringify({ ...savedMarker, body: savedBody, continuation: null }),
+    );
+    sessionStorage.setItem(
+      `media-generation.scene-mutation-owner.${savedMarker.project_id}.${savedMarker.operation_key}`,
+      "1",
     );
   }, { savedMarker: marker, savedBody: body });
 }
@@ -254,6 +446,257 @@ test("recovers the operation belonging to each browser tab", async ({ page }) =>
   expect(firstStudio.requests).toHaveLength(0);
   expect(secondStudio.requests).toHaveLength(0);
   expect(await page.evaluate(() => Object.keys(localStorage).filter((key) => key.includes("scene-generation-operation")))).toHaveLength(2);
+});
+
+test("does not expose another tab's Scene operations for reconciliation", async ({ page }) => {
+  const otherPage = await page.context().newPage();
+  const ownerStudio = await mockStudio(page, { withScene: true });
+  const otherStudio = await mockStudio(otherPage, { withScene: true });
+  await seedOperation(page, "scene-a", "scene-rev-1", "owned-generation-01", "original prompt");
+  await seedSceneSaveOperation(page);
+
+  await page.goto("/");
+  await otherPage.goto("/");
+
+  const ownerScenes = page.getByRole("region", { name: "Scenes" });
+  const otherScenes = otherPage.getByRole("region", { name: "Scenes" });
+  await expect(ownerScenes.getByRole("button", { name: "Replay exact Scene save" })).toBeVisible();
+  await expect(ownerScenes.getByRole("button", { name: "Replay exact request" })).toBeVisible();
+  await expect(otherScenes.getByRole("button", { name: "Replay exact Scene save" })).toHaveCount(0);
+  await expect(otherScenes.getByRole("button", { name: "Replay exact request" })).toHaveCount(0);
+  expect(ownerStudio.sceneOperationLookups).toBeGreaterThan(0);
+  expect(ownerStudio.operationLookups).toBeGreaterThan(0);
+  expect(otherStudio.sceneOperationLookups).toBe(0);
+  expect(otherStudio.operationLookups).toBe(0);
+  expect(await otherPage.evaluate(() => Object.keys(localStorage).filter((key) =>
+    key.includes("scene-generation-operation") || key.includes("scene-mutation-operation"),
+  ))).toHaveLength(2);
+});
+
+test("keeps a pending Project receipt from clearing its marker after a Project switch", async ({ page }) => {
+  let beginLookup!: () => void;
+  let releaseLookup!: () => void;
+  const lookupStarted = new Promise<void>((resolve) => { beginLookup = resolve; });
+  const waitForRelease = new Promise<void>((resolve) => { releaseLookup = resolve; });
+  const studio = await mockStudio(page, {
+    withScene: true,
+    withSecondProject: true,
+    beforeGenerationOperationLookup: async () => {
+      beginLookup();
+      await waitForRelease;
+    },
+  });
+  await seedOperation(page, "scene-a", "scene-rev-1", "switch-project-op", "switch prompt");
+  studio.setDurableReceipt(makeReceipt({
+    scene_revision_id: "scene-rev-1",
+    prompt_override: "switch prompt",
+    seed: null,
+    width: 64,
+    height: 64,
+  }));
+
+  await page.goto("/");
+  await lookupStarted;
+  await page.getByRole("button", { name: "Project B" }).click();
+  await expect(page.getByRole("heading", { name: "Project B", exact: true })).toBeVisible();
+  releaseLookup();
+
+  const markerKey = "media-generation.scene-generation-operation.project-a.switch-project-op";
+  await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), markerKey)).not.toBeNull();
+});
+
+test("does not apply a manual receipt to the newly selected Project", async ({ page }) => {
+  let delayNextLookup = false;
+  let beginLookup!: () => void;
+  let releaseLookup!: () => void;
+  const lookupStarted = new Promise<void>((resolve) => { beginLookup = resolve; });
+  const waitForRelease = new Promise<void>((resolve) => { releaseLookup = resolve; });
+  const studio = await mockStudio(page, {
+    withScene: true,
+    withSecondProject: true,
+    beforeGenerationOperationLookup: async () => {
+      if (!delayNextLookup) return;
+      delayNextLookup = false;
+      beginLookup();
+      await waitForRelease;
+    },
+  });
+  await seedOperation(page, "scene-a", "scene-rev-1", "manual-project-switch-op", "manual switch prompt");
+
+  await page.goto("/");
+  const projectAScenes = page.getByRole("region", { name: "Scenes" });
+  await expect(projectAScenes.getByRole("button", { name: "Replay exact request" })).toBeVisible();
+  studio.setDurableReceipt(makeReceipt({
+    scene_revision_id: "scene-rev-1",
+    prompt_override: "manual switch prompt",
+    seed: null,
+    width: 64,
+    height: 64,
+  }));
+  delayNextLookup = true;
+  await projectAScenes.getByRole("button", { name: "Check receipt" }).click();
+  await lookupStarted;
+
+  await page.getByRole("button", { name: "Project B" }).click();
+  await expect(page.getByRole("heading", { name: "Project B", exact: true })).toBeVisible();
+  const projectBScenes = page.getByRole("region", { name: "Scenes" });
+  await expect(projectBScenes.getByText("Create or link a Character first")).toBeVisible();
+  releaseLookup();
+
+  await expect.poll(() => page.evaluate((key) => localStorage.getItem(key),
+    "media-generation.scene-generation-operation.project-a.manual-project-switch-op",
+  )).toBeNull();
+  await expect(projectBScenes.getByText(/durably recorded with status/i)).toHaveCount(0);
+  await expect(projectBScenes.getByText("Create or link a Character first")).toBeVisible();
+});
+
+test("keeps Save & Generate bound to its Project when a save receipt arrives late", async ({ page }) => {
+  const generationPaths: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "POST" && path.endsWith("/generations")) {
+      generationPaths.push(path);
+    }
+  });
+  let delayReceiptLookup = false;
+  let beginLookup!: () => void;
+  let releaseLookup!: () => void;
+  const lookupStarted = new Promise<void>((resolve) => { beginLookup = resolve; });
+  const waitForRelease = new Promise<void>((resolve) => { releaseLookup = resolve; });
+  const studio = await mockStudio(page, {
+    withScene: true,
+    withSecondProject: true,
+    commitFirstSceneSaveBeforeLostResponse: true,
+    fulfillFirstGeneration: true,
+    beforeSceneOperationLookup: async () => {
+      if (!delayReceiptLookup) return;
+      delayReceiptLookup = false;
+      beginLookup();
+      await waitForRelease;
+    },
+  });
+
+  await page.goto("/");
+  const projectAScenes = page.getByRole("region", { name: "Scenes" });
+  await projectAScenes.getByLabel("Activity").fill("sleeping");
+  await projectAScenes.getByLabel(/Exact prompt override/).fill("Project A exact continuation");
+  delayReceiptLookup = true;
+  await projectAScenes.getByRole("button", { name: "Save & Generate" }).click();
+  await lookupStarted;
+
+  await page.getByRole("button", { name: "Project B" }).click();
+  await expect(page.getByRole("heading", { name: "Project B", exact: true })).toBeVisible();
+  const projectBScenes = page.getByRole("region", { name: "Scenes" });
+  await expect(projectBScenes.getByText("Create or link a Character first")).toBeVisible();
+  releaseLookup();
+
+  await expect(projectBScenes.getByText("Create or link a Character first")).toBeVisible();
+  await expect(page.getByLabel("Activity")).toHaveCount(0);
+  expect(generationPaths).toEqual(["/api/projects/project-a/scenes/scene-a/generations"]);
+  expect(studio.requests).toHaveLength(1);
+  expect(studio.sceneSaves).toBe(1);
+
+  await page.getByRole("button", { name: "Project A" }).click();
+  await expect(page.getByRole("heading", { name: "Project A", exact: true })).toBeVisible();
+  const returnedScenes = page.getByRole("region", { name: "Scenes" });
+  await expect(returnedScenes.getByText("succeeded", { exact: true })).toBeVisible();
+  expect(studio.sceneSaves).toBe(1);
+  expect(studio.requests).toHaveLength(1);
+  expect(JSON.parse(studio.requests[0].body)).toEqual({
+    scene_revision_id: "scene-rev-2",
+    prompt_override: "Project A exact continuation",
+    seed: null,
+    width: 64,
+    height: 64,
+  });
+});
+
+test("ignores a late Scene read after switching Projects", async ({ page }) => {
+  let delaySceneBRead = false;
+  let beginRead!: () => void;
+  let releaseRead!: () => void;
+  const sceneReadStarted = new Promise<void>((resolve) => { beginRead = resolve; });
+  const waitForRelease = new Promise<void>((resolve) => { releaseRead = resolve; });
+  await mockStudio(page, {
+    withScene: true,
+    withSecondScene: true,
+    withSecondProject: true,
+    beforeSceneRead: async (sceneId) => {
+      if (!delaySceneBRead || sceneId !== "scene-b") return;
+      delaySceneBRead = false;
+      beginRead();
+      await waitForRelease;
+    },
+  });
+
+  await page.goto("/");
+  const scenePicker = page.getByRole("complementary", { name: "Saved Scenes" }).getByLabel("Saved Scenes");
+  await expect(scenePicker).toHaveValue("scene-a");
+  delaySceneBRead = true;
+  await scenePicker.selectOption("scene-b");
+  await sceneReadStarted;
+
+  await page.getByRole("button", { name: "Project B" }).click();
+  await expect(page.getByRole("heading", { name: "Project B", exact: true })).toBeVisible();
+  await expect(page.getByText("Create or link a Character first")).toBeVisible();
+
+  releaseRead();
+
+  await expect(page.getByText("Create or link a Character first")).toBeVisible();
+  await expect(page.getByLabel("Activity")).toHaveCount(0);
+});
+
+test("skips malformed metadata when another owned Scene operation is recoverable", async ({ page }) => {
+  const studio = await mockStudio(page, { withScene: true });
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      "media-generation.scene-generation-operation.project-a.corrupt-generation",
+      "{invalid-json",
+    );
+    sessionStorage.setItem(
+      "media-generation.scene-generation-owner.project-a.corrupt-generation",
+      "1",
+    );
+    localStorage.setItem(
+      "media-generation.scene-mutation-operation.project-a.corrupt-mutation",
+      "{invalid-json",
+    );
+    sessionStorage.setItem(
+      "media-generation.scene-mutation-owner.project-a.corrupt-mutation",
+      "1",
+    );
+  });
+  await seedOperation(page, "scene-a", "scene-rev-1", "valid-generation", "valid prompt");
+  await seedSceneSaveOperation(page);
+
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByRole("button", { name: "Replay exact Scene save" })).toBeVisible();
+  await expect(scenes.getByRole("button", { name: "Replay exact request" })).toBeVisible();
+  expect(studio.sceneOperationLookups).toBeGreaterThan(0);
+  expect(studio.operationLookups).toBeGreaterThan(0);
+});
+
+test("keeps Scene save recovery scoped to its Project while switching Projects", async ({ page }) => {
+  const studio = await mockStudio(page, { withSecondProject: true });
+  await seedSceneSaveOperation(page);
+
+  await page.goto("/");
+  const projectAScenes = page.getByRole("region", { name: "Scenes" });
+  await expect(projectAScenes.getByRole("button", { name: "Replay exact Scene save" })).toBeVisible();
+  expect(studio.sceneOperationLookups).toBeGreaterThan(0);
+
+  await page.getByRole("button", { name: "Project B" }).click();
+  await expect(page.getByRole("heading", { name: "Project B", exact: true })).toBeVisible();
+  const projectBScenes = page.getByRole("region", { name: "Scenes" });
+  await expect(projectBScenes.getByRole("region", { name: "Scene save recovery" })).toHaveCount(0);
+  await expect(projectBScenes.getByText("Create or link a Character first")).toBeVisible();
+
+  await page.getByRole("button", { name: "Project A" }).click();
+  await expect(page.getByRole("heading", { name: "Project A", exact: true })).toBeVisible();
+  const returnedScenes = page.getByRole("region", { name: "Scenes" });
+  await expect(returnedScenes.getByRole("button", { name: "Replay exact Scene save" })).toBeVisible();
+  expect(studio.sceneRequests).toHaveLength(0);
 });
 
 test("uses the receipt Scene when recovery clears the operation marker", async ({ page }) => {
@@ -293,6 +736,225 @@ test("continues Save & Generate from the persisted revision and replays without 
   expect(studio.sceneSaves).toBe(1);
   expect(studio.requests).toHaveLength(2);
   expect(studio.requests[1]).toEqual(original);
+});
+
+test("recovers Save & Generate after refresh and adopts its durable generation receipt", async ({ page }) => {
+  const studio = await mockStudio(page, {
+    loseFirstSceneSaveBeforeCommit: true,
+    admitOnFirstPost: true,
+  });
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  const override = "  Recovery Café 🌙\nsecond line  ";
+  await scenes.getByLabel("Activity").fill("walking");
+  const overrideEditor = scenes.getByLabel(/Exact prompt override/);
+  await overrideEditor.fill(override);
+  const exactOverride = await overrideEditor.inputValue();
+  await scenes.getByRole("button", { name: "Save & Generate" }).click();
+
+  await expect(scenes.getByRole("button", { name: "Replay exact Scene save" })).toBeVisible();
+  expect(studio.sceneSaves).toBe(0);
+  expect(studio.sceneRequests).toHaveLength(1);
+  expect(studio.requests).toHaveLength(0);
+  const originalSave = studio.sceneRequests[0];
+  const continuation = await page.evaluate(() => {
+    for (const value of Object.values(sessionStorage)) {
+      try {
+        const payload = JSON.parse(value);
+        if (payload.continuation) return payload.continuation;
+      } catch { /* Ignore unrelated temporary state. */ }
+    }
+    return null;
+  });
+  expect(continuation).not.toBeNull();
+
+  await page.reload();
+  const refreshedScenes = page.getByRole("region", { name: "Scenes" });
+  await expect(refreshedScenes.getByRole("button", { name: "Replay exact Scene save" })).toBeVisible();
+  expect(studio.sceneRequests).toHaveLength(1);
+  await refreshedScenes.getByRole("button", { name: "Replay exact Scene save" }).click();
+  await expect(refreshedScenes.getByText("Generation history")).toBeVisible();
+  await expect(refreshedScenes.getByText("succeeded", { exact: true })).toBeVisible();
+  expect(studio.sceneSaves).toBe(1);
+  expect(studio.sceneRequests).toHaveLength(2);
+  expect(studio.sceneRequests[1]).toEqual(originalSave);
+  expect(studio.requests).toHaveLength(1);
+  expect(studio.requests[0].key).toBe(continuation.operation_key);
+  expect(studio.requests[0].body).toBe(JSON.stringify({
+    scene_revision_id: "scene-rev-1",
+    prompt_override: exactOverride,
+    seed: null,
+    width: 64,
+    height: 64,
+  }));
+});
+
+test("recovers a committed Save & Generate save after refresh without saving twice", async ({ page }) => {
+  const studio = await mockStudio(page, {
+    commitFirstSceneSaveBeforeLostResponse: true,
+    failFirstSceneReceiptLookup: true,
+    admitOnFirstPost: true,
+  });
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await scenes.getByLabel("Activity").fill("walking");
+  const overrideEditor = scenes.getByLabel(/Exact prompt override/);
+  await overrideEditor.fill("durable scene continuation");
+  const exactOverride = await overrideEditor.inputValue();
+  await scenes.getByRole("button", { name: "Save & Generate" }).click();
+
+  await expect(scenes.getByRole("button", { name: "Check Scene receipt" })).toBeVisible();
+  await expect(scenes.getByRole("alert")).toContainText("outcome is unknown");
+  await expect(scenes.getByRole("button", { name: "Replay exact Scene save" })).toHaveCount(0);
+  expect(studio.sceneSaves).toBe(1);
+  expect(studio.sceneRequests).toHaveLength(1);
+
+  const continuation = await page.evaluate(() => {
+    for (const value of Object.values(sessionStorage)) {
+      try {
+        const payload = JSON.parse(value);
+        if (payload.continuation) return payload.continuation;
+      } catch { /* Ignore unrelated temporary state. */ }
+    }
+    return null;
+  });
+  expect(continuation).not.toBeNull();
+
+  await page.reload();
+  const refreshedScenes = page.getByRole("region", { name: "Scenes" });
+  await expect(refreshedScenes.getByRole("button", { name: "Replay exact request" })).toBeVisible();
+  await expect(refreshedScenes.getByRole("button", { name: "Replay exact Scene save" })).toHaveCount(0);
+  expect(studio.sceneOperationLookups).toBeGreaterThanOrEqual(2);
+  expect(studio.sceneSaves).toBe(1);
+  expect(studio.sceneRequests).toHaveLength(1);
+
+  await refreshedScenes.getByRole("button", { name: "Replay exact request" }).click();
+  await expect(refreshedScenes.getByText("1 requests")).toBeVisible();
+  expect(studio.sceneSaves).toBe(1);
+  expect(studio.sceneRequests).toHaveLength(1);
+  expect(studio.requests).toHaveLength(1);
+  expect(studio.requests[0].key).toBe(continuation.operation_key);
+  expect(JSON.parse(studio.requests[0].body)).toEqual({
+    scene_revision_id: "scene-rev-1",
+    prompt_override: exactOverride,
+    seed: null,
+    width: 64,
+    height: 64,
+  });
+});
+
+test("recovers a committed Scene revision save after refresh without another revision", async ({ page }) => {
+  const studio = await mockStudio(page, {
+    withScene: true,
+    commitFirstSceneSaveBeforeLostResponse: true,
+    failFirstSceneReceiptLookup: true,
+  });
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await scenes.getByLabel("Activity").fill("running");
+  await scenes.getByRole("button", { name: "Save Revision" }).click();
+  await expect(scenes.getByRole("button", { name: "Check Scene receipt" })).toBeVisible();
+  await expect(scenes.getByRole("alert")).toContainText("outcome is unknown");
+  expect(studio.sceneSaves).toBe(1);
+  expect(studio.sceneRequests).toHaveLength(1);
+
+  await page.reload();
+  const refreshedScenes = page.getByRole("region", { name: "Scenes" });
+  await expect(refreshedScenes.getByLabel("Saved revision").locator("option")).toHaveCount(2);
+  await expect(refreshedScenes.getByLabel("Saved revision")).toHaveValue("scene-rev-2");
+  await expect(refreshedScenes.getByLabel("Activity")).toHaveValue("running");
+  expect(studio.sceneOperationLookups).toBeGreaterThanOrEqual(2);
+  expect(studio.sceneSaves).toBe(1);
+  expect(studio.sceneRequests).toHaveLength(1);
+});
+
+test("clears a stale-head Scene revision conflict without offering replay", async ({ page }) => {
+  const studio = await mockStudio(page, {
+    withScene: true,
+    rejectFirstSceneRevisionStatus: 409,
+  });
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await scenes.getByLabel("Activity").fill("running");
+  await scenes.getByRole("button", { name: "Save Revision" }).click();
+
+  await expect(scenes.getByRole("alert")).toContainText("saved Scene head has changed");
+  await expect(scenes.getByRole("button", { name: "Replay exact Scene save" })).toHaveCount(0);
+  await expect(scenes.getByLabel("Saved revision").locator("option")).toHaveCount(1);
+  expect(studio.sceneRequests).toHaveLength(1);
+  expect(studio.sceneSaves).toBe(0);
+});
+
+test("shows generation history immediately after Save & Generate succeeds", async ({ page }) => {
+  const studio = await mockStudio(page, { fulfillFirstGeneration: true });
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await scenes.getByLabel("Activity").fill("walking");
+  await scenes.getByLabel(/Exact prompt override/).fill("the exact immediate prompt");
+  await scenes.getByRole("button", { name: "Save & Generate" }).click();
+
+  await expect(scenes.getByText("Generation history")).toBeVisible();
+  await expect(scenes.getByText("1 requests")).toBeVisible();
+  await expect(scenes.getByTestId("scene-effective-prompt")).toHaveText("the exact immediate prompt");
+  expect(studio.sceneSaves).toBe(1);
+  expect(studio.requests).toHaveLength(1);
+});
+
+test("rejects whitespace-only prompt overrides before generation submission", async ({ page }) => {
+  const studio = await mockStudio(page, { withScene: true });
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await scenes.getByLabel(/Exact prompt override/).fill("  \n\t ");
+
+  await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+
+  await expect(scenes.getByRole("alert")).toContainText(
+    "The exact prompt override must contain non-whitespace text.",
+  );
+  expect(studio.requests).toHaveLength(0);
+});
+
+test("checks the next owned generation marker after dismissing a conflict", async ({ page }) => {
+  const studio = await mockStudio(page, {
+    withScene: true,
+    beforeGenerationOperationLookup: async (_lookup, operationKey) => {
+      if (operationKey === "older-owned-generation") studio.setDurableReceipt(null);
+    },
+  });
+  studio.setDurableReceipt(makeReceipt({
+    scene_revision_id: "scene-rev-1",
+    prompt_override: "different request",
+    seed: null,
+    width: 64,
+    height: 64,
+  }));
+  await seedOperation(
+    page,
+    "scene-a",
+    "scene-rev-1",
+    "older-owned-generation",
+    "older exact request",
+    "2026-01-04T00:00:00Z",
+  );
+  await seedOperation(
+    page,
+    "scene-a",
+    "scene-rev-1",
+    "newer-conflicted-generation",
+    "newer exact request",
+    "2026-01-05T00:00:00Z",
+  );
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByRole("alert")).toContainText(/different request content/i);
+  expect(studio.operationLookupKeys).toContain("newer-conflicted-generation");
+  expect(studio.operationLookupKeys).not.toContain("older-owned-generation");
+
+  await scenes.getByRole("button", { name: "Dismiss local conflict marker" }).click();
+
+  await expect(scenes.getByRole("button", { name: "Replay exact request" })).toBeVisible();
+  expect(studio.operationLookupKeys).toContain("older-owned-generation");
+  expect(studio.requests).toHaveLength(0);
 });
 
 test("retains the original request after an operation conflict for explicit replay", async ({ page }) => {
@@ -367,6 +1029,113 @@ test("replays the exact generation payload and operation key after refresh", asy
   expect(await page.evaluate(() => Object.keys(sessionStorage).filter((key) => key.includes("scene-generation-payload")))).toEqual([]);
 });
 
+test("rescans durable markers after the current tab operation clears", async ({ page }) => {
+  const context = page.context();
+  const closedTab = await context.newPage();
+  const closedStudio = await mockStudio(closedTab, { withScene: true });
+  await seedOperation(closedTab, "scene-a", "scene-rev-1", "closed-tab-generation", "closed tab prompt");
+  await closedTab.goto("/");
+  const closedScenes = closedTab.getByRole("region", { name: "Scenes" });
+  await expect(closedScenes.getByRole("button", { name: "Replay exact request" })).toBeVisible();
+  await expect.poll(() => closedStudio.operationLookups).toBeGreaterThan(0);
+  const closedTabId = await closedTab.evaluate(() => sessionStorage.getItem("media-generation.scene-tab-id"));
+  if (!closedTabId) throw new Error("The owning tab did not register its operation lease.");
+  expect(closedStudio.requests).toHaveLength(0);
+  await closedTab.close();
+
+  const studio = await mockStudio(page, {
+    withScene: true,
+    fulfillFirstGeneration: true,
+    beforeGenerationOperationLookup: async (_lookup, operationKey) => {
+      if (operationKey === "closed-tab-generation") studio.setDurableReceipt(null);
+    },
+  });
+  await seedOperation(page, "scene-a", "scene-rev-1", "owner-tab-generation", "owner tab prompt");
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByRole("button", { name: "Replay exact request" })).toBeVisible();
+  expect(studio.operationLookupKeys).toContain("owner-tab-generation");
+  expect(studio.operationLookupKeys).not.toContain("closed-tab-generation");
+  expect(await page.evaluate((tabId) => localStorage.getItem(`media-generation.scene-tab-activity.${tabId}`), closedTabId)).toBeNull();
+
+  await scenes.getByRole("button", { name: "Replay exact request" }).click();
+  await expect(scenes.getByRole("button", { name: "Reconcile missing payload" })).toBeVisible();
+  expect(studio.operationLookupKeys).toContain("closed-tab-generation");
+  expect(studio.requests).toHaveLength(1);
+  expect(studio.requests[0].key).toBe("owner-tab-generation");
+  expect(closedStudio.requests).toHaveLength(0);
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((key) =>
+    key.includes("scene-generation-operation"),
+  ))).toHaveLength(1);
+  expect(await page.evaluate(() => Object.keys(sessionStorage).filter((key) =>
+    key.includes("scene-generation-payload"),
+  ))).toEqual([]);
+});
+
+test("checks closed-tab operations after a rejected Scene save clears its marker", async ({ page }) => {
+  const context = page.context();
+  const closedTab = await context.newPage();
+  const closedStudio = await mockStudio(closedTab, { withScene: true });
+  await seedOperation(closedTab, "scene-a", "scene-rev-1", "closed-after-rejection", "closed exact prompt");
+  await closedTab.goto("/");
+  await expect(closedTab.getByRole("region", { name: "Scenes" }).getByRole("button", {
+    name: "Replay exact request",
+  })).toBeVisible();
+
+  const studio = await mockStudio(page, {
+    withScene: true,
+    rejectFirstSceneRevisionStatus: 409,
+    beforeSceneOperationLookup: async () => {
+      if (!closedTab.isClosed()) await closedTab.close();
+    },
+  });
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await scenes.getByLabel("Activity").fill("save that will be rejected");
+  await scenes.getByRole("button", { name: "Save Revision" }).click();
+
+  await expect(scenes.getByRole("alert")).toBeVisible();
+  await expect(scenes.getByRole("button", { name: "Reconcile missing payload" })).toBeVisible();
+  expect(studio.sceneRequests).toHaveLength(1);
+  expect(studio.operationLookupKeys).toContain("closed-after-rejection");
+  expect(studio.requests).toHaveLength(0);
+  expect(closedStudio.requests).toHaveLength(0);
+});
+
+test("retains metadata-only save and generation markers after the owning tab closes", async ({ page }) => {
+  const context = page.context();
+  await mockStudio(page, { withScene: true });
+  await seedOperation(page, "scene-a", "scene-rev-1", "closed-tab-generation", "exact prompt");
+  await seedSceneSaveOperation(page);
+  await page.goto("/");
+
+  const ownerScenes = page.getByRole("region", { name: "Scenes" });
+  await expect(ownerScenes.getByRole("button", { name: "Replay exact request" })).toBeVisible();
+  await expect(ownerScenes.getByRole("button", { name: "Replay exact Scene save" })).toBeVisible();
+  await page.close();
+
+  const reopened = await context.newPage();
+  const studio = await mockStudio(reopened, { withScene: true });
+  await reopened.goto("/");
+  const scenes = reopened.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByRole("button", { name: "Reconcile missing payload" })).toBeVisible();
+  await expect(scenes.getByRole("button", { name: "Reconcile missing save" })).toBeVisible();
+  expect(studio.requests).toHaveLength(0);
+  expect(studio.sceneSaves).toBe(0);
+  expect(studio.operationLookups).toBeGreaterThan(0);
+  expect(studio.sceneOperationLookups).toBeGreaterThan(0);
+  expect(await reopened.evaluate(() => Object.keys(localStorage).filter((key) =>
+    key.includes("scene-generation-operation") || key.includes("scene-mutation-operation"),
+  ))).toHaveLength(2);
+
+  await scenes.getByRole("button", { name: "Reconcile missing payload" }).click();
+  await scenes.getByRole("button", { name: "Reconcile missing save" }).click();
+  await expect(scenes.getByRole("button", { name: "Generate", exact: true })).toBeEnabled();
+  expect(await reopened.evaluate(() => Object.keys(localStorage).filter((key) =>
+    key.includes("scene-generation-operation") || key.includes("scene-mutation-operation"),
+  ))).toEqual([]);
+});
+
 test("keeps a reconciliation marker when the temporary payload is lost", async ({ page }) => {
   const studio = await mockStudio(page, { withScene: true });
   await page.goto("/");
@@ -374,7 +1143,19 @@ test("keeps a reconciliation marker when the temporary payload is lost", async (
   await scenes.getByLabel(/Exact prompt override/).fill("private prompt that must not enter localStorage");
   await scenes.getByRole("button", { name: "Generate", exact: true }).click();
   await expect(scenes.getByRole("button", { name: "Replay exact request" })).toBeVisible();
-  await page.evaluate(() => sessionStorage.clear());
+  await page.evaluate(() => {
+    const markerKey = Object.keys(localStorage).find((key) =>
+      key.startsWith("media-generation.scene-generation-operation.project-a."),
+    );
+    if (!markerKey) throw new Error("The operation metadata marker was not written.");
+    const marker = JSON.parse(localStorage.getItem(markerKey) ?? "null") as {
+      project_id: string;
+      operation_key: string;
+    };
+    sessionStorage.removeItem(
+      `media-generation.scene-generation-payload.${marker.project_id}.${marker.operation_key}`,
+    );
+  });
 
   await page.reload();
   const refreshedScenes = page.getByRole("region", { name: "Scenes" });
@@ -389,7 +1170,7 @@ test("keeps a reconciliation marker when the temporary payload is lost", async (
   expect(JSON.stringify(storage.local)).not.toContain("private prompt");
   expect(storage.session).toHaveLength(0);
 
-  await refreshedScenes.getByRole("button", { name: "Mark reconciled and continue" }).click();
+  await refreshedScenes.getByRole("button", { name: "Reconcile missing payload" }).click();
   await expect(refreshedScenes.getByRole("button", { name: "Generate", exact: true })).toBeEnabled();
   expect(studio.requests).toHaveLength(1);
   expect(await page.evaluate(() => Object.keys(localStorage).filter((key) => key.includes("scene-generation-operation")))).toEqual([]);
@@ -411,4 +1192,26 @@ test("uses the durable receipt after refresh instead of submitting again", async
   expect(studio.requests).toHaveLength(1);
   expect(await page.evaluate(() => Object.keys(localStorage).filter((key) => key.includes("scene-generation-operation")))).toEqual([]);
   expect(await page.evaluate(() => Object.keys(sessionStorage).filter((key) => key.includes("scene-generation-payload")))).toEqual([]);
+});
+
+test("keeps the generation marker when a durable receipt omits prompt fields", async ({ page }) => {
+  const studio = await mockStudio(page, { withScene: true });
+  await seedOperation(page, "scene-a", "scene-rev-1", "incomplete-receipt-op", null);
+  const malformedReceipt: Record<string, unknown> = makeReceipt({
+    scene_revision_id: "scene-rev-1",
+    prompt_override: null,
+    seed: null,
+    width: 64,
+    height: 64,
+  });
+  delete malformedReceipt.compiled_prompt;
+  delete malformedReceipt.effective_prompt;
+  studio.setDurableReceipt(malformedReceipt);
+
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByRole("alert")).toContainText(/different request content/i);
+  await expect(scenes.getByRole("button", { name: "Dismiss local conflict marker" })).toBeVisible();
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((key) => key.includes("scene-generation-operation")))).toHaveLength(1);
+  expect(await page.evaluate(() => Object.keys(sessionStorage).filter((key) => key.includes("scene-generation-payload")))).toHaveLength(1);
 });

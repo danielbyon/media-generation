@@ -28,73 +28,157 @@ The first backend collection attempt used the primary checkout's virtualenv and 
 
 ## 3. Candidate validation
 
-Backend and frontend validation ran after the last source and asset changes. No source or asset files changed afterward; this evidence record was updated to correct the coverage dispositions and results.
+The validation below covers the corrected source and generated assets, including the separate Scene-save and generation recovery hooks, per-tab marker ownership, recovery rescan after an operation clears and the installed-wheel flow. Backend source has not changed since the full `make check` run.
 
 Scene revisions persist structured intent with a pinned CharacterRevision. Generation requests bind to an explicitly selected saved revision; draft edits must be saved or discarded first. The workspace offers Save Revision, Generate, and Save & Generate. Save & Generate writes the revision before submitting its generation request. A failed submission can be retried from the saved revision without creating another revision.
 
 An exact prompt override is kept on the immutable GenerationRequest and does not change scene structure. Before submission, the browser writes the exact payload and operation key to `sessionStorage`; `localStorage` keeps recovery metadata only. On refresh, the workspace checks the server receipt first and offers replay only with the original payload and key when that payload is still available. If it is gone, the marker remains for reconciliation.
 
-Each operation has a separate recovery marker, so concurrent tabs retain separate pending requests. Save & Generate uses the revision returned by the save response, so submission does not depend on a follow-up Scene read. If the payload is missing, the creator can recheck the receipt and explicitly complete reconciliation after the server confirms that no request was admitted. A 409 conflict keeps the original payload and marker. After refresh, replay is offered only if a receipt lookup finds no admission.
+Each operation has a separate recovery marker, so concurrent tabs retain separate pending requests. Save & Generate uses the revision returned by the save response, so submission does not depend on a follow-up Scene read. If the payload is missing, the creator can recheck the receipt and explicitly complete reconciliation after the server confirms that no request was admitted. Uncertain network outcomes keep the original payload and marker. A committed receipt with mismatched content enters conflict recovery and preserves the marker. A definitive 409 or 422 with an absent receipt clears the rejected operation; the creator must correct the conflict and use a new operation key.
 
 The store requires schema version 15. It rejects a version-14 database without migrating or resetting it. Use a separate version-15 database; any reset requires explicit authorization.
 
 | Check | Result |
 | --- | --- |
-| `make check PYTHON=./.venv/bin/python` | Passed: 2,626 tests, 5 skipped, 378.26 seconds. |
-| `make frontend-check PYTHON=./.venv/bin/python` | Passed: 32 browser tests. |
-| Focused Scene recovery browser tests | Passed: 7 tests covering cross-tab markers, receipt selection, exact replay, Save & Generate recovery, conflicts, and missing-payload reconciliation. |
-| Focused scene, store, service, and API tests | Passed: 22 tests. |
-| Exact ComfyUI prompt override dispatch test | Passed: 1 test covering Unicode, CRLF, and trailing spaces in the dispatched payload. |
-| Focused character and reference recovery browser tests | Passed: 9 tests. |
-| `npm run typecheck` | Passed. |
-| `npm run build` | Passed. |
-| `git diff --check` | Passed. |
+| `make check PYTHON=./.venv/bin/python` | Passed: 2,638 tests, 5 skipped, 300.05 seconds. Three skips require native Linux/APEX qualification. |
+| `make frontend-check PYTHON=./.venv/bin/python` | Passed: 51 Playwright tests (12.5 seconds) against the installed wheel. The check typechecked and built the frontend, built and installed the wheel, and verified 28 installed-wheel static asset URLs. Wheel SHA-256: `dfc58fa3ffda4bf21bb39d244f6c58edc9163c300740910e58e5631c89297da5`. |
+| Focused Scene and generation browser tests | Passed: 26 installed-wheel tests, including exact replay, receipt reconciliation, whitespace-only override rejection, conflict dismissal followed by recovery of the next owned marker, rejected Scene-save recovery revealing a closed-tab operation, stale-head handling, pinned CharacterRevision display, cross-tab isolation, closed-tab marker rescan after the current operation clears, late Scene and generation receipt responses after Project switches, malformed receipt rejection and the real-backend save/generate/reopen flow. Included in the 51-test run. |
+| Focused Python acceptance tests | Passed: 166 tests across Scene, generation binding, prompt override, adapter and Metal modules. |
+| Branch-aware coverage for changed backend modules | 77% combined statement and branch coverage across `domain.py` (83%), `scene_service.py` (97%), `scenes.py` (84%) and `web.py` (72%). This measures whole-module coverage for the focused test set, not only changed lines. Frontend coverage was not measured. |
+| `git diff --check` | Passed after the final evidence update. |
 
 No physical Metal or model qualification was performed. Saving a SceneRevision records creative intent; it does not accept the generated image.
 
-## 4. PAC/TAC dispositions
+## 4. Independent-review corrections
+
+The independent ChatGPT review examined PR #70 at `45464069847dc277612c94ee67443b616223fc69` and reported nine findings. Their requested corrections and dispositions are summarized below.
+
+| Finding | Disposition | Evidence |
+| --- | --- | --- |
+| F01 — Generation idempotency conflicts | PASS | `test_generation_idempotency_conflicts_do_not_return_or_create_a_receipt` checks same-key replay and changed request content across SceneRevision, override, seed and dimensions. Conflicts do not produce an admission receipt or an extra job. |
+| F02 — Scene save and Save & Generate recovery | PASS | Scene browser tests cover lost responses, committed and absent receipts, refresh, Project switching, stale heads, exact replay, retry without a second SceneRevision and isolation from another tab's operations. Recovery payloads and per-tab ownership markers stay in `sessionStorage`; persistent browser storage keeps operation metadata only. |
+| F03 — Authoritative compiled prompt | PASS | `test_compiled_prompt_preview_matches_the_normalized_admitted_prompt` compares the preview with the admitted normalized prompt. Exact override tests preserve Unicode, line endings and surrounding whitespace. |
+| F04 — Runtime adapter and prompt views | PASS | The workspace identifies the active deterministic adapter, distinguishes compiled, override and effective prompts, and says when no backend template applies. `test_scene_runtime_exposes_only_safe_adapter_identity` checks the runtime response omits private configuration. |
+| F05 — Pinned CharacterRevision attributes | PASS | The real installed-wheel browser flow creates a second CharacterRevision, refreshes the Scene choices, selects it and checks its attribute value and lock state. |
+| F06 — Optional scene fields | PASS | `test_whitespace_only_scene_descriptors_are_saved_as_absent` verifies normalization. Prompt override tests continue to reject whitespace-only overrides. |
+| F07 — Explicit conflict reconciliation | PASS | Browser recovery tests keep mismatched receipts blocked, distinguish missing payload from verified content and require explicit reconciliation before clearing an unresolved marker. |
+| F08 — Immediate generation history | PASS | `shows generation history immediately after Save & Generate succeeds` checks the initial receipt updates history without a follow-up Scene read. |
+| F09 — Installed-wheel end-to-end flow | PASS | `scene-generation-real-backend.spec.ts` uses the installed wheel and deterministic backend to create a Character, save a Scene, submit an exact override, fetch and decode the artifact, then reopen history after refresh. |
+
+The remaining acceptance gaps named in the handoff also have focused tests: `test_queued_scene_generation_stays_pinned_after_head_advance_and_restart` checks the original queued bindings after a head change and restart; Scene-store tests inject create and revision write failures and verify rollback; SD-C++ tests verify exact override bytes in invocation and provenance; and Metal tests exercise unsupported values through the real input-envelope validation path. Scene API tests cover authentication, Origin/CSRF checks, wrong-scope access, publication integrity and bounded artifact transfers.
+
+## 5. PAC/TAC dispositions
 
 `PASS` records evidence for the approved behavior. `PARTIAL` records an item with a remaining boundary or an external check that has not run.
 
-### 4.1. Product acceptance
+### 5.1. Product acceptance
 
 | ID | Disposition | Evidence and boundary |
 | --- | --- | --- |
 | PAC-1 | PASS | `test_scene_web_api.py` and the installed-wheel Scene browser tests cover Scene creation, reopening, editing and saving. |
 | PAC-2 | PASS | `test_scene_store.py` and `test_scene_service.py` cover stable identity, immutable revisions and revision history. |
 | PAC-3 | PASS | `test_scene_generation.py`, `test_generation_binding.py` and browser tests cover explicit saved SceneRevision and CharacterRevision bindings. |
-| PAC-4 | PARTIAL | The workspace previews the compiled prompt, and the API/history expose compiled, override and effective prompts. No creator-facing inspection of applicable backend templates is present. Covered by `test_scene_web_api.py` and the Scene workspace tests. |
+| PAC-4 | PARTIAL | The workspace previews the compiled prompt and identifies whether a backend template applies. It does not show the contents of an applicable backend template. Covered by `test_scene_web_api.py` and the Scene browser tests. |
 | PAC-5 | PASS | `test_generation_prompt_override.py` checks exact Unicode, CRLF and trailing-space dispatch; browser recovery tests verify exact replay without changing structured fields. |
 | PAC-6 | PASS | Save Revision and Save & Generate persist an explicit new SceneRevision. Saving records intent and does not mark an image accepted. |
 | PAC-7 | PASS | Scene requests pin an immutable CharacterRevision, scene APIs reject fields outside the scene contract, and mismatched revision pins are rejected. Covered by `test_scene_generation.py`, `test_character_schema.py` and `test_scene_web_api.py`. Free-text semantic contradictions and generated pixels are not classified. |
-| PAC-8 | PARTIAL | An older saved revision remains selectable after the Scene head advances, and generation history records the selected revision. Covered by `test_scene_web_api.py`, `test_scene_generation.py` and browser history tests. No focused test advances the Scene head after a request is admitted and then rechecks that queued request. |
+| PAC-8 | PASS | `test_queued_scene_generation_stays_pinned_after_head_advance_and_restart` verifies the admitted request retains its Scene, Character, prompt and reference bindings after the Scene head advances and the service restarts. |
 
-### 4.2. Technical acceptance
+### 5.2. Technical acceptance
 
 | ID | Disposition | Evidence and boundary |
 | --- | --- | --- |
 | TAC-1 | PASS | `test_scenes.py` covers validated engine-neutral Scene and revision contracts. |
-| TAC-2 | PARTIAL | `test_scene_store.py` and `test_scene_service.py` cover revision append, head compare-and-swap, replay and immutable history. The write path uses a transaction, but no focused test injects a failed Scene write and asserts rollback of every row. |
+| TAC-2 | PASS | Scene-store tests cover revision append, head compare-and-swap, replay and immutable history. `test_failed_initial_scene_revision_insert_rolls_back_scene_and_operation` and `test_failed_scene_revision_insert_rolls_back_head_and_operation` inject write failures and verify transaction rollback. |
 | TAC-3 | PASS | `test_scene_generation.py` and `test_scene_web_api.py` cover Project, CharacterRevision and SceneRevision association checks. |
 | TAC-4 | PASS | `test_generation_binding.py`, `test_scene_store.py` and `test_scene_web_api.py` cover durable prompt and scene snapshots. |
-| TAC-5 | PARTIAL | `test_exact_prompt_override_reaches_dispatched_comfyui_bytes` verifies exact ComfyUI dispatch, while `test_generation_prompt_override.py` checks persistence and Metal admission. SD-C++ has a normal-prompt invocation test, but no byte-for-byte exact-override dispatch test. No physical inference was run. |
+| TAC-5 | PASS | ComfyUI and SD-C++ tests verify exact prompt dispatch; `test_exact_prompt_override_reaches_sd_cpp_invocation_and_provenance` checks invocation arguments and resolved provenance. `test_metal_input_envelope_rejects_unsupported_values` exercises unsupported inputs through the actual Metal envelope validator. No physical inference was run. |
 | TAC-6 | PASS | Backend idempotency, stale-head and conflicting-operation tests pass; browser coverage verifies exact replay and 409 recovery. |
 | TAC-7 | PASS | The full backend suite covers execution, recovery, publication and artifact access invariants. Physical Metal/model qualification remains outside T24. |
 | TAC-8 | PASS | `test_scene_web_api.py` and `test_web_persistence.py` cover authenticated Project APIs and protected artifact access. |
 | TAC-9 | PASS | `test_store_schema.py` verifies schema 15 initialization and unchanged refusal of incompatible schema-14 databases. |
-| TAC-10 | PASS | `make check` passed 2,626 tests with 5 skipped; `make frontend-check` passed 32 installed-wheel browser tests. Seven focused Scene recovery tests also passed. |
-| TAC-11 | PARTIAL | Local Cubic review found no issues. The `Python tests` PR workflow is configured for Linux, macOS and Linux browser acceptance; its pull-request run is pending publication. Independent ChatGPT review is also pending. |
+| TAC-10 | PASS | The correction candidate passed `make check` (2,638 passed, 5 skipped) and `make frontend-check` (51 installed-wheel browser tests). Focused branch-aware coverage was measured for the four changed backend modules. |
+| TAC-11 | PARTIAL | The independent ChatGPT review covered the pre-correction commit. Local Cubic findings about cross-tab markers, closed-tab recovery, Save & Generate coordination, Project switches, malformed metadata and whitespace-only prompt overrides have been addressed with per-tab ownership, a scoped activity lease, a coordinator hook, Project-scoped workspaces, receipt-shape checks, a marker rescan, shared client validation and conflict/rejection rescans. The final local Cubic review found no issues; earlier disputed feedback is recorded in Section 6. Hosted CI is pending publication; no hosted review was requested. |
 
-The backend suite passed 2,626 tests with 5 skipped; installed-wheel Playwright passed 32 browser tests. Focused runs passed 7 Scene recovery tests, 22 Scene/domain/store/service/API tests, one exact ComfyUI dispatch test and 9 character/reference recovery tests. These are execution counts, not line-coverage measurements; the plan's 90% coverage aim remains unquantified.
+Coverage is 77% across the four changed backend modules when statements and branches are counted. The focused run does not represent whole-repository or frontend coverage. The plan's 90% coverage aim is not a merge gate.
 
-## 5. Review and remaining limits
+## 6. Review and remaining limits
 
-Local Cubic reviewed the complete staged implementation, added files, generated assets, tests and candidate evidence after the source corrections. Its results varied. One pass returned no issues; another recommended centralizing receipt recovery across initialization, `inspectOperation` and `acceptReceipt`. That is a maintainability suggestion, but a hook or component split would change UI architecture, which repository instructions say to discuss first, so I left it for independent ChatGPT review.
+Local Cubic review findings were handled as follows:
 
-The latest pass raised project-scoped operation replay and submission from a selected historical revision, then explicitly said “No confirmed finding here” for both. The store scopes operation lookup by Project and rejects conflicting reuse; the Scene workspace submits the selected saved revision. Existing API and browser tests cover these paths. Earlier concerns about empty prompts and receipt selection are also covered by the approved behavior, source and tests: an empty compiled prompt requires an override, and `recoverySceneId` preserves the Scene after its marker is cleared. Cubic could not load the remote `danielbyon/media-generation` context, but completed its local review. No hosted review was requested.
+| Finding | Disposition |
+| --- | --- |
+| Recovery component owned separate generation and Scene mutation state machines. | Split protocol state into `useSceneGenerationRecovery` and `useSceneMutationRecovery`. |
+| The combined recovery hook became too large. | Kept the two protocols in separate hooks and added the small `useSceneRecovery` coordinator for shared Save & Generate sequencing. |
+| Generation receipt acceptance logic was duplicated. | Routed receipt acceptance through one shared transition. |
+| A second tab could see and clear a marker whose exact payload belonged to another tab. | Added per-tab ownership metadata in `sessionStorage`; added a cross-tab regression test. |
+| Save & Generate crossed two recovery controllers. | Made `useSceneRecovery` own the staged save-and-submit continuation. |
+| A late receipt could update the workspace after switching Projects. | `App` keys `SceneWorkspace` by selected Project, so callbacks from an older instance remain attached to its original Project. Additional guards discard results if the Project prop changes within an instance. |
+| A late Scene read could apply stale data after switching Projects. | The Project-specific key isolates workspace state. `refreshScene`, `chooseScene`, and `chooseRevision` also discard late results if the Project prop changes within an instance; a browser test releases a pending read after switching Projects. |
+| A durable receipt could omit compiled and effective prompts and still match a request with no override. | Require explicit receipt and stored-payload values before comparing nullable fields; the regression confirms that the conflict marker remains available. |
+| Manual generation receipt checks could apply a response to a newly selected Project. | Disputed: the Project-specific key keeps the check in the original workspace instance. The delayed-check regression confirms Project B stays empty while Project A's operation completes. |
+| Scene-save callbacks and Save & Generate could submit or display data in another Project. | Disputed: the coordinator and save callbacks remain inside the Project-keyed `SceneWorkspace`. The delayed Save & Generate regression verifies the request targets Project A with its persisted revision and leaves Project B empty. |
+| P2 — Scene-save and generation recovery duplicate the storage lifecycle. | Disputed: each operation type has a distinct marker, payload and receipt contract. A shared abstraction would widen the design without addressing a demonstrated failure. |
+| P2 — Startup receipt checks run serially. | Disputed: Scene-save recovery may create the generation continuation marker that the next check must inspect. The current order preserves that Save & Generate recovery chain. |
+| One malformed marker could stop scanning later operations. | Catch parse failures per marker and continue; added a regression test. |
+| Persistent operation markers were undiscoverable after the owning tab closed. | Scan persistent metadata when the new tab has no session-owned marker. A short activity lease hides operations still owned by another open tab; `pagehide` removes it and stops its heartbeat, while `pageshow` restores it after cached navigation. A 60-second expiry covers abrupt browser termination. The installed-wheel regression closes a tab with both generation and Scene-save markers, verifies receipt lookups without automatic POSTs, and requires explicit reconciliation. |
+| P2 — Whitespace-only exact overrides bypassed validation in direct Generate. | Fixed with a shared prompt-override validator used by Generate and Save & Generate. The browser regression confirms the error is shown before a generation request is sent. |
+| Cubic P2 — recovery checks only the newest owned marker per operation type. | Disputed: the supported workspace flow blocks edits and submissions while an operation is pending. Markers remain stored; clearing the visible marker changes the coordinator signature and starts receipt recovery for the next marker. Conflict dismissal now follows the same rescan path. This serial flow avoids a multi-operation recovery interface without losing older markers. |
+| Cubic P2 — dismissing a conflict did not rescan pending operations. | Fixed: both generation and Scene-save conflict dismissal use the coordinator's clear-and-rescan path. The browser regression dismisses a newer conflicting generation and verifies that recovery checks the next owned marker. |
+| Cubic P2 — a rejected Scene save could clear its marker without checking a newly visible operation. | Fixed: definitive 409/422 rejection paths rescan after the save marker clears. The regression closes a tab during the rejected save's receipt check and verifies that the remaining operation is found without an automatic POST. |
+| Candidate evidence contained a machine-local attachment path. | Removed the unresolvable filesystem path; the evidence summarizes the review findings and correction dispositions directly. |
+| Earlier Cubic P1 — a 409/422 rejection followed by an absent receipt could lose a committed Scene save if receipt visibility were delayed. | Disputed for this backend's atomic SQLite and read-after-write receipt contract, detailed below. |
+| Exact prompt overrides could be treated as receipt conflicts after backend normalization. | Disputed: the backend normalizes compiled `prompt` but preserves `prompt_override`; `effective_prompt` returns the exact override. `test_generation_uses_saved_revision_exact_override_and_verified_artifact_route` asserts matching Unicode, CRLF and trailing-space values in both the admission response and GET receipt. |
+| Recovery skipped another inactive-tab marker while this tab owned a generation marker. | Fixed: after an action clears a previously visible marker, the coordinator rescans and checks the newly visible marker. The browser regression verifies receipt-first recovery and retains a closed tab's metadata marker when its exact payload is unavailable. |
 
-- `sessionStorage` survives refresh but not tab closure or browser termination. If its payload is lost, the metadata marker remains and the creator must reconcile it explicitly.
-- Existing schema-14 databases are rejected without modification. Provision schema 15 separately unless an owner explicitly authorizes a reset.
-- PAC-4 remains partial because the workspace does not expose applicable backend templates. PAC-8 lacks a focused post-admission Scene-head-advance test. TAC-2 lacks an injected failed-write rollback assertion, and TAC-5 lacks an exact SD-C++ override dispatch test. The recovery-component recommendation remains open for independent review; the other reported concerns were not confirmed after checking the approved behavior, source and tests.
+The final local Cubic review ran after the recovery fixes and evidence update, found no issues, and exited successfully. Earlier reviews reported a P1 about absent receipt handling and P2 findings about whitespace validation, serial marker recovery, conflict dismissal and rejected-save recovery. The P1 and serial-recovery concern are disputed under the backend transaction contract and supported UI flow; the other findings are fixed with browser regressions. No hosted review was requested.
+
+An earlier addressed Cubic P1 said the browser stopped finding persistent markers after the owner tab closed. The activity lease is renewed only while the tab owns a pending Scene operation, so unrelated workspace sessions do not add storage entries. The new installed-wheel regression checks that the closed tab's generation and Scene-save markers remain visible for reconciliation.
+
+An earlier Cubic P1 concerned Scene mutation recovery: after the server rejects an operation and the receipt lookup reports absent, the client clears the marker. Cubic says delayed receipt visibility could hide a committed save; the concern is disputed under this backend's transaction contract.
+
+That scenario does not match this backend's transaction contract. `SQLiteStore.append_scene_revision` checks an existing operation key inside `BEGIN IMMEDIATE`, returns the persisted revision for a matching replay, and writes the revision and Scene head in the same transaction. The transaction context commits before the POST returns or rolls back on exception. The operation-receipt endpoint reads the same SQLite database. A stale-head conflict is raised before insert; invalid request data is rejected before the revision write. Therefore an accepted save is visible to the subsequent receipt lookup, while a definitive stale-head or validation rejection has no committed receipt.
+
+Generation admission follows the same rule. `_admit` validates before calling `create_queued_execution`, which atomically stores the request, job and Scene binding. When submission raises a validation or admission error, the generation route checks the same database for a matching durable receipt before returning 422; the GET operation endpoint reads that database and returns the durable receipt when present. Idempotency conflicts return 409 and the browser keeps those markers for reconciliation. Thus a 422 with no receipt means no durable admission under this local SQLite contract. The existing store tests cover head compare-and-swap, rollback and idempotent replay after the head moves; browser tests cover stale-head handling, validation rejection and receipt reconciliation.
+
+Cubic's exact-override P1 is also disputed by the API contract. `GenerationRequest` normalizes its compiled `prompt` but stores `prompt_override` unchanged, and `effective_prompt` returns that raw override. `_scene_generation_response` serializes both values from the durable request. `test_generation_uses_saved_revision_exact_override_and_verified_artifact_route` sends a Unicode override with CRLF and trailing spaces, then checks the exact value in both the admission response and operation receipt. The frontend compares the submitted override with the receipt override and effective prompt. No change was needed; this finding conflates compiled-prompt normalization with the separate override field.
+
+The independent ChatGPT review examined pre-correction commit `45464069847dc277612c94ee67443b616223fc69`; the changes above address its F01–F09 findings. No new independent review has run against the corrected head. PR #70 remains a draft, and no hosted review was requested.
+
+- `sessionStorage` survives refresh but not tab closure or browser termination. If the payload is lost, the metadata marker remains for explicit reconciliation. An abrupt exit that skips `pagehide` can delay discovery in another tab until the 60-second activity lease expires.
+- Existing schema-14 databases are rejected without modification. Provision schema 15 separately; do not reset the database without owner authorization.
+- PAC-4 remains partial: the workspace does not show the contents of an applicable backend template. TAC-11 remains partial because the corrected PR has not received a second independent ChatGPT review, the earlier Cubic P1 and serial-recovery P2 are disputed as above, and hosted CI has not started.
 - Physical Metal inference, model installation and pixel-level acceptance were not performed. Metal/model qualification remains assigned to Issue #69.
-- At evidence closeout, pull-request CI had not run. Independent ChatGPT review is pending the draft PR.
+
+## 7. Correction-delta path inventory
+
+The correction delta from the reviewed PR head `45464069847dc277612c94ee67443b616223fc69` contains 26 paths: 20 modified files, one deleted asset and five new files.
+
+| Status | Path |
+| --- | --- |
+| M | `docs/evidence/issue-25-t24-candidate.md` |
+| M | `frontend/e2e/character-operation-recovery.spec.ts` |
+| M | `frontend/e2e/character-revisions.spec.ts` |
+| M | `frontend/e2e/project-reference-isolation.spec.ts` |
+| M | `frontend/e2e/scene-revisions.spec.ts` |
+| A | `frontend/e2e/scene-generation-real-backend.spec.ts` |
+| M | `frontend/playwright.config.ts` |
+| M | `frontend/src/App.tsx` |
+| M | `frontend/src/CharacterWorkspace.tsx` |
+| M | `frontend/src/SceneWorkspace.tsx` |
+| M | `frontend/src/sceneApi.ts` |
+| A | `frontend/src/useSceneGenerationRecovery.ts` |
+| A | `frontend/src/useSceneMutationRecovery.ts` |
+| A | `frontend/src/useSceneRecovery.ts` |
+| M | `src/media_generation/domain.py` |
+| M | `src/media_generation/scene_service.py` |
+| M | `src/media_generation/scenes.py` |
+| M | `src/media_generation/web.py` |
+| D | `src/media_generation/web_static/assets/index-DJB_rFiK.js` |
+| A | `src/media_generation/web_static/assets/index-Biy6pr3p.js` |
+| M | `src/media_generation/web_static/index.html` |
+| M | `tests/test_engine_adapter.py` |
+| M | `tests/test_metal_engine.py` |
+| M | `tests/test_scene_generation.py` |
+| M | `tests/test_scene_store.py` |
+| M | `tests/test_scene_web_api.py` |

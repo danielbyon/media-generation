@@ -83,10 +83,19 @@ def _reference(store: SQLiteStore, tmp_path, project_id: str) -> CharacterRevisi
 
 
 def _character(
-    store: SQLiteStore, tmp_path, project_id: str = PROJECT_ID
+    store: SQLiteStore,
+    tmp_path,
+    project_id: str = PROJECT_ID,
+    *,
+    references: tuple[CharacterRevisionReference, ...] | None = None,
 ) -> CharacterRevision:
     identity = project_id[5]
     character_id = f"character-{identity}"
+    selected_references = (
+        (_reference(store, tmp_path, project_id),)
+        if references is None
+        else references
+    )
     revision = CharacterRevision(
         revision_id=f"character-revision-{identity}",
         character_id=character_id,
@@ -95,7 +104,7 @@ def _character(
         creation_project_id=project_id,
         created_at=CREATED_AT,
         attributes=(CharacterAttribute("species", "fox"),),
-        references=(_reference(store, tmp_path, project_id),),
+        references=selected_references,
         snapshot_digest="a" * 64,
         operation_key=f"character-create-{identity}",
         operation_kind="create",
@@ -158,10 +167,14 @@ def _revision(
     )
 
 
-def _store(tmp_path) -> tuple[SQLiteStore, CharacterRevision]:
+def _store(
+    tmp_path,
+    *,
+    references: tuple[CharacterRevisionReference, ...] | None = None,
+) -> tuple[SQLiteStore, CharacterRevision]:
     store = SQLiteStore(tmp_path / "scene.sqlite3")
     store.create_project(Project(PROJECT_ID, "Project A", CREATED_AT))
-    character = _character(store, tmp_path)
+    character = _character(store, tmp_path, references=references)
     return store, character
 
 
@@ -176,6 +189,59 @@ def test_create_and_load_scene_with_its_first_immutable_revision(tmp_path) -> No
     assert store.list_project_scenes(PROJECT_ID) == (scene,)
     assert store.list_scene_revisions(PROJECT_ID, "scene-1") == (revision,)
     assert store.get_scene_revision(PROJECT_ID, "scene-1", revision.revision_id) == revision
+
+
+def test_failed_initial_scene_revision_insert_rolls_back_scene_and_operation(tmp_path, monkeypatch) -> None:
+    store, character = _store(tmp_path)
+    revision = _revision(
+        character,
+        scene_id="scene-failed",
+        operation_key="scene-create-failed",
+    )
+    scene = Scene("scene-failed", PROJECT_ID, CREATED_AT, revision.revision_id)
+
+    def fail_insert(_connection, _revision) -> None:
+        raise sqlite3.IntegrityError("forced SceneRevision insert failure")
+
+    monkeypatch.setattr(store, "_insert_scene_revision", fail_insert)
+    with pytest.raises(sqlite3.IntegrityError, match="forced SceneRevision"):
+        store.create_scene(PROJECT_ID, scene, revision)
+
+    assert store.list_project_scenes(PROJECT_ID) == ()
+    assert store.get_scene_operation(PROJECT_ID, "scene-create-failed") is None
+
+
+def test_failed_scene_revision_insert_rolls_back_head_and_operation(tmp_path, monkeypatch) -> None:
+    store, character = _store(tmp_path)
+    first = _revision(character)
+    store.create_scene(
+        PROJECT_ID,
+        Scene("scene-1", PROJECT_ID, CREATED_AT, first.revision_id),
+        first,
+    )
+    second = _revision(
+        character,
+        revision_id="scene-revision-failed",
+        revision_number=2,
+        predecessor_revision_id=first.revision_id,
+        operation_key="scene-save-failed",
+        operation_kind="revise",
+        mutation_digest="d" * 64,
+        activity="running",
+    )
+
+    def fail_insert(_connection, _revision) -> None:
+        raise sqlite3.IntegrityError("forced SceneRevision insert failure")
+
+    monkeypatch.setattr(store, "_insert_scene_revision", fail_insert)
+    with pytest.raises(sqlite3.IntegrityError, match="forced SceneRevision"):
+        store.append_scene_revision(
+            PROJECT_ID, "scene-1", first.revision_id, second
+        )
+
+    assert store.get_scene(PROJECT_ID, "scene-1").current_revision_id == first.revision_id
+    assert store.list_scene_revisions(PROJECT_ID, "scene-1") == (first,)
+    assert store.get_scene_operation(PROJECT_ID, "scene-save-failed") is None
 
 
 def test_scene_revision_append_uses_head_compare_and_swap(tmp_path) -> None:

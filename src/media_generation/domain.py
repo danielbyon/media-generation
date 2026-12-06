@@ -19,6 +19,13 @@ _PROJECT_ID = re.compile(r"^proj_[0-9a-f]{32}$")
 _OUTPUT_SLOT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
+def normalize_prompt_text(value: str) -> str:
+    """Apply the prompt normalization shared by previews and admitted requests."""
+    return unicodedata.normalize(
+        "NFC", value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    )
+
+
 def _freeze(value: object) -> object:
     """Copy nested JSON-like values into recursively immutable containers."""
     if isinstance(value, Mapping):
@@ -159,9 +166,7 @@ class GenerationRequest:
     def __post_init__(self) -> None:
         if not isinstance(self.prompt, str):
             raise InputValidationError("prompt must be a string")
-        normalized_prompt = unicodedata.normalize(
-            "NFC", self.prompt.replace("\r\n", "\n").replace("\r", "\n").strip()
-        )
+        normalized_prompt = normalize_prompt_text(self.prompt)
         if "\x00" in normalized_prompt:
             raise InputValidationError("prompt must not contain NUL bytes")
         object.__setattr__(self, "prompt", normalized_prompt)
