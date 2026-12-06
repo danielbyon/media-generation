@@ -39,6 +39,7 @@ from .domain import (
     GenerationJob,
     GenerationPlan,
     GenerationRequest,
+    GenerationRequestRecord,
     Project,
     ReferenceImportResult,
     ResolvedReference,
@@ -533,7 +534,7 @@ class GenerationService:
         if self._uses_metal():
             try:
                 self._verify_metal_inputs(
-                    request.prompt, request.width, request.height, request.reference_ids,
+                    request.effective_prompt, request.width, request.height, request.reference_ids,
                     request.reference_roles or ("reference",) * len(request.reference_ids),
                 )
                 self._verify_metal_demand(self._admission_profile, workload_demand)
@@ -2047,6 +2048,29 @@ class GenerationService:
         """Read verified bounded bytes for an artifact linked to the Project."""
         return self._publication.verified_reference_snapshot(
             project_id, artifact_id, max_bytes=MAX_REFERENCE_IMAGE_BYTES
+        )
+
+    def get_scene_generation_operation(
+        self, project_id: str, operation_key: str
+    ) -> tuple[GenerationRequestRecord, GenerationJob] | None:
+        """Read a generation receipt only through its saved scene Project binding."""
+        return self._store.get_scene_generation_operation(project_id, operation_key)
+
+    def list_scene_generations(
+        self, project_id: str, scene_id: str
+    ) -> tuple[tuple[GenerationRequestRecord, GenerationJob], ...]:
+        """List saved generation receipts attached to one Project-owned Scene."""
+        return self._store.list_scene_generations(project_id, scene_id)
+
+    def get_scene_generation_image(
+        self, project_id: str, scene_id: str, artifact_id: str
+    ) -> VerifiedImageSnapshot:
+        """Read bounded verified bytes for an image in the Scene generation history."""
+        return self._publication.verified_scene_generation_snapshot(
+            project_id,
+            scene_id,
+            artifact_id,
+            max_bytes=MAX_REFERENCE_IMAGE_BYTES,
         )
 
     @property

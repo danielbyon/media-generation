@@ -678,6 +678,70 @@ class PublicationManager:
                     raise PublicationError('Project reference changed while reading')
         return VerifiedImageSnapshot(data, artifact.media_type, artifact.sha256)
 
+    def verified_scene_generation_snapshot(
+        self,
+        project_id: str,
+        scene_id: str,
+        artifact_id: str,
+        *,
+        max_bytes: int,
+    ) -> VerifiedImageSnapshot:
+        """Read bounded image bytes after checking saved scene and publication lineage."""
+        artifact = self.store.get_scene_generation_artifact(
+            project_id, scene_id, artifact_id
+        )
+        publication = self.store.publication_for_artifact(artifact_id)
+        try:
+            published_artifact = (
+                None
+                if publication is None or publication.get("artifact_json") is None
+                else json.loads(str(publication["artifact_json"]))
+            )
+        except (TypeError, ValueError):
+            published_artifact = None
+        if (
+            publication is None
+            or publication["state"] != "committed"
+            or publication.get("job_id") != artifact.job_id
+            or publication.get("attempt_id") != artifact.attempt_id
+            or publication.get("project_id") is not None
+            or publication.get("reference_import_id") is not None
+            or publication.get("request_sha256") is not None
+            or published_artifact != artifact.to_dict()
+            or Path(str(publication["root"])) != self.root
+            or Path(artifact.path).parent != self.root
+            or Path(artifact.path).name != publication["final_name"]
+        ):
+            raise PublicationError("Scene generation publication is not authoritative")
+        if artifact.file_size > max_bytes:
+            raise PublicationError("Scene generation image exceeds the response limit")
+        with self._locked() as directory:
+            with self._verified_image(
+                directory,
+                str(publication["final_name"]),
+                artifact,
+                expected_identity=(publication["stage_dev"], publication["stage_ino"]),
+                stage_token=str(publication["publication_id"]).encode("ascii"),
+                max_bytes=max_bytes,
+            ) as (content, observed):
+                content.seek(0)
+                data = content.read(max_bytes + 1)
+                current = os.fstat(content.fileno())
+                path_now = os.stat(
+                    str(publication["final_name"]),
+                    dir_fd=directory,
+                    follow_symlinks=False,
+                )
+                if (
+                    len(data) != observed.st_size
+                    or len(data) > max_bytes
+                    or not self._same_file_snapshot(observed, current)
+                    or not self._same_file_snapshot(current, path_now)
+                    or hashlib.sha256(data).hexdigest() != artifact.sha256
+                ):
+                    raise PublicationError("Scene generation image changed while reading")
+        return VerifiedImageSnapshot(data, artifact.media_type, artifact.sha256)
+
     def integrity(self, artifact_id: str) -> dict[str, object]:
         """Observe current content without altering the immutable artifact record."""
         artifact = self.store.get_artifact(artifact_id)

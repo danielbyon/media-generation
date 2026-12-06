@@ -39,14 +39,27 @@ from .characters import (
     ImagePreprocessing,
     validate_character_attributes,
 )
-from .domain import ImportedArtifact, Project, ReferenceImportResult
+from .domain import (
+    CharacterRevisionBinding,
+    GenerationRequest,
+    ImportedArtifact,
+    Project,
+    ReferenceImportResult,
+    SceneRevisionBinding,
+)
 from .errors import (
     InputValidationError,
     PublicationError,
     RecordNotFoundError,
     ReferenceImportConflictError,
+    GenerationError,
+    IdempotencyConflictError,
+    PrivacyComplianceError,
+    UnsupportedCapabilityError,
 )
 from .service import MAX_REFERENCE_IMAGE_BYTES, GenerationService
+from .scene_service import SceneService
+from .scenes import SceneConflictError, SceneNotFoundError
 from .store import SQLiteStore
 from .web_auth import (
     AuthenticationRateLimited,
@@ -164,6 +177,39 @@ class _CharacterRevisionBody(BaseModel):
     expected_current_revision_id: str = Field(min_length=1, max_length=200)
     attributes: list[_CharacterAttributeBody] = Field(default_factory=list)
     references: list[_CharacterReferenceBody] = Field(default_factory=list)
+
+
+class _SceneFieldsBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    character_id: str = Field(min_length=1, max_length=200)
+    character_revision_id: str = Field(min_length=1, max_length=200)
+    activity: str | None = Field(default=None, max_length=4000)
+    location: str | None = Field(default=None, max_length=4000)
+    camera: str | None = Field(default=None, max_length=4000)
+    lighting: str | None = Field(default=None, max_length=4000)
+    mood: str | None = Field(default=None, max_length=4000)
+
+    @field_validator("activity", "location", "camera", "lighting", "mood")
+    @classmethod
+    def _validate_scene_text(cls, value: str | None) -> str | None:
+        if value is not None and (not value.strip() or "\x00" in value):
+            raise ValueError("scene fields must contain non-whitespace text without NUL")
+        return value
+
+
+class _SceneRevisionBody(_SceneFieldsBody):
+    expected_current_revision_id: str = Field(min_length=1, max_length=200)
+
+
+class _SceneGenerationBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scene_revision_id: str = Field(min_length=1, max_length=200)
+    prompt_override: str | None = Field(default=None, max_length=48_000)
+    seed: StrictInt | None = None
+    width: StrictInt = Field(default=64, ge=1, le=8192)
+    height: StrictInt = Field(default=64, ge=1, le=8192)
 
 
 def _character_command_values(
@@ -661,6 +707,38 @@ def _reference_import_response(result: ReferenceImportResult) -> dict[str, objec
     }
 
 
+def _scene_generation_response(
+    request: GenerationRequest,
+    *,
+    request_id: str,
+    job_id: str,
+    status: str,
+    output_slot_id: str,
+    artifact_id: str | None,
+) -> dict[str, object]:
+    """Expose a durable job receipt with its immutable scene and prompt values."""
+    binding = request.scene_revision_binding
+    if binding is None:
+        raise RuntimeError("scene generation receipt has no SceneRevision binding")
+    return {
+        "durable_admission": True,
+        "project_id": binding.project_id,
+        "scene_id": binding.scene_id,
+        "scene_revision_id": binding.revision_id,
+        "request_id": request_id,
+        "job_id": job_id,
+        "status": status,
+        "output_slot_id": output_slot_id,
+        "artifact_id": artifact_id,
+        "compiled_prompt": request.prompt,
+        "prompt_override": request.prompt_override,
+        "effective_prompt": request.effective_prompt,
+        "seed": request.seed,
+        "width": request.width,
+        "height": request.height,
+    }
+
+
 def create_app(settings: WebSettings) -> FastAPI:
     """Create the secured same-origin application and validate its storage paths."""
     public_origin, authority, hostname = _canonical_origin(settings)
@@ -681,6 +759,7 @@ def create_app(settings: WebSettings) -> FastAPI:
     store = SQLiteStore(database)
     service = GenerationService(database, media)
     character_profiles = service.character_profiles
+    scene_profiles = SceneService(store)
     authenticator = OwnerAuthenticator(store)
     transfer_slots = asyncio.Semaphore(MAX_CONCURRENT_TRANSFERS)
     secure_cookie = public_origin.startswith("https://")
@@ -746,8 +825,30 @@ def create_app(settings: WebSettings) -> FastAPI:
             content={"detail": "Character reference media could not be verified"},
         )
 
+    @app.exception_handler(SceneNotFoundError)
+    async def scene_not_found(
+        _request: Request, error: SceneNotFoundError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=404, content={"detail": str(error)})
+
+    @app.exception_handler(SceneConflictError)
+    async def scene_conflict(
+        _request: Request, error: SceneConflictError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(error)})
+
+    @app.exception_handler(IdempotencyConflictError)
+    async def operation_conflict(
+        _request: Request, _error: IdempotencyConflictError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={"detail": "operation key conflicts with stored request content"},
+        )
+
     app.state.service = service
     app.state.authenticator = authenticator
+    app.state.scene_profiles = scene_profiles
     app.state.transfer_slots = transfer_slots
     app.state.reconciliation = {"status": "starting", "imports_blocked": True}
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=[hostname])
@@ -1022,6 +1123,326 @@ def create_app(settings: WebSettings) -> FastAPI:
             content=image.data,
             media_type=image.media_type,
             headers={"Cache-Control": "private, no-store"},
+        )
+
+    @app.get("/api/projects/{project_id}/scenes")
+    def list_scenes(
+        project_id: str,
+        _: dict[str, object] = Depends(current_session),
+    ) -> list[dict[str, object]]:
+        result: list[dict[str, object]] = []
+        for scene in scene_profiles.list_scenes(project_id):
+            revision = scene_profiles.get_revision(
+                project_id, scene.scene_id, scene.current_revision_id
+            )
+            result.append(
+                {
+                    "scene": scene.to_dict(),
+                    "revision": revision.to_dict(),
+                    "compiled_prompt": scene_profiles.compile_prompt(
+                        project_id, scene.scene_id, revision.revision_id
+                    ),
+                }
+            )
+        return result
+
+    @app.post("/api/projects/{project_id}/scenes", status_code=201)
+    def create_scene(
+        project_id: str,
+        body: _SceneFieldsBody,
+        operation_key: str = Header(
+            alias="Idempotency-Key", min_length=1, max_length=200
+        ),
+        _: dict[str, object] = Depends(mutation_session),
+    ) -> Response:
+        replayed = scene_profiles.get_operation(project_id, operation_key) is not None
+        revision = scene_profiles.create_scene(
+            project_id=project_id,
+            character_id=body.character_id,
+            character_revision_id=body.character_revision_id,
+            operation_key=operation_key,
+            activity=body.activity,
+            location=body.location,
+            camera=body.camera,
+            lighting=body.lighting,
+            mood=body.mood,
+        )
+        scene = scene_profiles.get_scene(project_id, revision.scene_id)
+        return JSONResponse(
+            status_code=200 if replayed else 201,
+            content={
+                "scene": scene.to_dict(),
+                "revision": revision.to_dict(),
+                "compiled_prompt": scene_profiles.compile_prompt(
+                    project_id, revision.scene_id, revision.revision_id
+                ),
+            },
+        )
+
+    @app.get("/api/projects/{project_id}/scenes/{scene_id}")
+    def get_scene(
+        project_id: str,
+        scene_id: str,
+        _: dict[str, object] = Depends(current_session),
+    ) -> dict[str, object]:
+        scene = scene_profiles.get_scene(project_id, scene_id)
+        revision = scene_profiles.get_revision(
+            project_id, scene_id, scene.current_revision_id
+        )
+        return {
+            "scene": scene.to_dict(),
+            "revision": revision.to_dict(),
+            "compiled_prompt": scene_profiles.compile_prompt(
+                project_id, scene_id, revision.revision_id
+            ),
+        }
+
+    @app.get("/api/projects/{project_id}/scenes/{scene_id}/revisions")
+    def list_scene_revisions(
+        project_id: str,
+        scene_id: str,
+        _: dict[str, object] = Depends(current_session),
+    ) -> list[dict[str, object]]:
+        return [
+            revision.to_dict()
+            for revision in scene_profiles.list_revisions(project_id, scene_id)
+        ]
+
+    @app.get(
+        "/api/projects/{project_id}/scenes/{scene_id}/revisions/{revision_id}"
+    )
+    def get_scene_revision(
+        project_id: str,
+        scene_id: str,
+        revision_id: str,
+        _: dict[str, object] = Depends(current_session),
+    ) -> dict[str, object]:
+        revision = scene_profiles.get_revision(project_id, scene_id, revision_id)
+        return {
+            "revision": revision.to_dict(),
+            "compiled_prompt": scene_profiles.compile_prompt(
+                project_id, scene_id, revision_id
+            ),
+        }
+
+    @app.post(
+        "/api/projects/{project_id}/scenes/{scene_id}/revisions", status_code=201
+    )
+    def save_scene_revision(
+        project_id: str,
+        scene_id: str,
+        body: _SceneRevisionBody,
+        operation_key: str = Header(
+            alias="Idempotency-Key", min_length=1, max_length=200
+        ),
+        _: dict[str, object] = Depends(mutation_session),
+    ) -> Response:
+        replayed = scene_profiles.get_operation(project_id, operation_key) is not None
+        revision = scene_profiles.save_revision(
+            project_id=project_id,
+            scene_id=scene_id,
+            expected_current_revision_id=body.expected_current_revision_id,
+            character_id=body.character_id,
+            character_revision_id=body.character_revision_id,
+            operation_key=operation_key,
+            activity=body.activity,
+            location=body.location,
+            camera=body.camera,
+            lighting=body.lighting,
+            mood=body.mood,
+        )
+        scene = scene_profiles.get_scene(project_id, scene_id)
+        return JSONResponse(
+            status_code=200 if replayed else 201,
+            content={
+                "scene": scene.to_dict(),
+                "revision": revision.to_dict(),
+                "compiled_prompt": scene_profiles.compile_prompt(
+                    project_id, scene_id, revision.revision_id
+                ),
+            },
+        )
+
+    @app.get("/api/projects/{project_id}/scene-operations/{operation_key}")
+    def get_scene_operation(
+        project_id: str,
+        operation_key: str,
+        _: dict[str, object] = Depends(current_session),
+    ) -> dict[str, object]:
+        service.get_project(project_id)
+        revision = scene_profiles.get_operation(project_id, operation_key)
+        if revision is None:
+            return {"status": "absent"}
+        return {
+            "status": "committed",
+            "scene": scene_profiles.get_scene(project_id, revision.scene_id).to_dict(),
+            "revision": revision.to_dict(),
+        }
+
+    @app.post("/api/projects/{project_id}/scenes/{scene_id}/generations")
+    async def generate_scene(
+        project_id: str,
+        scene_id: str,
+        body: _SceneGenerationBody,
+        operation_key: str = Header(
+            alias="Idempotency-Key", min_length=1, max_length=200
+        ),
+        _: dict[str, object] = Depends(mutation_session),
+    ) -> Response:
+        revision = scene_profiles.get_revision(
+            project_id, scene_id, body.scene_revision_id
+        )
+        character_binding = revision.character_binding
+        character_revision = character_profiles.get_revision(
+            project_id,
+            character_binding.character_id,
+            character_binding.revision_id,
+        )
+        compiled_prompt = scene_profiles.compile_prompt(
+            project_id, scene_id, revision.revision_id
+        )
+        request = GenerationRequest(
+            compiled_prompt,
+            seed=body.seed,
+            width=body.width,
+            height=body.height,
+            reference_ids=tuple(
+                reference.artifact_id for reference in character_revision.references
+            ),
+            reference_roles=tuple(
+                reference.role for reference in character_revision.references
+            ),
+            character_binding=CharacterRevisionBinding(
+                project_id,
+                character_revision.character_id,
+                character_revision.revision_id,
+                character_revision.snapshot_digest,
+            ),
+            prompt_override=body.prompt_override,
+            scene_revision_binding=SceneRevisionBinding(
+                project_id,
+                scene_id,
+                revision.revision_id,
+                revision.snapshot_digest,
+            ),
+        )
+        try:
+            submission = await run_in_threadpool(
+                service.submit, operation_key, request
+            )
+        except GenerationError as error:
+            receipt = service.get_scene_generation_operation(
+                project_id, operation_key
+            )
+            if (
+                receipt is not None
+                and receipt[0].request.scene_revision_binding is not None
+                and receipt[0].request.scene_revision_binding.scene_id == scene_id
+            ):
+                request_record, job = receipt
+                return JSONResponse(
+                    status_code=202,
+                    content=_scene_generation_response(
+                        request_record.request,
+                        request_id=request_record.request_id,
+                        job_id=job.job_id,
+                        status=job.execution_status or job.status,
+                        output_slot_id=job.output_slot_id,
+                        artifact_id=job.artifact_id,
+                    ),
+                )
+            if isinstance(error, IdempotencyConflictError):
+                raise HTTPException(
+                    status_code=409,
+                    detail="operation key conflicts with stored request content",
+                ) from error
+            if isinstance(
+                error,
+                (InputValidationError, PrivacyComplianceError, UnsupportedCapabilityError),
+            ):
+                raise HTTPException(
+                    status_code=422, detail="generation request was rejected"
+                ) from error
+            raise HTTPException(
+                status_code=503,
+                detail="generation admission could not be confirmed; check its receipt",
+            ) from error
+        return JSONResponse(
+            status_code=200,
+            content=_scene_generation_response(
+                request,
+                request_id=submission.request_id,
+                job_id=submission.job_id,
+                status=submission.status,
+                output_slot_id=submission.output_slot_id,
+                artifact_id=submission.artifact_id,
+            ),
+        )
+
+    @app.get("/api/projects/{project_id}/generation-operations/{operation_key}")
+    def get_scene_generation_operation(
+        project_id: str,
+        operation_key: str,
+        _: dict[str, object] = Depends(current_session),
+    ) -> dict[str, object]:
+        service.get_project(project_id)
+        receipt = service.get_scene_generation_operation(project_id, operation_key)
+        if receipt is None:
+            return {"status": "absent"}
+        request_record, job = receipt
+        return _scene_generation_response(
+            request_record.request,
+            request_id=request_record.request_id,
+            job_id=job.job_id,
+            status=job.execution_status or job.status,
+            output_slot_id=job.output_slot_id,
+            artifact_id=job.artifact_id,
+        )
+
+    @app.get("/api/projects/{project_id}/scenes/{scene_id}/generations")
+    def list_scene_generations(
+        project_id: str,
+        scene_id: str,
+        _: dict[str, object] = Depends(current_session),
+    ) -> list[dict[str, object]]:
+        scene_profiles.get_scene(project_id, scene_id)
+        return [
+            _scene_generation_response(
+                request_record.request,
+                request_id=request_record.request_id,
+                job_id=job.job_id,
+                status=job.execution_status or job.status,
+                output_slot_id=job.output_slot_id,
+                artifact_id=job.artifact_id,
+            )
+            for request_record, job in service.list_scene_generations(
+                project_id, scene_id
+            )
+        ]
+
+    @app.get(
+        "/api/projects/{project_id}/scenes/{scene_id}/artifacts/{artifact_id}/image"
+    )
+    async def get_scene_generation_image(
+        project_id: str,
+        scene_id: str,
+        artifact_id: str,
+        _: None = Depends(acquire_reference_media_slot),
+    ) -> Response:
+        snapshot = await run_in_threadpool(
+            service.get_scene_generation_image,
+            project_id,
+            scene_id,
+            artifact_id,
+        )
+        return Response(
+            content=snapshot.data,
+            media_type=snapshot.media_type,
+            headers={
+                "Cache-Control": "private, no-store",
+                "Content-Disposition": "inline",
+                "ETag": f'"{snapshot.sha256}"',
+            },
         )
 
     @app.get("/api/projects/{project_id}/character-operations/{operation_key}")

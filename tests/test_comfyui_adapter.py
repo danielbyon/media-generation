@@ -458,8 +458,14 @@ def _service(tmp_path: Path, bundle) -> GenerationService:
     )
 
 
-def _request() -> GenerationRequest:
-    return GenerationRequest("a synthetic red cube", seed=7, width=64, height=64)
+def _request(*, prompt_override: str | None = None) -> GenerationRequest:
+    return GenerationRequest(
+        "a synthetic red cube",
+        seed=7,
+        width=64,
+        height=64,
+        prompt_override=prompt_override,
+    )
 
 
 def _privacy_result(
@@ -489,9 +495,14 @@ def _rgb_png(width: int, height: int) -> bytes:
     )
 
 
-def _execute(service: GenerationService, key: str = "comfy") -> str:
+def _execute(
+    service: GenerationService,
+    key: str = "comfy",
+    *,
+    request: GenerationRequest | None = None,
+) -> str:
     job_id = service.enqueue(
-        key, _request(), workload_demand=heavy_workload_demand()
+        key, request or _request(), workload_demand=heavy_workload_demand()
     ).job_id
     report = service.work()
     assert report["processed"] == 1
@@ -1115,6 +1126,38 @@ def test_exact_dispatched_prompt_bytes_match_immutable_v3_payload(
     request_body = json.loads(captured)
     assert request_body["prompt_id"] == effective["prompt_id"]
     assert request_body["client_id"] == record["attempt_id"]
+
+
+def test_exact_prompt_override_reaches_dispatched_comfyui_bytes(
+    tmp_path: Path,
+) -> None:
+    prompt_override = "Keep this exact: 雪 and line breaks\r\nwith trailing spaces  "
+    bundle = build_comfyui_bundle(tmp_path)
+    service = _service(tmp_path, bundle)
+
+    job_id = _execute(
+        service,
+        "exact-prompt-override",
+        request=_request(prompt_override=prompt_override),
+    )
+
+    assert service.get_provenance(job_id)["status"] == "succeeded"
+    record = service.get_execution(job_id)
+    effective = record["resolved"]["effective_execution"]
+    captured = (bundle.files / "captured-prompt.bin").read_bytes()
+    request_body = json.loads(captured)
+    prompt_values = [
+        value
+        for node in request_body["prompt"].values()
+        if isinstance(node, dict)
+        for value in node.get("inputs", {}).values()
+        if isinstance(value, str)
+    ]
+
+    assert prompt_override in prompt_values
+    assert request_body == effective["request_body"]
+    assert captured == canonical_json(request_body).encode("utf-8")
+    assert hashlib.sha256(captured).hexdigest() == effective["request_body_sha256"]
 
 
 def test_unknown_post_acceptance_is_not_resubmitted_and_quarantines(

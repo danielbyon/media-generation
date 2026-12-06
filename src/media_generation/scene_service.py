@@ -1,0 +1,269 @@
+"""Coordinate Project checks, prompt compilation, and immutable scene revisions."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+import hashlib
+import json
+from uuid import uuid4
+
+from .domain import CharacterRevisionBinding, InputValidationError
+from .scenes import Scene, SceneRevision, compile_scene_prompt, scene_revision_digest
+from .store import SQLiteStore
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="microseconds")
+
+
+def _mutation_digest(
+    *,
+    operation_kind: str,
+    project_id: str,
+    scene_id: str | None,
+    expected_current_revision_id: str | None,
+    character_binding: CharacterRevisionBinding,
+    activity: str | None,
+    location: str | None,
+    camera: str | None,
+    lighting: str | None,
+    mood: str | None,
+) -> str:
+    payload = {
+        "operation_kind": operation_kind,
+        "project_id": project_id,
+        "scene_id": scene_id,
+        "expected_current_revision_id": expected_current_revision_id,
+        "character_binding": character_binding.to_dict(),
+        "activity": activity,
+        "location": location,
+        "camera": camera,
+        "lighting": lighting,
+        "mood": mood,
+    }
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _validate_operation_key(operation_key: object) -> str:
+    if (
+        not isinstance(operation_key, str)
+        or not operation_key
+        or len(operation_key) > 200
+        or any(ord(character) < 33 or ord(character) > 126 for character in operation_key)
+    ):
+        raise InputValidationError("operation_key must be 1-200 printable ASCII characters")
+    return operation_key
+
+
+class SceneService:
+    """Save scene intent against explicit character revisions and stable heads."""
+
+    def __init__(self, store: SQLiteStore) -> None:
+        self._store = store
+
+    def list_scenes(self, project_id: str) -> tuple[Scene, ...]:
+        self._store.get_project(project_id)
+        return self._store.list_project_scenes(project_id)
+
+    def get_scene(self, project_id: str, scene_id: str) -> Scene:
+        return self._store.get_scene(project_id, scene_id)
+
+    def list_revisions(
+        self, project_id: str, scene_id: str
+    ) -> tuple[SceneRevision, ...]:
+        return self._store.list_scene_revisions(project_id, scene_id)
+
+    def get_revision(
+        self, project_id: str, scene_id: str, revision_id: str
+    ) -> SceneRevision:
+        return self._store.get_scene_revision(project_id, scene_id, revision_id)
+
+    def get_operation(
+        self, project_id: str, operation_key: str
+    ) -> SceneRevision | None:
+        return self._store.get_scene_operation(project_id, operation_key)
+
+    def create_scene(
+        self,
+        *,
+        project_id: str,
+        character_id: str,
+        character_revision_id: str,
+        operation_key: str,
+        activity: str | None = None,
+        location: str | None = None,
+        camera: str | None = None,
+        lighting: str | None = None,
+        mood: str | None = None,
+    ) -> SceneRevision:
+        """Create a Scene with its first saved structured revision."""
+        operation_key = _validate_operation_key(operation_key)
+        character_revision = self._store.get_character_revision(
+            project_id, character_id, character_revision_id
+        )
+        binding = CharacterRevisionBinding(
+            project_id,
+            character_revision.character_id,
+            character_revision.revision_id,
+            character_revision.snapshot_digest,
+        )
+        mutation_digest = _mutation_digest(
+            operation_kind="create",
+            project_id=project_id,
+            scene_id=None,
+            expected_current_revision_id=None,
+            character_binding=binding,
+            activity=activity,
+            location=location,
+            camera=camera,
+            lighting=lighting,
+            mood=mood,
+        )
+        scene_id = f"scene_{uuid4().hex}"
+        revision = self._build_revision(
+            scene_id=scene_id,
+            project_id=project_id,
+            revision_id=f"scene_rev_{uuid4().hex}",
+            revision_number=1,
+            predecessor_revision_id=None,
+            character_binding=binding,
+            operation_key=operation_key,
+            operation_kind="create",
+            mutation_request_digest=mutation_digest,
+            activity=activity,
+            location=location,
+            camera=camera,
+            lighting=lighting,
+            mood=mood,
+        )
+        scene = Scene(scene_id, project_id, revision.created_at, revision.revision_id)
+        return self._store.create_scene(project_id, scene, revision)
+
+    def save_revision(
+        self,
+        *,
+        project_id: str,
+        scene_id: str,
+        expected_current_revision_id: str,
+        character_id: str,
+        character_revision_id: str,
+        operation_key: str,
+        activity: str | None = None,
+        location: str | None = None,
+        camera: str | None = None,
+        lighting: str | None = None,
+        mood: str | None = None,
+    ) -> SceneRevision:
+        """Append a revision from editor fields and an explicitly selected pin."""
+        operation_key = _validate_operation_key(operation_key)
+        character_revision = self._store.get_character_revision(
+            project_id, character_id, character_revision_id
+        )
+        previous = self._store.get_scene_revision(
+            project_id, scene_id, expected_current_revision_id
+        )
+        binding = CharacterRevisionBinding(
+            project_id,
+            character_revision.character_id,
+            character_revision.revision_id,
+            character_revision.snapshot_digest,
+        )
+        mutation_digest = _mutation_digest(
+            operation_kind="revise",
+            project_id=project_id,
+            scene_id=scene_id,
+            expected_current_revision_id=expected_current_revision_id,
+            character_binding=binding,
+            activity=activity,
+            location=location,
+            camera=camera,
+            lighting=lighting,
+            mood=mood,
+        )
+        revision = self._build_revision(
+            scene_id=scene_id,
+            project_id=project_id,
+            revision_id=f"scene_rev_{uuid4().hex}",
+            revision_number=previous.revision_number + 1,
+            predecessor_revision_id=expected_current_revision_id,
+            character_binding=binding,
+            operation_key=operation_key,
+            operation_kind="revise",
+            mutation_request_digest=mutation_digest,
+            activity=activity,
+            location=location,
+            camera=camera,
+            lighting=lighting,
+            mood=mood,
+        )
+        return self._store.append_scene_revision(
+            project_id, scene_id, expected_current_revision_id, revision
+        )
+
+    def compile_prompt(
+        self, project_id: str, scene_id: str, revision_id: str
+    ) -> str:
+        """Compile model-facing text from the selected saved revision pair."""
+        scene_revision = self._store.get_scene_revision(
+            project_id, scene_id, revision_id
+        )
+        binding = scene_revision.character_binding
+        character_revision = self._store.get_character_revision(
+            project_id, binding.character_id, binding.revision_id
+        )
+        return compile_scene_prompt(character_revision, scene_revision)
+
+    @staticmethod
+    def _build_revision(
+        *,
+        scene_id: str,
+        project_id: str,
+        revision_id: str,
+        revision_number: int,
+        predecessor_revision_id: str | None,
+        character_binding: CharacterRevisionBinding,
+        operation_key: str,
+        operation_kind: str,
+        mutation_request_digest: str,
+        activity: str | None,
+        location: str | None,
+        camera: str | None,
+        lighting: str | None,
+        mood: str | None,
+    ) -> SceneRevision:
+        created_at = _now()
+        digest = scene_revision_digest(
+            project_id=project_id,
+            scene_id=scene_id,
+            character_binding=character_binding,
+            activity=activity,
+            location=location,
+            camera=camera,
+            lighting=lighting,
+            mood=mood,
+        )
+        return SceneRevision(
+            revision_id=revision_id,
+            scene_id=scene_id,
+            project_id=project_id,
+            revision_number=revision_number,
+            predecessor_revision_id=predecessor_revision_id,
+            character_binding=character_binding,
+            created_at=created_at,
+            activity=activity,
+            location=location,
+            camera=camera,
+            lighting=lighting,
+            mood=mood,
+            snapshot_digest=digest,
+            operation_key=operation_key,
+            operation_kind=operation_kind,
+            mutation_request_digest=mutation_request_digest,
+        )

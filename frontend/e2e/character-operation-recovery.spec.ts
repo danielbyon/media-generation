@@ -41,6 +41,8 @@ test("keeps a revision key and expected head after an absent receipt and reload"
       await route.fulfill({ json: [project] });
     } else if (path === `/api/projects/${project.project_id}/references`) {
       await route.fulfill({ json: [] });
+    } else if (path === `/api/projects/${project.project_id}/scenes` && request.method() === "GET") {
+      await route.fulfill({ json: [] });
     } else if (path === `/api/projects/${project.project_id}/characters` && request.method() === "GET") {
       await route.fulfill({ json: [currentCharacter] });
     } else if (path.includes("/character-operations/")) {
@@ -143,6 +145,8 @@ test("does not confirm a save from a conflicting operation receipt", async ({ pa
       await route.fulfill({ json: [project] });
     } else if (path === `/api/projects/${project.project_id}/references`) {
       await route.fulfill({ json: [importedReference] });
+    } else if (path === `/api/projects/${project.project_id}/scenes` && request.method() === "GET") {
+      await route.fulfill({ json: [] });
     } else if (path === `/api/projects/${project.project_id}/characters` && request.method() === "GET") {
       await route.fulfill({ json: [] });
     } else if (path === `/api/projects/${project.project_id}/characters` && request.method() === "POST") {

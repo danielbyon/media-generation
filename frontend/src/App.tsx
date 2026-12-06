@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { CharacterWorkspace } from "./CharacterWorkspace";
+import { SceneWorkspace } from "./SceneWorkspace";
 import type { ProjectReference } from "./characterApi";
 
 // Reject oversized files before sending them to the server.
@@ -607,6 +608,13 @@ function App() {
             projectId={selectedProjectId}
             csrfToken={csrfToken}
             references={references}
+          />
+        )}
+        {selectedProject && (
+          <SceneWorkspace
+            key={`scenes-${selectedProjectId}`}
+            projectId={selectedProjectId}
+            csrfToken={csrfToken}
           />
         )}
       </main>

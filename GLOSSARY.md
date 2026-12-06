@@ -41,8 +41,20 @@ The parent-child relationship through which scenes inherit structured defaults. 
 _Avoid_: folder tree, artifact lineage as substitutes for scene inheritance.
 
 **SceneRevision**:
-An immutable version of a scene's structured intent with explicit revision provenance. Later edits create new intent rather than changing a recorded revision.
+An immutable saved version of a scene's structured intent and pinned CharacterRevision. Later edits create a new revision and leave earlier intent intact. Saving records creative intent; it does not accept the generated image.
 _Avoid_: latest scene as the identity of a historical revision.
+
+**Scene draft**:
+Unsaved edits to a scene's structured fields. A draft must be saved as a SceneRevision or discarded before generation.
+_Avoid_: a draft snapshot as generation lineage.
+
+**Scene-bound request**:
+A generation request that names one saved SceneRevision and uses the CharacterRevision pinned by it. Later scene edits do not change the request's recorded intent.
+_Avoid_: current scene head as historical request identity.
+
+**Prompt override**:
+Exact free-text prompt text stored on one immutable GenerationRequest. It replaces the compiled prompt for that request without changing structured scene intent or creating a SceneRevision.
+_Avoid_: scene edit as a synonym.
 
 **Scene override**:
 An explicit child-scene value that replaces an inherited structured default for that scene. It is distinct from a free-text prompt override.
