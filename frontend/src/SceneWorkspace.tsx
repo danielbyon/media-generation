@@ -104,23 +104,46 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
   const [message, setMessage] = useState("");
   const observedCharacterRevisionVersion = useRef(characterRevisionRefreshVersion);
   const currentProjectIdRef = useRef(projectId);
+  const sceneSelectionInitializedRef = useRef(false);
+  const displayedSceneIdRef = useRef<string | null>(null);
+  const selectedRevisionIdRef = useRef<string | null>(null);
+  const pendingGenerationReceiptsRef = useRef<Array<{
+    receipt: SceneGenerationReceipt;
+    restoreInputs: boolean;
+  }>>([]);
   currentProjectIdRef.current = projectId;
+
+  function applyGenerationInputs(receipt: SceneGenerationReceipt): void {
+    setPromptOverride(receipt.prompt_override ?? "");
+    setSeed(receipt.seed === null || receipt.seed === undefined ? "" : String(receipt.seed));
+    if (receipt.width) setWidth(receipt.width);
+    if (receipt.height) setHeight(receipt.height);
+  }
+
+  function handleGenerationReceipt(receipt: SceneGenerationReceipt, restoreInputs: boolean): void {
+    if (receipt.project_id !== projectId) return;
+    const selectedSceneId = displayedSceneIdRef.current;
+    if (selectedSceneId === null || receipt.scene_id !== selectedSceneId) {
+      pendingGenerationReceiptsRef.current.push({
+        receipt,
+        restoreInputs: restoreInputs && selectedSceneId === null && !sceneSelectionInitializedRef.current,
+      });
+      return;
+    }
+    setHistory((current) => upsertGeneration(current, receipt));
+    if (restoreInputs && receipt.scene_revision_id === selectedRevisionIdRef.current) {
+      applyGenerationInputs(receipt);
+    }
+  }
+
   const recovery = useSceneRecovery({
     projectId,
     csrfToken,
     setError,
     setMessage,
     onSceneSaved: applySavedScene,
-    onGenerationAccepted(receipt) {
-      setPromptOverride(receipt.prompt_override ?? "");
-      setSeed(receipt.seed === null || receipt.seed === undefined ? "" : String(receipt.seed));
-      if (receipt.width) setWidth(receipt.width);
-      if (receipt.height) setHeight(receipt.height);
-      setHistory((current) => upsertGeneration(current, receipt));
-    },
-    onGenerationReconciled(receipt) {
-      setHistory((current) => upsertGeneration(current, receipt));
-    },
+    onGenerationAccepted: (receipt) => handleGenerationReceipt(receipt, true),
+    onGenerationReconciled: (receipt) => handleGenerationReceipt(receipt, false),
     buildGenerationPayload,
   });
   const {
@@ -150,6 +173,15 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     revisions: SceneRevision[],
     generations: SceneGenerationReceipt[],
   ): void {
+    sceneSelectionInitializedRef.current = true;
+    displayedSceneIdRef.current = envelope.scene.scene_id;
+    selectedRevisionIdRef.current = envelope.revision.revision_id;
+    const recoveredReceipts = pendingGenerationReceiptsRef.current.filter(
+      ({ receipt }) => receipt.project_id === projectId && receipt.scene_id === envelope.scene.scene_id,
+    );
+    pendingGenerationReceiptsRef.current = pendingGenerationReceiptsRef.current.filter(
+      ({ receipt }) => receipt.project_id !== projectId || receipt.scene_id !== envelope.scene.scene_id,
+    );
     setSceneEnvelope(envelope);
     setSceneRevisions(revisions);
     setSelectedRevision(envelope.revision);
@@ -157,7 +189,15 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     setDraft(fieldsFromRevision(envelope.revision));
     setCharacterId(envelope.revision.character_binding.character_id);
     setCharacterRevisionId(envelope.revision.character_binding.revision_id);
-    setHistory(generations);
+    setHistory(recoveredReceipts.reduce(
+      (current, { receipt }) => upsertGeneration(current, receipt),
+      generations,
+    ));
+    for (const { receipt, restoreInputs } of recoveredReceipts) {
+      if (restoreInputs && receipt.scene_revision_id === envelope.revision.revision_id) {
+        applyGenerationInputs(receipt);
+      }
+    }
   }
 
   async function refreshScene(sceneId: string): Promise<void> {
@@ -182,6 +222,9 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
           (item) => item.revision_id === firstCharacter.current_revision_id,
         ) ?? characterRevisions[firstCharacter.character_id]?.[0]
       : undefined;
+    sceneSelectionInitializedRef.current = true;
+    displayedSceneIdRef.current = null;
+    selectedRevisionIdRef.current = null;
     setSceneEnvelope(null);
     setSceneRevisions([]);
     setSelectedRevision(null);
@@ -247,6 +290,9 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
                 (item: CharacterRevision) => item.revision_id === firstCharacter.current_revision_id,
               ) ?? revisionMap[firstCharacter.character_id]?.[0]
             : undefined;
+          sceneSelectionInitializedRef.current = true;
+          displayedSceneIdRef.current = null;
+          selectedRevisionIdRef.current = null;
           setSceneEnvelope(null);
           setCharacterId(firstCharacter?.character_id ?? "");
           setCharacterRevisionId(firstRevision?.revision_id ?? "");
@@ -320,6 +366,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
         revisionId,
       );
       if (currentProjectIdRef.current !== requestedProjectId) return;
+      selectedRevisionIdRef.current = detail.revision.revision_id;
       setSelectedRevision(detail.revision);
       setCompiledPrompt(detail.compiled_prompt);
       setDraft(fieldsFromRevision(detail.revision));
@@ -807,14 +854,22 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
             <details className="scene-prompt-preview" open>
               <summary>Effective prompt for the next request</summary>
               <pre data-testid="scene-effective-prompt">
-                {promptOverride === ""
-                  ? compiledPrompt || "No structured prompt text. Add a descriptor or use an exact prompt override."
-                  : promptOverride}
+                {promptOverride !== ""
+                  ? promptOverride
+                  : dirty
+                    ? "The structured draft has not been compiled yet."
+                    : compiledPrompt || "No structured prompt text. Add a descriptor or use an exact prompt override."}
               </pre>
               <p className="muted">
-                {promptOverride === ""
-                  ? "The compiled structured prompt will be submitted."
-                  : "The exact override will be submitted; the saved structured intent is unchanged."}
+                {promptOverride !== ""
+                  ? dirty
+                    ? "The exact override will be submitted after Save & Generate saves this draft."
+                    : "The exact override will be submitted; the saved structured intent is unchanged."
+                  : dirty
+                    ? isNewScene
+                      ? "This new Scene draft is not compiled yet. Save Revision to inspect its prompt before Generate, or use Save & Generate."
+                      : "The saved preview above is for the selected revision, not these unsaved edits. Save Revision to compile and inspect them before Generate, or use Save & Generate."
+                    : "The compiled structured prompt will be submitted."}
               </p>
             </details>
 

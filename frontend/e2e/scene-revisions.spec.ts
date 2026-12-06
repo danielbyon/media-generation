@@ -38,7 +38,7 @@ type MockStudio = {
   operationLookupKeys: string[];
   sceneOperationLookups: number;
   sceneSaves: number;
-  setDurableReceipt: (receipt: Record<string, unknown> | null) => void;
+  setDurableReceipt: (receipt: Record<string, unknown> | null, persistToHistory?: boolean) => void;
 };
 
 async function mockStudio(
@@ -46,6 +46,7 @@ async function mockStudio(
   options: {
     withScene?: boolean;
     withSecondScene?: boolean;
+    withHistoricalRevision?: boolean;
     withSecondProject?: boolean;
     admitOnFirstPost?: boolean;
     rejectSceneReadAfterSave?: boolean;
@@ -56,6 +57,7 @@ async function mockStudio(
     rejectFirstSceneRevisionStatus?: number;
     rejectFirstGenerationStatus?: number;
     fulfillFirstGeneration?: boolean;
+    beforeGenerationSubmit?: () => Promise<void>;
     beforeGenerationOperationLookup?: (lookup: number, operationKey: string) => Promise<void>;
     beforeSceneOperationLookup?: (lookup: number) => Promise<void>;
     beforeSceneRead?: (sceneId: string) => Promise<void>;
@@ -73,7 +75,20 @@ async function mockStudio(
   const generationHistory = new Map<string, Record<string, unknown>[]>();
   const sceneRevisionHistory = new Map<string, Record<string, unknown>[]>();
   for (const envelope of sceneEnvelopes) {
-    sceneRevisionHistory.set(envelope.scene.scene_id, [envelope.revision]);
+    if (options.withHistoricalRevision && envelope.scene.scene_id === "scene-a") {
+      const historicalRevision = {
+        ...envelope.revision,
+        revision_id: "scene-rev-a-historical",
+        revision_number: 1,
+        predecessor_revision_id: null,
+        activity: "earlier activity",
+      };
+      envelope.revision.revision_number = 2;
+      envelope.revision.predecessor_revision_id = historicalRevision.revision_id;
+      sceneRevisionHistory.set(envelope.scene.scene_id, [envelope.revision, historicalRevision]);
+    } else {
+      sceneRevisionHistory.set(envelope.scene.scene_id, [envelope.revision]);
+    }
   }
   const sceneOperations = new Map<string, Record<string, any>>();
   let durableReceipt: Record<string, unknown> | null = null;
@@ -212,6 +227,7 @@ async function mockStudio(
             json: { detail: "The operation key conflicts with stored content" },
           });
       } else if (requests.length === 1 && options.fulfillFirstGeneration) {
+        await options.beforeGenerationSubmit?.();
         durableReceipt = receipt;
         generationHistory.set(sceneId, [receipt]);
         await route.fulfill({ status: 200, json: receipt });
@@ -281,7 +297,12 @@ async function mockStudio(
     operationLookupKeys,
     get sceneOperationLookups() { return sceneOperationLookups; },
     get sceneSaves() { return sceneSaves; },
-    setDurableReceipt(receipt) { durableReceipt = receipt; },
+    setDurableReceipt(receipt, persistToHistory = false) {
+      durableReceipt = receipt;
+      if (persistToHistory && receipt && typeof receipt.scene_id === "string") {
+        generationHistory.set(receipt.scene_id, [receipt]);
+      }
+    },
   };
 }
 
@@ -354,6 +375,12 @@ function seedOperation(
   operationKey: string,
   promptOverride: string | null,
   createdAt = "2026-01-04T00:00:00Z",
+  generationOptions: {
+    seed?: number | null;
+    width?: number;
+    height?: number;
+    includePayload?: boolean;
+  } = {},
 ): Promise<void> {
   const marker = {
     project_id: project.project_id,
@@ -365,11 +392,11 @@ function seedOperation(
   const body = JSON.stringify({
     scene_revision_id: revisionId,
     prompt_override: promptOverride,
-    seed: null,
-    width: 64,
-    height: 64,
+    seed: generationOptions.seed ?? null,
+    width: generationOptions.width ?? 64,
+    height: generationOptions.height ?? 64,
   });
-  return page.addInitScript(({ savedMarker, savedBody }) => {
+  return page.addInitScript(({ savedMarker, savedBody, includePayload }) => {
     const tabIdKey = "media-generation.scene-tab-id";
     const ownerTabId = sessionStorage.getItem(tabIdKey) ?? crypto.randomUUID();
     sessionStorage.setItem(tabIdKey, ownerTabId);
@@ -378,15 +405,56 @@ function seedOperation(
       `media-generation.scene-generation-operation.${savedMarker.project_id}.${savedMarker.operation_key}`,
       JSON.stringify({ ...savedMarker, owner_tab_id: ownerTabId }),
     );
+    if (includePayload) {
+      sessionStorage.setItem(
+        `media-generation.scene-generation-payload.${savedMarker.project_id}.${savedMarker.operation_key}`,
+        JSON.stringify({ ...savedMarker, body: savedBody }),
+      );
+    }
+    sessionStorage.setItem(
+      `media-generation.scene-generation-owner.${savedMarker.project_id}.${savedMarker.operation_key}`,
+      "1",
+    );
+  }, { savedMarker: marker, savedBody: body, includePayload: generationOptions.includePayload !== false });
+}
+
+async function seedCurrentTabOperation(
+  page: Page,
+  sceneId: string,
+  revisionId: string,
+  operationKey: string,
+  payload: {
+    scene_revision_id: string;
+    prompt_override: string | null;
+    seed: number | null;
+    width: number;
+    height: number;
+  },
+): Promise<void> {
+  const marker = {
+    project_id: project.project_id,
+    scene_id: sceneId,
+    scene_revision_id: revisionId,
+    operation_key: operationKey,
+    created_at: new Date().toISOString(),
+  };
+  await page.evaluate(({ savedMarker, savedPayload }) => {
+    const ownerTabId = sessionStorage.getItem("media-generation.scene-tab-id");
+    if (!ownerTabId) throw new Error("The current tab did not register its operation identity.");
+    localStorage.setItem(`media-generation.scene-tab-activity.${ownerTabId}`, String(Date.now()));
+    localStorage.setItem(
+      `media-generation.scene-generation-operation.${savedMarker.project_id}.${savedMarker.operation_key}`,
+      JSON.stringify({ ...savedMarker, owner_tab_id: ownerTabId }),
+    );
     sessionStorage.setItem(
       `media-generation.scene-generation-payload.${savedMarker.project_id}.${savedMarker.operation_key}`,
-      JSON.stringify({ ...savedMarker, body: savedBody }),
+      JSON.stringify({ ...savedMarker, body: JSON.stringify(savedPayload) }),
     );
     sessionStorage.setItem(
       `media-generation.scene-generation-owner.${savedMarker.project_id}.${savedMarker.operation_key}`,
       "1",
     );
-  }, { savedMarker: marker, savedBody: body });
+  }, { savedMarker: marker, savedPayload: payload });
 }
 
 function seedSceneSaveOperation(page: Page): Promise<void> {
@@ -914,6 +982,26 @@ test("rejects whitespace-only prompt overrides before generation submission", as
   expect(studio.requests).toHaveLength(0);
 });
 
+test("does not present a saved compiled prompt as effective after structured edits", async ({ page }) => {
+  await mockStudio(page, { withScene: true });
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  const effectivePrompt = scenes.getByTestId("scene-effective-prompt");
+  const savedCompiledPrompt = await effectivePrompt.textContent();
+  expect(savedCompiledPrompt).toBeTruthy();
+
+  await scenes.getByLabel("Activity").fill("running");
+
+  await expect(scenes.getByText("Unsaved changes", { exact: true })).toBeVisible();
+  await expect(effectivePrompt).toContainText(/not been compiled/i);
+  await expect(effectivePrompt).not.toHaveText(savedCompiledPrompt ?? "");
+  await expect(scenes.getByText(savedCompiledPrompt ?? "", { exact: true })).toHaveCount(1);
+
+  const exactOverride = "  keep this override\n  exactly  ";
+  await scenes.getByLabel(/Exact prompt override/).fill(exactOverride);
+  expect(await effectivePrompt.textContent()).toBe(exactOverride);
+});
+
 test("checks the next owned generation marker after dismissing a conflict", async ({ page }) => {
   const studio = await mockStudio(page, {
     withScene: true,
@@ -1072,6 +1160,163 @@ test("rescans durable markers after the current tab operation clears", async ({ 
   ))).toEqual([]);
 });
 
+test("does not mix a newly discovered other-Scene receipt into current history or inputs", async ({ page }) => {
+  const sceneAPayload = {
+    scene_revision_id: "scene-rev-1",
+    prompt_override: "Scene A owner prompt",
+    seed: 7,
+    width: 128,
+    height: 256,
+  };
+  const otherScenePayload = {
+    scene_revision_id: "scene-rev-b",
+    prompt_override: "other Scene B prompt",
+    seed: 29,
+    width: 512,
+    height: 640,
+  };
+  const otherSceneReceipt = makeReceipt(otherScenePayload, "scene-b");
+  otherSceneReceipt.job_id = "job-other-scene-b";
+  const studio = await mockStudio(page, {
+    withScene: true,
+    withSecondScene: true,
+    fulfillFirstGeneration: true,
+    beforeGenerationSubmit: async () => {
+      await seedCurrentTabOperation(
+        page,
+        "scene-b",
+        "scene-rev-b",
+        "other-scene-b-operation",
+        otherScenePayload,
+      );
+    },
+    beforeGenerationOperationLookup: async (_lookup, operationKey) => {
+      if (operationKey === "other-scene-b-operation") {
+        studio.setDurableReceipt(otherSceneReceipt, true);
+      }
+    },
+  });
+
+  await seedOperation(
+    page,
+    "scene-a",
+    "scene-rev-1",
+    "scene-a-owner-operation",
+    sceneAPayload.prompt_override,
+    "2026-01-03T00:00:00Z",
+    sceneAPayload,
+  );
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.locator("select").first()).toHaveValue("scene-a");
+  await scenes.getByRole("button", { name: "Replay exact request" }).click();
+
+  await expect.poll(() => studio.operationLookupKeys).toContain("other-scene-b-operation");
+  await expect(scenes.getByRole("button", { name: "Generate", exact: true })).toBeEnabled();
+  expect(studio.requests).toHaveLength(1);
+  await expect(scenes.getByLabel(/Exact prompt override/)).toHaveValue("Scene A owner prompt");
+  await expect(scenes.getByLabel("Seed")).toHaveValue("7");
+  await expect(scenes.getByLabel("Width")).toHaveValue("128");
+  await expect(scenes.getByLabel("Height")).toHaveValue("256");
+  const history = scenes.getByRole("region", { name: "Generation history" });
+  await expect(history).toContainText("Scene A owner prompt");
+  await expect(history).not.toContainText("other Scene B prompt");
+});
+
+test("does not restore a receipt over a new Scene draft after the user changes Scenes", async ({ page }) => {
+  const studio = await mockStudio(page, {
+    withScene: true,
+    fulfillFirstGeneration: true,
+    beforeGenerationSubmit: async () => {
+      await page.evaluate(() => {
+        const selector = document.querySelector<HTMLSelectElement>("#scene-selection");
+        if (!selector) throw new Error("The Scene selector was not rendered.");
+        selector.value = "";
+        selector.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await expect(page.getByRole("heading", { name: "New Scene draft" })).toBeVisible();
+      await expect(page.getByRole("region", { name: "Scenes" }).getByLabel("Width")).toHaveValue("64");
+      expect(JSON.parse(studio.requests[0].body)).toMatchObject({
+        prompt_override: "Scene A request prompt",
+        seed: 17,
+        width: 128,
+        height: 256,
+      });
+    },
+  });
+
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.locator("select").first()).toHaveValue("scene-a");
+  await scenes.getByLabel(/Exact prompt override/).fill("Scene A request prompt");
+  await scenes.getByLabel("Seed").fill("17");
+  await scenes.getByLabel("Width").fill("128");
+  await scenes.getByLabel("Height").fill("256");
+
+  await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+
+  await expect(scenes.getByRole("heading", { name: "New Scene draft" })).toBeVisible();
+  await expect(scenes.getByRole("button", { name: "Save & Generate" })).toBeEnabled();
+  expect(JSON.parse(studio.requests[0].body)).toMatchObject({
+    prompt_override: "Scene A request prompt",
+    seed: 17,
+    width: 128,
+    height: 256,
+  });
+  await expect(scenes.getByLabel(/Exact prompt override/)).toHaveValue("");
+  await expect(scenes.getByLabel("Seed")).toHaveValue("");
+  await expect(scenes.getByLabel("Width")).toHaveValue("64");
+  await expect(scenes.getByLabel("Height")).toHaveValue("64");
+
+  await scenes.locator("#scene-selection").selectOption("scene-a");
+  const history = scenes.getByRole("region", { name: "Generation history" });
+  await expect(history).toContainText("Scene A request prompt");
+  await expect(scenes.getByLabel(/Exact prompt override/)).toHaveValue("");
+  await expect(scenes.getByLabel("Seed")).toHaveValue("");
+  await expect(scenes.getByLabel("Width")).toHaveValue("64");
+  await expect(scenes.getByLabel("Height")).toHaveValue("64");
+  expect(studio.requests).toHaveLength(1);
+});
+
+test("does not load generation inputs from a recovered historical revision", async ({ page }) => {
+  const historicalPayload = {
+    scene_revision_id: "scene-rev-a-historical",
+    prompt_override: "historical Scene A prompt",
+    seed: 17,
+    width: 256,
+    height: 384,
+  };
+  const historicalReceipt = makeReceipt(historicalPayload, "scene-a");
+  historicalReceipt.job_id = "job-historical-scene-a";
+  const studio = await mockStudio(page, {
+    withScene: true,
+    withHistoricalRevision: true,
+    beforeGenerationOperationLookup: async () => {
+      studio.setDurableReceipt(historicalReceipt, true);
+    },
+  });
+  await seedOperation(
+    page,
+    "scene-a",
+    "scene-rev-a-historical",
+    "historical-scene-a-operation",
+    historicalPayload.prompt_override,
+    "2026-01-04T00:00:00Z",
+    historicalPayload,
+  );
+
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect.poll(() => studio.operationLookupKeys.length).toBe(1);
+  await expect(scenes.getByRole("button", { name: "Generate", exact: true })).toBeEnabled();
+
+  await expect(scenes.getByLabel(/Exact prompt override/)).toHaveValue("");
+  await expect(scenes.getByLabel("Seed")).toHaveValue("");
+  await expect(scenes.getByLabel("Width")).toHaveValue("64");
+  await expect(scenes.getByLabel("Height")).toHaveValue("64");
+  await expect(scenes.getByRole("region", { name: "Generation history" })).toContainText("historical Scene A prompt");
+});
+
 test("checks closed-tab operations after a rejected Scene save clears its marker", async ({ page }) => {
   const context = page.context();
   const closedTab = await context.newPage();
@@ -1174,6 +1419,58 @@ test("keeps a reconciliation marker when the temporary payload is lost", async (
   await expect(refreshedScenes.getByRole("button", { name: "Generate", exact: true })).toBeEnabled();
   expect(studio.requests).toHaveLength(1);
   expect(await page.evaluate(() => Object.keys(localStorage).filter((key) => key.includes("scene-generation-operation")))).toEqual([]);
+});
+
+test("keeps generation recovery blocked when receipt lookup returns unexpected JSON", async ({ page }) => {
+  const studio = await mockStudio(page, { withScene: true });
+  studio.setDurableReceipt({ unexpected: "receipt response" });
+  await seedOperation(page, "scene-a", "scene-rev-1", "unexpected-receipt-operation", null);
+
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect.poll(() => studio.operationLookups).toBe(1);
+  await expect(scenes.getByRole("button", { name: "Replay exact request" })).toHaveCount(0);
+  await expect(scenes.getByRole("button", { name: "Reconcile missing payload" })).toHaveCount(0);
+  expect(studio.operationLookups).toBeGreaterThan(0);
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((key) =>
+    key.includes("scene-generation-operation"),
+  ))).toHaveLength(1);
+  expect(await page.evaluate(() => Object.keys(sessionStorage).filter((key) =>
+    key.includes("scene-generation-payload"),
+  ))).toHaveLength(1);
+});
+
+test("does not reconcile a missing payload when receipt lookup returns unexpected JSON", async ({ page }) => {
+  const studio = await mockStudio(page, {
+    withScene: true,
+    beforeGenerationOperationLookup: async (lookup) => {
+      if (lookup === 2) studio.setDurableReceipt({ unexpected: "receipt response" });
+    },
+  });
+  await seedOperation(
+    page,
+    "scene-a",
+    "scene-rev-1",
+    "unexpected-missing-payload-operation",
+    null,
+    "2026-01-04T00:00:00Z",
+    { includePayload: false },
+  );
+
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByRole("button", { name: "Reconcile missing payload" })).toBeVisible();
+  await scenes.getByRole("button", { name: "Reconcile missing payload" }).click();
+
+  await expect.poll(() => studio.operationLookups).toBe(2);
+  await expect(scenes.getByRole("button", { name: "Replay exact request" })).toHaveCount(0);
+  await expect(scenes.getByRole("button", { name: "Reconcile missing payload" })).toHaveCount(0);
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((key) =>
+    key.includes("scene-generation-operation"),
+  ))).toHaveLength(1);
+  expect(await page.evaluate(() => Object.keys(sessionStorage).filter((key) =>
+    key.includes("scene-generation-payload"),
+  ))).toHaveLength(0);
 });
 
 test("uses the durable receipt after refresh instead of submitting again", async ({ page }) => {

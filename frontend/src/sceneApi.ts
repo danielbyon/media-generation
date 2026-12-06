@@ -300,6 +300,15 @@ export async function listSceneGenerations(
   return value.map((item) => item as SceneGenerationReceipt);
 }
 
+function parseDurableGenerationReceipt(value: unknown): SceneGenerationReceipt {
+  if (
+    !isRecord(value) ||
+    value.durable_admission !== true ||
+    typeof value.status !== "string"
+  ) throw new Error("The server returned an invalid generation receipt.");
+  return value as SceneGenerationReceipt;
+}
+
 export async function getSceneGenerationOperation(
   projectId: string,
   operationKey: string,
@@ -307,8 +316,8 @@ export async function getSceneGenerationOperation(
   const value = await requestJson(
     `/api/projects/${encodeURIComponent(projectId)}/generation-operations/${encodeURIComponent(operationKey)}`,
   );
-  if (!isRecord(value)) throw new Error("The server returned an invalid generation receipt.");
-  return value as SceneGenerationReceipt | { status: "absent" };
+  if (isRecord(value) && value.status === "absent") return { status: "absent" };
+  return parseDurableGenerationReceipt(value);
 }
 
 export async function submitSceneGeneration(
@@ -326,8 +335,7 @@ export async function submitSceneGeneration(
       body,
     },
   );
-  if (!isRecord(value)) throw new Error("The server returned an invalid generation receipt.");
-  return value as SceneGenerationReceipt;
+  return parseDurableGenerationReceipt(value);
 }
 
 function sceneOperationTabId(): string {
