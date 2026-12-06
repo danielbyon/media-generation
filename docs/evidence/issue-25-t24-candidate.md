@@ -47,7 +47,7 @@ The store requires schema version 15. It rejects a version-14 database without m
 | Focused Python acceptance tests | Passed: 166 tests across Scene, generation binding, prompt override, adapter and Metal modules. |
 | Branch-aware coverage for changed backend modules | 77% combined statement and branch coverage across `domain.py` (83%), `scene_service.py` (97%), `scenes.py` (84%) and `web.py` (72%). This measures whole-module coverage for the focused test set, not only changed lines. Frontend coverage was not measured. |
 | `git diff --check` | Passed after the final evidence update. |
-| Prior hosted GitHub Actions | The [`Python tests` workflow](https://github.com/danielbyon/media-generation/actions/runs/47618621278) passed `web`, `test (ubuntu-24.04)` and `test (macos-latest)` on commit `562285a77e6e9b9b77ea154cd78b92f3226a2084`. Final-correction CI will be recorded after the push. |
+| Hosted GitHub Actions | The [`Python tests` workflow, run #140](https://github.com/danielbyon/media-generation/actions/runs/47630659730) passed `web`, `test (ubuntu-24.04)` and `test (macos-latest)` on application correction commit `25549473023978d29fd5e459290f83d7f8e2f589`. That run includes the F10–F12 source, browser regressions and generated bundle. |
 
 No physical Metal or model qualification was performed. Saving a SceneRevision records creative intent; it does not accept the generated image.
 
