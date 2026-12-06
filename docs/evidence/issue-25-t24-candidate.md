@@ -46,6 +46,7 @@ The store requires schema version 15. It rejects a version-14 database without m
 | Focused Python acceptance tests | Passed: 166 tests across Scene, generation binding, prompt override, adapter and Metal modules. |
 | Branch-aware coverage for changed backend modules | 77% combined statement and branch coverage across `domain.py` (83%), `scene_service.py` (97%), `scenes.py` (84%) and `web.py` (72%). This measures whole-module coverage for the focused test set, not only changed lines. Frontend coverage was not measured. |
 | `git diff --check` | Passed after the final evidence update. |
+| Hosted GitHub Actions | Passed on commit `562285a77e6e9b9b77ea154cd78b92f3226a2084`, the 26-path correction commit on top of reviewed PR head `45464069847dc277612c94ee67443b616223fc69`. The [`Python tests` workflow](https://github.com/danielbyon/media-generation/actions/runs/47618621278) passed `web`, `test (ubuntu-24.04)` and `test (macos-latest)`. This follow-up changes only this evidence file; no application files or generated assets have changed since that run. |
 
 No physical Metal or model qualification was performed. Saving a SceneRevision records creative intent; it does not accept the generated image.
 
@@ -98,7 +99,7 @@ The remaining acceptance gaps named in the handoff also have focused tests: `tes
 | TAC-8 | PASS | `test_scene_web_api.py` and `test_web_persistence.py` cover authenticated Project APIs and protected artifact access. |
 | TAC-9 | PASS | `test_store_schema.py` verifies schema 15 initialization and unchanged refusal of incompatible schema-14 databases. |
 | TAC-10 | PASS | The correction candidate passed `make check` (2,638 passed, 5 skipped) and `make frontend-check` (51 installed-wheel browser tests). Focused branch-aware coverage was measured for the four changed backend modules. |
-| TAC-11 | PARTIAL | The independent ChatGPT review covered the pre-correction commit. Local Cubic findings about cross-tab markers, closed-tab recovery, Save & Generate coordination, Project switches, malformed metadata and whitespace-only prompt overrides have been addressed with per-tab ownership, a scoped activity lease, a coordinator hook, Project-scoped workspaces, receipt-shape checks, a marker rescan, shared client validation and conflict/rejection rescans. The final local Cubic review found no issues; earlier disputed feedback is recorded in Section 6. Hosted CI is pending publication; no hosted review was requested. |
+| TAC-11 | PARTIAL | The independent ChatGPT review covered the pre-correction commit. Local Cubic findings about cross-tab markers, closed-tab recovery, Save & Generate coordination, Project switches, malformed metadata and whitespace-only prompt overrides have been addressed with per-tab ownership, a scoped activity lease, a coordinator hook, Project-scoped workspaces, receipt-shape checks, a marker rescan, shared client validation and conflict/rejection rescans. The final local Cubic review found no issues; earlier disputed feedback is recorded in Section 6. The `Python tests` workflow passed all three jobs on commit `562285a77e6e9b9b77ea154cd78b92f3226a2084`. The corrected PR has not received a second independent ChatGPT review; no hosted review was requested. |
 
 Coverage is 77% across the four changed backend modules when statements and branches are counted. The focused run does not represent whole-repository or frontend coverage. The plan's 90% coverage aim is not a merge gate.
 
@@ -147,7 +148,7 @@ The independent ChatGPT review examined pre-correction commit `45464069847dc2776
 
 - `sessionStorage` survives refresh but not tab closure or browser termination. If the payload is lost, the metadata marker remains for explicit reconciliation. An abrupt exit that skips `pagehide` can delay discovery in another tab until the 60-second activity lease expires.
 - Existing schema-14 databases are rejected without modification. Provision schema 15 separately; do not reset the database without owner authorization.
-- PAC-4 remains partial: the workspace does not show the contents of an applicable backend template. TAC-11 remains partial because the corrected PR has not received a second independent ChatGPT review, the earlier Cubic P1 and serial-recovery P2 are disputed as above, and hosted CI has not started.
+- PAC-4 remains partial because the workspace does not show the contents of an applicable backend template. TAC-11 remains partial because the corrected PR has not received a second independent ChatGPT review. Earlier disputed Cubic findings are recorded above. The `Python tests` workflow passed on commit `562285a77e6e9b9b77ea154cd78b92f3226a2084`; no hosted review was requested.
 - Physical Metal inference, model installation and pixel-level acceptance were not performed. Metal/model qualification remains assigned to Issue #69.
 
 ## 7. Correction-delta path inventory
