@@ -18,6 +18,7 @@ import type { SceneMutationRecoverySnapshot } from "./useSceneMutationRecovery";
 
 type Callbacks = {
   projectId: string;
+  activeSceneId: string | null;
   csrfToken: string;
   setError: Dispatch<SetStateAction<string>>;
   setMessage: Dispatch<SetStateAction<string>>;
@@ -36,6 +37,7 @@ export function useSceneRecovery(callbacks: Callbacks) {
 
   const generation = useSceneGenerationRecovery({
     projectId: callbacks.projectId,
+    activeSceneId: callbacks.activeSceneId,
     csrfToken: callbacks.csrfToken,
     setError: callbacks.setError,
     setMessage: callbacks.setMessage,

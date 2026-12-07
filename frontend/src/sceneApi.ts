@@ -59,6 +59,20 @@ export type SceneGenerationPayload = {
 export type SceneGenerationReceipt = {
   durable_admission?: boolean;
   status: string;
+  execution_status?: string;
+  dispatch_state?: string;
+  admission_decision?: string | null;
+  dispatch_reason_code?: string | null;
+  dispatch_reason?: string | null;
+  actionable_reason?: string | null;
+  operator_action_required?: boolean;
+  resource_state?: string | null;
+  worker_state?: string | null;
+  worker_status?: string | null;
+  worker_reason_code?: string | null;
+  worker_actionable_reason?: string | null;
+  worker_operator_action_required?: boolean;
+  operation_key?: string;
   project_id?: string;
   scene_id?: string;
   scene_revision_id?: string;
@@ -72,6 +86,7 @@ export type SceneGenerationReceipt = {
   seed?: number | null;
   width?: number;
   height?: number;
+  execution_provenance?: SceneGenerationProvenance;
 };
 
 export type SceneGenerationMarker = {
@@ -80,6 +95,10 @@ export type SceneGenerationMarker = {
   scene_revision_id: string;
   operation_key: string;
   created_at: string;
+  durable_admission?: boolean;
+  request_id?: string;
+  job_id?: string;
+  request_digest?: string;
 };
 
 export type StoredSceneGeneration = SceneGenerationMarker & {
@@ -121,6 +140,57 @@ export type SceneRuntimeInfo = {
   adapter_id: string;
   display_name: string;
   backend_prompt_template: "none" | "adapter-managed";
+  applicable_prompt_transformation: "identity" | "adapter-managed";
+  configuration_identity: {
+    candidate_id: string | null;
+    configuration_sha256: string;
+  };
+  workload_limits: {
+    min_width: number;
+    max_width: number;
+    min_height: number;
+    max_height: number;
+    dimension_multiple: number;
+    supports_references: boolean;
+    max_references: number;
+    supports_editing: boolean;
+    max_source_images: number;
+    supported_operations: string[];
+    operation_reference_roles?: Record<string, string[]>;
+  };
+};
+
+export type SceneGenerationProvenance = {
+  compiled_prompt?: string;
+  prompt_override?: string | null;
+  effective_pre_transform_prompt?: string;
+  attempts?: Array<{
+    attempt_id?: string;
+    attempt_number?: number;
+    status?: string;
+    backend_prompt_transformation?: string | null;
+    model_facing_prompt?: string | null;
+    ordered_inputs?: Array<{
+      artifact_id: string;
+      role: string;
+      sha256: string;
+    }>;
+    output?: SceneGenerationOutput | null;
+  }>;
+  output?: SceneGenerationOutput | null;
+};
+
+export type SceneGenerationOutput = {
+  artifact_id: string;
+  attempt_id?: string;
+  output_slot_id?: string;
+  sha256: string;
+  media_type?: string;
+  format?: string;
+  width?: number;
+  height?: number;
+  integrity_status: string;
+  integrity_checked_at?: string | null;
 };
 
 const OPERATION_PREFIX = "media-generation.scene-generation-operation.";
@@ -279,12 +349,46 @@ export async function getSceneRuntimeInfo(projectId: string): Promise<SceneRunti
   const value = await requestJson(
     `/api/projects/${encodeURIComponent(projectId)}/scene-runtime`,
   );
+  if (!isRecord(value)) {
+    throw new Error("The server returned invalid Scene runtime information.");
+  }
+  const identity = value.configuration_identity;
+  const limits = value.workload_limits;
+  const integerLimits = [
+    "min_width",
+    "max_width",
+    "min_height",
+    "max_height",
+    "dimension_multiple",
+    "max_references",
+    "max_source_images",
+  ];
   if (
-    !isRecord(value) ||
     typeof value.adapter_id !== "string" ||
     typeof value.display_name !== "string" ||
     (value.backend_prompt_template !== "none" &&
-      value.backend_prompt_template !== "adapter-managed")
+      value.backend_prompt_template !== "adapter-managed") ||
+    (value.applicable_prompt_transformation !== "identity" &&
+      value.applicable_prompt_transformation !== "adapter-managed") ||
+    !isRecord(identity) ||
+    (identity.candidate_id !== null &&
+      (typeof identity.candidate_id !== "string" ||
+        !/^sha256:[0-9a-f]{64}$/.test(identity.candidate_id))) ||
+    typeof identity.configuration_sha256 !== "string" ||
+    !/^sha256:[0-9a-f]{64}$/.test(identity.configuration_sha256) ||
+    !isRecord(limits) ||
+    integerLimits.some((key) => !Number.isSafeInteger(limits[key])) ||
+    typeof limits.supports_references !== "boolean" ||
+    typeof limits.supports_editing !== "boolean" ||
+    !Array.isArray(limits.supported_operations) ||
+    !limits.supported_operations.every((operation) => typeof operation === "string")
+  ) throw new Error("The server returned invalid Scene runtime information.");
+  if (
+    limits.operation_reference_roles !== undefined &&
+    (!isRecord(limits.operation_reference_roles) ||
+      !Object.values(limits.operation_reference_roles).every(
+        (roles) => Array.isArray(roles) && roles.every((role) => typeof role === "string"),
+      ))
   ) throw new Error("The server returned invalid Scene runtime information.");
   return value as SceneRuntimeInfo;
 }
@@ -297,24 +401,41 @@ export async function listSceneGenerations(
     `/api/projects/${encodeURIComponent(projectId)}/scenes/${encodeURIComponent(sceneId)}/generations`,
   );
   if (!Array.isArray(value)) throw new Error("The server returned an invalid generation history.");
-  return value.map((item) => item as SceneGenerationReceipt);
+  return value.map(parseDurableGenerationReceipt);
 }
 
 function parseDurableGenerationReceipt(value: unknown): SceneGenerationReceipt {
   if (
     !isRecord(value) ||
     value.durable_admission !== true ||
-    typeof value.status !== "string"
+    typeof value.status !== "string" ||
+    typeof value.operation_key !== "string"
   ) throw new Error("The server returned an invalid generation receipt.");
-  return value as SceneGenerationReceipt;
+  if (
+    value.execution_status !== undefined &&
+    typeof value.execution_status !== "string"
+  ) throw new Error("The server returned an invalid generation receipt.");
+  if (
+    value.execution_provenance !== undefined &&
+    !isRecord(value.execution_provenance)
+  ) throw new Error("The server returned an invalid generation receipt.");
+  return {
+    ...value,
+    execution_status:
+      typeof value.execution_status === "string"
+        ? value.execution_status
+        : value.status,
+  } as SceneGenerationReceipt;
 }
 
 export async function getSceneGenerationOperation(
   projectId: string,
   operationKey: string,
+  signal?: AbortSignal,
 ): Promise<SceneGenerationReceipt | { status: "absent" }> {
   const value = await requestJson(
     `/api/projects/${encodeURIComponent(projectId)}/generation-operations/${encodeURIComponent(operationKey)}`,
+    { signal },
   );
   if (isRecord(value) && value.status === "absent") return { status: "absent" };
   return parseDurableGenerationReceipt(value);
@@ -476,6 +597,21 @@ export function readSceneGenerationMarker(projectId: string): SceneGenerationMar
           typeof value.created_at !== "string" ||
           Number.isNaN(Date.parse(value.created_at))
         ) continue;
+        const hasRequestIdentity =
+          value.request_id !== undefined ||
+          value.job_id !== undefined ||
+          value.request_digest !== undefined;
+        if (
+          hasRequestIdentity &&
+          (
+            typeof value.request_id !== "string" ||
+            !value.request_id ||
+            typeof value.job_id !== "string" ||
+            !value.job_id ||
+            typeof value.request_digest !== "string" ||
+            !/^[0-9a-f]{64}$/.test(value.request_digest)
+          )
+        ) continue;
         if (
           !ownedOperationKeys.has(operationKey) &&
           isSceneTabActive(value.owner_tab_id)
@@ -486,6 +622,12 @@ export function readSceneGenerationMarker(projectId: string): SceneGenerationMar
           scene_revision_id: value.scene_revision_id,
           operation_key: value.operation_key,
           created_at: value.created_at,
+          durable_admission: value.durable_admission === true,
+          ...(typeof value.request_id === "string" ? { request_id: value.request_id } : {}),
+          ...(typeof value.job_id === "string" ? { job_id: value.job_id } : {}),
+          ...(typeof value.request_digest === "string" && /^[0-9a-f]{64}$/.test(value.request_digest)
+            ? { request_digest: value.request_digest }
+            : {}),
         });
       } catch {
         continue;
@@ -543,6 +685,62 @@ export function readSceneGenerationPayload(
     return { ...marker, body: value.body };
   } catch {
     return null;
+  }
+}
+
+export function markSceneGenerationAdmitted(
+  marker: SceneGenerationMarker,
+  receipt: SceneGenerationReceipt,
+): SceneGenerationMarker {
+  if (
+    receipt.operation_key !== marker.operation_key ||
+    receipt.project_id !== marker.project_id ||
+    receipt.scene_id !== marker.scene_id ||
+    receipt.scene_revision_id !== marker.scene_revision_id ||
+    typeof receipt.request_id !== "string" ||
+    !receipt.request_id ||
+    typeof receipt.job_id !== "string" ||
+    !receipt.job_id ||
+    typeof receipt.request_digest !== "string" ||
+    !/^[0-9a-f]{64}$/.test(receipt.request_digest)
+  ) return marker;
+  const admitted = {
+    ...marker,
+    durable_admission: true,
+    request_id: receipt.request_id,
+    job_id: receipt.job_id,
+    request_digest: receipt.request_digest,
+  };
+  try {
+    const key = operationStorageKey(marker.project_id, marker.operation_key);
+    const raw = window.localStorage.getItem(key);
+    const stored: unknown = raw === null ? null : JSON.parse(raw);
+    if (
+      !isRecord(stored) ||
+      stored.operation_key !== marker.operation_key ||
+      stored.project_id !== marker.project_id ||
+      stored.scene_id !== marker.scene_id ||
+      stored.scene_revision_id !== marker.scene_revision_id ||
+      (typeof stored.request_id === "string" && stored.request_id !== receipt.request_id) ||
+      (typeof stored.job_id === "string" && stored.job_id !== receipt.job_id) ||
+      (typeof stored.request_digest === "string" && stored.request_digest !== receipt.request_digest)
+    ) return marker;
+    window.localStorage.setItem(
+      key,
+      JSON.stringify({ ...stored, ...admitted, durable_admission: true }),
+    );
+    return admitted;
+  } catch {
+    return marker;
+  }
+}
+
+export function clearSceneGenerationPayload(marker: SceneGenerationMarker): void {
+  try {
+    window.sessionStorage.removeItem(payloadStorageKey(marker));
+    markSceneTabActive(sceneOperationTabId());
+  } catch {
+    // The operation marker stays available if session storage is unavailable.
   }
 }
 

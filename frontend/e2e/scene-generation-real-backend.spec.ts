@@ -83,7 +83,9 @@ test("installed wheel saves and reopens a Scene generation with its exact prompt
   await expect(scenes.getByRole("list", { name: "Pinned CharacterRevision attributes" }))
     .toContainText("Species: Silver fox · Unlocked");
   await expect(scenes.getByText("Active adapter: Deterministic CPU test adapter")).toBeVisible();
-  await expect(scenes.getByText(/No backend prompt template applies/)).toBeVisible();
+  await expect(
+    scenes.getByText("The adapter sends the effective prompt unchanged."),
+  ).toBeVisible();
 
   await scenes.getByLabel("Activity").fill("walking beside a river");
   const overrideEditor = scenes.getByLabel(/Exact prompt override/);

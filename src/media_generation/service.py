@@ -9,7 +9,7 @@ import os
 import sqlite3
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -30,7 +30,11 @@ from .admission import (
     parse_admission_profile,
     parse_workload_demand,
 )
-from .admission_store import AdmissionInspection, PendingAdmission
+from .admission_store import (
+    AdmissionEvidenceMismatchError,
+    AdmissionInspection,
+    PendingAdmission,
+)
 from .character_service import CharacterProfileService
 from .domain import (
     GenerationArtifact,
@@ -107,6 +111,77 @@ from .images import ImageInfo, open_approved_source, copy_source
 from .publication import PublicationManager, Checkpoint
 
 MAX_REFERENCE_IMAGE_BYTES = 32 * 1024 * 1024
+
+
+class ExecutionClaimControl:
+    """Coordinate one web worker claim with bounded application shutdown."""
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._stopping = threading.Event()
+        self._claim_in_progress = threading.Event()
+        self._active_claim: ExecutionClaim | None = None
+
+    @property
+    def is_stopping(self) -> bool:
+        """Return whether shutdown has closed the worker to new claims."""
+        return self._stopping.is_set()
+
+    @property
+    def has_unsettled_claim(self) -> bool:
+        """Return whether claim creation or an owned attempt is still in flight."""
+        return self._claim_in_progress.is_set() or self._active_claim is not None
+
+    def request_stop(self) -> None:
+        """Close the claim gate immediately without waiting for an in-flight claim."""
+        self._stopping.set()
+
+    def claim(
+        self, create_claim: Callable[[], ExecutionClaim | None]
+    ) -> ExecutionClaim | None:
+        """Make and record a claim under the same lock used by shutdown."""
+        self._claim_in_progress.set()
+        try:
+            with self._condition:
+                if self._stopping.is_set():
+                    return None
+                if self._active_claim is not None:
+                    raise RuntimeError("web worker already owns an execution claim")
+                claim = create_claim()
+                if claim is not None:
+                    self._active_claim = claim
+                self._condition.notify_all()
+                return claim
+        finally:
+            self._claim_in_progress.clear()
+            with self._condition:
+                self._condition.notify_all()
+
+    def settled(self, claim: ExecutionClaim) -> None:
+        """Clear only the exact claim whose work has returned to the worker."""
+        identity = (claim.job_id, claim.attempt_id, claim.owner_id, claim.claim_epoch)
+        with self._condition:
+            active = self._active_claim
+            if active is not None and identity == (
+                active.job_id,
+                active.attempt_id,
+                active.owner_id,
+                active.claim_epoch,
+            ):
+                self._active_claim = None
+            self._condition.notify_all()
+
+    def stop_claims(
+        self, *, timeout: float
+    ) -> tuple[bool, ExecutionClaim | None]:
+        """Close claim admission and observe the owner within the time budget."""
+        self.request_stop()
+        if not self._condition.acquire(timeout=max(0.0, timeout)):
+            return False, None
+        try:
+            return True, self._active_claim
+        finally:
+            self._condition.release()
 
 
 @dataclass(frozen=True, slots=True)
@@ -697,10 +772,122 @@ class GenerationService:
             raise InputValidationError("worker limit must be a positive integer")
         return self._run_jobs(limit=limit, job_id=None)
 
+    def work_web_queue(
+        self,
+        *,
+        workload_demand: WorkloadDemand | None,
+        claim_control: ExecutionClaimControl,
+    ) -> dict[str, object]:
+        """Run one queue item using the web profile and shutdown claim gate."""
+        if not isinstance(claim_control, ExecutionClaimControl):
+            raise TypeError("claim_control must be an ExecutionClaimControl")
+        if self._admission_profile is None:
+            if workload_demand is not None or not is_lightweight_cpu_adapter(self.adapter):
+                raise InputValidationError(
+                    "web queue requires the selected profile and workload demand"
+                )
+        elif not isinstance(workload_demand, WorkloadDemand):
+            raise InputValidationError(
+                "web queue requires the selected profile and workload demand"
+            )
+        return self._run_jobs(
+            limit=1,
+            job_id=None,
+            _web_selection=True,
+            _web_workload_demand=workload_demand,
+            _claim_control=claim_control,
+        )
+
+    def web_dispatch_status(
+        self, job_id: str, workload_demand: WorkloadDemand | None
+    ) -> dict[str, object]:
+        """Return the compatibility assessment used by web queue claims."""
+        _, status = self.web_dispatch_snapshot(job_id, workload_demand)
+        return status
+
+    def web_dispatch_snapshot(
+        self, job_id: str, workload_demand: WorkloadDemand | None
+    ) -> tuple[str | None, dict[str, object]]:
+        """Read current job status and queue compatibility together."""
+        if self._admission_profile is None:
+            if workload_demand is not None or not is_lightweight_cpu_adapter(self.adapter):
+                return None, {
+                    "dispatch_state": "attention_required",
+                    "admission_decision": None,
+                    "reason_code": "selected_admission_missing",
+                    "reason": "Configure the selected admission profile and workload demand before dispatching.",
+                    "actionable_reason": "Configure the selected admission profile and workload demand before dispatching.",
+                    "operator_action_required": True,
+                }
+        elif not isinstance(workload_demand, WorkloadDemand):
+            return None, {
+                "dispatch_state": "attention_required",
+                "admission_decision": None,
+                "reason_code": "selected_demand_invalid",
+                "reason": "Configure a valid workload demand before dispatching.",
+                "actionable_reason": "Configure a valid workload demand before dispatching.",
+                "operator_action_required": True,
+            }
+        try:
+            _, configuration_json, _, privacy_json = self._current_privacy_snapshot()
+            return self._store.web_claim_dispatch_status(
+                job_id,
+                selected_adapter_id=self.adapter.adapter_id,
+                selected_adapter_configuration_json=configuration_json,
+                selected_privacy_compliance_json=privacy_json,
+                selected_output_directory=str(self.output_directory),
+                selected_containment_contract=trusted_containment_contract(self.adapter),
+                selected_profile_fingerprint=(
+                    None
+                    if self._admission_profile is None
+                    else self._admission_profile.fingerprint
+                ),
+                selected_workload_demand_json=(
+                    None if workload_demand is None else _canonical_json(workload_demand.to_dict())
+                ),
+                allow_not_required=is_lightweight_cpu_adapter(self.adapter),
+            )
+        except (AdmissionEvidenceMismatchError, ValueError, RuntimeError, sqlite3.Error):
+            return None, {
+                "dispatch_state": "attention_required",
+                "admission_decision": None,
+                "reason_code": "claim_evidence_unavailable",
+                "reason": "Inspect the saved claim evidence and reconcile it before dispatching.",
+                "actionable_reason": "Inspect the saved claim evidence and reconcile it before dispatching.",
+                "operator_action_required": True,
+            }
+
+    def web_dispatch_state(
+        self, job_id: str, workload_demand: WorkloadDemand | None
+    ) -> str:
+        """Return the derived dispatch state for existing status consumers."""
+        status = self.web_dispatch_status(job_id, workload_demand)
+        if (
+            status.get("reason_code") == "job_not_found"
+            and self._admission_profile is None
+            and workload_demand is None
+            and is_lightweight_cpu_adapter(self.adapter)
+        ):
+            return "waiting"
+        return str(status["dispatch_state"])
+
     def cancel(self, job_id: str) -> dict[str, object]:
         """Fence queued or active work and report whether it can continue."""
         outcome = self._store.cancel_execution(job_id, _now())
         return {"job_id": job_id, "outcome": outcome}
+
+    def cancel_claim(self, claim: ExecutionClaim) -> dict[str, object]:
+        """Cancel only the exact attempt currently owned by the web worker."""
+        if not isinstance(claim, ExecutionClaim):
+            raise TypeError("claim must be an ExecutionClaim")
+        outcome = self._store.cancel_execution(
+            claim.job_id,
+            _now(),
+            expected_attempt_id=claim.attempt_id,
+            expected_owner_id=claim.owner_id,
+            expected_claim_epoch=claim.claim_epoch,
+        )
+        return {"job_id": claim.job_id, "outcome": outcome}
 
     def retry(self, job_id: str) -> SubmissionResult:
         """Acknowledge or requeue only a bounded, already-authorized retry."""
@@ -944,6 +1131,9 @@ class GenerationService:
         limit: int,
         job_id: str | None,
         _failures: list[Exception] | None = None,
+        _web_workload_demand: WorkloadDemand | None = None,
+        _web_selection: bool = False,
+        _claim_control: ExecutionClaimControl | None = None,
     ) -> dict[str, object]:
         with self._resource_lock() as locked:
             if not locked:
@@ -973,19 +1163,41 @@ class GenerationService:
                     privacy_compliance_json,
                 ) = self._current_privacy_snapshot()
                 timestamp = _now()
-                claim = self._store.claim_next_execution(
-                    attempt_id=_new_id("att"),
-                    owner_id=_new_id("worker"),
-                    adapter_id=self.adapter.adapter_id,
-                    adapter_configuration_json=adapter_configuration_json,
-                    privacy_compliance_json=privacy_compliance_json,
-                    resolved_output_directory=str(self.output_directory),
-                    process_contained=trusted_containment_contract(self.adapter) is not None,
-                    containment_contract=trusted_containment_contract(self.adapter),
-                    timestamp=timestamp,
-                    lease_expires_at=_lease_deadline(self._lease),
-                    job_id=job_id,
-                    allow_not_required=is_lightweight_cpu_adapter(self.adapter),
+                claim_arguments: dict[str, object] = {
+                    "attempt_id": _new_id("att"),
+                    "owner_id": _new_id("worker"),
+                    "adapter_id": self.adapter.adapter_id,
+                    "adapter_configuration_json": adapter_configuration_json,
+                    "privacy_compliance_json": privacy_compliance_json,
+                    "resolved_output_directory": str(self.output_directory),
+                    "process_contained": trusted_containment_contract(self.adapter) is not None,
+                    "containment_contract": trusted_containment_contract(self.adapter),
+                    "timestamp": timestamp,
+                    "lease_expires_at": _lease_deadline(self._lease),
+                    "job_id": job_id,
+                    "allow_not_required": is_lightweight_cpu_adapter(self.adapter),
+                }
+                if _web_selection:
+                    claim_arguments["web_selection"] = True
+                if _web_workload_demand is not None:
+                    if self._admission_profile is None:
+                        raise InputValidationError(
+                            "web claim selection requires an admission profile"
+                        )
+                    claim_arguments.update(
+                        selected_profile_fingerprint=self._admission_profile.fingerprint,
+                        selected_workload_demand_json=_canonical_json(
+                            _web_workload_demand.to_dict()
+                        ),
+                    )
+
+                def create_claim() -> ExecutionClaim | None:
+                    return self._store.claim_next_execution(**claim_arguments)
+
+                claim = (
+                    _claim_control.claim(create_claim)
+                    if _claim_control is not None
+                    else create_claim()
                 )
                 if claim is None:
                     break
@@ -993,34 +1205,40 @@ class GenerationService:
                 processed_claims.add(
                     (claim.job_id, claim.attempt_id, claim.owner_id)
                 )
-                failure = self._execute_claim(claim)
-                if failure is not None and _failures is not None:
-                    _failures.append(failure)
-                # Snapshot each claim before another retry can replace the
-                # current job state. A later success must not erase a failed
-                # attempt from the worker's observable batch outcome.
-                snapshot = self._store.get_provenance(claim.job_id)
-                attempt = next(
-                    item for item in snapshot["attempts"]
-                    if item["attempt_id"] == claim.attempt_id
-                )
-                resource = self._store.resource_snapshot()
-                outcome = {
-                    "job_id": claim.job_id,
-                    "attempt_id": claim.attempt_id,
-                    "status": attempt["status"],
-                    "execution_status": snapshot["status"],
-                    "failure_class": attempt["failure_class"],
-                    "termination_proven": attempt["termination_proven"],
-                }
-                if (
-                    resource.get("job_id") == claim.job_id
-                    and resource.get("attempt_id") == claim.attempt_id
-                    and resource.get("owner_id") == claim.owner_id
-                ):
-                    outcome["resource_state"] = resource["state"]
-                    outcome["resource_reason"] = resource["reason"]
-                outcomes.append(outcome)
+                try:
+                    if _claim_control is not None and _claim_control.is_stopping:
+                        self.cancel_claim(claim)
+                    failure = self._execute_claim(claim)
+                    if failure is not None and _failures is not None:
+                        _failures.append(failure)
+                    # Snapshot each claim before another retry can replace the
+                    # current job state. A later success must not erase a failed
+                    # attempt from the worker's observable batch outcome.
+                    snapshot = self._store.get_provenance(claim.job_id)
+                    attempt = next(
+                        item for item in snapshot["attempts"]
+                        if item["attempt_id"] == claim.attempt_id
+                    )
+                    resource = self._store.resource_snapshot()
+                    outcome = {
+                        "job_id": claim.job_id,
+                        "attempt_id": claim.attempt_id,
+                        "status": attempt["status"],
+                        "execution_status": snapshot["status"],
+                        "failure_class": attempt["failure_class"],
+                        "termination_proven": attempt["termination_proven"],
+                    }
+                    if (
+                        resource.get("job_id") == claim.job_id
+                        and resource.get("attempt_id") == claim.attempt_id
+                        and resource.get("owner_id") == claim.owner_id
+                    ):
+                        outcome["resource_state"] = resource["state"]
+                        outcome["resource_reason"] = resource["reason"]
+                    outcomes.append(outcome)
+                finally:
+                    if _claim_control is not None:
+                        _claim_control.settled(claim)
             if processed == 0:
                 return {"status": "idle", "processed": 0}
             resource = self._store.resource_snapshot()
@@ -2056,6 +2274,10 @@ class GenerationService:
         """Read a generation receipt only through its saved scene Project binding."""
         return self._store.get_scene_generation_operation(project_id, operation_key)
 
+    def get_scene_generation_operation_key(self, job_id: str) -> str:
+        """Return the operation identity bound to a persisted generation job."""
+        return self._store.get_scene_generation_operation_key(job_id)
+
     def list_scene_generations(
         self, project_id: str, scene_id: str
     ) -> tuple[tuple[GenerationRequestRecord, GenerationJob], ...]:
@@ -2132,6 +2354,197 @@ class GenerationService:
                 f"backend execution evidence not found for job {job_id}"
             )
         return record
+
+    def get_scene_generation_provenance(self, job_id: str) -> dict[str, object]:
+        """Project authenticated Scene provenance without launch secrets.
+
+        Legacy Metal diagnostics stay readable. Generic markers do not prove
+        principal computation.
+
+        Each attempt uses its own validated backend record when available.
+        The projection excludes command arguments, environment values,
+        executable paths, and raw diagnostic streams.
+        Legacy version 1 Metal summaries remain readable but do not prove
+        principal computation from a generic operation marker.
+        """
+        snapshot = self._store.get_provenance(job_id)
+        request = snapshot.get("request")
+        if not isinstance(request, dict):
+            raise BackendEvidenceError("generation provenance has no request snapshot")
+        compiled_prompt = request.get("prompt")
+        override = request.get("prompt_override")
+        effective_prompt = compiled_prompt if override is None else override
+        if not isinstance(compiled_prompt, str) or not isinstance(effective_prompt, str):
+            raise BackendEvidenceError("generation provenance prompt snapshot is malformed")
+
+        request_ids = request.get("reference_ids", [])
+        request_roles = request.get("reference_roles", [])
+        attempts_value = snapshot.get("attempts", [])
+        if not isinstance(request_ids, list) or not isinstance(attempts_value, list):
+            raise BackendEvidenceError("generation provenance lists are malformed")
+
+        attempts: list[dict[str, object]] = []
+        for attempt in attempts_value:
+            if not isinstance(attempt, dict) or not isinstance(attempt.get("attempt_id"), str):
+                raise BackendEvidenceError("generation attempt identity is malformed")
+            attempt_id = str(attempt["attempt_id"])
+            backend = self._store.get_backend_execution(job_id, attempt_id)
+            resolved = None if backend is None else backend.get("resolved")
+            resolved = resolved if isinstance(resolved, dict) else {}
+            observed = None if backend is None else backend.get("observed")
+            observed = observed if isinstance(observed, dict) else {}
+
+            input_records = resolved.get("conditioning")
+            inputs: list[dict[str, object]] = []
+            if isinstance(input_records, list):
+                for item in input_records:
+                    if not isinstance(item, dict):
+                        continue
+                    artifact_id = item.get("artifact_id")
+                    role = item.get("role")
+                    digest = item.get("content_sha256")
+                    if (
+                        isinstance(artifact_id, str)
+                        and isinstance(role, str)
+                        and isinstance(digest, str)
+                    ):
+                        inputs.append(
+                            {"artifact_id": artifact_id, "role": role, "sha256": digest}
+                        )
+            else:
+                for index, artifact_id in enumerate(request_ids):
+                    if not isinstance(artifact_id, str):
+                        continue
+                    try:
+                        artifact = self._store.get_artifact(artifact_id)
+                    except RecordNotFoundError:
+                        continue
+                    role = (
+                        request_roles[index]
+                        if isinstance(request_roles, list)
+                        and index < len(request_roles)
+                        and isinstance(request_roles[index], str)
+                        else "reference"
+                    )
+                    inputs.append(
+                        {"artifact_id": artifact_id, "role": role, "sha256": artifact.sha256}
+                    )
+
+            engine = resolved.get("engine")
+            recipe = resolved.get("recipe")
+            sampling = resolved.get("sampling")
+            model_prompt = resolved.get("prompt")
+            metal_diagnostics = observed.get("metal_diagnostics")
+            if isinstance(metal_diagnostics, dict):
+                metal_diagnostics = dict(metal_diagnostics)
+                if metal_diagnostics.get("schema_version") == 1:
+                    metal_diagnostics["principal_compute_evidence"] = False
+                    if metal_diagnostics.get("capture_complete") is not True:
+                        metal_diagnostics["classification"] = "capture_incomplete"
+                    elif metal_diagnostics.get("fallback_marker_seen") is True:
+                        metal_diagnostics["classification"] = "fallback_detected"
+                    else:
+                        metal_diagnostics["classification"] = "legacy_unverified"
+            attempt_projection: dict[str, object] = {
+                "attempt_id": attempt_id,
+                "attempt_number": attempt.get("attempt_number"),
+                "status": attempt.get("status"),
+                "backend_kind": None if backend is None else backend.get("backend_kind"),
+                "candidate_id": None if backend is None else backend.get("candidate_id"),
+                "engine": (
+                    {key: engine[key] for key in ("id", "version", "build", "executable_sha256") if key in engine}
+                    if isinstance(engine, dict)
+                    else None
+                ),
+                "recipe": (
+                    {key: recipe[key] for key in ("id", "document_sha256") if key in recipe}
+                    if isinstance(recipe, dict)
+                    else None
+                ),
+                "resolved_digest": None if backend is None else backend.get("resolved_digest"),
+                "model_facing_prompt": model_prompt if isinstance(model_prompt, str) else None,
+                "backend_prompt_template": (
+                    "none"
+                    if snapshot.get("adapter_id") == "deterministic-cpu-png-v1"
+                    else "adapter-managed"
+                    if isinstance(model_prompt, str)
+                    else None
+                ),
+                "backend_prompt_transformation": (
+                    "identity"
+                    if isinstance(model_prompt, str) and model_prompt == effective_prompt
+                    else "different_from_effective_prompt"
+                    if isinstance(model_prompt, str)
+                    else None
+                ),
+                "parameters": {
+                    "seed": resolved.get("seed", snapshot.get("resolved_seed")),
+                    "width": resolved.get("width", request.get("width")),
+                    "height": resolved.get("height", request.get("height")),
+                    "sampling": sampling if isinstance(sampling, dict) else None,
+                },
+                "ordered_inputs": inputs,
+            "metal_diagnostics": metal_diagnostics,
+            }
+            attempts.append(attempt_projection)
+
+        artifact_record = snapshot.get("artifact")
+        if not isinstance(artifact_record, dict):
+            artifact_id = snapshot.get("artifact_id")
+            if isinstance(artifact_id, str):
+                try:
+                    stored_artifact = self._store.get_artifact(artifact_id)
+                except RecordNotFoundError:
+                    stored_artifact = None
+                if stored_artifact is not None:
+                    artifact_record = {
+                        "artifact_id": stored_artifact.artifact_id,
+                        "attempt_id": stored_artifact.attempt_id,
+                        "output_slot_id": stored_artifact.output_slot_id,
+                        "sha256": stored_artifact.sha256,
+                        "media_type": stored_artifact.media_type,
+                        "format": stored_artifact.image_format,
+                        "width": stored_artifact.width,
+                        "height": stored_artifact.height,
+                    }
+        output: dict[str, object] | None = None
+        if isinstance(artifact_record, dict):
+            artifact_id = artifact_record.get("artifact_id")
+            if isinstance(artifact_id, str):
+                integrity: dict[str, object] = {}
+                try:
+                    integrity = self.inspect_integrity(artifact_id)
+                except (RecordNotFoundError, PublicationError, OSError, ValueError):
+                    pass
+                output = {
+                    key: artifact_record[key]
+                    for key in (
+                        "artifact_id",
+                        "attempt_id",
+                        "output_slot_id",
+                        "sha256",
+                        "media_type",
+                        "format",
+                        "width",
+                        "height",
+                    )
+                    if key in artifact_record
+                }
+                output["integrity_status"] = integrity.get("status", "unavailable")
+                output["integrity_checked_at"] = integrity.get("checked_at")
+                attempt_id = artifact_record.get("attempt_id")
+                for attempt_projection in attempts:
+                    if attempt_projection.get("attempt_id") == attempt_id:
+                        attempt_projection["output"] = dict(output)
+                        break
+
+        return {
+            "compiled_prompt": compiled_prompt,
+            "prompt_override": override,
+            "effective_pre_transform_prompt": effective_prompt,
+            "attempts": attempts,
+            "output": output,
+        }
 
     def inspect_admission(self, job_id: str) -> AdmissionInspection | None:
         """Return one consistent job-scoped admission and reservation view."""

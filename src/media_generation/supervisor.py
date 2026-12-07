@@ -27,7 +27,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import BinaryIO, Callable, Literal
 
@@ -114,6 +114,7 @@ class ProcessObservation:
     process_group_terminated: bool | None = None
     schema_version: int = RECORD_SCHEMA_VERSION
     stop_reason: StopReason | None = None
+    metal_diagnostics: dict[str, object] | None = None
 
     def to_mapping(self) -> dict[str, object]:
         """Return the versioned observation record persisted by the service."""
@@ -144,6 +145,10 @@ class ProcessObservation:
             **(
                 {"stop_reason": self.stop_reason}
                 if self.schema_version == METAL_OBSERVED_RECORD_SCHEMA_VERSION else {}
+            ),
+            **(
+                {"metal_diagnostics": self.metal_diagnostics}
+                if self.metal_diagnostics is not None else {}
             ),
         }
 
@@ -433,6 +438,9 @@ class ProcessSupervisor:
         cwd: Path,
         max_stdout_bytes: int,
         max_stderr_bytes: int = 0,
+        observation_enricher: Callable[
+            [ProcessObservation, bytes, bytes], dict[str, object]
+        ] | None = None,
     ) -> CapturedStreams:
         """Run once with bounded in-memory stream prefixes.
 
@@ -469,6 +477,7 @@ class ProcessSupervisor:
             started,
             stdout_capture_bytes=max_stdout_bytes,
             stderr_capture_bytes=max_stderr_bytes,
+            observation_enricher=observation_enricher,
         )
         return CapturedStreams(observation, stdout_prefix, stderr_prefix)
 
@@ -615,6 +624,9 @@ class ProcessSupervisor:
         shutdown_timeout_seconds: float = 5.0,
         stdout_capture_bytes: int = 0,
         stderr_capture_bytes: int = 0,
+        observation_enricher: Callable[
+            [ProcessObservation, bytes, bytes], dict[str, object]
+        ] | None = None,
     ) -> tuple[object, ProcessObservation, bytes, bytes]:
         """Drain, reap, and persist common direct-child completion evidence.
 
@@ -741,15 +753,24 @@ class ProcessSupervisor:
             ),
             stop_reason=self._stop_reason,
         )
-        self._authority.record_observation(observation)
-        if callback_error is not None:
-            raise callback_error
         captured_prefix = (
             stdout_capture.prefix if stdout_capture_bytes else b""
         )
         captured_stderr_prefix = (
             stderr_capture.prefix if stderr_capture_bytes else b""
         )
+        if observation_enricher is not None:
+            try:
+                diagnostics = observation_enricher(
+                    observation, captured_prefix, captured_stderr_prefix
+                )
+                observation = replace(observation, metal_diagnostics=diagnostics)
+            except Exception:
+                # A missing parse result does not erase process reaping evidence.
+                pass
+        self._authority.record_observation(observation)
+        if callback_error is not None:
+            raise callback_error
         return callback_result, observation, captured_prefix, captured_stderr_prefix
 
     def _drain_until_reaped(

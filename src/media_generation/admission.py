@@ -622,6 +622,22 @@ def is_lightweight_cpu_adapter_id(adapter_id: object) -> bool:
     return adapter_id == DeterministicCpuAdapter.adapter_id
 
 
+def admission_matches_selection(
+    *,
+    stored_profile_fingerprint: object,
+    stored_workload_demand_json: object,
+    selected_profile_fingerprint: str,
+    selected_workload_demand_json: str,
+) -> bool:
+    """Compare validated admission evidence with a selected runtime profile."""
+    return (
+        isinstance(stored_profile_fingerprint, str)
+        and isinstance(stored_workload_demand_json, str)
+        and stored_profile_fingerprint == selected_profile_fingerprint
+        and stored_workload_demand_json == selected_workload_demand_json
+    )
+
+
 def evaluate_admission(
     profile: AdmissionProfile | None,
     demand: WorkloadDemand | None,

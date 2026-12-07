@@ -9,14 +9,40 @@ frontend; it is not a production server.
 
 Choose three owner-only paths that do not overlap: one for the application
 database, one for published media, and one for upload staging. Use a fresh
-schema-13 application database. Also identify the existing qualification
+schema-15 application database. Also identify the existing qualification
 database, media directory, and evidence directory. Supply all three protected
 paths to both web commands below. Each protected path must be absolute and
 already exist. The application resolves aliases and rejects path overlap or
 an existing-file identity collision before opening or creating app storage.
 Do not point the web app at the schema-12 qualification database or its media
-and evidence paths. The web app does not migrate or rewrite those files. The
-previously qualified inference candidate remains the selected candidate.
+and evidence paths. The web app does not migrate or rewrite those files.
+
+Web mode requires the exact Issue #61 Metal profile. It checks the candidate
+identity, stable-diffusion.cpp build and executable digest, recipe, unified
+memory profile, 112 GiB workload demand, and 8 GiB system reserve before the
+server starts. Candidate readiness is rechecked at startup. A missing or
+mismatched input stops startup; the web command does not fall back to another
+engine or candidate. Keep the T07 candidate declaration, trusted evidence,
+T02 inventory report, admission policy, and T04 workload demand in
+owner-controlled files. Pass all five explicitly:
+
+```text
+--engine-backend stable-diffusion-cpp
+--engine-candidate /Users/daniel/.local/share/media-generation/candidates/qwen-image-edit-2511-bf16-metal/evidence/candidate.json
+--engine-trusted-evidence /absolute/path/to/host-owned-candidate-evidence.json
+--inventory-report /absolute/path/to/current-mac-inventory.json
+--admission-policy /absolute/path/to/issue-61-admission-policy.json
+--workload-demand /absolute/path/to/issue-61-workload-demand.json
+```
+
+The qualified identities are candidate
+`sha256:0a920a21d0faa744916ee0b49f8e1b2aff969c076c326c12e8efd2a4d6f578d6`,
+runtime `master-1171-f93d45b`, build
+`macos-arm64-relwithdebinfo-metal-embedded`, executable SHA-256
+`694e844f296c00bd867c97d540b7f7fd49009f094d27e232ec9e3e226c267c58`, and
+recipe `qwen-image-edit-2511-recipe`. The original Issue #61 qualification
+archive is unavailable; these identities are anchored to the accessible
+closeout report. Do not recreate its missing archive or checksum manifest.
 
 Build the frontend before starting the app from a source checkout:
 
@@ -62,17 +88,43 @@ media-generation web \
   --protected-qualification-db /absolute/path/to/qualified.sqlite3 \
   --protected-qualification-media-dir /absolute/path/to/qualified/media \
   --protected-qualification-evidence-dir /absolute/path/to/qualification/evidence \
+  --engine-backend stable-diffusion-cpp \
+  --engine-candidate /Users/daniel/.local/share/media-generation/candidates/qwen-image-edit-2511-bf16-metal/evidence/candidate.json \
+  --engine-trusted-evidence /absolute/path/to/host-owned-candidate-evidence.json \
+  --inventory-report /absolute/path/to/current-mac-inventory.json \
+  --admission-policy /absolute/path/to/issue-61-admission-policy.json \
+  --workload-demand /absolute/path/to/issue-61-workload-demand.json \
   --host 127.0.0.1 \
   --port 8000
 ```
 
 The app checks that all three paths are separate and private. At startup it
-reconciles pending publications before accepting requests. If an import becomes
+recovers interrupted work and reconciles pending publications before the worker
+can dispatch another generation. A busy resource causes recovery to be retried.
+An attention-required recovery or quarantined execution suspends the worker until
+the app restarts; changing local state does not resume dispatch by itself. If an import becomes
 unresolved while the server is running, its operation status reports
 `unresolved`, the request returns a retryable error, and new reference imports
 pause. Project and media reads and operation-status lookups remain available.
 Restart the same app with the same paths to run existing publication
 reconciliation, then check `/api/status` and the operation-status endpoint.
+
+The `/api/status` response includes the worker's derived dispatch state. It
+does not add a second persisted job status. The lifespan-owned worker drains
+eligible durable work, wakes on admission, and rescans at five-second intervals
+when no compatible job is available. Shutdown stops new claims and requests
+cancellation of the exact active attempt. Its 30-second window bounds how long
+shutdown waits for settlement; it does not prove a native process has stopped.
+If settlement remains unresolved, the app reports that state and later
+dispatch requires successful recovery.
+
+Before a web claim, the worker checks the saved adapter identity and
+configuration, privacy evidence, containment contract, output directory,
+admission profile and workload demand, request digest, and resolved inputs. A
+valid request for a different web selection stays queued and is skipped. Missing
+or contradictory evidence requires reconciliation and stops the queue. Read-only
+dispatch inspection uses the same checks. Headless claims keep their exact
+selection filters and defaults.
 
 ## 2. Put an HTTPS proxy in front for LAN access
 
@@ -90,6 +142,12 @@ media-generation web \
   --protected-qualification-db /absolute/path/to/qualified.sqlite3 \
   --protected-qualification-media-dir /absolute/path/to/qualified/media \
   --protected-qualification-evidence-dir /absolute/path/to/qualification/evidence \
+  --engine-backend stable-diffusion-cpp \
+  --engine-candidate /Users/daniel/.local/share/media-generation/candidates/qwen-image-edit-2511-bf16-metal/evidence/candidate.json \
+  --engine-trusted-evidence /absolute/path/to/host-owned-candidate-evidence.json \
+  --inventory-report /absolute/path/to/current-mac-inventory.json \
+  --admission-policy /absolute/path/to/issue-61-admission-policy.json \
+  --workload-demand /absolute/path/to/issue-61-workload-demand.json \
   --host 127.0.0.1 \
   --port 8000 \
   --public-origin https://studio.example.net \
@@ -122,6 +180,28 @@ The API is under `/api`. The authenticated OpenAPI document is available at
 responses contain bytes read and verified from one pinned file descriptor.
 Project references do not expose filesystem paths. Unknown API and media paths
 return errors instead of the frontend page.
+
+Scene generation POSTs return HTTP 202 once the request and its exact prompt,
+revision, and ordered reference bindings are durably admitted. That receipt
+does not mean inference succeeded. The browser polls the authenticated
+`/api/projects/${project_id}/generation-operations/${operation_key}` endpoint
+while the request remains dispatchable. It stops polling for blocked, ambiguous,
+or attention-required outcomes and retains the operation key, request ID, job
+ID, and request digest in its local recovery marker. The marker contains no
+prompt or payload. The owner can check the receipt again after correcting the
+runtime or reconciling the execution. Polling also pauses when the session
+expires or a different Project or Scene is selected; it resumes after sign-in
+or return to the matching Scene. Only a verified terminal artifact is available
+from the authenticated image endpoint, which uses private no-store caching.
+
+The Scene view shows the selected adapter's configuration hash, supported
+workload limits, and applicable prompt handling. Authenticated operation
+receipts expose an allowlisted execution provenance projection: the compiled
+and effective prompts, per-attempt model-facing prompt and transformation,
+resolved generation settings, ordered input identities and digests, output
+identity and integrity status, and safe Metal diagnostic summaries. Raw process
+streams, launch arguments, environment values, and local paths are not included.
+Prompt text is available only in the authenticated project operation response.
 
 Reference images are limited to 32 MiB. The browser rejects larger files before
 calculating their upload digest, and the server enforces the same byte limit.

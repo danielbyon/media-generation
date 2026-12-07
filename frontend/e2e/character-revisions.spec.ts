@@ -87,6 +87,23 @@ test("links a discovered character, previews an old revision, and saves a new or
         adapter_id: "deterministic-cpu-png-v1",
         display_name: "Deterministic CPU test adapter",
         backend_prompt_template: "none",
+        applicable_prompt_transformation: "identity",
+        configuration_identity: {
+          candidate_id: null,
+          configuration_sha256: `sha256:${"c".repeat(64)}`,
+        },
+        workload_limits: {
+          min_width: 1,
+          min_height: 1,
+          max_width: 256,
+          max_height: 256,
+          dimension_multiple: 1,
+          supports_references: true,
+          max_references: 4,
+          supports_editing: false,
+          max_source_images: 0,
+          supported_operations: ["generate"],
+        },
       } });
     } else if (path === "/api/projects" && request.method() === "GET") {
       await route.fulfill({ json: [project] });
@@ -225,6 +242,23 @@ test("reloads a stale head without merging the rejected draft", async ({ page })
         adapter_id: "deterministic-cpu-png-v1",
         display_name: "Deterministic CPU test adapter",
         backend_prompt_template: "none",
+        applicable_prompt_transformation: "identity",
+        configuration_identity: {
+          candidate_id: null,
+          configuration_sha256: `sha256:${"c".repeat(64)}`,
+        },
+        workload_limits: {
+          min_width: 1,
+          min_height: 1,
+          max_width: 256,
+          max_height: 256,
+          dimension_multiple: 1,
+          supports_references: true,
+          max_references: 4,
+          supports_editing: false,
+          max_source_images: 0,
+          supported_operations: ["generate"],
+        },
       } });
     } else if (path === "/api/projects" && request.method() === "GET") {
       await route.fulfill({ json: [project] });

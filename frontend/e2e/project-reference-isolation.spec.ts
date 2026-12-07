@@ -21,6 +21,23 @@ test("ignores a Project list response that arrives after Project creation", asyn
         adapter_id: "deterministic-cpu-png-v1",
         display_name: "Deterministic CPU test adapter",
         backend_prompt_template: "none",
+        applicable_prompt_transformation: "identity",
+        configuration_identity: {
+          candidate_id: null,
+          configuration_sha256: `sha256:${"c".repeat(64)}`,
+        },
+        workload_limits: {
+          min_width: 1,
+          min_height: 1,
+          max_width: 256,
+          max_height: 256,
+          dimension_multiple: 1,
+          supports_references: true,
+          max_references: 4,
+          supports_editing: false,
+          max_source_images: 0,
+          supported_operations: ["generate"],
+        },
       } });
     } else if (path === "/api/projects" && request.method() === "GET") {
       notifyListStarted();
@@ -67,6 +84,23 @@ for (const lateResponse of ["references", "committed", "pending", "transport-fai
         adapter_id: "deterministic-cpu-png-v1",
         display_name: "Deterministic CPU test adapter",
         backend_prompt_template: "none",
+        applicable_prompt_transformation: "identity",
+        configuration_identity: {
+          candidate_id: null,
+          configuration_sha256: `sha256:${"c".repeat(64)}`,
+        },
+        workload_limits: {
+          min_width: 1,
+          min_height: 1,
+          max_width: 256,
+          max_height: 256,
+          dimension_multiple: 1,
+          supports_references: true,
+          max_references: 4,
+          supports_editing: false,
+          max_source_images: 0,
+          supported_operations: ["generate"],
+        },
       } });
       else if (path === "/api/projects") await route.fulfill({ json: [
         { project_id: "project-a", name: "Project A", created_at: "2026-01-01T00:00:00Z" },

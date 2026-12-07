@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from starlette.requests import ClientDisconnect
 
+from media_generation.adapters import DeterministicCpuAdapter
 import media_generation.web as web
 from media_generation.store import SQLiteStore
 from media_generation.web_auth import AuthenticationWorkOverloaded, OwnerAuthenticator
@@ -68,7 +69,7 @@ def _protected_qualification_paths(root: Path) -> ProtectedQualificationPaths:
     return ProtectedQualificationPaths(database, media, evidence)
 
 
-def _client(tmp_path: Path) -> TestClient:
+def _client(tmp_path: Path, *, adapter=None) -> TestClient:
     application_directory = tmp_path / "application"
     application_directory.mkdir(mode=0o700)
     os.chmod(application_directory, 0o700)
@@ -89,9 +90,34 @@ def _client(tmp_path: Path) -> TestClient:
             ),
             public_origin=ORIGIN,
             assets_directory=assets,
-        )
+        ),
+        adapter=adapter or DeterministicCpuAdapter(),
     )
     return TestClient(app, base_url=ORIGIN)
+
+
+def test_create_app_requires_an_explicit_generation_adapter(tmp_path: Path) -> None:
+    application_directory = tmp_path / "application"
+    application_directory.mkdir(mode=0o700)
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    (assets / "index.html").write_text("<!doctype html><title>Studio</title>")
+
+    with pytest.raises(ValueError, match="adapter must be explicitly configured"):
+        create_app(
+            WebSettings(
+                database_path=application_directory / "studio.sqlite3",
+                media_directory=tmp_path / "media",
+                staging_directory=tmp_path / "staging",
+                protected_qualification_paths=_protected_qualification_paths(
+                    tmp_path / "qualification"
+                ),
+                public_origin=ORIGIN,
+                assets_directory=assets,
+            )
+        )
+
+    assert not (application_directory / "studio.sqlite3").exists()
 
 
 def _login(client: TestClient) -> str:
@@ -291,7 +317,8 @@ def test_unknown_host_is_rejected_and_proxy_mode_requires_https_trust(
                 ),
                 public_origin="https://studio.example.test",
                 assets_directory=assets,
-            )
+            ),
+            adapter=DeterministicCpuAdapter(),
         )
     except ValueError as error:
         assert "trusted proxy" in str(error)
@@ -960,7 +987,8 @@ def test_schema_12_database_is_left_byte_for_byte_unchanged(
                 ),
                 public_origin=ORIGIN,
                 assets_directory=assets,
-            )
+            ),
+            adapter=DeterministicCpuAdapter(),
         )
     except RuntimeError as error:
         assert "schema version 12" in str(error)
