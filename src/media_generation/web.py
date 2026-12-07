@@ -1848,12 +1848,17 @@ def create_app(
                 request_record, job = receipt
                 if (
                     request_record.request_digest == request.digest()
-                    and request_record.request == request
+                    and request_record.request.digest() == request.digest()
                     and request_record.request.scene_revision_binding
                     == request.scene_revision_binding
                 ):
                     worker_wakeup.set()
                     execution_status = job.execution_status or job.status
+                    execution_status, dispatch_status = await run_in_threadpool(
+                        scene_generation_dispatch_status,
+                        job.job_id,
+                        execution_status,
+                    )
                     return JSONResponse(
                         status_code=202,
                         content=_scene_generation_response(
@@ -1862,11 +1867,7 @@ def create_app(
                             request_id=request_record.request_id,
                             job_id=job.job_id,
                             execution_status=execution_status,
-                            dispatch_status=await run_in_threadpool(
-                                scene_generation_dispatch_status,
-                                job.job_id,
-                                execution_status,
-                            ),
+                            dispatch_status=dispatch_status,
                             worker_status=scene_worker_status(),
                             execution_provenance=await run_in_threadpool(
                                 service.get_scene_generation_provenance,

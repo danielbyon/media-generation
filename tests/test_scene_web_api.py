@@ -9,7 +9,7 @@ import pytest
 import media_generation.web as web
 from media_generation.adapters import DeterministicCpuAdapter
 from media_generation.domain import GenerationRequest
-from media_generation.errors import BackendEvidenceError
+from media_generation.errors import BackendEvidenceError, GenerationError
 from media_generation.service import GenerationService
 from media_generation.store import SQLiteStore
 from test_web_api import ORIGIN, _client, _login, _png_bytes
@@ -168,6 +168,115 @@ def test_generation_admission_returns_before_the_lifespan_worker_finishes(
             time.sleep(0.02)
         assert operation is not None
         assert operation["execution_status"] == "succeeded"
+
+
+def test_generation_receipt_recovers_when_enqueue_raises_after_durable_admission(
+    tmp_path, monkeypatch,
+) -> None:
+    adapter = DeterministicCpuAdapter()
+    generation_started = threading.Event()
+    release_generation = threading.Event()
+    original_generate = adapter.generate
+
+    def blocked_generate(plan, destination):
+        generation_started.set()
+        if not release_generation.wait(timeout=3):
+            raise TimeoutError("test generation was not released")
+        return original_generate(plan, destination)
+
+    monkeypatch.setattr(adapter, "generate", blocked_generate)
+    original_enqueue = GenerationService.enqueue
+    persisted_admissions = []
+
+    def enqueue_then_lose_acknowledgment(
+        service, operation_key, request, *, max_attempts=None, workload_demand=None
+    ):
+        submission = original_enqueue(
+            service,
+            operation_key,
+            request,
+            max_attempts=max_attempts,
+            workload_demand=workload_demand,
+        )
+        persisted_admissions.append(
+            (operation_key, request.digest(), submission)
+        )
+        raise GenerationError("simulated acknowledgment loss after admission")
+
+    monkeypatch.setattr(
+        GenerationService, "enqueue", enqueue_then_lose_acknowledgment
+    )
+    original_dispatch_status = SQLiteStore.web_claim_dispatch_status
+
+    def dispatch_status_after_worker_claim(store, job_id, **kwargs):
+        assert generation_started.wait(timeout=2)
+        return original_dispatch_status(store, job_id, **kwargs)
+
+    monkeypatch.setattr(
+        SQLiteStore,
+        "web_claim_dispatch_status",
+        dispatch_status_after_worker_claim,
+    )
+
+    with _client(tmp_path, adapter=adapter) as client:
+        csrf = _login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        project, character = _project_and_character(client, csrf)
+        created = client.post(
+            f"/api/projects/{project['project_id']}/scenes",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={
+                "character_id": character["character"]["character_id"],
+                "character_revision_id": character["revision"]["revision_id"],
+                "activity": "standing",
+            },
+        )
+        scene = created.json()["scene"]
+        operation_key = str(uuid4())
+        endpoint = (
+            f"/api/projects/{project['project_id']}/scenes/{scene['scene_id']}"
+            "/generations"
+        )
+        try:
+            accepted = client.post(
+                endpoint,
+                headers={**headers, "Idempotency-Key": operation_key},
+                json={"scene_revision_id": created.json()["revision"]["revision_id"]},
+            )
+        finally:
+            release_generation.set()
+
+        assert accepted.status_code == 202
+        receipt = accepted.json()
+        assert len(persisted_admissions) == 1
+        persisted_operation, request_digest, submission = persisted_admissions[0]
+        assert persisted_operation == operation_key
+        assert receipt["request_id"] == submission.request_id
+        assert receipt["job_id"] == submission.job_id
+        assert receipt["request_digest"] == request_digest
+        assert receipt["operation_key"] == operation_key
+        assert receipt["dispatch_state"] == "active"
+        assert receipt["execution_status"] == "running"
+        assert len(receipt["execution_provenance"]["attempts"]) == 1
+
+        operation_endpoint = (
+            f"/api/projects/{project['project_id']}/generation-operations/"
+            f"{operation_key}"
+        )
+        operation = client.get(operation_endpoint)
+        assert operation.status_code == 200
+        assert operation.json()["request_id"] == receipt["request_id"]
+        assert operation.json()["job_id"] == receipt["job_id"]
+        history_endpoint = (
+            f"/api/projects/{project['project_id']}/scenes/"
+            f"{scene['scene_id']}/generations"
+        )
+        history = client.get(history_endpoint)
+        assert history.status_code == 200
+        assert len(history.json()) == 1
+        assert history.json()[0]["request_id"] == receipt["request_id"]
+        assert history.json()[0]["job_id"] == receipt["job_id"]
+        assert len(history.json()[0]["execution_provenance"]["attempts"]) == 1
 
 
 def test_startup_retries_busy_recovery_before_claiming_queued_generation(
