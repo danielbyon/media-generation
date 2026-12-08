@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,12 +12,20 @@ const scratch = mkdtempSync(join(tmpdir(), "media-generation-installed-e2e-"));
 const dataRoot = join(scratch, "data");
 const installedRoot = join(scratch, "installed");
 const wheelRoot = join(scratch, "wheels");
+const diagnosticsPath = process.env.E2E_DIAGNOSTICS_PATH;
+const backendLogPath = join(scratch, "backend.log");
+// Diagnostic runs keep raw Playwright files in scratch so cleanup removes them after sanitization.
+const testResultsRoot = diagnosticsPath
+  ? join(scratch, "test-results")
+  : join(frontendRoot, "test-results");
 const python = process.env.PYTHON ?? "python3";
 const environment = { ...process.env };
 delete environment.PYTHONPATH;
 delete environment.PYTHONHOME;
 let server;
 let serverExit;
+let backendLogDescriptor;
+let ownerPassword = "";
 
 function command(executable, args, cwd = scratch) {
   const result = spawnSync(executable, args, { cwd, env: environment, stdio: "inherit" });
@@ -40,18 +48,22 @@ try {
   const port = reservation.address().port;
   await new Promise((resolve) => reservation.close(resolve));
   const baseURL = `http://127.0.0.1:${port}`;
+  ownerPassword = randomBytes(32).toString("base64url") + randomUUID();
   const testEnvironment = {
     ...environment,
     E2E_DATA_ROOT: dataRoot,
     E2E_INSTALLED_ROOT: realpathSync(installedRoot),
     E2E_BASE_URL: baseURL,
-    E2E_OWNER_PASSWORD: randomBytes(32).toString("base64url") + randomUUID(),
+    E2E_OWNER_PASSWORD: ownerPassword,
   };
+  if (diagnosticsPath) backendLogDescriptor = openSync(backendLogPath, "w");
   server = spawn(python, ["-I", join(frontendRoot, "e2e_server.py")], {
-    cwd: scratch, env: testEnvironment, stdio: "inherit",
+    cwd: scratch,
+    env: testEnvironment,
+    stdio: diagnosticsPath ? ["ignore", backendLogDescriptor, backendLogDescriptor] : "inherit",
   });
   serverExit = new Promise((resolve) => {
-    server.once("exit", (code) => resolve(code));
+    server.once("close", (code) => resolve(code));
     server.once("error", () => resolve(1));
   });
   const readyFile = join(dataRoot, "installed-package.json");
@@ -82,6 +94,7 @@ try {
   const result = spawnSync(process.execPath, [
     join(frontendRoot, "node_modules", "@playwright", "test", "cli.js"),
     "test", "--config", "playwright.config.ts", ...process.argv.slice(2),
+    ...(diagnosticsPath ? ["--output", testResultsRoot] : []),
   ], { cwd: frontendRoot, env: testEnvironment, stdio: "inherit" });
   process.exitCode = result.status ?? 1;
 } catch (error) {
@@ -94,6 +107,40 @@ try {
     if (!stopped) {
       server.kill("SIGKILL");
       await serverExit;
+    }
+  }
+  if (backendLogDescriptor !== undefined) {
+    closeSync(backendLogDescriptor);
+    backendLogDescriptor = undefined;
+  }
+  if (diagnosticsPath && existsSync(backendLogPath)) {
+    const sanitizer = spawnSync(
+      python,
+      [
+        "-I",
+        join(frontendRoot, "sanitize_e2e_diagnostics.py"),
+        "--test-results-dir",
+        testResultsRoot,
+        "--backend-log",
+        backendLogPath,
+        "--output",
+        diagnosticsPath,
+        ...(process.exitCode === 0 ? [] : ["--browser-failed"]),
+      ],
+      { cwd: scratch, env: { ...environment, E2E_OWNER_PASSWORD: ownerPassword }, stdio: "inherit" },
+    );
+    if (sanitizer.status === 0) {
+      if (process.env.GITHUB_OUTPUT) {
+        try {
+          appendFileSync(process.env.GITHUB_OUTPUT, "diagnostics_ready=true\n");
+        } catch {
+          console.error("Unable to record sanitized diagnostics; artifact upload is disabled.");
+          if (process.exitCode === 0) process.exitCode = 1;
+        }
+      }
+    } else {
+      console.error("Browser diagnostics sanitization failed; artifact upload is disabled.");
+      if (process.exitCode === 0) process.exitCode = 1;
     }
   }
   rmSync(scratch, { recursive: true, force: true });

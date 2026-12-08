@@ -46,10 +46,20 @@ jobs:
           make install PYTHON=./.venv/bin/python
           make frontend-install
       - name: Run browser acceptance against a built and installed wheel
+        id: browser
         env:
           PYTHON: ${{ github.workspace }}/.venv/bin/python
+          E2E_DIAGNOSTICS_PATH: ${{ runner.temp }}/installed-wheel-browser-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}.zip
         run: |
           cd frontend
           npx playwright install --with-deps chromium
           cd ..
           make frontend-check
+      - name: Upload sanitized browser failure diagnostics
+        if: ${{ always() && steps.browser.outcome == 'failure' && steps.browser.outputs.diagnostics_ready == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: installed-wheel-browser-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/installed-wheel-browser-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}.zip
+          if-no-files-found: error
+          retention-days: 90
