@@ -149,4 +149,8 @@ test("installed wheel saves and reopens a Scene generation with its exact prompt
     reopenedScenes.getByRole("img", { name: /Generated image from Scene revision/ }),
   );
   expect(generationRequests).toHaveLength(1);
+
+  if (process.env.E2E_DIAGNOSTICS_FORCE_FAILURE === "1") {
+    await expect(reopenedScenes.getByText("controlled diagnostics failure")).toBeVisible();
+  }
 });
