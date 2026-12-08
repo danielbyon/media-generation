@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,6 +27,11 @@ _DARWIN_RUNTIME = {
     "host_sha256": "1" * 64,
     "boot_session_sha256": "2" * 64,
 }
+_SANITIZED_METAL_DIAGNOSTIC_LINES = (
+    b"[V] qwen_image compute buffer size: 639.01 MB(VRAM) on MTL0 "
+    b"(peak across 1 segment) --- execution_engine.cpp:795\n"
+    b"[I] sampling completed, taking 178.37s --- sampling.cpp:99\n"
+)
 
 
 def _recipe():
@@ -249,3 +256,309 @@ def test_metal_capture_never_stages_output_after_stop_or_unconfirmed_reap(
     assert diagnostics == [capture]
     assert "stdout_prefix" not in observation.to_mapping()
     assert not prepared.scratch_directory.exists()
+
+
+def _captured_streams(attempt_id: str, stdout: bytes, *, observed_bytes: int | None = None) -> CapturedStreams:
+    record = _observed(attempt_id)
+    record.update(
+        schema_version=3,
+        stop_reason=None,
+        stdout_bytes=len(stdout) if observed_bytes is None else observed_bytes,
+        stderr_bytes=0,
+        stdout_sha256=hashlib.sha256(stdout).hexdigest(),
+        stderr_sha256=hashlib.sha256(b"").hexdigest(),
+    )
+    facts = {
+        key: value
+        for key, value in record.items()
+        if key not in {"schema", "process_tree_containment", "direct_child_reaped"}
+    }
+    observation = ProcessObservation(**facts)
+    return CapturedStreams(observation, stdout, b"")
+
+
+def test_metal_capture_does_not_treat_initialization_or_pipeline_creation_as_compute() -> None:
+    capture = _captured_streams(
+        "att_pipeline",
+        b"ggml_metal_init: Apple M5 Max\nBF16 Metal matmul pipeline compilation complete\n",
+    )
+
+    evidence = engine._parse_metal_diagnostic_capture(capture)
+
+    assert evidence["attempt_id"] == "att_pipeline"
+    assert evidence["capture_complete"] is True
+    assert evidence["metal_initialization_seen"] is True
+    assert evidence["metal_pipeline_creation_seen"] is True
+    assert evidence["operation_compute_marker_seen"] is False
+    assert evidence["principal_compute_evidence"] is False
+    assert evidence["classification"] == "no_principal_compute_evidence"
+    recorded = replace(capture.observation, metal_diagnostics=evidence).to_mapping()
+    backend_provenance.validate_observed_record(recorded)
+    assert "Apple M5 Max" not in str(recorded)
+
+    mismatched = dict(recorded)
+    mismatched["metal_diagnostics"] = dict(evidence, attempt_id="att_other")
+    with pytest.raises(BackendEvidenceError, match="different attempt"):
+        backend_provenance.validate_observed_record(mismatched)
+
+
+def test_metal_capture_requires_complete_scoped_compute_evidence_without_fallback() -> None:
+    operation = _captured_streams("att_compute", _SANITIZED_METAL_DIAGNOSTIC_LINES)
+    fallback = _captured_streams(
+        "att_fallback",
+        _SANITIZED_METAL_DIAGNOSTIC_LINES + b"[W] fallback to CPU backend\n",
+    )
+    incomplete = _captured_streams(
+        "att_truncated",
+        _SANITIZED_METAL_DIAGNOSTIC_LINES[:80],
+        observed_bytes=len(_SANITIZED_METAL_DIAGNOSTIC_LINES),
+    )
+
+    operation_evidence = engine._parse_metal_diagnostic_capture(operation)
+    assert operation_evidence["principal_compute_evidence"] is True
+    assert operation_evidence["qwen_image_mtl0_compute_buffer_seen"] is True
+    assert operation_evidence["sampling_completion_seen"] is True
+    assert operation_evidence["attempt_succeeded"] is True
+    assert operation_evidence["operation_compute_marker_seen"] is False
+    assert operation_evidence["classification"] == "scoped_principal_compute_evidence"
+    assert "operation_level_trace_observed" not in operation_evidence
+    assert "runtime_dtype_observed" not in operation_evidence
+    fallback_evidence = engine._parse_metal_diagnostic_capture(fallback)
+    assert fallback_evidence["fallback_marker_seen"] is True
+    assert fallback_evidence["principal_compute_evidence"] is False
+    incomplete_evidence = engine._parse_metal_diagnostic_capture(incomplete)
+    assert incomplete_evidence["capture_complete"] is False
+    assert incomplete_evidence["principal_compute_evidence"] is False
+
+
+def test_metal_capture_requires_a_successful_unstopped_attempt() -> None:
+    capture = _captured_streams("att_unsuccessful", _SANITIZED_METAL_DIAGNOSTIC_LINES)
+    unsuccessful_attempts = (
+        replace(capture.observation, exit_code=1),
+        replace(capture.observation, exit_code=None, signal=15),
+        replace(capture.observation, stop_reason="canceled"),
+    )
+
+    for observation in unsuccessful_attempts:
+        attempt_capture = CapturedStreams(
+            observation,
+            capture.stdout_prefix,
+            capture.stderr_prefix,
+        )
+        evidence = engine._parse_metal_diagnostic_capture(attempt_capture)
+
+        assert evidence["attempt_succeeded"] is False
+        assert evidence["principal_compute_evidence"] is False
+        recorded = replace(observation, metal_diagnostics=evidence).to_mapping()
+        backend_provenance.validate_observed_record(recorded)
+
+
+def test_metal_capture_does_not_treat_echoed_prompt_markers_as_compute() -> None:
+    prompt = (
+        "[V] qwen_image compute buffer size: 639.01 MB(VRAM) on MTL0 "
+        "(peak across 1 segment) --- execution_engine.cpp:795 "
+        "[I] sampling completed, taking 178.37s --- sampling.cpp:99"
+    )
+    capture = _captured_streams("att_prompt_echo", f"[V] prompt: {prompt}\n".encode())
+
+    evidence = engine._parse_metal_diagnostic_capture(
+        capture,
+        model_facing_prompt=prompt,
+    )
+
+    assert evidence["principal_compute_evidence"] is False
+    assert evidence["classification"] == "no_principal_compute_evidence"
+
+
+def test_metal_capture_ignores_generic_compute_prose() -> None:
+    capture = _captured_streams(
+        "att_generic_compute_text",
+        b"Metal compute dispatch: matmul kernel executed\n",
+    )
+
+    evidence = engine._parse_metal_diagnostic_capture(capture)
+
+    assert evidence["operation_compute_marker_seen"] is False
+    assert evidence["qwen_image_mtl0_compute_buffer_seen"] is False
+    assert evidence["sampling_completion_seen"] is False
+    assert evidence["principal_compute_evidence"] is False
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        ("schema", "unsupported schema"),
+        ("version", "unsupported version"),
+        ("prefix", "prefix size"),
+        ("byte_count", "byte count is inconsistent"),
+        ("digest", "digest does not match"),
+        ("flag", "flags must be boolean"),
+        ("complete", "capture completeness is inconsistent"),
+        ("principal", "principal-compute classification is inconsistent"),
+        ("classification", "diagnostic classification is inconsistent"),
+        ("operation_marker", "operation-level trace was not observed"),
+        ("attempt_outcome", "attempt outcome is inconsistent"),
+        ("unreaped", "attempt outcome is inconsistent"),
+        ("scoped_buffer", "principal-compute classification is inconsistent"),
+        ("observation_version", "require a Metal observation record"),
+    ],
+)
+def test_metal_diagnostic_validation_rejects_inconsistent_records(
+    mutation: str, message: str
+) -> None:
+    capture = _captured_streams(
+        "att_validation",
+        _SANITIZED_METAL_DIAGNOSTIC_LINES,
+    )
+    evidence = engine._parse_metal_diagnostic_capture(capture)
+    recorded = replace(capture.observation, metal_diagnostics=evidence).to_mapping()
+    diagnostic = dict(evidence)
+
+    if mutation == "schema":
+        diagnostic["schema"] = "other"
+    elif mutation == "version":
+        diagnostic["schema_version"] = 3
+    elif mutation == "prefix":
+        diagnostic["stdout_prefix_bytes"] = 64 * 1024 + 1
+    elif mutation == "byte_count":
+        diagnostic["stdout_bytes"] = diagnostic["stdout_prefix_bytes"] - 1
+    elif mutation == "digest":
+        diagnostic["stdout_sha256"] = "0" * 64
+    elif mutation == "flag":
+        diagnostic["operation_compute_marker_seen"] = 1
+    elif mutation == "complete":
+        diagnostic["capture_complete"] = False
+    elif mutation == "principal":
+        diagnostic["principal_compute_evidence"] = False
+    elif mutation == "classification":
+        diagnostic["classification"] = "capture_incomplete"
+    elif mutation == "operation_marker":
+        diagnostic["operation_compute_marker_seen"] = True
+    elif mutation == "attempt_outcome":
+        recorded["exit_code"] = 1
+    elif mutation == "unreaped":
+        recorded["direct_child_reaped"] = False
+    elif mutation == "scoped_buffer":
+        diagnostic["qwen_image_mtl0_compute_buffer_seen"] = False
+    else:
+        recorded["schema_version"] = backend_provenance.RECORD_SCHEMA_VERSION
+        recorded.pop("stop_reason", None)
+
+    recorded["metal_diagnostics"] = diagnostic
+
+    with pytest.raises(BackendEvidenceError, match=message):
+        backend_provenance.validate_observed_record(recorded)
+
+
+def test_legacy_metal_diagnostic_records_remain_readable() -> None:
+    capture = _captured_streams(
+        "att_legacy_diagnostics",
+        b"Metal compute dispatch: matmul kernel executed\n",
+    )
+    current = engine._parse_metal_diagnostic_capture(capture)
+    legacy = {
+        key: value
+        for key, value in current.items()
+        if key
+        not in {
+            "qwen_image_mtl0_compute_buffer_seen",
+            "sampling_completion_seen",
+            "attempt_succeeded",
+        }
+    }
+    legacy.update(
+        schema_version=1,
+        operation_compute_marker_seen=True,
+        principal_compute_evidence=True,
+        classification="operation_compute_marker",
+    )
+    recorded = replace(capture.observation, metal_diagnostics=legacy).to_mapping()
+
+    backend_provenance.validate_observed_record(recorded)
+
+
+def test_qualified_candidate_is_reverified_before_web_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = object.__new__(engine.StableDiffusionCppAdapter)
+    adapter._candidate_path = Path("candidate.json")
+    adapter._trusted_evidence_path = Path("trusted-evidence.json")
+    adapter._candidate = SimpleNamespace(candidate_id="candidate-1")
+    candidate = SimpleNamespace(
+        candidate_id="candidate-1",
+        declaration=object(),
+        trusted_evidence=object(),
+    )
+    evaluation = SimpleNamespace(
+        status=engine.READY,
+        evidence_authority_status=engine.READY,
+        items=[],
+    )
+    monkeypatch.setattr(engine, "load_engine_candidate", lambda *_: candidate)
+    monkeypatch.setattr(engine, "evaluate_candidate", lambda *_args, **_kwargs: evaluation)
+
+    adapter.verify_candidate_binding()
+
+    candidate.candidate_id = "candidate-changed"
+    with pytest.raises(BackendPreparationError, match="declaration changed") as error:
+        adapter.verify_candidate_binding()
+    assert error.value.code == "bundle_corrupt"
+
+    candidate.candidate_id = "candidate-1"
+    evaluation.status = engine.CORRUPT
+    with pytest.raises(BackendPreparationError) as error:
+        adapter.verify_candidate_binding()
+    assert error.value.code == "bundle_corrupt"
+
+    evaluation.status = engine.READY
+    evaluation.evidence_authority_status = object()
+    with pytest.raises(BackendPreparationError, match="evidence not ready") as error:
+        adapter.verify_candidate_binding()
+    assert error.value.code == "bundle_unverified"
+
+
+def test_adapter_rejects_two_metal_diagnostic_callbacks(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="only one Metal diagnostics callback"):
+        engine.StableDiffusionCppAdapter(
+            candidate_path=tmp_path / "candidate.json",
+            output_directory=tmp_path / "output",
+            metal_diagnostics=lambda _capture: None,
+            metal_diagnostics_with_attempt=lambda _attempt, _capture: None,
+        )
+
+
+def test_metal_diagnostics_callback_receives_the_claimed_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = build_bundle(tmp_path, backend="metal", recipe_document=_recipe())
+    received: list[tuple[str, CapturedStreams]] = []
+    adapter = engine.StableDiffusionCppAdapter(
+        candidate_path=bundle.declaration_path,
+        output_directory=tmp_path / "output",
+        trusted_evidence_path=bundle.trusted_evidence_path,
+        metal_diagnostics_with_attempt=lambda attempt_id, capture: received.append(
+            (attempt_id, capture)
+        ),
+    )
+    monkeypatch.setattr(engine, "_capture_metal_runtime", lambda: dict(_DARWIN_RUNTIME))
+    reference = _reference(tmp_path, "conditioning.png")
+    plan = _plan(width=512, height=512, references=(reference,))
+    prepared = adapter.resolve_execution(plan)
+    prefix = b"Metal compute dispatch: matmul kernel executed\n"
+    capture = _captured_streams(plan.attempt_id, prefix)
+
+    def run_capturing(*_args, **kwargs):
+        evidence = kwargs["observation_enricher"](
+            capture.observation, capture.stdout_prefix, capture.stderr_prefix
+        )
+        observation = replace(capture.observation, metal_diagnostics=evidence)
+        return CapturedStreams(observation, capture.stdout_prefix, capture.stderr_prefix)
+
+    monkeypatch.setattr(ProcessSupervisor, "run_capturing_streams", run_capturing)
+    monkeypatch.setattr(ProcessSupervisor, "stop_reason", property(lambda _: "deadline"))
+    with pytest.raises(GenerationError, match="execution stopped"):
+        adapter.execute(plan, BytesIO(), supervisor=_supervisor(prepared))
+
+    assert len(received) == 1
+    assert received[0][0] == plan.attempt_id
+    assert received[0][1].observation.metal_diagnostics["attempt_id"] == plan.attempt_id

@@ -8,6 +8,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -166,6 +167,37 @@ def _supervisor(
         expected_environment=prepared.environment,
         drain_timeout_seconds=0.2,
     )
+
+
+def test_observation_enricher_failure_preserves_reaped_process_evidence(
+    tmp_path: Path,
+) -> None:
+    argv = [sys.executable, "-c", "print('captured')"]
+    authority = _RecordingAuthority("att_enricher")
+    supervisor = ProcessSupervisor(
+        authority,
+        expected_argv=argv,
+        expected_environment={},
+        drain_timeout_seconds=0.2,
+    )
+
+    def fail_enrichment(*_args: object) -> dict[str, object]:
+        raise RuntimeError("private parser detail")
+
+    captured = supervisor.run_capturing_streams(
+        argv,
+        env={},
+        cwd=tmp_path,
+        max_stdout_bytes=64,
+        observation_enricher=fail_enrichment,
+    )
+
+    assert captured.stdout_prefix == b"captured\n"
+    assert backend_provenance.observation_proves_reaped_child(
+        captured.observation.to_mapping()
+    )
+    assert captured.observation.metal_diagnostics is None
+    assert authority.observations == [captured.observation]
 
 
 def test_supervisor_converts_invalid_argv_to_preparation_failure(

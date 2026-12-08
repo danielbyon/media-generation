@@ -6,11 +6,11 @@ import os
 import hashlib
 import json
 import shutil
+import struct
 import sys
+import zlib
 from pathlib import Path
 from urllib.parse import urlsplit
-
-from PIL import Image
 
 # The runner uses isolated Python to exclude PYTHONPATH and the working
 # directory. The installed wheel target supplies the application package.
@@ -41,6 +41,7 @@ if not (assets_root / "index.html").is_file() or not any(
     raise RuntimeError("installed wheel is missing compiled frontend assets")
 
 from media_generation.store import SQLiteStore
+from media_generation.adapters import DeterministicCpuAdapter
 from media_generation.web import (
     ProtectedQualificationPaths,
     WebSettings,
@@ -48,6 +49,26 @@ from media_generation.web import (
     prepare_application_database,
 )
 from media_generation.web_auth import OwnerAuthenticator
+
+
+def _fixture_png() -> bytes:
+    """Build the small RGB image used by the reference-upload flow."""
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        body = kind + payload
+        return (
+            struct.pack(">I", len(payload))
+            + body
+            + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+        )
+
+    rows = (b"\x00" + bytes((24, 48, 72)) * 3) * 2
+    header = struct.pack(">IIBBBBB", 3, 2, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(rows))
+        + chunk(b"IEND", b"")
+    )
 
 
 def main() -> None:
@@ -59,7 +80,7 @@ def main() -> None:
         raise RuntimeError("Playwright data directory must start empty")
     try:
         fixture = data_root / "reference.png"
-        Image.new("RGB", (3, 2), (24, 48, 72)).save(fixture, format="PNG")
+        fixture.write_bytes(_fixture_png())
         (data_root / "password.sha256").write_text(
             hashlib.sha256(password.encode("utf-8")).hexdigest(), encoding="ascii"
         )
@@ -95,7 +116,8 @@ def main() -> None:
                 staging_directory=data_root / "staging",
                 protected_qualification_paths=protected_paths,
                 public_origin=origin,
-            )
+            ),
+            adapter=DeterministicCpuAdapter(),
         )
         (data_root / "installed-package.json").write_text(
             json.dumps({"package": str(package_root), "assets": assets}), encoding="utf-8"

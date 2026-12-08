@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import logging
 import os
 import re
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -57,7 +59,13 @@ from .errors import (
     PrivacyComplianceError,
     UnsupportedCapabilityError,
 )
-from .service import MAX_REFERENCE_IMAGE_BYTES, GenerationService
+from .service import (
+    MAX_REFERENCE_IMAGE_BYTES,
+    ExecutionClaimControl,
+    GenerationService,
+)
+from .adapters import GenerationAdapter
+from .admission import AdmissionProfile, WorkloadDemand
 from .scene_service import SceneService
 from .scenes import SceneConflictError, SceneNotFoundError
 from .store import SQLiteStore
@@ -76,6 +84,9 @@ SESSION_COOKIE_NAME = "media_generation_session"
 MAX_MULTIPART_OVERHEAD = 64 * 1024
 MAX_SMALL_REQUEST_BYTES = 64 * 1024
 MAX_CONCURRENT_TRANSFERS = 2
+WEB_WORKER_RESCAN_SECONDS = 5.0
+WEB_SHUTDOWN_SETTLEMENT_SECONDS = 30.0
+WEB_CANCEL_OBSERVATION_SECONDS = 5.0
 _REFERENCE_UPLOAD_PATH = re.compile(r"^/api/projects/[^/]+/reference-imports$")
 
 
@@ -712,13 +723,17 @@ def _reference_import_response(result: ReferenceImportResult) -> dict[str, objec
 def _scene_generation_response(
     request: GenerationRequest,
     *,
+    operation_key: str,
     request_id: str,
     job_id: str,
-    status: str,
+    execution_status: str,
+    dispatch_status: dict[str, object],
+    worker_status: dict[str, object],
+    execution_provenance: dict[str, object],
     output_slot_id: str,
     artifact_id: str | None,
 ) -> dict[str, object]:
-    """Expose a durable job receipt with its immutable scene and prompt values."""
+    """Build the browser receipt for one durable Scene generation."""
     binding = request.scene_revision_binding
     if binding is None:
         raise RuntimeError("scene generation receipt has no SceneRevision binding")
@@ -730,20 +745,45 @@ def _scene_generation_response(
         "request_id": request_id,
         "job_id": job_id,
         "request_digest": request.digest(),
-        "status": status,
+        "operation_key": operation_key,
+        "status": execution_status,
+        "execution_status": execution_status,
+        "dispatch_state": dispatch_status.get("dispatch_state", "attention_required"),
+        "admission_decision": dispatch_status.get("admission_decision"),
+        "dispatch_reason_code": dispatch_status.get("reason_code"),
+        "dispatch_reason": dispatch_status.get("reason"),
+        "actionable_reason": dispatch_status.get("actionable_reason"),
+        "operator_action_required": dispatch_status.get("operator_action_required", False),
+        "resource_state": dispatch_status.get("resource_state"),
+        "worker_state": worker_status.get("worker_state"),
+        "worker_status": worker_status.get("status"),
+        "worker_reason_code": worker_status.get("reason_code"),
+        "worker_actionable_reason": worker_status.get("actionable_reason"),
+        "worker_operator_action_required": worker_status.get("operator_action_required", False),
         "output_slot_id": output_slot_id,
         "artifact_id": artifact_id,
         "compiled_prompt": request.prompt,
         "prompt_override": request.prompt_override,
         "effective_prompt": request.effective_prompt,
+        "execution_provenance": execution_provenance,
         "seed": request.seed,
         "width": request.width,
         "height": request.height,
     }
 
 
-def create_app(settings: WebSettings) -> FastAPI:
+def create_app(
+    settings: WebSettings,
+    *,
+    adapter: GenerationAdapter | None = None,
+    admission_profile: AdmissionProfile | None = None,
+    workload_demand: WorkloadDemand | None = None,
+) -> FastAPI:
     """Create the secured same-origin application and validate its storage paths."""
+    if adapter is None:
+        raise ValueError("adapter must be explicitly configured for the web app")
+    if (admission_profile is None) != (workload_demand is None):
+        raise ValueError("admission profile and workload demand must be supplied together")
     public_origin, authority, hostname = _canonical_origin(settings)
     assets = (
         Path(__file__).with_name("web_static")
@@ -760,36 +800,367 @@ def create_app(settings: WebSettings) -> FastAPI:
     )
 
     store = SQLiteStore(database)
-    service = GenerationService(database, media)
+    service = GenerationService(
+        database,
+        media,
+        adapter,
+        admission_profile=admission_profile,
+    )
+    _ = service.execution_identity
     character_profiles = service.character_profiles
     scene_profiles = SceneService(store)
     authenticator = OwnerAuthenticator(store)
     transfer_slots = asyncio.Semaphore(MAX_CONCURRENT_TRANSFERS)
     secure_cookie = public_origin.startswith("https://")
 
+    worker_stop = asyncio.Event()
+    worker_wakeup = asyncio.Event()
+    claim_control = ExecutionClaimControl()
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         previous_tempdir = tempfile.tempdir
         tempfile.tempdir = str(staging)
+        worker_task: asyncio.Task[None] | None = None
+
+        def publish_worker_state(
+            *,
+            status: str,
+            worker_state: str,
+            dispatch_state: str,
+            imports_blocked: bool,
+            error_class: str | None = None,
+            reason_code: str | None = None,
+            actionable_reason: str | None = None,
+            operator_action_required: bool = False,
+            resource_state: str | None = None,
+        ) -> None:
+            snapshot: dict[str, object] = {
+                "status": status,
+                "worker_state": worker_state,
+                "dispatch_state": dispatch_state,
+                "imports_blocked": imports_blocked,
+                "reason_code": reason_code,
+                "actionable_reason": actionable_reason,
+                "operator_action_required": operator_action_required,
+                "resource_state": resource_state,
+            }
+            if error_class is not None:
+                snapshot["error_class"] = error_class
+            app.state.reconciliation = snapshot
+
+        async def wait_for_retry() -> None:
+            try:
+                await asyncio.wait_for(
+                    worker_stop.wait(), timeout=WEB_WORKER_RESCAN_SECONDS
+                )
+            except TimeoutError:
+                pass
+
+        async def wait_for_queue_change() -> None:
+            try:
+                await asyncio.wait_for(
+                    worker_wakeup.wait(), timeout=WEB_WORKER_RESCAN_SECONDS
+                )
+            except TimeoutError:
+                pass
+            worker_wakeup.clear()
+
+        async def dispatch_worker() -> None:
+            cancelled = False
+            try:
+                while not worker_stop.is_set():
+                    publish_worker_state(
+                        status="recovering",
+                        worker_state="recovering",
+                        dispatch_state="waiting",
+                        imports_blocked=True,
+                    )
+                    try:
+                        recovery = await run_in_threadpool(
+                            service.recover, after_host_restart=False
+                        )
+                    except Exception as error:
+                        LOGGER.warning(
+                            "web worker recovery failed (%s)",
+                            type(error).__name__,
+                        )
+                        publish_worker_state(
+                            status="attention_required",
+                            worker_state="attention_required",
+                            dispatch_state="attention_required",
+                            imports_blocked=True,
+                            error_class=type(error).__name__,
+                            reason_code="recovery_failed",
+                            actionable_reason="Inspect the execution journal and resolve recovery before restarting the worker.",
+                            operator_action_required=True,
+                        )
+                        await worker_stop.wait()
+                        return
+
+                    recovery_status = recovery.get("status")
+                    if recovery_status == "resource_busy":
+                        publish_worker_state(
+                            status="resource_busy",
+                            worker_state="recovering",
+                            dispatch_state="waiting",
+                            imports_blocked=True,
+                        )
+                        await wait_for_retry()
+                        continue
+                    if recovery_status not in {"complete", "recovered", "canceled"}:
+                        resource_state = recovery.get("resource_state")
+                        quarantined = resource_state == "quarantined"
+                        publish_worker_state(
+                            status="attention_required",
+                            worker_state="attention_required",
+                            dispatch_state="attention_required",
+                            imports_blocked=True,
+                            reason_code=(
+                                "resource_quarantined"
+                                if quarantined
+                                else "recovery_operator_action_required"
+                            ),
+                            actionable_reason=(
+                                "Resolve the quarantined execution and reconcile its journal before restarting the worker."
+                                if quarantined
+                                else "inspect the durable attempt and reconcile its journal before restarting the worker."
+                            ),
+                            operator_action_required=True,
+                            resource_state=(
+                                None if resource_state is None else str(resource_state)
+                            ),
+                        )
+                        await worker_stop.wait()
+                        return
+
+                    try:
+                        reconciliation = await run_in_threadpool(service.reconcile)
+                    except Exception as error:
+                        LOGGER.warning(
+                            "web worker publication reconciliation failed (%s)",
+                            type(error).__name__,
+                        )
+                        publish_worker_state(
+                            status="attention_required",
+                            worker_state="attention_required",
+                            dispatch_state="attention_required",
+                            imports_blocked=True,
+                            error_class=type(error).__name__,
+                            reason_code="reconciliation_failed",
+                            actionable_reason="Inspect and reconcile the publication journal before restarting the worker.",
+                            operator_action_required=True,
+                        )
+                        await worker_stop.wait()
+                        return
+                    if reconciliation.get("status") != "complete":
+                        publish_worker_state(
+                            status="attention_required",
+                            worker_state="attention_required",
+                            dispatch_state="attention_required",
+                            imports_blocked=True,
+                            reason_code="reconciliation_incomplete",
+                            actionable_reason="Complete publication reconciliation before restarting the worker.",
+                            operator_action_required=True,
+                        )
+                        await worker_stop.wait()
+                        return
+
+                    publish_worker_state(
+                        status="complete",
+                        worker_state="ready",
+                        dispatch_state="waiting",
+                        imports_blocked=False,
+                    )
+                    while not worker_stop.is_set():
+                        worker_wakeup.clear()
+                        try:
+                            result = await run_in_threadpool(
+                                service.work_web_queue,
+                                workload_demand=workload_demand,
+                                claim_control=claim_control,
+                            )
+                        except Exception as error:
+                            LOGGER.warning(
+                                "web generation dispatch failed (%s)",
+                                type(error).__name__,
+                            )
+                            publish_worker_state(
+                                status="attention_required",
+                                worker_state="attention_required",
+                                dispatch_state="attention_required",
+                                imports_blocked=False,
+                                error_class=type(error).__name__,
+                                reason_code="dispatch_failed",
+                                actionable_reason="Inspect the failed dispatch claim and reconcile it before restarting the worker.",
+                                operator_action_required=True,
+                            )
+                            await worker_stop.wait()
+                            return
+
+                        result_status = result.get("status")
+                        if result_status == "idle":
+                            publish_worker_state(
+                                status="complete",
+                                worker_state="ready",
+                                dispatch_state="waiting",
+                                imports_blocked=False,
+                            )
+                            await wait_for_queue_change()
+                            continue
+                        if result_status == "complete":
+                            publish_worker_state(
+                                status="complete",
+                                worker_state="ready",
+                                dispatch_state="active",
+                                imports_blocked=False,
+                            )
+                            continue
+                        if result_status == "resource_busy":
+                            publish_worker_state(
+                                status="resource_busy",
+                                worker_state="recovering",
+                                dispatch_state="waiting",
+                                imports_blocked=True,
+                                reason_code="resource_busy",
+                                actionable_reason="Wait for the active execution to release the shared resource.",
+                                resource_state=(
+                                    None
+                                    if result.get("resource_state") is None
+                                    else str(result.get("resource_state"))
+                                ),
+                            )
+                            await wait_for_retry()
+                            break
+
+                        resource_state = result.get("resource_state")
+                        quarantined = resource_state == "quarantined"
+                        publish_worker_state(
+                            status="attention_required",
+                            worker_state="attention_required",
+                            dispatch_state="attention_required",
+                            imports_blocked=quarantined,
+                            reason_code=(
+                                "resource_quarantined"
+                                if quarantined
+                                else "dispatch_attention_required"
+                            ),
+                            actionable_reason=(
+                                "Resolve the quarantined execution and reconcile its journal before restarting the worker."
+                                if quarantined
+                                else "Inspect the dispatch result and reconcile the execution journal before restarting the worker."
+                            ),
+                            operator_action_required=True,
+                            resource_state=(
+                                None if resource_state is None else str(resource_state)
+                            ),
+                        )
+                        await worker_stop.wait()
+                        return
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+            finally:
+                if worker_stop.is_set():
+                    shutdown_state = (
+                        "unresolved"
+                        if cancelled or claim_control.has_unsettled_claim
+                        else "settled"
+                    )
+                    current = dict(getattr(app.state, "reconciliation", {}))
+                    current.update(
+                        worker_state=shutdown_state,
+                        shutdown_state=shutdown_state,
+                    )
+                    app.state.reconciliation = current
+
         try:
             if store.owner_credential() is None:
                 raise RuntimeError(
                     "set the owner password with media-generation web-password"
                 )
-            try:
-                report = await run_in_threadpool(service.reconcile)
-                app.state.reconciliation = {
-                    "status": str(report.get("status", "attention_required")),
-                    "imports_blocked": report.get("status") != "complete",
-                }
-            except Exception:
-                LOGGER.exception("startup publication reconciliation failed")
-                app.state.reconciliation = {
-                    "status": "attention_required",
-                    "imports_blocked": True,
-                }
+            worker_stop.clear()
+            worker_wakeup.clear()
+            app.state.reconciliation = {
+                "status": "recovering",
+                "worker_state": "recovering",
+                "dispatch_state": "waiting",
+                "imports_blocked": True,
+                "shutdown_state": "running",
+            }
+            worker_task = asyncio.create_task(
+                dispatch_worker(), name="media-generation-web-worker"
+            )
+            app.state.web_worker_task = worker_task
             yield
         finally:
+            if worker_task is not None:
+                worker_stop.set()
+                worker_wakeup.set()
+                claim_control.request_stop()
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + WEB_SHUTDOWN_SETTLEMENT_SECONDS
+                unresolved = False
+                app.state.reconciliation = {
+                    **dict(getattr(app.state, "reconciliation", {})),
+                    "worker_state": "stopping",
+                    "shutdown_state": "observing",
+                }
+
+                remaining = max(0.0, deadline - loop.time())
+                claim_observation = asyncio.create_task(
+                    run_in_threadpool(claim_control.stop_claims, timeout=remaining)
+                )
+                try:
+                    lock_observed, active_claim = await asyncio.wait_for(
+                        asyncio.shield(claim_observation), timeout=remaining
+                    )
+                except TimeoutError:
+                    lock_observed, active_claim = False, None
+                    unresolved = True
+
+                remaining = max(0.0, deadline - loop.time())
+                if lock_observed and active_claim is not None and remaining > 0:
+                    cancel_task = asyncio.create_task(
+                        run_in_threadpool(service.cancel_claim, active_claim)
+                    )
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(cancel_task),
+                            timeout=min(WEB_CANCEL_OBSERVATION_SECONDS, remaining),
+                        )
+                    except TimeoutError:
+                        unresolved = True
+                    except Exception as error:
+                        LOGGER.warning(
+                            "web worker cancellation request failed (%s)",
+                            type(error).__name__,
+                        )
+                        unresolved = True
+
+                remaining = max(0.0, deadline - loop.time())
+                if remaining > 0:
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(worker_task), timeout=remaining
+                        )
+                    except TimeoutError:
+                        unresolved = True
+                    except Exception as error:
+                        LOGGER.warning(
+                            "web worker exited unexpectedly (%s)",
+                            type(error).__name__,
+                        )
+                        unresolved = True
+                else:
+                    unresolved = True
+
+                current = dict(getattr(app.state, "reconciliation", {}))
+                current.update(
+                    worker_state="unresolved" if unresolved else "settled",
+                    shutdown_state="unresolved" if unresolved else "settled",
+                )
+                app.state.reconciliation = current
             tempfile.tempdir = previous_tempdir
 
     app = FastAPI(
@@ -967,6 +1338,132 @@ def create_app(settings: WebSettings) -> FastAPI:
     @app.get("/api/status")
     def status(_: dict[str, object] = Depends(current_session)) -> dict[str, object]:
         return dict(app.state.reconciliation)
+
+    def scene_worker_status() -> dict[str, object]:
+        """Project only the worker's safe operational status fields."""
+        value = getattr(app.state, "reconciliation", {})
+        snapshot = value if isinstance(value, dict) else {}
+        return {
+            key: snapshot.get(key)
+            for key in (
+                "status",
+                "worker_state",
+                "dispatch_state",
+                "imports_blocked",
+                "reason_code",
+                "actionable_reason",
+                "operator_action_required",
+                "resource_state",
+                "shutdown_state",
+            )
+        }
+
+    def scene_generation_dispatch_projection(
+        execution_status: str, dispatch_status: dict[str, object]
+    ) -> tuple[str, dict[str, object]]:
+        """Shape dispatch details for the receipt's execution state."""
+        admission_decision = dispatch_status.get("admission_decision")
+        if execution_status == "queued":
+            return execution_status, dispatch_status
+        if execution_status == "running":
+            return execution_status, dispatch_status
+        if execution_status in {"succeeded", "failed", "canceled"}:
+            return execution_status, {
+                "dispatch_state": "terminal",
+                "admission_decision": admission_decision,
+                "reason_code": None,
+                "reason": None,
+                "actionable_reason": None,
+                "operator_action_required": False,
+            }
+        if execution_status == "ambiguous":
+            return execution_status, {
+                "dispatch_state": "attention_required",
+                "admission_decision": admission_decision,
+                "reason_code": "execution_ambiguous",
+                "reason": "Reconcile the ambiguous execution journal before continuing this operation.",
+                "actionable_reason": "Reconcile the ambiguous execution journal before continuing this operation.",
+                "operator_action_required": True,
+            }
+        if execution_status == "blocked":
+            return execution_status, {
+                "dispatch_state": "blocked",
+                "admission_decision": admission_decision,
+                "reason_code": "admission_blocked",
+                "reason": "Resolve the saved workload admission before dispatching this request.",
+                "actionable_reason": "Resolve the saved workload admission before dispatching this request.",
+                "operator_action_required": False,
+            }
+        return execution_status, {
+            "dispatch_state": "attention_required",
+            "admission_decision": admission_decision,
+            "reason_code": "execution_state_unknown",
+            "reason": "Inspect and reconcile the execution journal before continuing this operation.",
+            "actionable_reason": "Inspect and reconcile the execution journal before continuing this operation.",
+            "operator_action_required": True,
+        }
+
+    def scene_generation_dispatch_status(
+        job_id: str, execution_status: str
+    ) -> tuple[str, dict[str, object]]:
+        """Read the dispatch snapshot used to describe this generation."""
+        snapshot_status, dispatch_status = service.web_dispatch_snapshot(
+            job_id, workload_demand
+        )
+        return scene_generation_dispatch_projection(
+            snapshot_status or execution_status, dispatch_status
+        )
+
+    def scene_generation_receipt(
+        request: GenerationRequest,
+        *,
+        operation_key: str,
+        request_id: str,
+        job_id: str,
+        dispatch_status: dict[str, object],
+        worker_status: dict[str, object],
+        execution_provenance: dict[str, object],
+    ) -> dict[str, object]:
+        """Reconcile a browser receipt against the durable job and artifact."""
+        job = service.get_job(job_id)
+        execution_status = job.execution_status or job.status
+        execution_status, receipt_dispatch_status = scene_generation_dispatch_projection(
+            execution_status, dispatch_status
+        )
+        artifact_id = job.artifact_id
+        if execution_status == "succeeded":
+            if not isinstance(artifact_id, str) or not artifact_id:
+                raise HTTPException(
+                    status_code=503,
+                    detail="generation receipt is not reconciled",
+                )
+            output = execution_provenance.get("output")
+            output_artifact_id = (
+                output.get("artifact_id") if isinstance(output, dict) else None
+            )
+            if output_artifact_id != artifact_id:
+                execution_provenance = service.get_scene_generation_provenance(job_id)
+                output = execution_provenance.get("output")
+                output_artifact_id = (
+                    output.get("artifact_id") if isinstance(output, dict) else None
+                )
+                if output_artifact_id != artifact_id:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="generation receipt is not reconciled",
+                    )
+        return _scene_generation_response(
+            request,
+            operation_key=operation_key,
+            request_id=request_id,
+            job_id=job.job_id,
+            execution_status=execution_status,
+            dispatch_status=receipt_dispatch_status,
+            worker_status=worker_status,
+            execution_provenance=execution_provenance,
+            output_slot_id=job.output_slot_id,
+            artifact_id=artifact_id,
+        )
 
     @app.get("/api/projects")
     def list_projects(_: dict[str, object] = Depends(current_session)) -> list[dict[str, str]]:
@@ -1289,16 +1786,54 @@ def create_app(settings: WebSettings) -> FastAPI:
     def get_scene_runtime_info(
         project_id: str,
         _: dict[str, object] = Depends(current_session),
-    ) -> dict[str, str]:
+    ) -> dict[str, object]:
         service.get_project(project_id)
         adapter_id = service.adapter.adapter_id
         is_deterministic = adapter_id == "deterministic-cpu-png-v1"
+        identity = service.execution_identity
+        configuration_json = str(identity["adapter_configuration_json"])
+        configuration = identity["adapter_configuration"]
+        candidate_id = (
+            configuration.get("candidate_id")
+            if isinstance(configuration, dict)
+            else None
+        )
+        if not isinstance(candidate_id, str) or re.fullmatch(
+            r"sha256:[0-9a-f]{64}", candidate_id
+        ) is None:
+            candidate_id = None
+        capabilities = service.adapter.capabilities
+        workload_limits: dict[str, object] = {
+            "min_width": capabilities.min_width,
+            "max_width": capabilities.max_width,
+            "min_height": capabilities.min_height,
+            "max_height": capabilities.max_height,
+            "dimension_multiple": capabilities.dimension_multiple,
+            "supports_references": capabilities.supports_references,
+            "max_references": capabilities.max_references,
+            "supports_editing": capabilities.supports_editing,
+            "max_source_images": capabilities.max_source_images,
+            "supported_operations": sorted(capabilities.supported_operations),
+        }
+        if capabilities.operation_reference_roles is not None:
+            workload_limits["operation_reference_roles"] = {
+                operation: list(roles)
+                for operation, roles in capabilities.operation_reference_roles.items()
+            }
         return {
             "adapter_id": adapter_id,
             "display_name": (
                 "Deterministic CPU test adapter" if is_deterministic else adapter_id
             ),
             "backend_prompt_template": "none" if is_deterministic else "adapter-managed",
+            "applicable_prompt_transformation": "identity" if is_deterministic else "adapter-managed",
+            "configuration_identity": {
+                "candidate_id": candidate_id,
+                "configuration_sha256": "sha256:" + hashlib.sha256(
+                    configuration_json.encode("utf-8")
+                ).hexdigest(),
+            },
+            "workload_limits": workload_limits,
         }
 
     @app.post("/api/projects/{project_id}/scenes/{scene_id}/generations")
@@ -1350,35 +1885,54 @@ def create_app(settings: WebSettings) -> FastAPI:
         )
         try:
             submission = await run_in_threadpool(
-                service.submit, operation_key, request
+                service.enqueue,
+                operation_key,
+                request,
+                workload_demand=workload_demand,
             )
+            worker_wakeup.set()
         except GenerationError as error:
             if isinstance(error, IdempotencyConflictError):
                 raise HTTPException(
                     status_code=409,
                     detail="operation key conflicts with stored request content",
                 ) from error
-            receipt = service.get_scene_generation_operation(
-                project_id, operation_key
+            receipt = await run_in_threadpool(
+                service.get_scene_generation_operation,
+                project_id,
+                operation_key,
             )
             if receipt is not None:
                 request_record, job = receipt
                 if (
                     request_record.request_digest == request.digest()
-                    and request_record.request == request
+                    and request_record.request.digest() == request.digest()
                     and request_record.request.scene_revision_binding
                     == request.scene_revision_binding
                 ):
+                    worker_wakeup.set()
+                    _, dispatch_status = await run_in_threadpool(
+                        scene_generation_dispatch_status,
+                        job.job_id,
+                        job.execution_status or job.status,
+                    )
+                    execution_provenance = await run_in_threadpool(
+                        service.get_scene_generation_provenance,
+                        job.job_id,
+                    )
+                    receipt_body = await run_in_threadpool(
+                        scene_generation_receipt,
+                        request_record.request,
+                        operation_key=operation_key,
+                        request_id=request_record.request_id,
+                        job_id=job.job_id,
+                        dispatch_status=dispatch_status,
+                        worker_status=scene_worker_status(),
+                        execution_provenance=execution_provenance,
+                    )
                     return JSONResponse(
                         status_code=202,
-                        content=_scene_generation_response(
-                            request_record.request,
-                            request_id=request_record.request_id,
-                            job_id=job.job_id,
-                            status=job.execution_status or job.status,
-                            output_slot_id=job.output_slot_id,
-                            artifact_id=job.artifact_id,
-                        ),
+                        content=receipt_body,
                     )
                 raise HTTPException(
                     status_code=409,
@@ -1395,16 +1949,28 @@ def create_app(settings: WebSettings) -> FastAPI:
                 status_code=503,
                 detail="generation admission could not be confirmed; check its receipt",
             ) from error
+        _, dispatch_status = await run_in_threadpool(
+            scene_generation_dispatch_status,
+            submission.job_id,
+            submission.status,
+        )
+        execution_provenance = await run_in_threadpool(
+            service.get_scene_generation_provenance,
+            submission.job_id,
+        )
+        receipt_body = await run_in_threadpool(
+            scene_generation_receipt,
+            request,
+            operation_key=operation_key,
+            request_id=submission.request_id,
+            job_id=submission.job_id,
+            dispatch_status=dispatch_status,
+            worker_status=scene_worker_status(),
+            execution_provenance=execution_provenance,
+        )
         return JSONResponse(
-            status_code=200,
-            content=_scene_generation_response(
-                request,
-                request_id=submission.request_id,
-                job_id=submission.job_id,
-                status=submission.status,
-                output_slot_id=submission.output_slot_id,
-                artifact_id=submission.artifact_id,
-            ),
+            status_code=202,
+            content=receipt_body,
         )
 
     @app.get("/api/projects/{project_id}/generation-operations/{operation_key}")
@@ -1418,13 +1984,17 @@ def create_app(settings: WebSettings) -> FastAPI:
         if receipt is None:
             return {"status": "absent"}
         request_record, job = receipt
-        return _scene_generation_response(
+        _, dispatch_status = scene_generation_dispatch_status(
+            job.job_id, job.execution_status or job.status
+        )
+        return scene_generation_receipt(
             request_record.request,
+            operation_key=operation_key,
             request_id=request_record.request_id,
             job_id=job.job_id,
-            status=job.execution_status or job.status,
-            output_slot_id=job.output_slot_id,
-            artifact_id=job.artifact_id,
+            dispatch_status=dispatch_status,
+            worker_status=scene_worker_status(),
+            execution_provenance=service.get_scene_generation_provenance(job.job_id),
         )
 
     @app.get("/api/projects/{project_id}/scenes/{scene_id}/generations")
@@ -1434,19 +2004,23 @@ def create_app(settings: WebSettings) -> FastAPI:
         _: dict[str, object] = Depends(current_session),
     ) -> list[dict[str, object]]:
         scene_profiles.get_scene(project_id, scene_id)
-        return [
-            _scene_generation_response(
+        responses = []
+        for request_record, job in service.list_scene_generations(
+            project_id, scene_id
+        ):
+            _, dispatch_status = scene_generation_dispatch_status(
+                job.job_id, job.execution_status or job.status
+            )
+            responses.append(scene_generation_receipt(
                 request_record.request,
+                operation_key=service.get_scene_generation_operation_key(job.job_id),
                 request_id=request_record.request_id,
                 job_id=job.job_id,
-                status=job.execution_status or job.status,
-                output_slot_id=job.output_slot_id,
-                artifact_id=job.artifact_id,
-            )
-            for request_record, job in service.list_scene_generations(
-                project_id, scene_id
-            )
-        ]
+                dispatch_status=dispatch_status,
+                worker_status=scene_worker_status(),
+                execution_provenance=service.get_scene_generation_provenance(job.job_id),
+            ))
+        return responses
 
     @app.get(
         "/api/projects/{project_id}/scenes/{scene_id}/artifacts/{artifact_id}/image"

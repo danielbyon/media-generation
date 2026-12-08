@@ -72,7 +72,7 @@ from .privacy import (
     NATIVE_IMAGE_ADAPTER_ID,
     invocation_privacy_settings,
 )
-from .supervisor import CapturedStreams, ProcessSupervisor
+from .supervisor import CapturedStreams, ProcessObservation, ProcessSupervisor
 
 ADAPTER_ID = NATIVE_IMAGE_ADAPTER_ID
 BACKEND_KIND = "local-inference"
@@ -104,6 +104,100 @@ METAL_CONTEXT_TOKENS = 2048
 METAL_MINIMUM_MEMORY_BYTES = 112 * 1024**3
 _METAL_MAX_SEED = 2**32 - 1
 _METAL_DIAGNOSTIC_BYTES_PER_STREAM = 64 * 1024
+_METAL_INITIALIZATION_MARKER = re.compile(
+    r"ggml_metal_init|using (?:device )?metal|metal.{0,40}(?:device|allocator|unified memory)",
+    re.IGNORECASE,
+)
+_METAL_PIPELINE_MARKER = re.compile(
+    r"metal.{0,80}pipeline|pipeline.{0,80}metal", re.IGNORECASE
+)
+_METAL_QWEN_IMAGE_MTL0_BUFFER_MARKER = re.compile(
+    r"^\[V\] qwen_image compute buffer size: "
+    r"[0-9]+(?:\.[0-9]+)? MB\(VRAM\) on MTL0 "
+    r"\(peak across [0-9]+ segments?\) --- execution_engine\.cpp:795\r?$",
+    re.MULTILINE,
+)
+_METAL_SAMPLING_COMPLETION_MARKER = re.compile(
+    r"^\[I\] sampling completed, taking "
+    r"[0-9]+(?:\.[0-9]+)?s --- sampling\.cpp:99\r?$",
+    re.MULTILINE,
+)
+_METAL_FALLBACK_MARKER = re.compile(
+    r"fallback.{0,48}(?:cpu|host)|(?:cpu|host).{0,48}fallback|"
+    r"backend\s*[:=]\s*(?:cpu|host)|using\s+(?:cpu|host)(?:\s+backend)?",
+    re.IGNORECASE,
+)
+
+
+def _parse_metal_diagnostic_capture(
+    capture: CapturedStreams,
+    *,
+    model_facing_prompt: str | None = None,
+) -> dict[str, object]:
+    """Classify bounded Metal logs after excluding the attempt's prompt text."""
+    observation = capture.observation
+    stdout = capture.stdout_prefix.decode("utf-8", errors="replace")
+    stderr = capture.stderr_prefix.decode("utf-8", errors="replace")
+    diagnostic_text = f"{stdout}\n{stderr}"
+    if model_facing_prompt:
+        diagnostic_text = diagnostic_text.replace(model_facing_prompt, "")
+    capture_complete = (
+        observation.stdout_bytes == len(capture.stdout_prefix)
+        and observation.stderr_bytes == len(capture.stderr_prefix)
+        and not observation.stream_state_unknown
+        and not observation.inherited_streams_retained_after_reap
+    )
+    initialization_seen = _METAL_INITIALIZATION_MARKER.search(diagnostic_text) is not None
+    pipeline_seen = _METAL_PIPELINE_MARKER.search(diagnostic_text) is not None
+    qwen_image_mtl0_buffer_seen = (
+        _METAL_QWEN_IMAGE_MTL0_BUFFER_MARKER.search(diagnostic_text) is not None
+    )
+    sampling_completion_seen = (
+        _METAL_SAMPLING_COMPLETION_MARKER.search(diagnostic_text) is not None
+    )
+    fallback_seen = _METAL_FALLBACK_MARKER.search(diagnostic_text) is not None
+    attempt_succeeded = (
+        observation.exit_code == 0
+        and observation.signal is None
+        and observation.stop_reason is None
+    )
+    principal_compute = (
+        capture_complete
+        and qwen_image_mtl0_buffer_seen
+        and sampling_completion_seen
+        and attempt_succeeded
+        and not fallback_seen
+    )
+    classification = (
+        "capture_incomplete"
+        if not capture_complete
+        else "fallback_detected"
+        if fallback_seen
+        else "scoped_principal_compute_evidence"
+        if principal_compute
+        else "no_principal_compute_evidence"
+    )
+    return {
+        "schema": "media-generation.metal-diagnostics",
+        "schema_version": 2,
+        "attempt_id": observation.attempt_id,
+        "capture_complete": capture_complete,
+        "stdout_prefix_bytes": len(capture.stdout_prefix),
+        "stderr_prefix_bytes": len(capture.stderr_prefix),
+        "stdout_bytes": observation.stdout_bytes,
+        "stderr_bytes": observation.stderr_bytes,
+        "stdout_sha256": observation.stdout_sha256,
+        "stderr_sha256": observation.stderr_sha256,
+        "metal_initialization_seen": initialization_seen,
+        "metal_pipeline_creation_seen": pipeline_seen,
+        "operation_compute_marker_seen": False,
+        "qwen_image_mtl0_compute_buffer_seen": qwen_image_mtl0_buffer_seen,
+        "sampling_completion_seen": sampling_completion_seen,
+        "attempt_succeeded": attempt_succeeded,
+        "fallback_marker_seen": fallback_seen,
+        "principal_compute_evidence": principal_compute,
+        "classification": classification,
+    }
 
 
 SAMPLING_METHODS = frozenset(
@@ -1131,6 +1225,9 @@ class StableDiffusionCppAdapter:
         output_directory: Path,
         trusted_evidence_path: Path | None = None,
         metal_diagnostics: Callable[[CapturedStreams], None] | None = None,
+        metal_diagnostics_with_attempt: (
+            Callable[[str, CapturedStreams], None] | None
+        ) = None,
     ) -> None:
         """Select a candidate and optionally receive private Metal stream prefixes.
 
@@ -1141,6 +1238,8 @@ class StableDiffusionCppAdapter:
         The prefixes may contain prompts and paths, so keep them out of logs
         and durable evidence.
         """
+        if metal_diagnostics is not None and metal_diagnostics_with_attempt is not None:
+            raise ValueError("configure only one Metal diagnostics callback")
         self._candidate_path = Path(candidate_path).expanduser()
         self._trusted_evidence_path = (
             None if trusted_evidence_path is None else Path(trusted_evidence_path).expanduser()
@@ -1151,6 +1250,7 @@ class StableDiffusionCppAdapter:
         )
         self._candidate = candidate
         self._metal_diagnostics = metal_diagnostics
+        self._metal_diagnostics_with_attempt = metal_diagnostics_with_attempt
         self._resolved_lock = threading.Lock()
         self._resolved: dict[str, ResolvedExecution] = {}
         max_references = min(candidate.recipe.max_references, APP_MAX_REFERENCES)
@@ -1187,6 +1287,32 @@ class StableDiffusionCppAdapter:
         """Return the full executable path from the admitted candidate selection."""
         declaration = self._candidate.declaration
         return declaration.engine.executable.resolved_path(declaration.root_index)
+
+    def verify_candidate_binding(self) -> None:
+        """Verify every pinned candidate asset before a qualified web app starts."""
+        candidate = load_engine_candidate(
+            self._candidate_path, self._trusted_evidence_path
+        )
+        if candidate.candidate_id != self._candidate.candidate_id:
+            raise BackendPreparationError(
+                "bundle_corrupt",
+                "candidate declaration changed after adapter construction",
+            )
+        evaluation = evaluate_candidate(
+            candidate.declaration,
+            trusted_evidence=candidate.trusted_evidence,
+            selected_backend_kind=BACKEND_KIND,
+        )
+        if evaluation.status != READY:
+            raise BackendPreparationError(
+                _evaluation_code(evaluation), _evaluation_detail(evaluation)
+            )
+        if evaluation.evidence_authority_status != READY:
+            raise BackendPreparationError(
+                "bundle_unverified",
+                "independent provenance, license, conversion, and compatibility "
+                "evidence not ready",
+            )
 
     def resolve_execution(self, plan: GenerationPlan) -> ResolvedExecution:
         """Re-evaluate the candidate and return one immutable pre-dispatch plan.
@@ -1389,11 +1515,24 @@ class StableDiffusionCppAdapter:
                     cwd=Path("/"),
                     max_stdout_bytes=_METAL_DIAGNOSTIC_BYTES_PER_STREAM,
                     max_stderr_bytes=_METAL_DIAGNOSTIC_BYTES_PER_STREAM,
+                    observation_enricher=lambda observation, stdout, stderr: (
+                        _parse_metal_diagnostic_capture(
+                            CapturedStreams(observation, stdout, stderr),
+                            model_facing_prompt=resolved.resolved_record["prompt"],
+                        )
+                    ),
                 )
                 process_observation = capture.observation
-                if self._metal_diagnostics is not None:
+                if (
+                    self._metal_diagnostics_with_attempt is not None
+                    or self._metal_diagnostics is not None
+                ):
                     try:
-                        self._metal_diagnostics(capture)
+                        if self._metal_diagnostics_with_attempt is not None:
+                            self._metal_diagnostics_with_attempt(plan.attempt_id, capture)
+                        else:
+                            assert self._metal_diagnostics is not None
+                            self._metal_diagnostics(capture)
                     except Exception:
                         raise GenerationError("Metal diagnostics collector failed") from None
                 if supervisor.stop_reason is not None:

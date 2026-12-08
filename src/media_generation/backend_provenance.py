@@ -2891,11 +2891,152 @@ def validate_launch_record(value: object) -> None:
             raise BackendEvidenceError("launch.environment values must be strings")
 
 
+def _validate_metal_diagnostics_record(
+    value: object,
+    observation: Mapping[str, object],
+    *,
+    stop_reason: object | None = None,
+) -> None:
+    """Validate a legacy or scoped Metal summary against its attempt record."""
+    record = _mapping(value, label="Metal diagnostic record")
+    if record.get("schema") != "media-generation.metal-diagnostics":
+        raise BackendEvidenceError("Metal diagnostic record has an unsupported schema")
+    version = record.get("schema_version")
+    if type(version) is not int or version not in (1, 2):
+        raise BackendEvidenceError("Metal diagnostic record has an unsupported version")
+    common_keys = {
+        "schema",
+        "schema_version",
+        "attempt_id",
+        "capture_complete",
+        "stdout_prefix_bytes",
+        "stderr_prefix_bytes",
+        "stdout_bytes",
+        "stderr_bytes",
+        "stdout_sha256",
+        "stderr_sha256",
+        "metal_initialization_seen",
+        "metal_pipeline_creation_seen",
+        "operation_compute_marker_seen",
+        "fallback_marker_seen",
+        "principal_compute_evidence",
+        "classification",
+    }
+    _exact_keys(
+        record,
+        common_keys
+        if version == 1
+        else common_keys
+        | {
+            "qwen_image_mtl0_compute_buffer_seen",
+            "sampling_completion_seen",
+            "attempt_succeeded",
+        },
+        label="Metal diagnostic record",
+    )
+    if record.get("attempt_id") != observation.get("attempt_id"):
+        raise BackendEvidenceError("Metal diagnostic record identifies a different attempt")
+
+    prefix_counts: dict[str, int] = {}
+    observed_counts: dict[str, int] = {}
+    for stream in ("stdout", "stderr"):
+        prefix = record.get(f"{stream}_prefix_bytes")
+        observed = record.get(f"{stream}_bytes")
+        if type(prefix) is not int or not 0 <= prefix <= 64 * 1024:
+            raise BackendEvidenceError(f"Metal {stream} prefix size is outside its bound")
+        if type(observed) is not int or observed < prefix:
+            raise BackendEvidenceError(f"Metal {stream} byte count is inconsistent")
+        if record.get(f"{stream}_sha256") != observation.get(f"{stream}_sha256"):
+            raise BackendEvidenceError(f"Metal {stream} digest does not match its attempt")
+        prefix_counts[stream] = prefix
+        observed_counts[stream] = observed
+
+    booleans = [
+        "capture_complete",
+        "metal_initialization_seen",
+        "metal_pipeline_creation_seen",
+        "operation_compute_marker_seen",
+        "fallback_marker_seen",
+        "principal_compute_evidence",
+    ]
+    if version == 2:
+        booleans.extend(
+            (
+                "qwen_image_mtl0_compute_buffer_seen",
+                "sampling_completion_seen",
+                "attempt_succeeded",
+            )
+        )
+    if any(type(record.get(name)) is not bool for name in booleans):
+        raise BackendEvidenceError("Metal diagnostic flags must be boolean")
+
+    complete = (
+        all(prefix_counts[name] == observed_counts[name] for name in prefix_counts)
+        and observation.get("stream_state_unknown") is False
+        and observation.get("inherited_streams_retained_after_reap") is False
+    )
+    if record["capture_complete"] is not complete:
+        raise BackendEvidenceError("Metal diagnostic capture completeness is inconsistent")
+    if version == 1:
+        # Version 1 summaries remain readable for persisted evidence. New
+        # captures use version 2 and never infer principal computation from
+        # the historical generic operation marker.
+        principal = (
+            complete
+            and record["operation_compute_marker_seen"]
+            and not record["fallback_marker_seen"]
+        )
+        classification = (
+            "capture_incomplete"
+            if not complete
+            else "fallback_detected"
+            if record["fallback_marker_seen"]
+            else "operation_compute_marker"
+            if record["operation_compute_marker_seen"]
+            else "no_operation_compute_marker"
+        )
+    else:
+        expected_attempt_success = (
+            observation.get("direct_child_reaped") is True
+            and observation.get("exit_code") == 0
+            and observation.get("signal") is None
+            and stop_reason is None
+        )
+        if record["attempt_succeeded"] is not expected_attempt_success:
+            raise BackendEvidenceError("Metal diagnostic attempt outcome is inconsistent")
+        if record["operation_compute_marker_seen"]:
+            raise BackendEvidenceError("Metal operation-level trace was not observed")
+        principal = (
+            complete
+            and record["qwen_image_mtl0_compute_buffer_seen"]
+            and record["sampling_completion_seen"]
+            and expected_attempt_success
+            and not record["fallback_marker_seen"]
+        )
+        classification = (
+            "capture_incomplete"
+            if not complete
+            else "fallback_detected"
+            if record["fallback_marker_seen"]
+            else "scoped_principal_compute_evidence"
+            if principal
+            else "no_principal_compute_evidence"
+        )
+    if record["principal_compute_evidence"] is not principal:
+        raise BackendEvidenceError("Metal principal-compute classification is inconsistent")
+    if record.get("classification") != classification:
+        raise BackendEvidenceError("Metal diagnostic classification is inconsistent")
+
+
 def validate_observed_record(value: object) -> None:
     """Validate one supervisor observation or raise BackendEvidenceError."""
 
     record = _mapping(value, label="observation record")
+    has_metal_diagnostics = "metal_diagnostics" in record
+    metal_diagnostics = record.get("metal_diagnostics")
+    record = {key: item for key, item in record.items() if key != "metal_diagnostics"}
     version = record.get("schema_version")
+    stop_reason: object | None = None
     if record.get("schema") != OBSERVED_SCHEMA or version not in (
         RECORD_SCHEMA_VERSION, METAL_OBSERVED_RECORD_SCHEMA_VERSION
     ):
@@ -2906,6 +3047,7 @@ def validate_observed_record(value: object) -> None:
         reason = record["stop_reason"]
         if reason is not None and (not isinstance(reason, str) or reason not in METAL_STOP_REASONS):
             raise BackendEvidenceError("observed.stop_reason must be a known stop reason or null")
+        stop_reason = reason
         record = {key: entry for key, entry in record.items() if key != "stop_reason"}
     if "process_group_terminated" in record:
         _boolean(record["process_group_terminated"], label="observed.process_group_terminated")
@@ -2965,6 +3107,16 @@ def validate_observed_record(value: object) -> None:
         label="observed.inherited_streams_retained_after_reap",
     )
     _boolean(record["stream_state_unknown"], label="observed.stream_state_unknown")
+    if has_metal_diagnostics:
+        if version != METAL_OBSERVED_RECORD_SCHEMA_VERSION:
+            raise BackendEvidenceError(
+                "Metal diagnostics require a Metal observation record"
+            )
+        _validate_metal_diagnostics_record(
+            metal_diagnostics,
+            record,
+            stop_reason=stop_reason,
+        )
 
 
 def observation_proves_reaped_child(value: object) -> bool:

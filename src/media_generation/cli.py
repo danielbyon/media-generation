@@ -84,6 +84,17 @@ MAX_INFERENCE_REQUEST_FILE_BYTES = 128 * 1024
 _MAX_INFERENCE_JSON_BYTES = 256 * 1024
 _MAX_RUNTIME_RESULT_BYTES = 1024 * 1024
 _MAX_RUNTIME_STDERR_BYTES = 64 * 1024
+_APPROVED_CANDIDATE_ID = (
+    "sha256:0a920a21d0faa744916ee0b49f8e1b2aff969c076c326c12e8efd2a4d6f578d6"
+)
+_APPROVED_ENGINE_VERSION = "master-1171-f93d45b"
+_APPROVED_ENGINE_BUILD = "macos-arm64-relwithdebinfo-metal-embedded"
+_APPROVED_EXECUTABLE_SHA256 = (
+    "694e844f296c00bd867c97d540b7f7fd49009f094d27e232ec9e3e226c267c58"
+)
+_APPROVED_RECIPE_ID = "qwen-image-edit-2511-recipe"
+_WEB_SYSTEM_MEMORY_DEMAND_BYTES = 112 * 1024**3
+_WEB_SYSTEM_MEMORY_HEADROOM_BYTES = 8 * 1024**3
 
 
 class _JsonArgumentParser(argparse.ArgumentParser):
@@ -97,21 +108,26 @@ class _JsonArgumentParser(argparse.ArgumentParser):
         raise SystemExit(2)
 
 
-def _add_admission_arguments(command: argparse.ArgumentParser) -> None:
-    """Add one optional, all-or-none capacity evidence input group."""
+def _add_admission_arguments(
+    command: argparse.ArgumentParser, *, required: bool = False
+) -> None:
+    """Add one all-or-none capacity evidence input group."""
     command.add_argument(
         "--inventory-report",
         type=Path,
+        required=required,
         help="strict T02 inventory report used to derive the capacity profile",
     )
     command.add_argument(
         "--admission-policy",
         type=Path,
+        required=required,
         help="strict operator policy with explicit headroom for every pool",
     )
     command.add_argument(
         "--workload-demand",
         type=Path,
+        required=required,
         help="strict versioned memory, context, offload, and residency demand",
     )
 
@@ -212,7 +228,10 @@ def _load_batch_workload_demands(path: Path) -> dict[str, WorkloadDemand]:
 
 
 def _add_engine_arguments(
-    command: argparse.ArgumentParser, *, required_candidate: bool = False
+    command: argparse.ArgumentParser,
+    *,
+    required_candidate: bool = False,
+    required_trusted_evidence: bool = False,
 ) -> None:
     """Add the optional declared local engine selection to one command."""
     command.add_argument(
@@ -224,6 +243,7 @@ def _add_engine_arguments(
     command.add_argument(
         "--engine-trusted-evidence",
         type=Path,
+        required=required_trusted_evidence,
         help="host-owned evidence pins; requires --engine-candidate",
     )
     command.add_argument(
@@ -334,6 +354,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="trusted proxy IP or CIDR; repeat for multiple proxy addresses",
     )
+    _add_engine_arguments(
+        web, required_candidate=True, required_trusted_evidence=True
+    )
+    _add_admission_arguments(web, required=True)
 
     submit = commands.add_parser("submit", help="persist and execute one generation request")
     submit.add_argument("--db", required=True, type=Path, help="SQLite database path")
@@ -841,7 +865,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
         return _write_error("idempotency_conflict", str(error), 3)
     except BackendPreparationError as error:
         return _write_error(
-            "backend_preparation_failed", str(error), 1, code=error.code
+                "backend_preparation_failed",
+                str(error),
+                1,
+                backend_code=error.code,
         )
     except BackendEvidenceError as error:
         return _write_error("backend_evidence_error", str(error), 1)
@@ -946,6 +973,15 @@ def _run_web(options: argparse.Namespace) -> int:
     else:
         public_origin = options.public_origin
 
+    adapter = _engine_adapter(options, options.media_dir)
+    profile, workload_demand = _admission_inputs(options)
+    _validate_web_runtime_configuration(adapter, profile, workload_demand)
+    if not isinstance(adapter, StableDiffusionCppAdapter):
+        raise InputValidationError(
+            "web requires the qualified stable-diffusion.cpp Metal adapter"
+        )
+    adapter.verify_candidate_binding()
+
     from .web import WebSettings, create_app
     import uvicorn
 
@@ -957,7 +993,10 @@ def _run_web(options: argparse.Namespace) -> int:
             protected_qualification_paths=_protected_qualification_paths(options),
             public_origin=public_origin,
             trusted_proxy_ips=tuple(trusted_proxies),
-        )
+        ),
+        adapter=adapter,
+        admission_profile=profile,
+        workload_demand=workload_demand,
     )
     uvicorn.run(
         app,
@@ -969,6 +1008,53 @@ def _run_web(options: argparse.Namespace) -> int:
         access_log=True,
     )
     return 0
+
+
+def _validate_web_runtime_configuration(
+    adapter: object,
+    profile: AdmissionProfile | None,
+    demand: WorkloadDemand | None,
+) -> None:
+    """Require the selected candidate and admission inputs to match the pinned runtime."""
+    configuration = getattr(adapter, "configuration", None)
+    engine = configuration.get("engine") if isinstance(configuration, dict) else None
+    recipe = configuration.get("recipe") if isinstance(configuration, dict) else None
+    if (
+        getattr(adapter, "adapter_id", None) != StableDiffusionCppAdapter.adapter_id
+        or getattr(adapter, "is_metal", False) is not True
+        or not isinstance(configuration, dict)
+        or configuration.get("candidate_id") != _APPROVED_CANDIDATE_ID
+        or not isinstance(engine, dict)
+        or engine.get("version") != _APPROVED_ENGINE_VERSION
+        or engine.get("build") != _APPROVED_ENGINE_BUILD
+        or engine.get("executable_sha256") != _APPROVED_EXECUTABLE_SHA256
+        or not isinstance(recipe, dict)
+        or recipe.get("id") != _APPROVED_RECIPE_ID
+    ):
+        raise InputValidationError(
+            "web requires the exact qualified candidate and runtime"
+        )
+    if profile is None or demand is None:
+        raise InputValidationError(
+            "web requires the configured admission profile and workload demand"
+        )
+    system_pools = [pool for pool in profile.pools if pool.id == "system_ram"]
+    if (
+        profile.status != "ready"
+        or profile.topology != "unified_shared"
+        or len(system_pools) != 1
+        or system_pools[0].headroom_bytes != _WEB_SYSTEM_MEMORY_HEADROOM_BYTES
+        or demand.system_ram_bytes != _WEB_SYSTEM_MEMORY_DEMAND_BYTES
+    ):
+        raise InputValidationError(
+            "web requires a 112 GiB workload demand and 8 GiB system headroom"
+        )
+    try:
+        GenerationService._verify_metal_demand(profile, demand)
+    except BackendPreparationError as error:
+        raise InputValidationError(
+            "web admission inputs do not match the qualified Metal workload"
+        ) from error
 
 
 def _run_inference(options: argparse.Namespace) -> int:

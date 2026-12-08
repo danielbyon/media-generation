@@ -14,7 +14,7 @@ from threading import local
 from typing import Iterator
 
 from . import backend_provenance
-from .admission import is_lightweight_cpu_adapter_id
+from .admission import admission_matches_selection, is_lightweight_cpu_adapter_id
 from .backend_provenance import (
     COMFYUI_RESOLVED_BACKEND_KIND,
     EXECUTION_STATES,
@@ -2706,6 +2706,9 @@ END"""
         job_id: str | None = None,
         adapter_configuration_json: str | None = None,
         allow_not_required: bool = False,
+        web_selection: bool = False,
+        selected_profile_fingerprint: str | None = None,
+        selected_workload_demand_json: str | None = None,
     ) -> ExecutionClaim | None:
         """Atomically create one attempt from explicitly admitted queued work.
 
@@ -2715,6 +2718,17 @@ END"""
         verified the adapter's exact concrete type may enable ``not_required``.
         """
         requested_directory = str(Path(resolved_output_directory).expanduser().resolve())
+        if not isinstance(web_selection, bool):
+            raise ValueError("web selection flag must be boolean")
+        if (selected_profile_fingerprint is None) != (
+            selected_workload_demand_json is None
+        ):
+            raise ValueError("selected admission profile and demand must be paired")
+        if web_selection and (
+            not isinstance(adapter_configuration_json, str)
+            or not isinstance(privacy_compliance_json, str)
+        ):
+            raise ValueError("web selection requires current adapter and privacy evidence")
         if not isinstance(privacy_compliance_json, str):
             suffix = "" if job_id is None else f": {job_id}"
             raise GenerationError(
@@ -2734,37 +2748,40 @@ END"""
                 return None
 
             query = """SELECT jobs.*, execution.status AS execution_status,
+                jobs.status AS generation_status,
+                execution.workload_kind AS execution_workload_kind,
                 execution.max_attempts, execution.fence_epoch,
                 execution.containment_contract,
                 execution.privacy_compliance_json,
                 requests.canonical_json AS request_canonical_json,
+                requests.request_id AS stored_request_id,
+                requests.request_digest AS stored_request_digest,
                 admission.decision AS admission_decision,
                 admission.decision_reason AS admission_reason,
-        admission.admission_profile_json AS admission_profile_json,
-        admission.workload_demand_json AS admission_demand_json,
-               admission.profile_fingerprint AS admission_profile_fingerprint,
-                admission.required_bytes_json AS admission_required_bytes_json
+                admission.admission_profile_json AS admission_profile_json,
+                admission.workload_demand_json AS admission_demand_json,
+                admission.profile_fingerprint AS admission_profile_fingerprint,
+                admission.required_bytes_json AS admission_required_bytes_json,
+                admission.unknown_reasons_json AS admission_unknown_reasons_json
                 FROM generation_jobs AS jobs
-                JOIN generation_requests AS requests
+                LEFT JOIN generation_requests AS requests
                   ON requests.request_id = jobs.request_id
                 JOIN execution_jobs AS execution
                   ON execution.job_id = jobs.job_id
-                JOIN execution_admissions AS admission
+                LEFT JOIN execution_admissions AS admission
                   ON admission.job_id = execution.job_id
                 WHERE execution.status = 'queued'
-                  AND execution.workload_kind = 'generation'
-                  AND jobs.adapter_id = ?
+                  AND execution.workload_kind = 'generation'"""
+            parameters: list[object] = []
+            if not web_selection:
+                query += """ AND jobs.adapter_id = ?
                   AND execution.containment_contract IS ?
-        AND (
-            admission.decision = 'queued'
-            OR (? AND admission.decision = 'not_required')
-        )
+                  AND (
+                      admission.decision = 'queued'
+                      OR (? AND admission.decision = 'not_required')
+                  )
                   AND admission.decision_reason != 'resource_busy'"""
-            parameters: list[object] = [
-                adapter_id,
-                containment_contract,
-                int(allow_not_required),
-            ]
+                parameters.extend((adapter_id, containment_contract, int(allow_not_required)))
             if job_id is not None:
                 query += " AND jobs.job_id = ?"
                 parameters.append(job_id)
@@ -2772,6 +2789,27 @@ END"""
             candidate = None
             privacy_rejection_job_id: str | None = None
             for row in connection.execute(query, tuple(parameters)).fetchall():
+                if web_selection:
+                    compatibility = _evaluate_web_claim_compatibility(
+                        row,
+                        connection=connection,
+                        selected_adapter_id=adapter_id,
+                        selected_adapter_configuration_json=adapter_configuration_json,
+                        selected_privacy_compliance_json=privacy_compliance_json,
+                        selected_output_directory=requested_directory,
+                        selected_containment_contract=containment_contract,
+                        selected_profile_fingerprint=selected_profile_fingerprint,
+                        selected_workload_demand_json=selected_workload_demand_json,
+                        allow_not_required=allow_not_required,
+                    )
+                    if compatibility["dispatch_state"] == "attention_required":
+                        raise RuntimeError("web queue claim evidence is malformed")
+                    if compatibility["dispatch_state"] != "waiting":
+                        continue
+                    if compatibility["reason_code"] == "resource_busy":
+                        continue
+                    candidate = row
+                    break
                 if str(row["admission_decision"]) == "queued":
                     try:
                         AdmissionPersistence.validate_claim_evidence(
@@ -2783,6 +2821,16 @@ END"""
                         )
                     except ValueError as error:
                         raise RuntimeError(str(error)) from error
+                    if (
+                        selected_profile_fingerprint is not None
+                        and not admission_matches_selection(
+                            stored_profile_fingerprint=row["admission_profile_fingerprint"],
+                            stored_workload_demand_json=row["admission_demand_json"],
+                            selected_profile_fingerprint=selected_profile_fingerprint,
+                            selected_workload_demand_json=selected_workload_demand_json,
+                        )
+                    ):
+                        continue
                 if (
                     self._output_directory_for_job(
                         connection,
@@ -3191,15 +3239,36 @@ END"""
                 lease_expires_at=lease_expires_at,
             )
 
-    def cancel_execution(self, job_id: str, timestamp: str) -> str:
+    def cancel_execution(
+        self,
+        job_id: str,
+        timestamp: str,
+        *,
+        expected_attempt_id: str | None = None,
+        expected_owner_id: str | None = None,
+        expected_claim_epoch: int | None = None,
+    ) -> str:
         """Fence publication and durably record the cancellation lifecycle."""
+        expected = (
+            expected_attempt_id,
+            expected_owner_id,
+            expected_claim_epoch,
+        )
+        if any(value is not None for value in expected) and not all(
+            value is not None for value in expected
+        ):
+            raise ValueError("attempt-specific cancellation requires a complete claim identity")
         with self._connection(transaction=True) as connection:
             row = connection.execute(
                 """SELECT execution.status AS execution_status,
                           execution.current_attempt_id,
                           execution.fence_epoch,
+                          attempts.owner_id AS attempt_owner_id,
                           attempts.claim_epoch AS attempt_claim_epoch,
                           resource.state AS resource_state,
+                          resource.job_id AS resource_job_id,
+                          resource.attempt_id AS resource_attempt_id,
+                          resource.owner_id AS resource_owner_id,
                           attempts.status AS attempt_status
                    FROM execution_jobs AS execution
                    JOIN execution_resource AS resource ON resource.id = 1
@@ -3210,6 +3279,18 @@ END"""
             ).fetchone()
             if row is None:
                 raise RecordNotFoundError(f"job not found: {job_id}")
+            if expected_attempt_id is not None and (
+                row["execution_status"] != "running"
+                or row["current_attempt_id"] != expected_attempt_id
+                or row["attempt_owner_id"] != expected_owner_id
+                or row["attempt_claim_epoch"] != expected_claim_epoch
+                or row["attempt_status"] != "running"
+                or row["resource_state"] != "claimed"
+                or row["resource_job_id"] != job_id
+                or row["resource_attempt_id"] != expected_attempt_id
+                or row["resource_owner_id"] != expected_owner_id
+            ):
+                return "claim_mismatch"
             if row["execution_status"] == "canceled":
                 prior_cancellation = connection.execute(
                     """SELECT state FROM execution_cancellations
@@ -3385,6 +3466,109 @@ END"""
         """Read admission and its owned reservation from one transaction."""
         with self._connection(read_transaction=True) as connection:
             return AdmissionPersistence.inspect(connection, job_id)
+
+    def web_claim_dispatch_status(
+        self,
+        job_id: str,
+        *,
+        selected_adapter_id: str,
+        selected_adapter_configuration_json: str,
+        selected_privacy_compliance_json: str,
+        selected_output_directory: str,
+        selected_containment_contract: str | None,
+        selected_profile_fingerprint: str | None,
+        selected_workload_demand_json: str | None,
+        allow_not_required: bool,
+    ) -> tuple[str | None, dict[str, object]]:
+        """Read current job status and queue compatibility in one transaction."""
+        with self._connection(read_transaction=True) as connection:
+            row = connection.execute(
+                """SELECT jobs.*, jobs.status AS generation_status,
+                          execution.status AS execution_status,
+                          execution.workload_kind AS execution_workload_kind,
+                          execution.containment_contract,
+                          execution.privacy_compliance_json,
+                          requests.canonical_json AS request_canonical_json,
+                          requests.request_id AS stored_request_id,
+                          requests.request_digest AS stored_request_digest,
+                          admission.decision AS admission_decision,
+                          admission.decision_reason AS admission_reason,
+                          admission.admission_profile_json,
+                          admission.workload_demand_json AS admission_demand_json,
+                          admission.profile_fingerprint AS admission_profile_fingerprint,
+                          admission.required_bytes_json AS admission_required_bytes_json,
+                          admission.unknown_reasons_json AS admission_unknown_reasons_json
+                   FROM generation_jobs AS jobs
+                   LEFT JOIN execution_jobs AS execution
+                     ON execution.job_id = jobs.job_id
+                   LEFT JOIN generation_requests AS requests
+                     ON requests.request_id = jobs.request_id
+                   LEFT JOIN execution_admissions AS admission
+                     ON admission.job_id = jobs.job_id
+                   WHERE jobs.job_id = ?""",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return None, _claim_attention_status(
+                    "job_not_found", "Refresh the job record before dispatching."
+                )
+            execution_status = row["execution_status"] or row["generation_status"]
+            if not isinstance(execution_status, str):
+                execution_status = None
+            if (
+                row["execution_status"] == "running"
+                and row["generation_status"] == "running"
+            ):
+                status = {
+                    "dispatch_state": "active",
+                    "admission_decision": row["admission_decision"],
+                    "reason_code": None,
+                    "reason": None,
+                    "actionable_reason": None,
+                    "operator_action_required": False,
+                }
+            else:
+                status = _evaluate_web_claim_compatibility(
+                    row,
+                    connection=connection,
+                    selected_adapter_id=selected_adapter_id,
+                    selected_adapter_configuration_json=selected_adapter_configuration_json,
+                    selected_privacy_compliance_json=selected_privacy_compliance_json,
+                    selected_output_directory=selected_output_directory,
+                    selected_containment_contract=selected_containment_contract,
+                    selected_profile_fingerprint=selected_profile_fingerprint,
+                    selected_workload_demand_json=selected_workload_demand_json,
+                    allow_not_required=allow_not_required,
+                )
+            resource = connection.execute(
+                "SELECT state FROM execution_resource WHERE id = 1"
+            ).fetchone()
+            resource_state = None if resource is None else str(resource["state"])
+            status["resource_state"] = resource_state
+            if status["dispatch_state"] == "waiting":
+                if resource_state == "quarantined":
+                    return execution_status, _claim_attention_status(
+                        "resource_quarantined",
+                        "Resolve the quarantined execution and reconcile its journal before dispatching.",
+                        admission_decision=status["admission_decision"],
+                        resource_state=resource_state,
+                    )
+                if resource_state == "claimed":
+                    return execution_status, {
+                        **status,
+                        "reason_code": "resource_busy",
+                        "reason": "Wait for the active execution to release the shared resource.",
+                        "actionable_reason": "Wait for the active execution to release the shared resource.",
+                        "operator_action_required": False,
+                    }
+                if resource_state != "available":
+                    return execution_status, _claim_attention_status(
+                        "execution_resource_unavailable",
+                        "Inspect and reconcile the execution resource state before dispatching.",
+                        admission_decision=status["admission_decision"],
+                        resource_state=resource_state,
+                    )
+            return execution_status, status
 
     def prepare_metal_restart_recovery(
         self,
@@ -6869,6 +7053,17 @@ resource.reason AS resource_reason
             self.get_job(str(row["job_id"])),
         )
 
+    def get_scene_generation_operation_key(self, job_id: str) -> str:
+        """Return the idempotency key bound to one persisted generation job."""
+        with self._connection(read_transaction=True) as connection:
+            row = connection.execute(
+                "SELECT idempotency_key FROM generation_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        if row is None or not isinstance(row["idempotency_key"], str):
+            raise RecordNotFoundError(f"generation operation not found for job {job_id}")
+        return str(row["idempotency_key"])
+
     def list_scene_generations(
         self, project_id: str, scene_id: str
     ) -> tuple[tuple[GenerationRequestRecord, GenerationJob], ...]:
@@ -7342,6 +7537,330 @@ def _decode_stored_privacy_compliance(
     if not is_privacy_compliance_record(payload) or payload.get("adapter_id") != adapter_id:
             raise GenerationError(_MALFORMED_STORED_PRIVACY_EVIDENCE)
     return payload
+
+
+def _claim_attention_status(
+    reason_code: str,
+    reason: str,
+    *,
+    admission_decision: object = None,
+    resource_state: object = None,
+) -> dict[str, object]:
+    """Build a fixed-text status for evidence that cannot authorize dispatch."""
+    return {
+        "dispatch_state": "attention_required",
+        "admission_decision": admission_decision,
+        "reason_code": reason_code,
+        "reason": reason,
+        "actionable_reason": reason,
+        "operator_action_required": True,
+        "resource_state": resource_state,
+    }
+
+
+def _claim_blocked_status(
+    reason_code: str,
+    reason: str,
+    admission_decision: object,
+    *,
+    resource_state: object = None,
+) -> dict[str, object]:
+    """Build a fixed-text status for valid evidence incompatible with selection."""
+    return {
+        "dispatch_state": "blocked",
+        "admission_decision": admission_decision,
+        "reason_code": reason_code,
+        "reason": reason,
+        "actionable_reason": reason,
+        "operator_action_required": False,
+        "resource_state": resource_state,
+    }
+
+
+def _evaluate_web_claim_compatibility(
+    row: sqlite3.Row,
+    *,
+    connection: sqlite3.Connection,
+    selected_adapter_id: str,
+    selected_adapter_configuration_json: str,
+    selected_privacy_compliance_json: str,
+    selected_output_directory: str,
+    selected_containment_contract: str | None,
+    selected_profile_fingerprint: str | None,
+    selected_workload_demand_json: str | None,
+    allow_not_required: bool,
+) -> dict[str, object]:
+    """Validate durable claim evidence before classifying web compatibility."""
+    decision = row["admission_decision"]
+    if not isinstance(decision, str):
+        return _claim_attention_status("admission_evidence_missing", "Admission evidence is missing; inspect the saved request before dispatching.")
+    if row["execution_status"] != "queued" or row["generation_status"] not in {
+        "queued",
+        "running",
+    }:
+        return _claim_attention_status("job_state_mismatch", "The request and execution journal disagree; reconcile them before dispatching.", admission_decision=decision)
+    if row["execution_workload_kind"] != "generation":
+        return _claim_attention_status("workload_kind_mismatch", "The saved request is not a generation workload; reconcile its execution record.", admission_decision=decision)
+
+    try:
+        request_id = row["request_id"]
+        request_raw = row["request_canonical_json"]
+        if (
+            not isinstance(request_id, str)
+            or not request_id
+            or row["stored_request_id"] != request_id
+            or not isinstance(request_raw, str)
+            or not isinstance(row["stored_request_digest"], str)
+        ):
+            raise ValueError("stored request identity is missing")
+        request = GenerationRequest.from_dict(json.loads(request_raw))
+        if (
+            request.canonical_json() != request_raw
+            or request.digest() != row["stored_request_digest"]
+        ):
+            raise ValueError("stored request identity does not match its content")
+
+        plan_raw = row["resolved_plan_json"]
+        if not isinstance(plan_raw, str):
+            raise ValueError("stored resolved plan is missing")
+        reconstructed_request, plan, references = SQLiteStore._reconstruct_generation_inputs(
+            request_raw,
+            plan_raw,
+        )
+        if reconstructed_request != request or _json(plan) != plan_raw:
+            raise ValueError("stored resolved plan is malformed")
+        for key in (
+            "resolved_prompt",
+            "output_slot",
+            "output_slot_id",
+            "resolved_output_directory",
+        ):
+            if not isinstance(plan.get(key), str) or not plan[key]:
+                raise ValueError("stored resolved plan is malformed")
+        seed = plan.get("resolved_seed")
+        if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+            raise ValueError("stored resolved plan is malformed")
+        for key in ("width", "height"):
+            value = plan.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError("stored resolved plan is malformed")
+        if (
+            plan["resolved_prompt"] != row["resolved_prompt"]
+            or plan["resolved_seed"] != row["resolved_seed"]
+            or plan["output_slot"] != row["output_slot"]
+            or plan["output_slot_id"] != row["output_slot_id"]
+        ):
+            raise ValueError("stored resolved plan differs from the queued job")
+        SQLiteStore._validate_character_revision_binding(
+            connection,
+            request,
+            references,
+        )
+        SQLiteStore._validate_scene_revision_binding(connection, request)
+
+        stored_adapter_id = row["adapter_id"]
+        stored_configuration_raw = row["adapter_configuration_json"]
+        selected_configuration = json.loads(selected_adapter_configuration_json)
+        stored_configuration = json.loads(str(stored_configuration_raw))
+        selected_privacy = json.loads(selected_privacy_compliance_json)
+        if (
+            not isinstance(stored_adapter_id, str)
+            or not stored_adapter_id
+            or not isinstance(selected_configuration, dict)
+            or not isinstance(stored_configuration, dict)
+            or _json(stored_configuration) != stored_configuration_raw
+            or _json(selected_configuration) != selected_adapter_configuration_json
+            or not isinstance(selected_privacy, dict)
+            or not is_privacy_compliance_record(selected_privacy)
+            or selected_privacy.get("adapter_id") != selected_adapter_id
+            or _json(selected_privacy) != selected_privacy_compliance_json
+        ):
+            raise ValueError("selected or stored adapter evidence is malformed")
+        stored_privacy = _decode_stored_privacy_compliance(
+            row["privacy_compliance_json"], stored_adapter_id
+        )
+        if (
+            not isinstance(row["containment_contract"], str)
+            and row["containment_contract"] is not None
+        ):
+            raise ValueError("stored containment evidence is malformed")
+        effective_parameters = json.loads(str(row["effective_parameters_json"]))
+        if (
+            not isinstance(effective_parameters, dict)
+            or _json(effective_parameters) != row["effective_parameters_json"]
+        ):
+            raise ValueError("stored output parameters are malformed")
+        for key in ("width", "height"):
+            value = effective_parameters.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value != plan[key]:
+                raise ValueError("stored resolved plan differs from effective parameters")
+        stored_output_directory = effective_parameters.get(_RESOLVED_OUTPUT_DIRECTORY_KEY)
+        if not isinstance(stored_output_directory, str) or not stored_output_directory:
+            raise ValueError("stored output directory evidence is missing")
+        output_directory = str(Path(stored_output_directory).expanduser().resolve())
+        if str(Path(plan["resolved_output_directory"]).expanduser().resolve()) != output_directory:
+            raise ValueError("stored output directory differs from the resolved plan")
+        if decision not in {"queued", "not_required", "blocked", "denied"}:
+            raise ValueError("stored admission decision is invalid")
+        if not isinstance(row["admission_reason"], str) or not row["admission_reason"]:
+            raise ValueError("stored admission reason is missing")
+        admission_json = (
+            row["admission_profile_json"],
+            row["admission_demand_json"],
+            row["admission_required_bytes_json"],
+            row["admission_unknown_reasons_json"],
+        )
+        decoded_admission = []
+        for raw in admission_json:
+            if not isinstance(raw, str):
+                raise ValueError("stored admission evidence is missing")
+            value = json.loads(raw)
+            if _json(value) != raw:
+                raise ValueError("stored admission evidence is not canonical")
+            decoded_admission.append(value)
+        if (
+            not isinstance(decoded_admission[3], list)
+            or not all(isinstance(reason, str) and reason for reason in decoded_admission[3])
+            or not isinstance(decoded_admission[2], dict)
+            or not all(
+                isinstance(pool_id, str)
+                and pool_id
+                and not isinstance(amount, bool)
+                and isinstance(amount, int)
+                and amount >= 0
+                for pool_id, amount in decoded_admission[2].items()
+            )
+        ):
+            raise ValueError("stored admission evidence is malformed")
+        if decision == "queued":
+            AdmissionPersistence.validate_claim_evidence(
+                row["admission_profile_json"],
+                row["admission_demand_json"],
+                row["admission_profile_fingerprint"],
+                row["admission_required_bytes_json"],
+                row["job_id"],
+            )
+        elif decision == "not_required":
+            if row["admission_profile_fingerprint"] is not None:
+                raise ValueError("not-required admission contains profile evidence")
+            if json.loads(str(row["admission_profile_json"])) is not None or json.loads(
+                str(row["admission_demand_json"])
+            ) is not None:
+                raise ValueError("not-required admission contains profile evidence")
+            required = json.loads(str(row["admission_required_bytes_json"]))
+            if required != {}:
+                raise ValueError("not-required admission contains resource demand")
+        else:
+            for raw in (row["admission_profile_json"], row["admission_demand_json"]):
+                if raw is not None and not isinstance(json.loads(str(raw)), dict):
+                    raise ValueError("blocked admission evidence is malformed")
+    except (
+        GenerationError,
+        TypeError,
+        ValueError,
+        KeyError,
+        sqlite3.Error,
+        RecursionError,
+    ):
+        return _claim_attention_status(
+            "claim_evidence_malformed",
+            "Saved claim evidence is malformed; inspect and reconcile the request before dispatching.",
+            admission_decision=decision,
+        )
+
+    if stored_adapter_id != selected_adapter_id:
+        return _claim_blocked_status(
+            "adapter_identity_mismatch",
+            "Select the adapter used to queue this request before dispatching it.",
+            decision,
+        )
+    if stored_configuration_raw != selected_adapter_configuration_json:
+        return _claim_blocked_status(
+            "adapter_configuration_mismatch",
+            "Use matching adapter settings before dispatching this request.",
+            decision,
+        )
+    if _json(stored_privacy) != selected_privacy_compliance_json:
+        return _claim_blocked_status(
+            "privacy_evidence_mismatch",
+            "Restore the adapter's accepted privacy settings before dispatching this request.",
+            decision,
+        )
+    if row["containment_contract"] != selected_containment_contract:
+        return _claim_blocked_status(
+            "containment_contract_mismatch",
+            "Select an execution environment with the saved containment contract.",
+            decision,
+        )
+    if output_directory != selected_output_directory:
+        return _claim_blocked_status(
+            "output_directory_mismatch",
+            "Select the output directory captured when this request was queued.",
+            decision,
+        )
+    if decision in {"blocked", "denied"}:
+        return _claim_blocked_status(
+            "admission_" + decision,
+            "Resolve the saved workload admission decision before dispatching this request.",
+            decision,
+        )
+    if decision == "not_required":
+        if (
+            not allow_not_required
+            or not is_lightweight_cpu_adapter_id(selected_adapter_id)
+            or selected_profile_fingerprint is not None
+            or selected_workload_demand_json is not None
+        ):
+            return _claim_blocked_status(
+                "admission_profile_mismatch",
+                "Use the matching admission profile before dispatching this request.",
+                decision,
+            )
+    else:
+        if selected_profile_fingerprint is None or selected_workload_demand_json is None:
+            return _claim_blocked_status(
+                "admission_profile_mismatch",
+                "Use the matching admission profile before dispatching this request.",
+                decision,
+            )
+        if row["admission_profile_fingerprint"] != selected_profile_fingerprint:
+            return _claim_blocked_status(
+                "admission_profile_mismatch",
+                "Use the matching admission profile before dispatching this request.",
+                decision,
+            )
+        if row["admission_demand_json"] != selected_workload_demand_json:
+            return _claim_blocked_status(
+                "workload_demand_mismatch",
+                "Use the matching workload demand before dispatching this request.",
+                decision,
+            )
+        if not admission_matches_selection(
+            stored_profile_fingerprint=row["admission_profile_fingerprint"],
+            stored_workload_demand_json=row["admission_demand_json"],
+            selected_profile_fingerprint=selected_profile_fingerprint,
+            selected_workload_demand_json=selected_workload_demand_json,
+        ):
+            return _claim_blocked_status(
+                "workload_demand_mismatch",
+                "Use the matching workload demand before dispatching this request.",
+                decision,
+            )
+
+    if row["admission_reason"] == "resource_busy":
+        return _claim_blocked_status(
+            "admission_resource_busy",
+            "The saved admission is resource-busy. Re-evaluate admission and submit a new request.",
+            decision,
+        )
+    return {
+        "dispatch_state": "waiting",
+        "admission_decision": decision,
+        "reason_code": None,
+        "reason": None,
+        "actionable_reason": None,
+        "operator_action_required": False,
+    }
 
 
 def _stored_privacy_compliance(

@@ -138,6 +138,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
 
   const recovery = useSceneRecovery({
     projectId,
+    activeSceneId: sceneEnvelope?.scene.scene_id ?? null,
     csrfToken,
     setError,
     setMessage,
@@ -158,8 +159,11 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     !sameFields(draft, fieldsFromRevision(selectedRevision)) ||
     characterId !== selectedRevision.character_binding.character_id ||
     characterRevisionId !== selectedRevision.character_binding.revision_id;
+  const generationRecoveryIsCurrent = operationMarker !== null &&
+    operationMarker.project_id === projectId &&
+    operationMarker.scene_id === sceneEnvelope?.scene.scene_id;
   const recoveryBlocksEditing =
-    (operationMarker !== null && recoveryState !== null) ||
+    (generationRecoveryIsCurrent && recoveryState !== null) ||
     (sceneMutationMarker !== null && sceneMutationRecoveryState !== null);
   const currentCharacterRevisions = characterRevisions[characterId] ?? [];
   const selectedCharacterRevision = currentCharacterRevisions.find(
@@ -616,9 +620,20 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
           <strong>Active adapter: {runtimeInfo.display_name}</strong>
           <p className="muted">Adapter ID: {runtimeInfo.adapter_id}</p>
           <p className="muted">
-            {runtimeInfo.backend_prompt_template === "none"
-              ? "No backend prompt template applies; the adapter uses the submitted effective prompt directly."
-              : "Backend prompt formatting is managed by the active adapter."}
+            {runtimeInfo.applicable_prompt_transformation === "identity"
+              ? "The adapter sends the effective prompt unchanged."
+              : "The adapter manages how the effective prompt is transformed."}
+          </p>
+          <p className="muted" data-testid="scene-runtime-configuration">
+            Configuration: {runtimeInfo.configuration_identity.candidate_id ?? runtimeInfo.configuration_identity.configuration_sha256}
+          </p>
+          <p className="muted" data-testid="scene-runtime-limits">
+            Maximum {runtimeInfo.workload_limits.max_width} × {runtimeInfo.workload_limits.max_height};
+            {" "}width {runtimeInfo.workload_limits.min_width}–{runtimeInfo.workload_limits.max_width} and height {runtimeInfo.workload_limits.min_height}–{runtimeInfo.workload_limits.max_height};
+            {" "}dimension multiple {runtimeInfo.workload_limits.dimension_multiple};
+            {" "}references {runtimeInfo.workload_limits.supports_references ? "up to " + runtimeInfo.workload_limits.max_references : "unsupported"};
+            {" "}editing {runtimeInfo.workload_limits.supports_editing ? "up to " + runtimeInfo.workload_limits.max_source_images + " source images" : "unsupported"};
+            {" "}operations {runtimeInfo.workload_limits.supported_operations.join(", ")}.
           </p>
         </aside>
       )}
@@ -671,17 +686,26 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
         </section>
       )}
 
-      {operationMarker && recoveryState && (
+      {generationRecoveryIsCurrent && operationMarker && recoveryState && (
         <section className="scene-recovery" aria-label="Generation recovery">
           <div>
-            <strong>Generation operation needs confirmation</strong>
+            <strong>
+              {recoveryState === "polling" || recoveryState === "auth_expired"
+                ? "Generation status"
+                : "Generation operation needs confirmation"}
+            </strong>
             <p className="muted">
+              {recoveryState === "polling" && "The request is durably recorded. This Scene checks its authenticated status until execution finishes."}
+              {recoveryState === "auth_expired" && "Status checks paused because the session expired. Sign in again to resume tracking this operation."}
               {recoveryState === "checking" && "Checking the server receipt before offering replay…"}
               {recoveryState === "replay" && "No receipt exists. The original request is available for exact replay."}
               {recoveryState === "missing" && "No receipt is visible and the temporary request payload is unavailable. Keep this marker for reconciliation."}
               {recoveryState === "unverified" && "The server confirms this operation identity, but its original request contents are unavailable."}
               {recoveryState === "conflict" && "The receipt does not match this operation marker. Do not replay it."}
               {recoveryState === "check_failed" && "The server receipt could not be checked. Replay is disabled until the receipt can be confirmed absent."}
+              {recoveryState === "blocked" && "This request is incompatible with the selected runtime. The durable marker is retained; update the runtime selection before continuing."}
+              {recoveryState === "ambiguous" && "The execution outcome is ambiguous. Reconcile its journal before continuing; automatic status polling is paused."}
+              {recoveryState === "attention_required" && "The worker needs operator attention. The durable marker is retained and automatic polling is paused."}
             </p>
           </div>
           <div className="scene-actions">
@@ -930,6 +954,18 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
                     <strong>Revision {sceneRevisions.find((revision) => revision.revision_id === item.scene_revision_id)?.revision_number ?? "unknown"}</strong>
                     <span className="count-pill">{item.status}</span>
                   </div>
+                  {(item.dispatch_state || item.worker_state) && (
+                    <p className="muted">
+                      Dispatch {item.dispatch_state ?? "unknown"}
+                      {item.admission_decision ? " · admission " + item.admission_decision : ""}
+                      {item.worker_state ? " · worker " + item.worker_state : ""}
+                    </p>
+                  )}
+                  {(item.actionable_reason || item.worker_actionable_reason) && (
+                    <p className="notice">
+                      {item.actionable_reason ?? item.worker_actionable_reason}
+                    </p>
+                  )}
                   <details>
                     <summary>Prompt details</summary>
                     <p><strong>Compiled prompt</strong></p>
@@ -939,6 +975,44 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
                     <p><strong>Effective prompt</strong></p>
                     <pre>{item.effective_prompt ?? "Prompt unavailable"}</pre>
                   </details>
+                  {item.execution_provenance && (
+                    <details>
+                      <summary>Execution provenance</summary>
+                      {item.execution_provenance.attempts?.map((attempt, index) => (
+                        <section key={attempt.attempt_id ?? index}>
+                          <p><strong>Attempt {attempt.attempt_number ?? "unknown"}</strong>{attempt.status ? " · " + attempt.status : ""}</p>
+                          <p>
+                            Prompt transformation: {
+                              attempt.backend_prompt_transformation === "identity"
+                                ? "Used unchanged"
+                                : attempt.backend_prompt_transformation === "different_from_effective_prompt"
+                                  ? "Transformed by adapter"
+                                  : "Unavailable"
+                            }
+                          </p>
+                          <p><strong>Model-facing prompt</strong></p>
+                          <pre>{attempt.model_facing_prompt ?? "Unavailable"}</pre>
+                          {attempt.ordered_inputs && attempt.ordered_inputs.length > 0 && (
+                            <ol>
+                              {attempt.ordered_inputs.map((input, inputIndex) => (
+                                <li key={input.artifact_id + "-" + inputIndex}>
+                                  {input.role.length > 0
+                                    ? input.role[0].toUpperCase() + input.role.slice(1)
+                                    : "Input"}: {input.artifact_id} · SHA-256 {input.sha256}
+                                </li>
+                              ))}
+                            </ol>
+                          )}
+                        </section>
+                      ))}
+                      {item.execution_provenance.output && (
+                        <p>
+                          Output {item.execution_provenance.output.artifact_id} · SHA-256 {item.execution_provenance.output.sha256}
+                          {" "}· Integrity: {item.execution_provenance.output.integrity_status}
+                        </p>
+                      )}
+                    </details>
+                  )}
                   {item.artifact_id && (
                     <img
                       src={`/api/projects/${encodeURIComponent(projectId)}/scenes/${encodeURIComponent(sceneEnvelope.scene.scene_id)}/artifacts/${encodeURIComponent(item.artifact_id)}/image`}

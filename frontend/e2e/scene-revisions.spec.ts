@@ -57,6 +57,9 @@ async function mockStudio(
     rejectFirstSceneRevisionStatus?: number;
     rejectFirstGenerationStatus?: number;
     fulfillFirstGeneration?: boolean;
+    generationStatus?: string;
+    generationDispatchState?: string;
+    generationDispatchReason?: string;
     beforeGenerationSubmit?: () => Promise<void>;
     beforeGenerationOperationLookup?: (lookup: number, operationKey: string) => Promise<void>;
     beforeSceneOperationLookup?: (lookup: number) => Promise<void>;
@@ -123,6 +126,23 @@ async function mockStudio(
       adapter_id: "deterministic-cpu-png-v1",
       display_name: "Deterministic CPU test adapter",
       backend_prompt_template: "none",
+      applicable_prompt_transformation: "identity",
+      configuration_identity: {
+        candidate_id: null,
+        configuration_sha256: `sha256:${"c".repeat(64)}`,
+      },
+      workload_limits: {
+        min_width: 1,
+        min_height: 1,
+        max_width: 256,
+        max_height: 256,
+        dimension_multiple: 1,
+        supports_references: true,
+        max_references: 4,
+        supports_editing: false,
+        max_source_images: 0,
+        supported_operations: ["generate"],
+      },
     } });
     } else if (path === `/api/projects/${project.project_id}/scenes` && request.method() === "GET") {
       await route.fulfill({ json: sceneEnvelopes });
@@ -220,7 +240,14 @@ async function mockStudio(
       } else if (path.endsWith("/generations") && request.method() === "POST") {
         const body = request.postData() ?? "";
         requests.push({ key: request.headers()["idempotency-key"], body });
-        const receipt = makeReceipt(JSON.parse(body) as Record<string, unknown>, sceneId);
+        const receipt = makeReceipt(
+          JSON.parse(body) as Record<string, unknown>,
+          sceneId,
+          request.headers()["idempotency-key"] ?? "",
+          options.generationStatus,
+          options.generationDispatchState,
+          options.generationDispatchReason,
+        );
         if (requests.length === 1 && options.rejectFirstGenerationStatus) {
           await route.fulfill({
             status: options.rejectFirstGenerationStatus,
@@ -270,6 +297,23 @@ async function mockStudio(
           adapter_id: "deterministic-cpu-png-v1",
           display_name: "Deterministic CPU test adapter",
           backend_prompt_template: "none",
+          applicable_prompt_transformation: "identity",
+          configuration_identity: {
+            candidate_id: null,
+            configuration_sha256: `sha256:${"c".repeat(64)}`,
+          },
+          workload_limits: {
+            min_width: 1,
+            min_height: 1,
+            max_width: 256,
+            max_height: 256,
+            dimension_multiple: 1,
+            supports_references: true,
+            max_references: 4,
+            supports_editing: false,
+            max_source_images: 0,
+            supported_operations: ["generate"],
+          },
         } });
       } else if (
         path.endsWith("/references") ||
@@ -345,7 +389,14 @@ function makeSceneEnvelope(
   };
 }
 
-function makeReceipt(payload: Record<string, unknown>, sceneId = "scene-a") {
+function makeReceipt(
+  payload: Record<string, unknown>,
+  sceneId = "scene-a",
+  operationKey = "",
+  executionStatus = "succeeded",
+  dispatchState = "waiting",
+  dispatchReason = "",
+) {
   const promptOverride = typeof payload.prompt_override === "string" ? payload.prompt_override : null;
   const compiledPrompt = "Character: species — fox\nActivity: walking";
   return {
@@ -353,15 +404,49 @@ function makeReceipt(payload: Record<string, unknown>, sceneId = "scene-a") {
     project_id: project.project_id,
     scene_id: sceneId,
     scene_revision_id: payload.scene_revision_id,
+    operation_key: operationKey,
     request_id: "request-a",
     job_id: "job-a",
     request_digest: "d".repeat(64),
-    status: "succeeded",
+    status: executionStatus,
+    execution_status: executionStatus,
+    dispatch_state: dispatchState,
+    admission_decision: "queued",
+    dispatch_reason_code: dispatchReason ? "worker_attention_required" : "dispatch_ready",
+    dispatch_reason: dispatchReason,
+    worker_state: dispatchState === "attention_required" ? "attention_required" : "ready",
     output_slot_id: "slot-a",
     artifact_id: "artifact-a",
     compiled_prompt: compiledPrompt,
     prompt_override: promptOverride,
     effective_prompt: promptOverride ?? compiledPrompt,
+    execution_provenance: {
+      compiled_prompt: compiledPrompt,
+      prompt_override: promptOverride,
+      effective_pre_transform_prompt: promptOverride ?? compiledPrompt,
+      output: {
+        artifact_id: "artifact-a",
+        sha256: "e".repeat(64),
+        integrity_status: "ok",
+        media_type: "image/png",
+        width: payload.width,
+        height: payload.height,
+      },
+      attempts: [{
+        attempt_id: "attempt-a",
+        attempt_number: 1,
+        status: executionStatus,
+        backend_kind: "stable-diffusion-cpp",
+        candidate_id: `sha256:${"f".repeat(64)}`,
+        backend_prompt_template: "adapter-managed",
+        backend_prompt_transformation: "different_from_effective_prompt",
+        model_facing_prompt: "model-facing prompt for attempt-a",
+        ordered_inputs: [
+          { artifact_id: "source-a", role: "source", sha256: "a".repeat(64) },
+          { artifact_id: "reference-b", role: "reference", sha256: "b".repeat(64) },
+        ],
+      }],
+    },
     seed: payload.seed,
     width: payload.width,
     height: payload.height,
@@ -380,6 +465,9 @@ function seedOperation(
     width?: number;
     height?: number;
     includePayload?: boolean;
+    requestId?: string;
+    jobId?: string;
+    requestDigest?: string;
   } = {},
 ): Promise<void> {
   const marker = {
@@ -388,6 +476,12 @@ function seedOperation(
     scene_revision_id: revisionId,
     operation_key: operationKey,
     created_at: createdAt,
+    ...(generationOptions.requestId && {
+      durable_admission: true,
+      request_id: generationOptions.requestId,
+      job_id: generationOptions.jobId,
+      request_digest: generationOptions.requestDigest,
+    }),
   };
   const body = JSON.stringify({
     scene_revision_id: revisionId,
@@ -561,7 +655,7 @@ test("keeps a pending Project receipt from clearing its marker after a Project s
     seed: null,
     width: 64,
     height: 64,
-  }));
+  }, "scene-a", "switch-project-op"));
 
   await page.goto("/");
   await lookupStarted;
@@ -600,7 +694,7 @@ test("does not apply a manual receipt to the newly selected Project", async ({ p
     seed: null,
     width: 64,
     height: 64,
-  }));
+  }, "scene-a", "manual-project-switch-op"));
   delayNextLookup = true;
   await projectAScenes.getByRole("button", { name: "Check receipt" }).click();
   await lookupStarted;
@@ -776,12 +870,17 @@ test("uses the receipt Scene when recovery clears the operation marker", async (
     seed: null,
     width: 64,
     height: 64,
-  }, "scene-b"));
+  }, "scene-b", "scene-b-receipt"));
 
   await page.goto("/");
 
   const scenes = page.getByRole("region", { name: "Scenes" });
-  await expect(scenes.getByText(/durably recorded with status/i)).toBeVisible();
+  await expect(scenes.getByRole("region", { name: "Generation history" })).toContainText(
+    "saved scene prompt",
+  );
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((key) =>
+    key.includes("scene-generation-operation"),
+  ))).toHaveLength(0);
   await expect(
     page.getByRole("complementary", { name: "Saved Scenes" }).getByLabel("Saved Scenes"),
   ).toHaveValue("scene-b");
@@ -1015,7 +1114,7 @@ test("checks the next owned generation marker after dismissing a conflict", asyn
     seed: null,
     width: 64,
     height: 64,
-  }));
+  }, "scene-a", "older-owned-generation"));
   await seedOperation(
     page,
     "scene-a",
@@ -1175,7 +1274,11 @@ test("does not mix a newly discovered other-Scene receipt into current history o
     width: 512,
     height: 640,
   };
-  const otherSceneReceipt = makeReceipt(otherScenePayload, "scene-b");
+  const otherSceneReceipt = makeReceipt(
+    otherScenePayload,
+    "scene-b",
+    "other-scene-b-operation",
+  );
   otherSceneReceipt.job_id = "job-other-scene-b";
   const studio = await mockStudio(page, {
     withScene: true,
@@ -1286,7 +1389,11 @@ test("does not load generation inputs from a recovered historical revision", asy
     width: 256,
     height: 384,
   };
-  const historicalReceipt = makeReceipt(historicalPayload, "scene-a");
+  const historicalReceipt = makeReceipt(
+    historicalPayload,
+    "scene-a",
+    "historical-scene-a-operation",
+  );
   historicalReceipt.job_id = "job-historical-scene-a";
   const studio = await mockStudio(page, {
     withScene: true,
@@ -1484,11 +1591,158 @@ test("uses the durable receipt after refresh instead of submitting again", async
 
   await page.reload();
   const refreshedScenes = page.getByRole("region", { name: "Scenes" });
-  await expect(refreshedScenes.getByText(/durably recorded with status/i)).toBeVisible();
+  await expect(
+    refreshedScenes.getByRole("region", { name: "Generation history" }),
+  ).toContainText("receipt-first prompt");
   await expect(refreshedScenes.getByRole("button", { name: "Replay exact request" })).toHaveCount(0);
   expect(studio.requests).toHaveLength(1);
   expect(await page.evaluate(() => Object.keys(localStorage).filter((key) => key.includes("scene-generation-operation")))).toEqual([]);
   expect(await page.evaluate(() => Object.keys(sessionStorage).filter((key) => key.includes("scene-generation-payload")))).toEqual([]);
+});
+
+test("shows runtime limits and attempt-bound output provenance", async ({ page }) => {
+  await mockStudio(page, { withScene: true, fulfillFirstGeneration: true });
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByTestId("scene-runtime-limits")).toContainText("256 × 256");
+  await expect(scenes.getByTestId("scene-runtime-configuration")).toContainText(
+    `sha256:${"c".repeat(64)}`,
+  );
+
+  await scenes.getByLabel(/Exact prompt override/).fill("submitted prompt");
+  await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+  const history = scenes.getByRole("region", { name: "Generation history" });
+  await history.getByText("Execution provenance").click();
+  await expect(history).toContainText("model-facing prompt for attempt-a");
+  await expect(history).toContainText("Transformed by adapter");
+  await expect(history).toContainText("Source: source-a");
+  await expect(history).toContainText("Reference: reference-b");
+  await expect(history).toContainText("artifact-a");
+  await expect(history).toContainText("Integrity: ok");
+  await expect(history).toContainText("e".repeat(64));
+});
+
+test("stores accepted receipt identity and stops polling when worker attention is required", async ({ page }) => {
+  const operationKey = "operator-attention-operation";
+  const prompt = "private operator-attention prompt";
+  let queuedReceipt: Record<string, unknown> | null = null;
+  const studio = await mockStudio(page, {
+    withScene: true,
+    beforeGenerationOperationLookup: async (lookup) => {
+      if (lookup !== 2 || queuedReceipt === null) return;
+      Object.assign(queuedReceipt, {
+        worker_state: "attention_required",
+        worker_operator_action_required: true,
+        worker_actionable_reason: "Worker recovery requires operator review before dispatch can resume.",
+      });
+    },
+  });
+  await seedOperation(page, "scene-a", "scene-rev-1", operationKey, prompt);
+  queuedReceipt = {
+    ...makeReceipt(
+      {
+      scene_revision_id: "scene-rev-1",
+      prompt_override: prompt,
+      seed: null,
+      width: 64,
+      height: 64,
+      },
+      "scene-a",
+      operationKey,
+      "queued",
+      "waiting",
+    ),
+    worker_state: "ready",
+    worker_operator_action_required: false,
+    worker_actionable_reason: null,
+  };
+  studio.setDurableReceipt(queuedReceipt);
+
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByText(/operator review before dispatch can resume/i)).toBeVisible();
+  await expect.poll(() => studio.operationLookups).toBe(2);
+  await page.waitForTimeout(1_100);
+
+  expect(studio.operationLookups).toBe(2);
+  const markers = await page.evaluate(() => Object.entries(localStorage).filter(([key]) =>
+    key.includes("scene-generation-operation"),
+  ));
+  expect(markers).toHaveLength(1);
+  expect(JSON.stringify(markers)).toContain("request-a");
+  expect(JSON.stringify(markers)).toContain("job-a");
+  expect(JSON.stringify(markers)).toContain("d".repeat(64));
+  expect(JSON.stringify(markers)).not.toContain(prompt);
+});
+
+test("stops polling when the dispatch receipt is ambiguous", async ({ page }) => {
+  const operationKey = "ambiguous-dispatch-operation";
+  const studio = await mockStudio(page, { withScene: true });
+  await seedOperation(page, "scene-a", "scene-rev-1", operationKey, "saved prompt");
+  studio.setDurableReceipt(makeReceipt(
+    {
+      scene_revision_id: "scene-rev-1",
+      prompt_override: "saved prompt",
+      seed: null,
+      width: 64,
+      height: 64,
+    },
+    "scene-a",
+    operationKey,
+    "running",
+    "ambiguous",
+    "Reconcile the ambiguous execution journal before dispatch can continue.",
+  ));
+
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByText(/ambiguous execution journal/i)).toBeVisible();
+  await page.waitForTimeout(1_100);
+
+  expect(studio.operationLookups).toBe(1);
+});
+
+test("rejects a later receipt that changes the accepted request identity", async ({ page }) => {
+  const operationKey = "accepted-identity-operation";
+  const expectedDigest = "a".repeat(64);
+  const studio = await mockStudio(page, { withScene: true });
+  await seedOperation(
+    page,
+    "scene-a",
+    "scene-rev-1",
+    operationKey,
+    "expected request",
+    "2026-01-04T00:00:00Z",
+    {
+      requestId: "request-expected",
+      jobId: "job-expected",
+      requestDigest: expectedDigest,
+    },
+  );
+  const changedReceipt = makeReceipt(
+    {
+      scene_revision_id: "scene-rev-1",
+      prompt_override: "expected request",
+      seed: null,
+      width: 64,
+      height: 64,
+    },
+    "scene-a",
+    operationKey,
+  );
+  changedReceipt.request_id = "request-other";
+  studio.setDurableReceipt(changedReceipt);
+
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByRole("alert")).toContainText(/different request content/i);
+  const markers = await page.evaluate(() => Object.entries(localStorage).filter(([key]) =>
+    key.includes("scene-generation-operation"),
+  ));
+  expect(markers).toHaveLength(1);
+  expect(JSON.stringify(markers)).toContain("request-expected");
+  expect(JSON.stringify(markers)).toContain("job-expected");
+  expect(JSON.stringify(markers)).toContain(expectedDigest);
 });
 
 test("keeps the generation marker when a durable receipt omits prompt fields", async ({ page }) => {
@@ -1500,7 +1754,7 @@ test("keeps the generation marker when a durable receipt omits prompt fields", a
     seed: null,
     width: 64,
     height: 64,
-  });
+  }, "scene-a", "incomplete-receipt-op");
   delete malformedReceipt.compiled_prompt;
   delete malformedReceipt.effective_prompt;
   studio.setDurableReceipt(malformedReceipt);
@@ -1511,4 +1765,57 @@ test("keeps the generation marker when a durable receipt omits prompt fields", a
   await expect(scenes.getByRole("button", { name: "Dismiss local conflict marker" })).toBeVisible();
   expect(await page.evaluate(() => Object.keys(localStorage).filter((key) => key.includes("scene-generation-operation")))).toHaveLength(1);
   expect(await page.evaluate(() => Object.keys(sessionStorage).filter((key) => key.includes("scene-generation-payload")))).toHaveLength(1);
+});
+
+test("keeps generation recovery when success receipt has no committed artifact", async ({ page }) => {
+  const studio = await mockStudio(page, { withScene: true });
+  await seedOperation(page, "scene-a", "scene-rev-1", "incomplete-success-op", "saved prompt");
+  const incompleteReceipt: Record<string, unknown> = makeReceipt({
+    scene_revision_id: "scene-rev-1",
+    prompt_override: "saved prompt",
+    seed: null,
+    width: 64,
+    height: 64,
+  }, "scene-a", "incomplete-success-op");
+  incompleteReceipt.artifact_id = null;
+  studio.setDurableReceipt(incompleteReceipt);
+
+  await page.goto("/");
+
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByRole("alert")).toContainText(/without a consistent committed artifact/i);
+  expect(studio.operationLookups).toBeGreaterThan(0);
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((key) =>
+    key.includes("scene-generation-operation"),
+  ))).toHaveLength(1);
+  expect(await page.evaluate(() => Object.keys(sessionStorage).filter((key) =>
+    key.includes("scene-generation-payload"),
+  ))).toHaveLength(1);
+});
+
+test("keeps generation recovery when successful receipt omits output provenance", async ({ page }) => {
+  const studio = await mockStudio(page, { withScene: true });
+  await seedOperation(page, "scene-a", "scene-rev-1", "missing-output-op", "saved prompt");
+  const incompleteReceipt: Record<string, unknown> = makeReceipt({
+    scene_revision_id: "scene-rev-1",
+    prompt_override: "saved prompt",
+    seed: null,
+    width: 64,
+    height: 64,
+  }, "scene-a", "missing-output-op");
+  const provenance = incompleteReceipt.execution_provenance as Record<string, unknown>;
+  delete provenance.output;
+  studio.setDurableReceipt(incompleteReceipt);
+
+  await page.goto("/");
+
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByRole("alert")).toContainText(/without a consistent committed artifact/i);
+  expect(studio.operationLookups).toBeGreaterThan(0);
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((key) =>
+    key.includes("scene-generation-operation"),
+  ))).toHaveLength(1);
+  expect(await page.evaluate(() => Object.keys(sessionStorage).filter((key) =>
+    key.includes("scene-generation-payload"),
+  ))).toHaveLength(1);
 });

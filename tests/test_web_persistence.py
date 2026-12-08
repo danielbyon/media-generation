@@ -269,6 +269,7 @@ import os
 from pathlib import Path
 import socket
 import uvicorn
+from media_generation.adapters import DeterministicCpuAdapter
 from media_generation.web import ProtectedQualificationPaths, WebSettings, create_app
 root = Path(os.environ["RESTART_TEST_ROOT"])
 sock = socket.socket()
@@ -286,7 +287,7 @@ app = create_app(WebSettings(
     ),
     public_origin=origin,
     assets_directory=root / "assets",
-))
+), adapter=DeterministicCpuAdapter())
 (root / "process-origin.txt").write_text(origin)
 uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False)).run(sockets=[sock])
 '''
