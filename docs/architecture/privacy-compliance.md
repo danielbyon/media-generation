@@ -262,21 +262,28 @@ levels, and 128 MiB. That bound admits the complete upstream ComfyUI 1.55.17
 frontend, including JavaScript source maps. ComfyUI JSON responses are capped
 at 1 MiB and each reference upload at 32 MiB. Any exceeded bound fails closed.
 
-The adapter hashes all runtime roots during construction, immediately before
-launch, and before `POST /prompt`. During resolution it checks pinned files and
-Python standard-library trees and hashes the selected frontend root. It skips
-full-tree hashing for the other runtime roots because resolution only binds
-their paths. The prelaunch check hashes the complete runtime closure. The last
-check runs after readiness and uploads, before `POST /prompt`, and rebinds the
-manifest, candidate, interpreter, child environment, and model paths.
+Privacy registration reads the root-owned manifest and validates its structure
+without hashing runtime files or trees. Adapter configuration inspection uses
+the approved in-memory configuration and does not trigger runtime hashing.
+During resolution the adapter checks pinned files and Python standard-library
+trees and hashes the selected frontend root. It skips full-tree hashing for the
+other runtime roots because resolution only binds their paths. Construction,
+prelaunch, and pre-prompt verification hash all approved runtime roots. The
+prelaunch check hashes the complete runtime closure. The last check runs after
+readiness and uploads, before `POST /prompt`, and rebinds the manifest,
+candidate, interpreter, child environment, and model paths.
 
 The resolved ComfyUI record uses schema version 6 and marks prelaunch
 verification as `required`. It records a prepared invocation, not a successful
 prelaunch check or child start. The supervisor writes a separate launch record
 when the child starts. Historical schema versions 3 and 4 remain readable with
-their original verification fields. Previously persisted adapter configurations
-that contain the signed approval schema and public-key fingerprint remain
-unchanged and keep their original provenance.
+their original verification fields. Schema-4 privacy evidence can retain
+`comfyui-local/v2`; validation recomputes its profile and evidence fingerprints
+under v2 and checks the version against the persisted adapter configuration.
+New schema-6 executions require v3. Database reads preserve historical
+resolved records and adapter configuration bytes. Previously persisted adapter
+configurations that contain the signed approval schema and public-key
+fingerprint remain unchanged and keep their original provenance.
 
 At admission, the policy derives observations from the validated durable launch
 template, environment allowlist, both operation graphs, loopback endpoint

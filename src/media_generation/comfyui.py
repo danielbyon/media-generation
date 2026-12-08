@@ -81,6 +81,7 @@ from .comfyui_runtime_pins import (
     COMFYUI_PYTHON_BOOTSTRAP_PATH,
     RuntimePinApproval,
     RuntimePinError,
+    RuntimePinVerificationMode,
     load_runtime_pin_approval,
     verify_candidate_binding,
     verify_runtime_launch_binding,
@@ -1318,7 +1319,7 @@ def _require_independent_runtime_pin_binding(
 ) -> RuntimePinApproval:
     """Authenticate and bind one candidate to the host-approved runtime pins."""
     try:
-        approval = approval or _load_runtime_pin_approval()
+        approval = approval or _load_runtime_pin_approval(verification="full")
         declaration = candidate.declaration
         root_index = declaration.root_index
         workflow_path = declaration.recipe.document.resolved_path(root_index)
@@ -1443,9 +1444,11 @@ def _require_runtime_launch_binding(
         ) from error
 
 
-def _load_runtime_pin_approval(*, verify_paths: bool = True) -> RuntimePinApproval:
+def _load_runtime_pin_approval(
+    *, verification: RuntimePinVerificationMode = "full"
+) -> RuntimePinApproval:
     try:
-        return load_runtime_pin_approval(verify_paths=verify_paths)
+        return load_runtime_pin_approval(verification=verification)
     except (RuntimePinError, OSError, ValueError) as error:
         raise BackendPreparationError(
             "bundle_unverified",
@@ -2259,7 +2262,7 @@ class ComfyUIAdapter:
             None if trusted_evidence_path is None else Path(trusted_evidence_path).expanduser()
         )
         self._output_directory = Path(output_directory).expanduser().resolve()
-        approval = _load_runtime_pin_approval()
+        approval = _load_runtime_pin_approval(verification="full")
         self._candidate = load_comfyui_candidate(
             self._candidate_path,
             self._trusted_evidence_path,
@@ -2302,7 +2305,7 @@ class ComfyUIAdapter:
     def resolve_execution(self, plan: GenerationPlan) -> ResolvedComfyUIExecution:
         if not isinstance(plan, GenerationPlan):
             raise ValueError("plan must be a GenerationPlan")
-        approval = _load_runtime_pin_approval(verify_paths=False)
+        approval = _load_runtime_pin_approval(verification="resolution")
         candidate = load_comfyui_candidate(
             self._candidate_path,
             self._trusted_evidence_path,
@@ -2657,7 +2660,7 @@ class ComfyUIAdapter:
             self._remove_scratch(resolved.scratch_directory)
             raise GenerationError("supervisor is bound to a different execution attempt")
         try:
-            approval = _load_runtime_pin_approval()
+            approval = _load_runtime_pin_approval(verification="full")
             candidate = load_comfyui_candidate(
                 self._candidate_path,
                 self._trusted_evidence_path,
@@ -3135,7 +3138,7 @@ class ComfyUIAdapter:
     ) -> None:
         """Recheck approved runtime bytes and launch bindings before prompt dispatch."""
 
-        approval = _load_runtime_pin_approval()
+        approval = _load_runtime_pin_approval(verification="full")
         candidate = load_comfyui_candidate(
             self._candidate_path,
             self._trusted_evidence_path,

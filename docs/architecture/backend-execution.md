@@ -408,17 +408,18 @@ or working-directory imports, `-s` disables the user site, and `-S` skips site
 initialization, including `.pth`, `sitecustomize`, and `usercustomize` hooks.
 Unrelated inherited environment variables are not passed to the child.
 
-The adapter hashes all runtime roots during construction, immediately before
-process launch, and immediately before `POST /prompt`. Resolution checks pinned
-files and Python standard-library trees, then hashes the frontend root used by
-the launch. It does not hash the other runtime trees at that stage because
-resolution binds their paths without reading their contents. The prelaunch
-check hashes the complete runtime closure before the child starts. The final
-check runs after readiness and reference uploads, rehashes the closure, and
-rebinds the candidate, child launch paths, and manifest identity. These checks
-catch changes between resolution, launch, and prompt submission. They cannot
-lock files against later replacement or prove which bytes the operating system
-loads after verification.
+Privacy registration reads the root-owned manifest and validates its structure
+without hashing runtime files or trees. Adapter configuration inspection does
+not verify pinned files or hash model components or Python standard-library
+trees. It computes the frontend digest used to build the privacy template.
+Resolution checks pinned files and Python standard-library trees, then hashes
+the frontend root used by the launch. Construction, prelaunch, and pre-prompt
+verification hash all approved runtime roots. The prelaunch check runs before
+the child starts; the final check runs after readiness and reference uploads,
+then rebinds the candidate, child launch paths, and manifest identity. These
+checks catch changes between resolution, launch, and prompt submission. They
+cannot lock files against later replacement or prove which bytes the operating
+system loads after verification.
 
 The resolved ComfyUI record uses schema version 6 and marks prelaunch
 verification as `required`. It describes a prepared invocation; it does not
@@ -430,9 +431,13 @@ manifest and uses configuration version `comfyui-local/v3`. Its approval
 configuration stores the manifest schema, authority, and SHA-256, without a
 public-key fingerprint. Existing records that contain the former
 signed-approval configuration remain unchanged and retain that historical
-provenance; no in-place migration rewrites them. The trusted local operator
-model has no independent cryptographic signer authentication. Without a valid
-root-owned manifest, `_require_independent_runtime_pin_binding()` fails closed.
+provenance; no in-place migration rewrites them. Schema-4 privacy evidence can
+retain `comfyui-local/v2`; its profile and evidence fingerprints are checked
+under v2 against the persisted adapter configuration. New schema-6 executions
+require v3. Database reads preserve historical resolved records and adapter
+configuration bytes. The trusted local operator model has no independent
+cryptographic signer authentication. Without a valid root-owned manifest,
+`_require_independent_runtime_pin_binding()` fails closed.
 The repository contains no production host manifest, T07 candidate, or APEX
 inference evidence. Synthetic test fixtures do not change this gate. A local
 frontend digest supplements the approved frontend path and launch argument; it

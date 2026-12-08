@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 from .backend_provenance import canonical_json
 from .images import InputValidationError, open_regular
@@ -58,6 +58,9 @@ class RuntimePinError(ValueError):
     """The root-owned runtime manifest is missing, unsafe, or does not match."""
 
 
+RuntimePinVerificationMode = Literal["manifest", "resolution", "full"]
+
+
 @dataclass(frozen=True, slots=True)
 class RuntimePinApproval:
     """Runtime pins and the root-owned manifest identity that authorizes them."""
@@ -79,14 +82,23 @@ class RuntimePinApproval:
         return str(self.payload["candidate_id"])
 
 
-def load_runtime_pin_approval(*, verify_paths: bool = True) -> RuntimePinApproval:
+def load_runtime_pin_approval(
+    *, verification: RuntimePinVerificationMode = "full"
+) -> RuntimePinApproval:
     """Load the canonical runtime manifest from its protected host location.
 
-    Root ownership of the fixed path is the approval authority. ``verify_paths``
-    controls full runtime-root hashing; pinned files and Python standard-library
-    trees are checked on every load.
+    ``manifest`` checks the protected manifest and its structure. ``resolution``
+    also verifies pinned files and Python standard-library trees; adapter
+    resolution separately checks the selected frontend root. ``full`` verifies
+    every approved runtime root.
     """
 
+    if not isinstance(verification, str) or verification not in {
+        "manifest",
+        "resolution",
+        "full",
+    }:
+        raise RuntimePinError("ComfyUI runtime verification mode is unsupported")
     manifest_path = _RUNTIME_PIN_MANIFEST_PATH
     _validate_root_owned_manifest(manifest_path)
     raw_manifest = _read_external_file(
@@ -110,7 +122,10 @@ def load_runtime_pin_approval(*, verify_paths: bool = True) -> RuntimePinApprova
         raise RuntimePinError("ComfyUI runtime pin manifest payload is invalid")
 
     _validate_payload(payload)
-    _verify_runtime_paths(payload, verify_runtime_roots=verify_paths)
+    if verification != "manifest":
+        _verify_runtime_paths(
+            payload, verify_runtime_roots=verification == "full"
+        )
     return RuntimePinApproval(
         payload=MappingProxyType(payload),
         manifest_sha256=hashlib.sha256(raw_manifest).hexdigest(),

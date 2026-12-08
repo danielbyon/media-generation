@@ -155,8 +155,8 @@ def test_synthetic_python_runtime_matches_resolved_venv_executable(
 def _allow_only_synthetic_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     approval = synthetic_runtime_approval_for_tests()
 
-    def load_synthetic_approval(*, verify_paths: bool = True) -> SimpleNamespace:
-        assert verify_paths in {True, False}
+    def load_synthetic_approval(*, verification: str = "full") -> SimpleNamespace:
+        assert verification in {"manifest", "resolution", "full"}
         return approval
 
     monkeypatch.setattr(

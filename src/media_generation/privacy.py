@@ -1090,6 +1090,9 @@ LLAMA_CPP_PATCH_SHA256 = (
 LLAMA_CPP_CONFIGURATION_VERSION = "llama-mtmd-local/v1"
 COMFYUI_ADAPTER_ID = "comfyui-local-v1"
 COMFYUI_CONFIGURATION_VERSION = "comfyui-local/v3"
+COMFYUI_SUPPORTED_PRIVACY_CONFIGURATION_VERSIONS = frozenset(
+    {"comfyui-local/v2", COMFYUI_CONFIGURATION_VERSION}
+)
 COMFYUI_TOOL_ID = "comfyui"
 COMFYUI_SAFE_ENVIRONMENT_NAMES = frozenset(
     {
@@ -1557,7 +1560,7 @@ def comfyui_resolved_privacy_evidence(
     *,
     configuration_version: object,
 ) -> ComfyUIResolvedPrivacyEvidence:
-    """Bind one policy result to exact ComfyUI effective evidence."""
+    """Create evidence for a new execution under the current v3 configuration."""
 
     configuration = effective_execution.get("configuration")
     if not isinstance(configuration, Mapping):
@@ -1607,7 +1610,7 @@ def comfyui_resolved_privacy_evidence(
 
 
 def validate_comfyui_resolved_privacy_evidence(value: object) -> None:
-    """Validate one current ComfyUI privacy evidence object."""
+    """Validate stored ComfyUI privacy evidence for supported config versions."""
 
     if not isinstance(value, dict) or set(value) != _COMFYUI_PRIVACY_EVIDENCE_FIELDS:
         raise ValueError("ComfyUI privacy evidence fields are invalid")
@@ -1634,7 +1637,9 @@ def validate_comfyui_resolved_privacy_evidence(value: object) -> None:
         or engine_id != COMFYUI_TOOL_ID
         or not isinstance(engine_version, str)
         or not engine_version
-        or configuration_version != COMFYUI_CONFIGURATION_VERSION
+        or not isinstance(configuration_version, str)
+        or configuration_version
+        not in COMFYUI_SUPPORTED_PRIVACY_CONFIGURATION_VERSIONS
         or profile_id != "comfyui-local"
         or isinstance(profile_version, bool)
         or not isinstance(profile_version, int)
@@ -2127,8 +2132,9 @@ DEFAULT_PRIVACY_POLICY = PrivacyCompliancePolicy((DETERMINISTIC_CPU_PRIVACY_PROF
 class LocalInferencePrivacyRegistration:
     """Application-owned binding for one local inference adapter.
 
-    These values identify the stored profile. For SD-C++ the version is the
-    original evidence label. ComfyUI also uses its signed version for admission.
+    These values identify the stored profile. SD-C++ keeps its original
+    evidence label. New ComfyUI admission uses v3; stored v2 evidence remains
+    valid for historical records.
     """
 
     adapter_id: str
@@ -2208,7 +2214,7 @@ def application_privacy_registration(
         try:
             from .comfyui_runtime_pins import load_runtime_pin_approval
 
-            approval = load_runtime_pin_approval(verify_paths=False)
+            approval = load_runtime_pin_approval(verification="manifest")
         except (ImportError, OSError, ValueError) as error:
             raise ValueError(
                 "ComfyUI has no independently authenticated runtime version registration"

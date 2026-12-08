@@ -77,6 +77,8 @@ from .errors import (
 )
 from .privacy import (
     COMFYUI_ADAPTER_ID,
+    COMFYUI_CONFIGURATION_VERSION,
+    COMFYUI_SUPPORTED_PRIVACY_CONFIGURATION_VERSIONS,
     LLAMA_CPP_ADAPTER_ID,
     NATIVE_IMAGE_ADAPTER_ID,
     is_privacy_compliance_record,
@@ -156,6 +158,48 @@ def _persisted_workflow_approval(value: object) -> Mapping[str, object]:
             "persisted ComfyUI adapter configuration has no workflow approval pin"
         )
     return configuration["workflow_approval"]
+
+
+def _validate_persisted_comfyui_privacy_configuration(
+    record: Mapping[str, object], adapter_configuration_json: object
+) -> None:
+    """Bind stored privacy evidence to the adapter configuration that admitted it."""
+
+    evidence = record.get("privacy_evidence")
+    if not isinstance(evidence, Mapping):
+        return
+    try:
+        configuration = json.loads(str(adapter_configuration_json))
+    except (TypeError, ValueError) as error:
+        raise BackendEvidenceError(
+            "persisted ComfyUI adapter configuration is not valid JSON"
+        ) from error
+    if not isinstance(configuration, Mapping):
+        raise BackendEvidenceError(
+            "persisted ComfyUI adapter configuration must be an object"
+        )
+    configuration_version = configuration.get("configuration_version")
+    if (
+        not isinstance(configuration_version, str)
+        or configuration_version
+        not in COMFYUI_SUPPORTED_PRIVACY_CONFIGURATION_VERSIONS
+    ):
+        raise BackendEvidenceError(
+            "persisted ComfyUI configuration version is unsupported"
+        )
+    if evidence.get("configuration_version") != configuration_version:
+        raise BackendEvidenceError(
+            "resolved privacy evidence configuration version does not match "
+            "persisted adapter configuration"
+        )
+    if (
+        record.get("schema_version")
+        == backend_provenance.COMFYUI_PENDING_VERIFICATION_SCHEMA_VERSION
+        and configuration_version != COMFYUI_CONFIGURATION_VERSION
+    ):
+        raise BackendEvidenceError(
+            "new ComfyUI execution requires the v3 approval configuration"
+        )
 _WRITER_EPOCH = 10
 _WRITER_EPOCH_FUNCTION = "media_generation_writer_epoch"
 _CURRENT_SCHEMA_VERSION = 15
@@ -4382,6 +4426,9 @@ END"""
                 resolved,
                 expected_workflow_approval=persisted_approval,
             )
+            _validate_persisted_comfyui_privacy_configuration(
+                resolved, row["adapter_configuration_json"]
+            )
         else:
             validate_resolved_record(resolved)
         _bind_metal_resolved_selection(
@@ -4621,6 +4668,9 @@ END"""
                 validate_resolved_record(
                     record,
                     expected_workflow_approval=persisted_approval,
+                )
+                _validate_persisted_comfyui_privacy_configuration(
+                    record, selected["adapter_configuration_json"]
                 )
             try:
                 connection.execute(

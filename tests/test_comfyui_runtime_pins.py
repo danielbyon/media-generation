@@ -20,7 +20,9 @@ from media_generation import comfyui_runtime_pins
 from media_generation.domain import GenerationPlan, GenerationRequest, ResolvedReference
 from media_generation.errors import BackendPreparationError
 from media_generation.privacy import (
+    COMFYUI_ADAPTER_ID,
     PrivacyControl,
+    application_privacy_registration,
     application_privacy_profile,
     comfyui_invocation_privacy_settings,
 )
@@ -285,7 +287,7 @@ def test_child_environment_replaces_inherited_path(
     )
     approval_path, _, _ = _root_owned_manifest(tmp_path, candidate)
     _install_root_owned_manifest_for_test(monkeypatch, approval_path)
-    approval = comfyui_runtime_pins.load_runtime_pin_approval(verify_paths=False)
+    approval = comfyui_runtime_pins.load_runtime_pin_approval(verification="manifest")
     attacker_path = tmp_path / "attacker-bin"
     monkeypatch.setenv("PATH", str(attacker_path))
 
@@ -326,6 +328,53 @@ def test_root_owned_runtime_manifest_registers_the_exact_comfyui_version(
     assert "public_key_sha256" not in adapter.configuration["runtime_pin_approval"]
 
 
+def test_privacy_registration_does_not_hash_runtime_artifacts_or_trees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = build_comfyui_bundle(tmp_path, tool_version="0.3.76")
+    candidate = load_comfyui_candidate(
+        bundle.declaration_path, bundle.trusted_evidence_path
+    )
+    manifest_path, _, approved_version = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, manifest_path)
+
+    def unexpected_hash(*_args, **_kwargs):
+        raise AssertionError("privacy registration must not hash runtime content")
+
+    monkeypatch.setattr(comfyui_runtime_pins, "_tree_sha256", unexpected_hash)
+    monkeypatch.setattr(comfyui_runtime_pins, "_verify_file_pin", unexpected_hash)
+    monkeypatch.setattr(comfyui, "_frontend_tree_sha256", unexpected_hash)
+    registration = application_privacy_registration(COMFYUI_ADAPTER_ID)
+
+    assert registration.tool_version == approved_version
+
+
+def test_configuration_inspection_does_not_hash_model_or_stdlib_trees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = build_comfyui_bundle(tmp_path, tool_version="0.3.76")
+    candidate = load_comfyui_candidate(
+        bundle.declaration_path, bundle.trusted_evidence_path
+    )
+    manifest_path, _, approved_version = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, manifest_path)
+    adapter = ComfyUIAdapter(
+        candidate_path=bundle.declaration_path,
+        trusted_evidence_path=bundle.trusted_evidence_path,
+        output_directory=tmp_path / "images",
+    )
+
+    def unexpected_runtime_hash(*_args, **_kwargs):
+        raise AssertionError("configuration inspection must not hash runtime pins")
+
+    monkeypatch.setattr(comfyui_runtime_pins, "_tree_sha256", unexpected_runtime_hash)
+    monkeypatch.setattr(comfyui_runtime_pins, "_verify_file_pin", unexpected_runtime_hash)
+    configuration = adapter.configuration
+    profile = application_privacy_profile(adapter.adapter_id, configuration)
+
+    assert profile.tool_version == approved_version
+
+
 def test_environment_path_cannot_select_runtime_pin_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -338,7 +387,7 @@ def test_environment_path_cannot_select_runtime_pin_manifest(
     attacker_manifest = tmp_path / "attacker-runtime-pins.json"
     attacker_manifest.write_text("not a runtime manifest\n", encoding="utf-8")
     monkeypatch.setenv(_LEGACY_APPROVAL_ENV, str(attacker_manifest))
-    approval = comfyui_runtime_pins.load_runtime_pin_approval(verify_paths=False)
+    approval = comfyui_runtime_pins.load_runtime_pin_approval(verification="manifest")
     assert approval.manifest_sha256 == hashlib.sha256(manifest_path.read_bytes()).hexdigest()
     assert approval.authority_id == "root-owned-runtime-manifest"
 
@@ -353,7 +402,7 @@ def test_unprotected_runtime_manifest_parent_is_rejected(
     manifest_path, _, _ = _root_owned_manifest(tmp_path, candidate)
     monkeypatch.setattr(comfyui_runtime_pins, "_RUNTIME_PIN_MANIFEST_PATH", manifest_path)
     with pytest.raises(comfyui_runtime_pins.RuntimePinError, match="root-owned and protected"):
-        comfyui_runtime_pins.load_runtime_pin_approval(verify_paths=False)
+        comfyui_runtime_pins.load_runtime_pin_approval(verification="manifest")
 
 
 def test_symlinked_runtime_manifest_path_is_rejected(
@@ -368,7 +417,7 @@ def test_symlinked_runtime_manifest_path_is_rejected(
     alias.symlink_to(manifest_path)
     monkeypatch.setattr(comfyui_runtime_pins, "_RUNTIME_PIN_MANIFEST_PATH", alias)
     with pytest.raises(comfyui_runtime_pins.RuntimePinError, match="symlinks"):
-        comfyui_runtime_pins.load_runtime_pin_approval(verify_paths=False)
+        comfyui_runtime_pins.load_runtime_pin_approval(verification="manifest")
 
 
 def test_missing_runtime_manifest_fails_closed(
@@ -380,7 +429,7 @@ def test_missing_runtime_manifest_fails_closed(
         tmp_path / "missing-runtime-pins.json",
     )
     with pytest.raises(comfyui_runtime_pins.RuntimePinError, match="unavailable"):
-        comfyui_runtime_pins.load_runtime_pin_approval(verify_paths=False)
+        comfyui_runtime_pins.load_runtime_pin_approval(verification="manifest")
 
 
 def test_runtime_pin_manifest_uses_canonical_host_path() -> None:
@@ -401,7 +450,7 @@ def test_runtime_roots_must_match_the_child_command(
     )
     approval_path, _, _ = _root_owned_manifest(tmp_path, candidate)
     _install_root_owned_manifest_for_test(monkeypatch, approval_path)
-    approval = comfyui_runtime_pins.load_runtime_pin_approval(verify_paths=False)
+    approval = comfyui_runtime_pins.load_runtime_pin_approval(verification="manifest")
     payload = json.loads(approval_path.read_text(encoding="utf-8"))["payload"]
     roots = {item["role"]: item["path"] for item in payload["roots"]}
     base_directory = tmp_path / "child-base"
@@ -431,7 +480,7 @@ def test_root_owned_node_root_must_match_child_custom_nodes_path(
     )
     approval_path, _, _ = _root_owned_manifest(tmp_path, candidate)
     _install_root_owned_manifest_for_test(monkeypatch, approval_path)
-    approval = comfyui_runtime_pins.load_runtime_pin_approval(verify_paths=False)
+    approval = comfyui_runtime_pins.load_runtime_pin_approval(verification="manifest")
     payload = json.loads(approval_path.read_text(encoding="utf-8"))["payload"]
     roots = {item["role"]: item["path"] for item in payload["roots"]}
     base_directory = tmp_path / "child-base"
@@ -1043,7 +1092,7 @@ def test_root_owned_runtime_manifest_rejects_invalid_encoding_or_schema(
         manifest["schema"] = "media-generation.comfyui-runtime-pin-approval/v1"
         manifest_path.write_bytes((canonical_json(manifest) + "\n").encode("utf-8"))
     with pytest.raises(comfyui_runtime_pins.RuntimePinError):
-        comfyui_runtime_pins.load_runtime_pin_approval(verify_paths=False)
+        comfyui_runtime_pins.load_runtime_pin_approval(verification="manifest")
 
 
 def test_root_owned_runtime_root_path_rejects_symlink_drift(
@@ -1108,7 +1157,7 @@ def test_targeted_runtime_content_drift_is_rejected_during_resolution(
         adapter.resolve_execution(plan)
 
 
-def test_unused_runtime_root_drift_after_resolution_refuses_child_launch(
+def test_unused_runtime_root_drift_before_resolution_refuses_child_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bundle = build_comfyui_bundle(tmp_path, tool_version="0.3.76")
@@ -1147,11 +1196,10 @@ def test_unused_runtime_root_drift_after_resolution_refuses_child_launch(
 
     original_resolve = adapter.resolve_execution
 
-    def mutate_unused_root_after_resolution(plan: GenerationPlan):
-        prepared = original_resolve(plan)
-        verification = prepared.resolved_record["verification_window"]
-        assert verification["verification_before_launch"] == "required"
-        assert "verified_before_launch" not in verification
+    resolution_succeeded = False
+
+    def mutate_unused_root_before_resolution(plan: GenerationPlan):
+        nonlocal resolution_succeeded
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         import_root = Path(
             next(
@@ -1161,10 +1209,15 @@ def test_unused_runtime_root_drift_after_resolution_refuses_child_launch(
             )
         )
         unused_file = import_root / "approved-runtime-file.txt"
-        unused_file.write_bytes(unused_file.read_bytes() + b" changed after resolution")
+        unused_file.write_bytes(unused_file.read_bytes() + b" changed before resolution")
+        prepared = original_resolve(plan)
+        resolution_succeeded = True
+        verification = prepared.resolved_record["verification_window"]
+        assert verification["verification_before_launch"] == "required"
+        assert "verified_before_launch" not in verification
         return prepared
 
-    monkeypatch.setattr(adapter, "resolve_execution", mutate_unused_root_after_resolution)
+    monkeypatch.setattr(adapter, "resolve_execution", mutate_unused_root_before_resolution)
     spawn_calls = 0
 
     def unexpected_spawn(*_args, **_kwargs):
@@ -1181,6 +1234,7 @@ def test_unused_runtime_root_drift_after_resolution_refuses_child_launch(
     provenance = service.get_provenance(job_id)
     execution = service.get_execution(job_id)
     assert report["processed"] == 1
+    assert resolution_succeeded
     assert spawn_calls == 0
     assert provenance["status"] == "failed"
     assert provenance["attempt"]["status"] == "failed"
@@ -1245,7 +1299,7 @@ def test_approved_runtime_launch_binding_rejects_path_drift(
     )
     approval_path, _, _ = _root_owned_manifest(tmp_path, candidate)
     _install_root_owned_manifest_for_test(monkeypatch, approval_path)
-    approval = comfyui_runtime_pins.load_runtime_pin_approval(verify_paths=False)
+    approval = comfyui_runtime_pins.load_runtime_pin_approval(verification="manifest")
     payload = json.loads(approval_path.read_text(encoding="utf-8"))["payload"]
     roots = {item["role"]: item["path"] for item in payload["roots"]}
     base_directory = tmp_path / "child-base"

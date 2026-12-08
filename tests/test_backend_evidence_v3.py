@@ -32,6 +32,8 @@ from media_generation.privacy import (
     PrivacyControl,
     PrivacyComplianceStatus,
     comfyui_invocation_privacy_settings,
+    comfyui_local_privacy_profile,
+    validate_comfyui_resolved_privacy_evidence,
 )
 from media_generation.service import GenerationService, _now
 from media_generation.comfyui import ComfyUIAdapter
@@ -60,14 +62,18 @@ from test_t09_support import (
     synthetic_child_environment_for_tests,
 )
 
+_HISTORICAL_COMFYUI_V2_PROFILE_FINGERPRINT = (
+    "4aa99ba103ac7e98f01251c18a0a0c0dbc80193df44142aec4de5d57f57feb56"
+)
+
 
 @pytest.fixture(autouse=True)
 def _synthetic_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(engine, "capture_runtime_fingerprint", lambda: dict(RUNTIME))
     approval = synthetic_runtime_approval_for_tests()
 
-    def load_synthetic_approval(*, verify_paths: bool = True) -> SimpleNamespace:
-        assert verify_paths in {True, False}
+    def load_synthetic_approval(*, verification: str = "full") -> SimpleNamespace:
+        assert verification in {"manifest", "resolution", "full"}
         return approval
 
     monkeypatch.setattr(
@@ -576,7 +582,7 @@ def _legacy_v3_record(
 def _historical_v4_record(
     resolved_record: dict[str, object], attempt_id: str
 ) -> dict[str, object]:
-    """Return the prior privacy-evidence schema with its original verification fields."""
+    """Build schema-4 privacy evidence under the original v2 profile."""
     record = _v3_record(resolved_record, attempt_id)
     record["schema_version"] = RESOLVED_RECORD_SCHEMA_VERSION
     record["verification_window"] = {
@@ -584,6 +590,20 @@ def _historical_v4_record(
         "engine_may_open_different_bytes_after_launch": True,
         "statement": "Historical ComfyUI schema v4 verification evidence.",
     }
+    effective = record["effective_execution"]
+    configuration = effective["configuration"]
+    configuration_version = "comfyui-local/v2"
+    engine = configuration["engine"]
+    profile = comfyui_local_privacy_profile(
+        adapter_id=COMFYUI_ADAPTER_ID,
+        tool_version=engine["version"],
+        configuration_version=configuration_version,
+    )
+    evidence = record["privacy_evidence"]
+    evidence["configuration_version"] = configuration_version
+    evidence["profile_fingerprint"] = profile.fingerprint
+    evidence["effective_configuration_sha256"] = digest(configuration)
+    _rehash_privacy_evidence(record)
     return record
 
 
@@ -782,8 +802,8 @@ def test_v2_and_v3_records_share_current_schema_and_survive_restart(tmp_path: Pa
     comfy_service.adapter.cleanup_execution(v3_prepared)
 
 
-def test_v2_v3_v4_records_share_current_schema_and_survive_restart(
-    tmp_path: Path,
+def test_historical_comfyui_v2_evidence_survives_restart_without_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     v2_root = tmp_path / "v2"
     v2_bundle = build_bundle(v2_root / "bundle")
@@ -832,12 +852,62 @@ def test_v2_v3_v4_records_share_current_schema_and_survive_restart(
     ).job_id
     current_claim = _claim(current_service, current_job, "att_v4_record")
     current_prepared = current_service.adapter.resolve_execution(_plan(current_claim))
+    assert (
+        current_service.adapter.configuration["configuration_version"]
+        == COMFYUI_CONFIGURATION_VERSION
+    )
     current_record = _historical_v4_record(
         dict(current_prepared.resolved_record), current_claim.attempt_id
     )
     current_record["prompt"] = current_claim.resolved_prompt
     current_record["seed"] = current_claim.resolved_seed
     current_record["conditioning"] = []
+    # The historical version and signer identity lived in the admitted adapter
+    # configuration; the resolved effective configuration is a separate digest.
+    assert "configuration_version" not in current_record["effective_execution"][
+        "configuration"
+    ]
+    historical_configuration = dict(current_service.adapter.configuration)
+    historical_configuration["configuration_version"] = "comfyui-local/v2"
+    historical_configuration["runtime_pin_approval"] = {
+        "schema": "media-generation.comfyui-runtime-pin-approval",
+        "manifest_sha256": "0" * 64,
+        "public_key_sha256": "0" * 64,
+    }
+    historical_configuration_json = canonical_json(historical_configuration)
+    with _raw_connection(current_root / "studio.sqlite3") as connection:
+        connection.execute(
+            "UPDATE generation_jobs SET adapter_configuration_json = ? WHERE job_id = ?",
+            (historical_configuration_json, current_claim.job_id),
+        )
+    historical_evidence = current_record["privacy_evidence"]
+    assert historical_configuration["configuration_version"] == "comfyui-local/v2"
+    assert historical_configuration["runtime_pin_approval"] == {
+        "schema": "media-generation.comfyui-runtime-pin-approval",
+        "manifest_sha256": "0" * 64,
+        "public_key_sha256": "0" * 64,
+    }
+    historical_profile = comfyui_local_privacy_profile(
+        tool_version=historical_configuration["engine"]["version"],
+        configuration_version="comfyui-local/v2",
+    )
+    assert historical_profile.fingerprint == _HISTORICAL_COMFYUI_V2_PROFILE_FINGERPRINT
+    assert historical_evidence["profile_fingerprint"] == historical_profile.fingerprint
+    assert historical_evidence["effective_configuration_sha256"] == digest(
+        current_record["effective_execution"]["configuration"]
+    )
+    assert historical_evidence["configuration_version"] == "comfyui-local/v2"
+    assert historical_evidence["fingerprint"] == digest(
+        {
+            key: value
+            for key, value in historical_evidence.items()
+            if key != "fingerprint"
+        }
+    )
+    with pytest.raises(ValueError):
+        validate_comfyui_resolved_privacy_evidence(
+            {**historical_evidence, "configuration_version": "comfyui-local/v9"}
+        )
     current_service._store.insert_resolved_execution(
         job_id=current_claim.job_id,
         attempt_id=current_claim.attempt_id,
@@ -847,6 +917,15 @@ def test_v2_v3_v4_records_share_current_schema_and_survive_restart(
         timestamp=_now(),
     )
     _finalize(current_service, current_claim, current_prepared)
+    with sqlite3.connect(current_root / "studio.sqlite3") as connection:
+        persisted_configuration = connection.execute(
+            "SELECT adapter_configuration_json FROM generation_jobs WHERE job_id = ?",
+            (current_claim.job_id,),
+        ).fetchone()[0]
+        historical_bytes = connection.execute(
+            "SELECT resolved_json FROM backend_executions WHERE attempt_id = ?",
+            (current_claim.attempt_id,),
+        ).fetchone()[0]
 
     assert RESOLVED_RECORD_SCHEMA_VERSION == 4
     guard = current_prepared.resolved_record["privacy_evidence"]
@@ -868,6 +947,13 @@ def test_v2_v3_v4_records_share_current_schema_and_survive_restart(
     legacy_restarted = GenerationService(
         legacy_root / "studio.sqlite3", legacy_root / "images"
     )
+    def missing_runtime_manifest(*_args, **_kwargs):
+        raise AssertionError("historical database reads must not load a v3 manifest")
+
+    monkeypatch.setattr(
+        comfyui_runtime_pins, "load_runtime_pin_approval", missing_runtime_manifest
+    )
+    monkeypatch.setattr(comfyui, "_load_runtime_pin_approval", missing_runtime_manifest)
     current_restarted = GenerationService(
         current_root / "studio.sqlite3", current_root / "images"
     )
@@ -877,6 +963,10 @@ def test_v2_v3_v4_records_share_current_schema_and_survive_restart(
     assert v2["resolved"]["schema_version"] == RECORD_SCHEMA_VERSION
     assert v3["resolved"]["schema_version"] == 3
     assert v4["resolved"]["schema_version"] == 4
+    assert (
+        v4["resolved"]["privacy_evidence"]["configuration_version"]
+        == "comfyui-local/v2"
+    )
     assert "privacy_evidence" not in v3["resolved"]
     assert v4["resolved"]["privacy_evidence"]["schema_version"] == 1
     assert v2["launch"]["schema_version"] == RECORD_SCHEMA_VERSION
@@ -885,6 +975,21 @@ def test_v2_v3_v4_records_share_current_schema_and_survive_restart(
     assert v2["observed"]["schema_version"] == RECORD_SCHEMA_VERSION
     assert v3["observed"]["schema_version"] == RECORD_SCHEMA_VERSION
     assert v4["observed"]["schema_version"] == RECORD_SCHEMA_VERSION
+    with sqlite3.connect(current_root / "studio.sqlite3") as connection:
+        assert (
+            connection.execute(
+                "SELECT resolved_json FROM backend_executions WHERE attempt_id = ?",
+                (current_claim.attempt_id,),
+            ).fetchone()[0]
+            == historical_bytes
+        )
+        assert (
+            connection.execute(
+                "SELECT adapter_configuration_json FROM generation_jobs WHERE job_id = ?",
+                (current_claim.job_id,),
+            ).fetchone()[0]
+            == persisted_configuration
+        )
 
     service.adapter.cleanup_execution(v2_prepared)
     comfy_service.adapter.cleanup_execution(legacy_prepared)
@@ -940,6 +1045,93 @@ def test_v4_privacy_evidence_tampering_fails_closed(
     _rehash_privacy_evidence(record)
 
     with pytest.raises(BackendEvidenceError):
+        service._store.insert_resolved_execution(
+            job_id=claim.job_id,
+            attempt_id=claim.attempt_id,
+            owner_id="owner_manual",
+            claim_epoch=claim.claim_epoch,
+            record=record,
+            timestamp=_now(),
+        )
+    service.adapter.cleanup_execution(prepared)
+
+
+def test_historical_v2_evidence_must_match_persisted_adapter_configuration(
+    tmp_path: Path,
+) -> None:
+    bundle = build_comfyui_bundle(tmp_path)
+    service = _comfy_service(tmp_path, bundle)
+    job = service.enqueue(
+        "v2-evidence-binding",
+        GenerationRequest("a blue cube", seed=9, width=64, height=64),
+        workload_demand=heavy_workload_demand(),
+    ).job_id
+    claim = _claim(service, job, "att_v2_evidence_binding")
+    prepared = service.adapter.resolve_execution(_plan(claim))
+    record = _v3_record(dict(prepared.resolved_record), claim.attempt_id)
+    configuration = record["effective_execution"]["configuration"]
+    evidence = record["privacy_evidence"]
+    profile = comfyui_local_privacy_profile(
+        tool_version=configuration["engine"]["version"],
+        configuration_version="comfyui-local/v2",
+    )
+    evidence["configuration_version"] = "comfyui-local/v2"
+    evidence["profile_fingerprint"] = profile.fingerprint
+    _rehash_privacy_evidence(record)
+
+    validate_comfyui_resolved_privacy_evidence(evidence)
+    with pytest.raises(
+        BackendEvidenceError, match="does not match persisted adapter configuration"
+    ):
+        service._store.insert_resolved_execution(
+            job_id=claim.job_id,
+            attempt_id=claim.attempt_id,
+            owner_id="owner_manual",
+            claim_epoch=claim.claim_epoch,
+            record=record,
+            timestamp=_now(),
+        )
+    service.adapter.cleanup_execution(prepared)
+
+
+def test_new_comfyui_execution_rejects_matching_v2_configuration(
+    tmp_path: Path,
+) -> None:
+    bundle = build_comfyui_bundle(tmp_path)
+    service = _comfy_service(tmp_path, bundle)
+    job = service.enqueue(
+        "new-v2-configuration",
+        GenerationRequest("a blue cube", seed=9, width=64, height=64),
+        workload_demand=heavy_workload_demand(),
+    ).job_id
+    claim = _claim(service, job, "att_new_v2_configuration")
+    prepared = service.adapter.resolve_execution(_plan(claim))
+    record = _v3_record(dict(prepared.resolved_record), claim.attempt_id)
+    adapter_configuration = dict(service.adapter.configuration)
+    adapter_configuration["configuration_version"] = "comfyui-local/v2"
+    adapter_configuration["runtime_pin_approval"] = {
+        "schema": "media-generation.comfyui-runtime-pin-approval",
+        "manifest_sha256": "0" * 64,
+        "public_key_sha256": "0" * 64,
+    }
+    with _raw_connection(tmp_path / "studio.sqlite3") as connection:
+        connection.execute(
+            "UPDATE generation_jobs SET adapter_configuration_json = ? WHERE job_id = ?",
+            (canonical_json(adapter_configuration), claim.job_id),
+        )
+    configuration = record["effective_execution"]["configuration"]
+    evidence = record["privacy_evidence"]
+    profile = comfyui_local_privacy_profile(
+        tool_version=configuration["engine"]["version"],
+        configuration_version="comfyui-local/v2",
+    )
+    evidence["configuration_version"] = "comfyui-local/v2"
+    evidence["profile_fingerprint"] = profile.fingerprint
+    _rehash_privacy_evidence(record)
+
+    with pytest.raises(
+        BackendEvidenceError, match="new ComfyUI execution requires the v3 approval configuration"
+    ):
         service._store.insert_resolved_execution(
             job_id=claim.job_id,
             attempt_id=claim.attempt_id,
