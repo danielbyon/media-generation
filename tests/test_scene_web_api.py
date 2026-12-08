@@ -279,6 +279,194 @@ def test_generation_receipt_recovers_when_enqueue_raises_after_durable_admission
         assert len(history.json()[0]["execution_provenance"]["attempts"]) == 1
 
 
+@pytest.mark.parametrize(
+    "receipt_path",
+    ["submission", "acknowledgment_loss", "operation_lookup", "generation_history"],
+)
+@pytest.mark.parametrize("publication_phase", ["dispatch", "provenance"])
+def test_scene_generation_receipts_reconcile_publication_across_read_boundaries(
+    tmp_path, monkeypatch, receipt_path: str, publication_phase: str,
+) -> None:
+    adapter = DeterministicCpuAdapter()
+    generation_started = threading.Event()
+    release_generation = threading.Event()
+    publication_committed = threading.Event()
+    force_publication = threading.Event()
+    publication_forced = threading.Event()
+    stale_provenance = []
+    original_generate = adapter.generate
+
+    def blocked_generate(plan, destination):
+        generation_started.set()
+        if not release_generation.wait(timeout=5):
+            raise TimeoutError("test generation was not released")
+        return original_generate(plan, destination)
+
+    monkeypatch.setattr(adapter, "generate", blocked_generate)
+    original_complete = SQLiteStore.complete_execution
+
+    def complete_then_signal(store, *args, **kwargs):
+        result = original_complete(store, *args, **kwargs)
+        publication_committed.set()
+        return result
+
+    monkeypatch.setattr(SQLiteStore, "complete_execution", complete_then_signal)
+    original_dispatch = SQLiteStore.web_claim_dispatch_status
+
+    def publish_before_dispatch_read(store, job_id, **kwargs):
+        if (
+            publication_phase == "dispatch"
+            and force_publication.is_set()
+            and not publication_forced.is_set()
+        ):
+            assert generation_started.wait(timeout=2)
+            release_generation.set()
+            assert publication_committed.wait(timeout=5)
+            publication_forced.set()
+        return original_dispatch(store, job_id, **kwargs)
+
+    monkeypatch.setattr(
+        SQLiteStore, "web_claim_dispatch_status", publish_before_dispatch_read
+    )
+    original_provenance = GenerationService.get_scene_generation_provenance
+
+    def publish_after_provenance_read(service, job_id):
+        provenance = original_provenance(service, job_id)
+        if (
+            publication_phase == "provenance"
+            and force_publication.is_set()
+            and not publication_forced.is_set()
+        ):
+            stale_provenance.append(provenance)
+            assert provenance["output"] is None
+            assert generation_started.wait(timeout=2)
+            release_generation.set()
+            assert publication_committed.wait(timeout=5)
+            publication_forced.set()
+        return provenance
+
+    monkeypatch.setattr(
+        GenerationService,
+        "get_scene_generation_provenance",
+        publish_after_provenance_read,
+    )
+    original_enqueue = GenerationService.enqueue
+    admissions = []
+
+    def enqueue_once(
+        service, operation_key, request, *, max_attempts=None, workload_demand=None
+    ):
+        submission = original_enqueue(
+            service,
+            operation_key,
+            request,
+            max_attempts=max_attempts,
+            workload_demand=workload_demand,
+        )
+        admissions.append(submission)
+        if receipt_path == "acknowledgment_loss":
+            raise GenerationError("simulated acknowledgment loss after admission")
+        return submission
+
+    monkeypatch.setattr(GenerationService, "enqueue", enqueue_once)
+
+    with _client(tmp_path, adapter=adapter) as client:
+        csrf = _login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        project, character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        created = client.post(
+            f"/api/projects/{project_id}/scenes",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={
+                "character_id": character["character"]["character_id"],
+                "character_revision_id": character["revision"]["revision_id"],
+                "activity": "standing",
+            },
+        )
+        assert created.status_code == 201
+        scene = created.json()["scene"]
+        operation_key = str(uuid4())
+        generation_path = (
+            f"/api/projects/{project_id}/scenes/{scene['scene_id']}/generations"
+        )
+        operation_path = (
+            f"/api/projects/{project_id}/generation-operations/{operation_key}"
+        )
+        history_path = (
+            f"/api/projects/{project_id}/scenes/{scene['scene_id']}/generations"
+        )
+        if receipt_path in {"submission", "acknowledgment_loss"}:
+            force_publication.set()
+
+        try:
+            initial = client.post(
+                generation_path,
+                headers={**headers, "Idempotency-Key": operation_key},
+                json={"scene_revision_id": created.json()["revision"]["revision_id"]},
+            )
+            assert initial.status_code == 202
+            assert admissions and admissions[0].artifact_id is None
+
+            if receipt_path in {"operation_lookup", "generation_history"}:
+                assert initial.json()["artifact_id"] is None
+                force_publication.set()
+                target = client.get(
+                    operation_path
+                    if receipt_path == "operation_lookup"
+                    else history_path
+                )
+            else:
+                target = initial
+        finally:
+            release_generation.set()
+
+        assert publication_forced.is_set()
+        if publication_phase == "provenance":
+            assert len(stale_provenance) == 1
+        if receipt_path == "generation_history":
+            assert target.status_code == 200
+            history = target.json()
+            assert len(history) == 1
+            receipt = history[0]
+        else:
+            if receipt_path in {"submission", "acknowledgment_loss"}:
+                assert target.status_code == 202
+            else:
+                assert target.status_code == 200
+            receipt = target.json()
+
+        assert receipt["status"] == "succeeded"
+        assert receipt["execution_status"] == "succeeded"
+        assert receipt["dispatch_state"] == "terminal"
+        assert isinstance(receipt["artifact_id"], str)
+        assert receipt["execution_provenance"]["output"]["artifact_id"] == receipt["artifact_id"]
+        assert len(receipt["execution_provenance"]["attempts"]) == 1
+        assert (
+            receipt["execution_provenance"]["output"]["attempt_id"]
+            == receipt["execution_provenance"]["attempts"][0]["attempt_id"]
+        )
+        assert len(admissions) == 1
+        assert receipt["operation_key"] == operation_key
+
+        service = GenerationService(
+            tmp_path / "application" / "studio.sqlite3",
+            tmp_path / "media",
+            adapter,
+        )
+        persisted = service.get_scene_generation_operation(project_id, operation_key)
+        assert persisted is not None
+        request_record, job = persisted
+        assert receipt["project_id"] == project_id
+        assert receipt["scene_id"] == scene["scene_id"]
+        assert receipt["scene_revision_id"] == created.json()["revision"]["revision_id"]
+        assert receipt["request_id"] == request_record.request_id
+        assert receipt["request_digest"] == request_record.request_digest
+        assert receipt["job_id"] == job.job_id
+        assert job.execution_status == "succeeded"
+        assert job.artifact_id == receipt["artifact_id"]
+
+
 def test_startup_retries_busy_recovery_before_claiming_queued_generation(
     tmp_path, monkeypatch,
 ) -> None:

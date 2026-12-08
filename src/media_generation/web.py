@@ -733,7 +733,7 @@ def _scene_generation_response(
     output_slot_id: str,
     artifact_id: str | None,
 ) -> dict[str, object]:
-    """Expose a durable job receipt with its immutable scene and prompt values."""
+    """Build the browser receipt for one durable Scene generation."""
     binding = request.scene_revision_binding
     if binding is None:
         raise RuntimeError("scene generation receipt has no SceneRevision binding")
@@ -1358,14 +1358,10 @@ def create_app(
             )
         }
 
-    def scene_generation_dispatch_status(
-        job_id: str, execution_status: str
+    def scene_generation_dispatch_projection(
+        execution_status: str, dispatch_status: dict[str, object]
     ) -> tuple[str, dict[str, object]]:
-        """Build browser status from one current job and dispatch snapshot."""
-        snapshot_status, dispatch_status = service.web_dispatch_snapshot(
-            job_id, workload_demand
-        )
-        execution_status = snapshot_status or execution_status
+        """Shape dispatch details for the receipt's execution state."""
         admission_decision = dispatch_status.get("admission_decision")
         if execution_status == "queued":
             return execution_status, dispatch_status
@@ -1406,6 +1402,68 @@ def create_app(
             "actionable_reason": "Inspect and reconcile the execution journal before continuing this operation.",
             "operator_action_required": True,
         }
+
+    def scene_generation_dispatch_status(
+        job_id: str, execution_status: str
+    ) -> tuple[str, dict[str, object]]:
+        """Read the dispatch snapshot used to describe this generation."""
+        snapshot_status, dispatch_status = service.web_dispatch_snapshot(
+            job_id, workload_demand
+        )
+        return scene_generation_dispatch_projection(
+            snapshot_status or execution_status, dispatch_status
+        )
+
+    def scene_generation_receipt(
+        request: GenerationRequest,
+        *,
+        operation_key: str,
+        request_id: str,
+        job_id: str,
+        dispatch_status: dict[str, object],
+        worker_status: dict[str, object],
+        execution_provenance: dict[str, object],
+    ) -> dict[str, object]:
+        """Reconcile a browser receipt against the durable job and artifact."""
+        job = service.get_job(job_id)
+        execution_status = job.execution_status or job.status
+        execution_status, receipt_dispatch_status = scene_generation_dispatch_projection(
+            execution_status, dispatch_status
+        )
+        artifact_id = job.artifact_id
+        if execution_status == "succeeded":
+            if not isinstance(artifact_id, str) or not artifact_id:
+                raise HTTPException(
+                    status_code=503,
+                    detail="generation receipt is not reconciled",
+                )
+            output = execution_provenance.get("output")
+            output_artifact_id = (
+                output.get("artifact_id") if isinstance(output, dict) else None
+            )
+            if output_artifact_id != artifact_id:
+                execution_provenance = service.get_scene_generation_provenance(job_id)
+                output = execution_provenance.get("output")
+                output_artifact_id = (
+                    output.get("artifact_id") if isinstance(output, dict) else None
+                )
+                if output_artifact_id != artifact_id:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="generation receipt is not reconciled",
+                    )
+        return _scene_generation_response(
+            request,
+            operation_key=operation_key,
+            request_id=request_id,
+            job_id=job.job_id,
+            execution_status=execution_status,
+            dispatch_status=receipt_dispatch_status,
+            worker_status=worker_status,
+            execution_provenance=execution_provenance,
+            output_slot_id=job.output_slot_id,
+            artifact_id=artifact_id,
+        )
 
     @app.get("/api/projects")
     def list_projects(_: dict[str, object] = Depends(current_session)) -> list[dict[str, str]]:
@@ -1853,29 +1911,28 @@ def create_app(
                     == request.scene_revision_binding
                 ):
                     worker_wakeup.set()
-                    execution_status = job.execution_status or job.status
-                    execution_status, dispatch_status = await run_in_threadpool(
+                    _, dispatch_status = await run_in_threadpool(
                         scene_generation_dispatch_status,
                         job.job_id,
-                        execution_status,
+                        job.execution_status or job.status,
+                    )
+                    execution_provenance = await run_in_threadpool(
+                        service.get_scene_generation_provenance,
+                        job.job_id,
+                    )
+                    receipt_body = await run_in_threadpool(
+                        scene_generation_receipt,
+                        request_record.request,
+                        operation_key=operation_key,
+                        request_id=request_record.request_id,
+                        job_id=job.job_id,
+                        dispatch_status=dispatch_status,
+                        worker_status=scene_worker_status(),
+                        execution_provenance=execution_provenance,
                     )
                     return JSONResponse(
                         status_code=202,
-                        content=_scene_generation_response(
-                            request_record.request,
-                            operation_key=operation_key,
-                            request_id=request_record.request_id,
-                            job_id=job.job_id,
-                            execution_status=execution_status,
-                            dispatch_status=dispatch_status,
-                            worker_status=scene_worker_status(),
-                            execution_provenance=await run_in_threadpool(
-                                service.get_scene_generation_provenance,
-                                job.job_id,
-                            ),
-                            output_slot_id=job.output_slot_id,
-                            artifact_id=job.artifact_id,
-                        ),
+                        content=receipt_body,
                     )
                 raise HTTPException(
                     status_code=409,
@@ -1892,28 +1949,28 @@ def create_app(
                 status_code=503,
                 detail="generation admission could not be confirmed; check its receipt",
             ) from error
-        execution_status, dispatch_status = await run_in_threadpool(
+        _, dispatch_status = await run_in_threadpool(
             scene_generation_dispatch_status,
             submission.job_id,
             submission.status,
         )
+        execution_provenance = await run_in_threadpool(
+            service.get_scene_generation_provenance,
+            submission.job_id,
+        )
+        receipt_body = await run_in_threadpool(
+            scene_generation_receipt,
+            request,
+            operation_key=operation_key,
+            request_id=submission.request_id,
+            job_id=submission.job_id,
+            dispatch_status=dispatch_status,
+            worker_status=scene_worker_status(),
+            execution_provenance=execution_provenance,
+        )
         return JSONResponse(
             status_code=202,
-            content=_scene_generation_response(
-                request,
-                operation_key=operation_key,
-                request_id=submission.request_id,
-                job_id=submission.job_id,
-                execution_status=execution_status,
-                dispatch_status=dispatch_status,
-                worker_status=scene_worker_status(),
-                execution_provenance=await run_in_threadpool(
-                    service.get_scene_generation_provenance,
-                    submission.job_id,
-                ),
-                output_slot_id=submission.output_slot_id,
-                artifact_id=submission.artifact_id,
-            ),
+            content=receipt_body,
         )
 
     @app.get("/api/projects/{project_id}/generation-operations/{operation_key}")
@@ -1927,20 +1984,17 @@ def create_app(
         if receipt is None:
             return {"status": "absent"}
         request_record, job = receipt
-        execution_status, dispatch_status = scene_generation_dispatch_status(
+        _, dispatch_status = scene_generation_dispatch_status(
             job.job_id, job.execution_status or job.status
         )
-        return _scene_generation_response(
+        return scene_generation_receipt(
             request_record.request,
             operation_key=operation_key,
             request_id=request_record.request_id,
             job_id=job.job_id,
-            execution_status=execution_status,
             dispatch_status=dispatch_status,
             worker_status=scene_worker_status(),
             execution_provenance=service.get_scene_generation_provenance(job.job_id),
-            output_slot_id=job.output_slot_id,
-            artifact_id=job.artifact_id,
         )
 
     @app.get("/api/projects/{project_id}/scenes/{scene_id}/generations")
@@ -1954,20 +2008,17 @@ def create_app(
         for request_record, job in service.list_scene_generations(
             project_id, scene_id
         ):
-            execution_status, dispatch_status = scene_generation_dispatch_status(
+            _, dispatch_status = scene_generation_dispatch_status(
                 job.job_id, job.execution_status or job.status
             )
-            responses.append(_scene_generation_response(
+            responses.append(scene_generation_receipt(
                 request_record.request,
                 operation_key=service.get_scene_generation_operation_key(job.job_id),
                 request_id=request_record.request_id,
                 job_id=job.job_id,
-                execution_status=execution_status,
                 dispatch_status=dispatch_status,
                 worker_status=scene_worker_status(),
                 execution_provenance=service.get_scene_generation_provenance(job.job_id),
-                output_slot_id=job.output_slot_id,
-                artifact_id=job.artifact_id,
             ))
         return responses
 

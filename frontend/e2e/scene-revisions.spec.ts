@@ -1766,3 +1766,56 @@ test("keeps the generation marker when a durable receipt omits prompt fields", a
   expect(await page.evaluate(() => Object.keys(localStorage).filter((key) => key.includes("scene-generation-operation")))).toHaveLength(1);
   expect(await page.evaluate(() => Object.keys(sessionStorage).filter((key) => key.includes("scene-generation-payload")))).toHaveLength(1);
 });
+
+test("keeps generation recovery when success receipt has no committed artifact", async ({ page }) => {
+  const studio = await mockStudio(page, { withScene: true });
+  await seedOperation(page, "scene-a", "scene-rev-1", "incomplete-success-op", "saved prompt");
+  const incompleteReceipt: Record<string, unknown> = makeReceipt({
+    scene_revision_id: "scene-rev-1",
+    prompt_override: "saved prompt",
+    seed: null,
+    width: 64,
+    height: 64,
+  }, "scene-a", "incomplete-success-op");
+  incompleteReceipt.artifact_id = null;
+  studio.setDurableReceipt(incompleteReceipt);
+
+  await page.goto("/");
+
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByRole("alert")).toContainText(/without a consistent committed artifact/i);
+  expect(studio.operationLookups).toBeGreaterThan(0);
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((key) =>
+    key.includes("scene-generation-operation"),
+  ))).toHaveLength(1);
+  expect(await page.evaluate(() => Object.keys(sessionStorage).filter((key) =>
+    key.includes("scene-generation-payload"),
+  ))).toHaveLength(1);
+});
+
+test("keeps generation recovery when successful receipt omits output provenance", async ({ page }) => {
+  const studio = await mockStudio(page, { withScene: true });
+  await seedOperation(page, "scene-a", "scene-rev-1", "missing-output-op", "saved prompt");
+  const incompleteReceipt: Record<string, unknown> = makeReceipt({
+    scene_revision_id: "scene-rev-1",
+    prompt_override: "saved prompt",
+    seed: null,
+    width: 64,
+    height: 64,
+  }, "scene-a", "missing-output-op");
+  const provenance = incompleteReceipt.execution_provenance as Record<string, unknown>;
+  delete provenance.output;
+  studio.setDurableReceipt(incompleteReceipt);
+
+  await page.goto("/");
+
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByRole("alert")).toContainText(/without a consistent committed artifact/i);
+  expect(studio.operationLookups).toBeGreaterThan(0);
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((key) =>
+    key.includes("scene-generation-operation"),
+  ))).toHaveLength(1);
+  expect(await page.evaluate(() => Object.keys(sessionStorage).filter((key) =>
+    key.includes("scene-generation-payload"),
+  ))).toHaveLength(1);
+});

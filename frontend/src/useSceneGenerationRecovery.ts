@@ -117,6 +117,15 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
       receipt.worker_state === "attention_required";
   }
 
+  function receiptHasCommittedArtifact(receipt: SceneGenerationReceipt): boolean {
+    const artifactId = receipt.artifact_id;
+    if (typeof artifactId !== "string" || artifactId.length === 0) return false;
+    const outputArtifactId = receipt.execution_provenance?.output?.artifact_id;
+    return typeof outputArtifactId === "string" &&
+      outputArtifactId.length > 0 &&
+      outputArtifactId === artifactId;
+  }
+
   function receiptMatches(
     marker: SceneGenerationMarker,
     receipt: SceneGenerationReceipt,
@@ -195,6 +204,19 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
       setRecoveryState("attention_required");
       if (callbacks.projectId === marker.project_id) {
         callbacks.setError("The receipt is valid, but its identity could not be saved in the recovery marker. Keep the exact request payload and resolve browser storage before continuing.");
+      }
+      return false;
+    }
+    if (
+      receiptExecutionStatus(receipt) === "succeeded" &&
+      !receiptHasCommittedArtifact(receipt)
+    ) {
+      setOperationMarker(admittedMarker);
+      setRecoveryState("attention_required");
+      if (callbacks.projectId === marker.project_id) {
+        callbacks.setError(
+          "The server reported success without a consistent committed artifact. Keep the recovery marker and check the receipt again.",
+        );
       }
       return false;
     }
