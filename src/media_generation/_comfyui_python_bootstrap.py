@@ -1,4 +1,4 @@
-"""Check Python's signed venv and import roots before launching ComfyUI."""
+"""Check Python's approved venv and import roots before launching ComfyUI."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def _check_paths(paths: list[str], roots: tuple[str, ...], *, label: str) -> Non
         path = _normal_path(value, label=f"{label}[{index}]")
         if not any(_within(path, root) for root in roots):
             raise SystemExit(
-                f"ComfyUI Python bootstrap: {label}[{index}] is outside signed runtime roots"
+                f"ComfyUI Python bootstrap: {label}[{index}] is outside approved runtime roots"
             )
 
 
@@ -68,21 +68,21 @@ def _main() -> None:
     if imports_marker == 3 or len(arguments[imports_marker + 1 : separator]) != 2:
         raise SystemExit("ComfyUI Python bootstrap: launch arguments are invalid")
 
-    python_home = _normal_path(arguments[0], label="signed Python home")
-    python_base_prefix = _normal_path(arguments[1], label="signed Python base prefix")
+    python_home = _normal_path(arguments[0], label="approved Python home")
+    python_base_prefix = _normal_path(arguments[1], label="approved Python base prefix")
     python_stdlib_paths = tuple(
-        _normal_path(value, label=f"signed Python standard library root[{index}]")
+        _normal_path(value, label=f"approved Python standard library root[{index}]")
         for index, value in enumerate(arguments[3:imports_marker])
     )
     if not python_stdlib_paths:
-        raise SystemExit("ComfyUI Python bootstrap: signed standard library roots are empty")
+        raise SystemExit("ComfyUI Python bootstrap: approved standard library roots are empty")
     python_imports = _normal_path(
-        arguments[imports_marker + 1], label="signed Python imports"
+        arguments[imports_marker + 1], label="approved Python imports"
     )
     comfyui_source = _normal_path(
-        arguments[imports_marker + 2], label="signed ComfyUI source"
+        arguments[imports_marker + 2], label="approved ComfyUI source"
     )
-    signed_roots = (
+    approved_roots = (
         python_base_prefix,
         *python_stdlib_paths,
         python_imports,
@@ -96,31 +96,31 @@ def _main() -> None:
     ):
         expected = python_base_prefix if label.startswith("sys.base_") else python_home
         if _path_key(_normal_path(value, label=label)) != _path_key(expected):
-            signed_home = "signed Python base prefix" if label.startswith("sys.base_") else "signed Python home"
+            approved_home = "approved Python base prefix" if label.startswith("sys.base_") else "approved Python home"
             raise SystemExit(
-                f"ComfyUI Python bootstrap: {label} does not match the {signed_home}"
+                f"ComfyUI Python bootstrap: {label} does not match the {approved_home}"
             )
     if any(not _within(path, python_base_prefix) for path in python_stdlib_paths):
         raise SystemExit(
-            "ComfyUI Python bootstrap: standard library root is outside the signed base prefix"
+            "ComfyUI Python bootstrap: standard library root is outside the approved base prefix"
         )
 
     _check_paths(sys.path, (python_base_prefix,), label="initial sys.path")
     effective_paths = [*python_stdlib_paths, python_imports, comfyui_source]
     sys.path = effective_paths
-    _check_paths(sys.path, signed_roots, label="effective sys.path")
+    _check_paths(sys.path, approved_roots, label="effective sys.path")
 
     if len(arguments) <= separator + 1:
         raise SystemExit("ComfyUI Python bootstrap: launch arguments are invalid")
     entrypoint = _normal_path(arguments[separator + 1], label="ComfyUI entrypoint")
     if not _within(entrypoint, comfyui_source):
         raise SystemExit(
-            "ComfyUI Python bootstrap: entrypoint is outside signed ComfyUI source"
+            "ComfyUI Python bootstrap: entrypoint is outside approved ComfyUI source"
         )
 
     import runpy
 
-    _check_paths(sys.path, signed_roots, label="effective sys.path")
+    _check_paths(sys.path, approved_roots, label="effective sys.path")
     sys.argv = [entrypoint, *arguments[separator + 2 :]]
     runpy.run_path(entrypoint, run_name="__main__")
 

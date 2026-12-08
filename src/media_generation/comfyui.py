@@ -65,6 +65,7 @@ from .backend_provenance import (
     RESOURCE_RELEASE_DECLARATION_KEY,
     RESOURCE_RELEASE_DECLARATION_SCHEMA,
     RESOURCE_RELEASE_DECLARATION_VERSION,
+    COMFYUI_PENDING_VERIFICATION_SCHEMA_VERSION,
     RESOLVED_RECORD_SCHEMA_VERSION,
     RESOLVED_SCHEMA,
     capture_runtime_fingerprint,
@@ -83,6 +84,7 @@ from .comfyui_runtime_pins import (
     load_runtime_pin_approval,
     verify_candidate_binding,
     verify_runtime_launch_binding,
+    verify_runtime_root_pin,
 )
 from .domain import GenerationPlan
 from .errors import (
@@ -1383,7 +1385,7 @@ def _require_independent_runtime_pin_binding(
                 or not isinstance(source_root_pin.get("path"), str)
                 or not isinstance(source_root_pin.get("sha256"), str)
             ):
-                raise RuntimePinError("ComfyUI signed source root is unavailable")
+                raise RuntimePinError("ComfyUI approved source root is unavailable")
             component = _component_by_id(
                 declaration, candidate.node_authority.component_id
             )
@@ -1401,7 +1403,7 @@ def _require_independent_runtime_pin_binding(
                 expected_component_size_bytes=component.artifact.size_bytes,
                 expected_component_sha256=component.artifact.sha256,
                 source_root=Path(str(source_root_pin["path"])),
-                signed_source_root_sha256=str(source_root_pin["sha256"]),
+                approved_source_root_sha256=str(source_root_pin["sha256"]),
             )
         if approval.configuration_version != COMFYUI_CONFIGURATION_VERSION:
             raise RuntimePinError("ComfyUI configuration version is not supported")
@@ -1409,7 +1411,7 @@ def _require_independent_runtime_pin_binding(
     except (NodeAuthorityError, RuntimePinError, OSError, ValueError) as error:
         raise BackendPreparationError(
             "bundle_unverified",
-            "ComfyUI requires an independently approved signed runtime pin manifest and host-provisioned public key",
+            "ComfyUI requires a root-owned runtime pin manifest",
         ) from error
 
 
@@ -1437,17 +1439,17 @@ def _require_runtime_launch_binding(
     except (RuntimePinError, OSError, TypeError, ValueError) as error:
         raise BackendPreparationError(
             "bundle_unverified",
-            "ComfyUI signed runtime roots do not match the child launch paths",
+            "ComfyUI approved runtime roots do not match the child launch paths",
         ) from error
 
 
-def _load_runtime_pin_approval() -> RuntimePinApproval:
+def _load_runtime_pin_approval(*, verify_paths: bool = True) -> RuntimePinApproval:
     try:
-        return load_runtime_pin_approval()
+        return load_runtime_pin_approval(verify_paths=verify_paths)
     except (RuntimePinError, OSError, ValueError) as error:
         raise BackendPreparationError(
             "bundle_unverified",
-            "ComfyUI requires an independently approved signed runtime pin manifest and host-provisioned public key",
+            "ComfyUI requires a root-owned runtime pin manifest",
         ) from error
 
 
@@ -1478,9 +1480,9 @@ def _static_configuration(
             "required_scope": PROCESS_TREE_RESOURCE_RELEASE_SCOPE,
         },
         "runtime_pin_approval": {
-            "schema": "media-generation.comfyui-runtime-pin-approval",
+            "schema": "media-generation.comfyui-runtime-pin-approval/v2",
+            "authority": approval.authority_id,
             "manifest_sha256": approval.manifest_sha256,
-            "public_key_sha256": approval.public_key_sha256,
         },
         "candidate_id": candidate.candidate_id,
         "declaration_sha256": declaration.declaration_sha256,
@@ -2151,25 +2153,25 @@ def _effective_configuration(
     }
 
 
-def _signed_runtime_roots(approval: RuntimePinApproval) -> dict[str, Path]:
-    """Return each signed ComfyUI runtime root by its declared role."""
+def _approved_runtime_roots(approval: RuntimePinApproval) -> dict[str, Path]:
+    """Return each approved ComfyUI runtime root by its declared role."""
 
     root_pins = approval.payload.get("roots")
     if not isinstance(root_pins, list):
         raise BackendPreparationError(
-            "bundle_unverified", "ComfyUI signed runtime roots are unavailable"
+            "bundle_unverified", "ComfyUI approved runtime roots are unavailable"
         )
     roots: dict[str, Path] = {}
     for item in root_pins:
         if not isinstance(item, Mapping):
             raise BackendPreparationError(
-                "bundle_unverified", "ComfyUI signed runtime root is malformed"
+                "bundle_unverified", "ComfyUI approved runtime root is malformed"
             )
         role = item.get("role")
         path = item.get("path")
         if not isinstance(role, str) or not isinstance(path, str) or role in roots:
             raise BackendPreparationError(
-                "bundle_unverified", "ComfyUI signed runtime root roles are malformed"
+                "bundle_unverified", "ComfyUI approved runtime root roles are malformed"
             )
         roots[role] = Path(path)
     expected_roles = {
@@ -2182,7 +2184,7 @@ def _signed_runtime_roots(approval: RuntimePinApproval) -> dict[str, Path]:
     }
     if set(roots) != expected_roles:
         raise BackendPreparationError(
-            "bundle_unverified", "ComfyUI signed runtime roots are incomplete"
+            "bundle_unverified", "ComfyUI approved runtime roots are incomplete"
         )
     return roots
 
@@ -2190,9 +2192,9 @@ def _signed_runtime_roots(approval: RuntimePinApproval) -> dict[str, Path]:
 def _bind_child_node_implementations(
     scratch: Path, approval: RuntimePinApproval
 ) -> None:
-    """Expose the signed node root at ComfyUI's base-directory node path."""
+    """Expose the approved node root at ComfyUI's base-directory node path."""
 
-    node_root = _signed_runtime_roots(approval)["node_implementations"]
+    node_root = _approved_runtime_roots(approval)["node_implementations"]
     child_node_path = scratch / "custom_nodes"
     if child_node_path.exists() or child_node_path.is_symlink():
         raise BackendPreparationError(
@@ -2202,7 +2204,7 @@ def _bind_child_node_implementations(
         child_node_path.symlink_to(node_root, target_is_directory=True)
     except OSError as error:
         raise BackendPreparationError(
-            "bundle_unverified", "ComfyUI signed node root could not be bound"
+            "bundle_unverified", "ComfyUI approved node root could not be bound"
         ) from error
 
 
@@ -2211,7 +2213,7 @@ def _child_environment(
 ) -> dict[str, str]:
     """Keep approved variables and pin Python, native, and system paths."""
 
-    roots = _signed_runtime_roots(approval)
+    roots = _approved_runtime_roots(approval)
     environment: dict[str, str] = {}
     for name in names:
         if name == "PYTHONHASHSEED":
@@ -2300,7 +2302,7 @@ class ComfyUIAdapter:
     def resolve_execution(self, plan: GenerationPlan) -> ResolvedComfyUIExecution:
         if not isinstance(plan, GenerationPlan):
             raise ValueError("plan must be a GenerationPlan")
-        approval = _load_runtime_pin_approval()
+        approval = _load_runtime_pin_approval(verify_paths=False)
         candidate = load_comfyui_candidate(
             self._candidate_path,
             self._trusted_evidence_path,
@@ -2309,7 +2311,7 @@ class ComfyUIAdapter:
         _require_independent_runtime_pin_binding(candidate, approval)
         if (
             approval.manifest_sha256 != self._runtime_approval.manifest_sha256
-            or approval.public_key_sha256 != self._runtime_approval.public_key_sha256
+            or approval.authority_id != self._runtime_approval.authority_id
         ):
             raise BackendPreparationError(
                 "bundle_corrupt", "ComfyUI runtime approval changed after adapter construction"
@@ -2333,6 +2335,7 @@ class ComfyUIAdapter:
                 candidate.declaration.root_index
             )
             frontend_root = workflow_path.parent / "frontend"
+            verify_runtime_root_pin(approval, "frontend")
             frontend_root_sha256 = _frontend_tree_sha256(frontend_root)
             port = _reserve_loopback_port(candidate.recipe.server.initial_port)
             server_replacements = {
@@ -2351,7 +2354,7 @@ class ComfyUIAdapter:
             executable = candidate.declaration.engine.executable.resolved_path(
                 candidate.declaration.root_index
             )
-            runtime_roots = _signed_runtime_roots(approval)
+            runtime_roots = _approved_runtime_roots(approval)
             interpreter_pin = approval.payload.get("interpreter")
             interpreter_path = (
                 interpreter_pin.get("path")
@@ -2361,7 +2364,7 @@ class ComfyUIAdapter:
             if not isinstance(interpreter_path, str) or not interpreter_path:
                 raise BackendPreparationError(
                     "bundle_unverified",
-                    "ComfyUI signed Python interpreter pin is unavailable",
+                    "ComfyUI approved Python interpreter pin is unavailable",
                 )
             python_base_prefix = approval.payload.get("python_base_prefix")
             python_stdlib_paths = approval.payload.get("python_stdlib_paths")
@@ -2372,7 +2375,7 @@ class ComfyUIAdapter:
             ):
                 raise BackendPreparationError(
                     "bundle_unverified",
-                    "ComfyUI signed Python runtime paths are unavailable",
+                    "ComfyUI approved Python runtime paths are unavailable",
                 )
             argv = (
                 interpreter_path,
@@ -2568,7 +2571,7 @@ class ComfyUIAdapter:
             ).to_dict()
             record: dict[str, object] = {
                 "schema": RESOLVED_SCHEMA,
-                "schema_version": RESOLVED_RECORD_SCHEMA_VERSION,
+                "schema_version": COMFYUI_PENDING_VERIFICATION_SCHEMA_VERSION,
                 "attempt_id": plan.attempt_id,
                 "backend_kind": COMFYUI_BACKEND_KIND,
                 "candidate_id": candidate.candidate_id,
@@ -2600,15 +2603,14 @@ class ComfyUIAdapter:
                 "cli_contract": COMFYUI_CLI_CONTRACT,
                 "runtime": runtime_fingerprint,
                 "privacy": privacy,
-            "privacy_evidence": privacy_evidence,
+                "privacy_evidence": privacy_evidence,
                 "verification_window": {
-                    "verified_before_launch": True,
+                    "verification_before_launch": "required",
                     "engine_may_open_different_bytes_after_launch": True,
                     "statement": (
-                        "Before launch, the application verified the signed runtime roots and bound the interpreter, source and "
-                        "import paths, native library path, custom-node path, frontend, model search paths, and workflow pin. "
-                        "This does not prove which bytes the operating system loads afterward, isolate network access, contain "
-                        "descendants, or qualify APEX. The canonical POST /prompt body was persisted before dispatch."
+                        "This row records a prepared invocation. Full runtime-root and launch-binding checks must pass "
+                        "immediately before the child starts, and runtime checks repeat before prompt submission. This row "
+                        "does not show that either check passed or that the child started."
                     ),
                 },
                 "effective_execution": effective,
@@ -2664,7 +2666,7 @@ class ComfyUIAdapter:
             _require_independent_runtime_pin_binding(candidate, approval)
             if (
                 approval.manifest_sha256 != self._runtime_approval.manifest_sha256
-                or approval.public_key_sha256 != self._runtime_approval.public_key_sha256
+                or approval.authority_id != self._runtime_approval.authority_id
             ):
                 raise BackendPreparationError(
                     "bundle_corrupt", "ComfyUI runtime approval changed before dispatch"
@@ -3131,7 +3133,7 @@ class ComfyUIAdapter:
     def _reverify_runtime_before_prompt(
         self, resolved: ResolvedComfyUIExecution
     ) -> None:
-        """Recheck signed runtime bytes and launch bindings before prompt dispatch."""
+        """Recheck approved runtime bytes and launch bindings before prompt dispatch."""
 
         approval = _load_runtime_pin_approval()
         candidate = load_comfyui_candidate(
@@ -3142,7 +3144,7 @@ class ComfyUIAdapter:
         _require_independent_runtime_pin_binding(candidate, approval)
         if (
             approval.manifest_sha256 != self._runtime_approval.manifest_sha256
-            or approval.public_key_sha256 != self._runtime_approval.public_key_sha256
+            or approval.authority_id != self._runtime_approval.authority_id
         ):
             raise BackendPreparationError(
                 "bundle_corrupt", "ComfyUI runtime approval changed before prompt dispatch"

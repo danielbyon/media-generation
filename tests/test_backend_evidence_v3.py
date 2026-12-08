@@ -16,6 +16,7 @@ import pytest
 
 from media_generation import backend_provenance, comfyui, comfyui_runtime_pins, engine
 from media_generation.backend_provenance import (
+    COMFYUI_PENDING_VERIFICATION_SCHEMA_VERSION,
     RECORD_SCHEMA_VERSION,
     RESOLVED_RECORD_SCHEMA_VERSION,
     backend_digest,
@@ -84,6 +85,7 @@ def _synthetic_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
         "_bind_child_node_implementations",
         lambda *_launch_inputs: None,
     )
+    monkeypatch.setattr(comfyui, "verify_runtime_root_pin", lambda *_args: None)
     monkeypatch.setattr(
         comfyui,
         "_child_environment",
@@ -548,7 +550,7 @@ def _v3_record(
     """
     record = json.loads(canonical_json(resolved_record))
     version = record.get("schema_version")
-    assert type(version) is int and version == RESOLVED_RECORD_SCHEMA_VERSION
+    assert type(version) is int and version == COMFYUI_PENDING_VERIFICATION_SCHEMA_VERSION
     assert record.get("attempt_id") == attempt_id
     _bind_explicit_node_classes(record)
     return record
@@ -559,10 +561,29 @@ def _legacy_v3_record(
 ) -> dict[str, object]:
     """Return a historical ComfyUI resolved v3 record without v4 evidence."""
     record = _v3_record(resolved_record, attempt_id)
-    if record.get("schema_version") != RESOLVED_RECORD_SCHEMA_VERSION:
+    if record.get("schema_version") != COMFYUI_PENDING_VERIFICATION_SCHEMA_VERSION:
         raise AssertionError("adapter did not return the current resolved record")
     record["schema_version"] = 3
     record.pop("privacy_evidence", None)
+    record["verification_window"] = {
+        "verified_before_launch": True,
+        "engine_may_open_different_bytes_after_launch": True,
+        "statement": "Historical ComfyUI schema v3 verification evidence.",
+    }
+    return record
+
+
+def _historical_v4_record(
+    resolved_record: dict[str, object], attempt_id: str
+) -> dict[str, object]:
+    """Return the prior privacy-evidence schema with its original verification fields."""
+    record = _v3_record(resolved_record, attempt_id)
+    record["schema_version"] = RESOLVED_RECORD_SCHEMA_VERSION
+    record["verification_window"] = {
+        "verified_before_launch": True,
+        "engine_may_open_different_bytes_after_launch": True,
+        "statement": "Historical ComfyUI schema v4 verification evidence.",
+    }
     return record
 
 
@@ -740,7 +761,7 @@ def test_v2_and_v3_records_share_current_schema_and_survive_restart(tmp_path: Pa
     v2 = restarted.get_execution(v2_job)
     v3 = restarted.get_execution(v3_job)
     assert v2["resolved"]["schema_version"] == RECORD_SCHEMA_VERSION
-    assert v3["resolved"]["schema_version"] == RESOLVED_RECORD_SCHEMA_VERSION
+    assert v3["resolved"]["schema_version"] == COMFYUI_PENDING_VERIFICATION_SCHEMA_VERSION
     assert v2["launch"]["schema_version"] == RECORD_SCHEMA_VERSION
     assert v3["launch"]["schema_version"] == RECORD_SCHEMA_VERSION
     assert v2["observed"]["schema_version"] == RECORD_SCHEMA_VERSION
@@ -811,7 +832,7 @@ def test_v2_v3_v4_records_share_current_schema_and_survive_restart(
     ).job_id
     current_claim = _claim(current_service, current_job, "att_v4_record")
     current_prepared = current_service.adapter.resolve_execution(_plan(current_claim))
-    current_record = _v3_record(
+    current_record = _historical_v4_record(
         dict(current_prepared.resolved_record), current_claim.attempt_id
     )
     current_record["prompt"] = current_claim.resolved_prompt

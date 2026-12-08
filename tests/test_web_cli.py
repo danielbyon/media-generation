@@ -90,6 +90,9 @@ def test_web_profile_accepts_only_the_pinned_runtime_and_memory_policy(
         configuration=configuration,
     )
     profile = SimpleNamespace(
+        origin="local_host",
+        apex_qualification="unverified",
+        apex_evidence=False,
         status="ready",
         topology="unified_shared",
         pools=(SimpleNamespace(id="system_ram", headroom_bytes=8 * gib),),
@@ -106,6 +109,11 @@ def test_web_profile_accepts_only_the_pinned_runtime_and_memory_policy(
     )
 
     _validate_web_runtime_configuration(adapter, profile, demand)
+
+    profile.origin = "synthetic_replay"
+    with pytest.raises(InputValidationError, match="local-host"):
+        _validate_web_runtime_configuration(adapter, profile, demand)
+    profile.origin = "local_host"
 
     adapter.configuration = {**configuration, "candidate_id": "sha256:wrong"}
     with pytest.raises(InputValidationError, match="qualified candidate"):

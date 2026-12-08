@@ -114,7 +114,12 @@ def test_claim_without_resolved_boot_remains_held(prepared_metal) -> None:
     assert store.current_attempt(claim.job_id) == original_attempt
 
 
-def _queued_metal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def _queued_metal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    evidence_origin: str = "local_host",
+):
     from dataclasses import replace
 
     from PIL import Image
@@ -138,6 +143,9 @@ def _queued_metal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(engine, "_capture_metal_runtime", lambda: dict(_DARWIN_RUNTIME))
     gpu_name = _DARWIN_RUNTIME["gpu_name"]
     report = _report(metal_root, observation(_profiler({**GPU, "sppci_model": gpu_name, "_name": gpu_name})))
+    if evidence_origin == "local_host":
+        report["run"]["mode"] = "local"
+    report["evidence_gate"]["evidence_origin"] = evidence_origin
     profile = build_admission_profile(
         report, parse_admission_policy({
             "schema": "media-generation.admission-policy",

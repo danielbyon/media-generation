@@ -422,7 +422,7 @@ def test_v3_verifier_rejects_component_identity_mismatches(tmp_path: Path) -> No
         "expected_component_size_bytes": int(component["size_bytes"]),
         "expected_component_sha256": str(component["sha256"]),
         "source_root": root,
-        "signed_source_root_sha256": SOURCE_ROOT_SHA256,
+        "approved_source_root_sha256": SOURCE_ROOT_SHA256,
     }
     for field, replacement, match in (
         ("expected_component_id", "other", "component id"),

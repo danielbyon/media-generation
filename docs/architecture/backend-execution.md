@@ -358,84 +358,90 @@ contains that capability. The operation assertion is excluded from canonical
 request hashing; persisted reference IDs and roles continue to define the
 stable request.
 
-Runtime approval is read from the host-configured
-`MEDIA_GENERATION_COMFYUI_RUNTIME_APPROVAL_PATH`. The verification key comes
-from a fixed host path: `/private/etc/media-generation/comfyui-runtime-public-key`
-on macOS and `/etc/media-generation/comfyui-runtime-public-key` elsewhere. The
-key file and every parent directory must be root-owned and not group- or
-world-writable. Symlink components are rejected. The verifier ignores
-environment-selected public-key paths. The manifest path may be selected by the
-host environment, but it must be absolute and normalized, stay outside the
-repository, and contain no symlink components.
+Runtime approval comes from the root-owned manifest at
+`/private/etc/media-generation/comfyui-runtime-pins.json` on macOS and
+`/etc/media-generation/comfyui-runtime-pins.json` elsewhere. The manifest and
+each parent directory must be root-owned and not group- or world-writable.
+Symlink components are rejected. No environment variable selects the manifest
+path.
 
-The approval envelope and payload use canonical strict JSON. An Ed25519
-signature authenticates the exact ComfyUI version, candidate identity,
-interpreter, workflow, component files, and six runtime roots: Python home,
-ComfyUI source, Python imports, native dependencies, frontend, and node
-implementations. Runtime pin schema version 5 also signs each path in
-`python_stdlib_paths` with a matching `python_stdlib_pins` record containing
-the tree SHA-256, total file bytes, and entry count.
+The canonical strict JSON manifest uses schema
+`media-generation.comfyui-runtime-pin-approval/v2` and authority
+`root-owned-runtime-manifest`. Its payload identifies the exact ComfyUI version,
+candidate, interpreter, workflow, component files, and six runtime roots:
+Python home, ComfyUI source, Python imports, native dependencies, frontend, and
+node implementations. Runtime pin schema version 5 records each
+`python_stdlib_paths` entry with a matching `python_stdlib_pins` tree digest,
+byte count, and entry count. The operating-system owner of the fixed path is
+the approval authority; the application does not authenticate a separate
+cryptographic signer.
 
 Tree verification uses descriptor-relative no-follow opens, identity checks,
 and streamed 1 MiB reads. It allows at most 100,000 entries and 64 directory
 levels per root, 32 GiB per pinned file, 8 GiB per root, 16 GiB across runtime
 and standard-library roots, and 64 GiB across explicitly pinned files. Unsafe
 paths, symlinks, changed bytes, malformed input, and exceeded limits fail
-closed. The approval file is limited to 2 MiB, the public-key file to 256
-bytes, and JSON nesting to 48 levels. The separate frontend-tree check is
-limited to 4,096 entries, 64 directory levels, and 128 MiB. The larger bound
-admits the complete upstream ComfyUI 1.55.17 frontend, including JavaScript
-source maps, without creating a custom asset distribution. Recipe documents
-and ComfyUI JSON responses are each capped at 1 MiB, and each reference upload
-is capped at 32 MiB. Exceeding a limit refuses the operation; the adapter does
-not truncate and continue.
+closed. The manifest is limited to 2 MiB and JSON nesting to 48 levels. The
+separate frontend-tree check is limited to 4,096 entries, 64 directory levels,
+and 128 MiB. That bound admits the complete upstream ComfyUI 1.55.17 frontend,
+including JavaScript source maps. Recipe documents and ComfyUI JSON responses
+are each capped at 1 MiB, and each reference upload is capped at 32 MiB. The
+adapter refuses an operation that exceeds a limit.
 
-The signed interpreter pin includes its exact path, size, and SHA-256. The
-child command uses that path as `argv[0]` and starts Python with `-P -s -S`.
-It leaves `PYTHONHOME` unset so Python can establish the venv and base
-interpreter prefixes from its own configuration. The signed approval records
-the expected `sys.prefix`, `sys.base_prefix`, and standard-library paths. The
-bootstrap checks both prefixes and each initial `sys.path` entry against the
-signed roots. It then replaces `sys.path` with the signed standard-library,
-Python import, and ComfyUI source roots before importing `runpy` or ComfyUI.
+The manifest's interpreter pin includes its exact path, size, and SHA-256. The
+child command uses that path as `argv[0]` and starts Python with `-P -s -S`. It
+leaves `PYTHONHOME` unset so Python can establish the venv and base interpreter
+prefixes from its own configuration. The manifest records the expected
+`sys.prefix`, `sys.base_prefix`, and standard-library paths. The bootstrap
+checks both prefixes and each initial `sys.path` entry against the approved
+roots. It then replaces `sys.path` with the approved standard-library, Python
+import, and ComfyUI source roots before importing `runpy` or ComfyUI.
 
 The child environment is built from an empty mapping. It copies only present
 values for recipe-listed safe environment names. `PATH` is replaced with the
 fixed `/usr/bin`, `/bin`, `/usr/sbin`, and `/sbin` search path, and
-`LD_LIBRARY_PATH` is replaced with the
-signed native-dependency root. A recipe-listed `PYTHONHASHSEED` is admitted
-only as `random` or an ASCII decimal integer from 0 through 4294967295; other
-`PYTHON*` variables are not passed to the child. Python does not receive
-`PYTHONPATH`; `-P` prevents implicit script or working-directory imports, `-s`
-disables the user site, and `-S` skips site initialization, including `.pth`,
-`sitecustomize`, and `usercustomize` hooks. Unrelated inherited environment
-variables are not passed to the child.
+`LD_LIBRARY_PATH` is replaced with the approved native-dependency root. A
+recipe-listed `PYTHONHASHSEED` is admitted only as `random` or an ASCII decimal
+integer from 0 through 4294967295. Other `PYTHON*` variables are not passed to
+the child. Python does not receive `PYTHONPATH`; `-P` prevents implicit script
+or working-directory imports, `-s` disables the user site, and `-S` skips site
+initialization, including `.pth`, `sitecustomize`, and `usercustomize` hooks.
+Unrelated inherited environment variables are not passed to the child.
 
-The application reloads and verifies the signed approval during construction,
-resolution, before process launch, and immediately before `POST /prompt`. The
-last check runs after readiness and reference uploads. It rechecks the signed
-manifest and runtime closure, including each signed standard-library tree. It
-confirms the manifest and trust-key fingerprints still match the adapter's
-initial approval and rebinds the candidate and child launch paths. This catches
-changes made after startup and before prompt submission. The check cannot lock
-files against later replacement or prove which bytes the operating system
-loads after verification; that load-time TOCTOU window remains.
+The adapter hashes all runtime roots during construction, immediately before
+process launch, and immediately before `POST /prompt`. Resolution checks pinned
+files and Python standard-library trees, then hashes the frontend root used by
+the launch. It does not hash the other runtime trees at that stage because
+resolution binds their paths without reading their contents. The prelaunch
+check hashes the complete runtime closure before the child starts. The final
+check runs after readiness and reference uploads, rehashes the closure, and
+rebinds the candidate, child launch paths, and manifest identity. These checks
+catch changes between resolution, launch, and prompt submission. They cannot
+lock files against later replacement or prove which bytes the operating system
+loads after verification.
 
-The production ComfyUI privacy registration is derived dynamically from an
-authenticated signed runtime manifest and uses configuration version
-`comfyui-local/v2`. Without a valid independently signed manifest,
-`_require_independent_runtime_pin_binding()` fails closed and no production
-ComfyUI candidate is active. The repository contains no approved ComfyUI
-manifest, T07 candidate, or APEX inference evidence. The synthetic test
-fixtures override approval only inside tests and do not change the production
-gate. A local frontend digest supplements the
-signed frontend path and launch argument; it does not establish APEX
-qualification or prove which frontend bytes the process later loads.
+The resolved ComfyUI record uses schema version 6 and marks prelaunch
+verification as `required`. It describes a prepared invocation; it does not
+claim that the prelaunch check passed or that a child started. The supervisor's
+separate launch record provides evidence that the child started.
+
+The production ComfyUI privacy registration is derived from the root-owned
+manifest and uses configuration version `comfyui-local/v3`. Its approval
+configuration stores the manifest schema, authority, and SHA-256, without a
+public-key fingerprint. Existing records that contain the former
+signed-approval configuration remain unchanged and retain that historical
+provenance; no in-place migration rewrites them. The trusted local operator
+model has no independent cryptographic signer authentication. Without a valid
+root-owned manifest, `_require_independent_runtime_pin_binding()` fails closed.
+The repository contains no production host manifest, T07 candidate, or APEX
+inference evidence. Synthetic test fixtures do not change this gate. A local
+frontend digest supplements the approved frontend path and launch argument; it
+does not establish APEX qualification or prove which frontend bytes the process
+later loads.
 
 A host Python standard library with symlinked roots or members fails the
-no-follow tree check and remains unqualified. Production stays blocked until
-the selected runtime passes the signed standard-library checks; the verifier
-does not follow those links.
+no-follow tree check. Production stays blocked until the selected runtime
+passes the standard-library checks; the verifier does not follow those links.
 
 ### Node authority v3
 
@@ -462,11 +468,11 @@ KiB, and it holds at most 64 sources. Each source is at most 8 MiB, each path
 at most 1024 UTF-8 bytes and eight components deep. Verification rejects
 absolute, parent-traversing, backslash, control-character, NUL, duplicate, and
 case-fold-colliding paths; encrypted, compressed, directory, symlink, special,
-malformed, or length-inconsistent members; and any CRC mismatch. A successful
-check rebuilds the archive, compares the result with expected T07 `other`
-component identity, and compares every source byte and hash with the signed
-`comfyui_source` root. `source_root_sha256` must equal the signed runtime-pin
-root digest. The Git tree digest is provenance only and cannot replace it.
+malformed, or length-inconsistent members; and any CRC mismatch. A successful check rebuilds the archive, compares the result with expected T07
+`other` component identity, and compares every source byte and hash with the
+manifest-pinned `comfyui_source` root. `source_root_sha256` must equal the
+manifest-pinned runtime root digest. The Git tree digest is provenance only and
+cannot replace it.
 
 Offline AST verification reads the five measured ComfyUI source files without
 importing or executing them. Legacy classes use literal `INPUT_TYPES` and
@@ -479,9 +485,9 @@ registered optional inputs only where supplied, and no graph-supplied hidden
 input. This parsing proves source registration structure; it does not prove
 that imports or runtime node resolution will succeed.
 
-The node-source component is distinct from the signed runtime-pin
+The node-source component is distinct from the manifest-pinned runtime
 `node_implementations` root. Current commit `9fa63b0acc1fe3503db536109e104bba3bb1614f`
-and Git tree `56003da4ea4f6c12770150d53b8f100a172ab65c` have no signed source
+and Git tree `56003da4ea4f6c12770150d53b8f100a172ab65c` have no approved source
 root digest. Production v3 bundle generation and independent T07 component
 approval therefore remain unavailable. Unit tests use explicitly synthetic
 root and component pins and cannot activate a production authority record.
@@ -493,12 +499,12 @@ labels this as `validated-durable-template`; its placeholder port and paths
 are not presented as the effective invocation. It also records that the same
 policy rechecks `argv`, environment, loopback endpoint, run-scoped directories,
 frontend root and digest, graph, and request body against the exact effective
-invocation immediately before dispatch. The frontend tree is rehashed before
-startup and before graph submission. Readiness requires the pinned ComfyUI
-version. Upstream `system_stats` may omit `system.web_root`; when it does, the
-adapter relies on the signed frontend path, the exact `--front-end-root` launch
-argument, and the local tree digest. If `web_root` is present, it must equal
-the signed frontend path or readiness fails closed.
+invocation immediately before dispatch. The frontend tree is rehashed before startup and before graph submission.
+Readiness requires the pinned ComfyUI version. Upstream `system_stats` may omit
+`system.web_root`; when it does, the adapter relies on the manifest-pinned
+frontend path, the exact `--front-end-root` launch argument, and the local tree
+digest. If `web_root` is present, it must equal the manifest-pinned frontend
+path or readiness fails closed.
 
 Before uploading references or sending the prompt, the adapter requires the
 server's node-replacement map to be empty. This prevents ComfyUI's prompt

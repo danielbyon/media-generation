@@ -4590,7 +4590,6 @@ END"""
         from the same canonical bytes that a later read recomputes. Only one
         resolved insert is accepted per attempt.
         """
-        validate_resolved_record(record)
         if record.get("attempt_id") != attempt_id:
             raise BackendEvidenceError("resolved evidence identifies a different attempt")
         resolved_json = serialize_resolved_record(record)

@@ -319,7 +319,7 @@ def synthetic_runtime_approval_for_tests() -> SimpleNamespace:
         tool_version=SYNTHETIC_COMFYUI_TOOL_VERSION,
         configuration_version=COMFYUI_CONFIGURATION_VERSION,
         manifest_sha256="0" * 64,
-        public_key_sha256="0" * 64,
+        authority_id="root-owned-runtime-manifest",
         payload={
             "interpreter": {
                 "path": str(_synthetic_interpreter_path_for_tests())
@@ -372,7 +372,7 @@ def synthetic_child_environment_for_tests(
         return environment
     payload = getattr(approval, "payload", None)
     if not isinstance(payload, dict) or not isinstance(payload.get("roots"), list):
-        raise AssertionError("test runtime approval must provide signed roots")
+        raise AssertionError("test runtime approval must provide approved roots")
     roots = {
         item.get("role"): item.get("path")
         for item in payload["roots"]

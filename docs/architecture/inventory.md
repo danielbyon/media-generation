@@ -489,6 +489,12 @@ rejected during ingestion instead of failing later transcript rendering.
 Replay is not a live APEX inventory, a substitute for a host run, or permission
 to treat fixture values as hardware observations.
 
+Metal-backed web admission and worker execution require
+`evidence_origin: local_host`. The CLI rejects replay profiles before web
+admission, and the worker checks the origin before resolving an adapter or
+reserving Metal. A replay report remains usable for deterministic tests but
+cannot authorize local hardware execution.
+
 ## 12. APEX operator workflow
 
 The collector does not connect to APEX, copy source, install packages, or delete

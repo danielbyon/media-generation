@@ -143,8 +143,8 @@ test("installed wheel saves and reopens a Scene generation with its exact prompt
   const promptLines = generationHistory.locator("details pre");
   await expect(promptLines.nth(0)).toContainText("Silver fox");
   await expect(promptLines.nth(0)).toContainText("walking beside a river");
-  await expect(promptLines.nth(1)).toHaveText(exactOverride);
-  await expect(promptLines.nth(2)).toHaveText(exactOverride);
+  await expect.poll(() => promptLines.nth(1).textContent()).toBe(exactOverride);
+  await expect.poll(() => promptLines.nth(2).textContent()).toBe(exactOverride);
   await expectImageDecoded(
     reopenedScenes.getByRole("img", { name: /Generated image from Scene revision/ }),
   );

@@ -56,12 +56,17 @@ RECORD_SCHEMA_VERSION = 2
 RESOLVED_RECORD_SCHEMA_VERSION = 4
 LEGACY_COMFYUI_RESOLVED_RECORD_SCHEMA_VERSION = 3
 METAL_RESOLVED_RECORD_SCHEMA_VERSION = 5
+COMFYUI_PENDING_VERIFICATION_SCHEMA_VERSION = 6
 METAL_OBSERVED_RECORD_SCHEMA_VERSION = 3
 METAL_STOP_REASONS = frozenset(
     {"canceled", "authority_lost", "deadline", "resource_pressure", "pressure_unavailable"}
 )
 COMFYUI_RESOLVED_RECORD_SCHEMA_VERSIONS = frozenset(
-    {LEGACY_COMFYUI_RESOLVED_RECORD_SCHEMA_VERSION, RESOLVED_RECORD_SCHEMA_VERSION}
+    {
+        LEGACY_COMFYUI_RESOLVED_RECORD_SCHEMA_VERSION,
+        RESOLVED_RECORD_SCHEMA_VERSION,
+        COMFYUI_PENDING_VERIFICATION_SCHEMA_VERSION,
+    }
 )
 RESOLVED_SCHEMA = "media-generation.backend-execution-resolved"
 LAUNCH_SCHEMA = "media-generation.backend-execution-launch"
@@ -2788,13 +2793,40 @@ def validate_resolved_record(
         "verification_window",
         "effective_execution",
     }
-    if version == RESOLVED_RECORD_SCHEMA_VERSION:
+    if version in {
+        RESOLVED_RECORD_SCHEMA_VERSION,
+        COMFYUI_PENDING_VERIFICATION_SCHEMA_VERSION,
+    }:
         keys.add("privacy_evidence")
     _exact_keys(record, keys, label="resolved backend execution")
     common = dict(record)
     common["schema_version"] = RECORD_SCHEMA_VERSION
     common.pop("effective_execution")
     common.pop("privacy_evidence", None)
+    if version == COMFYUI_PENDING_VERIFICATION_SCHEMA_VERSION:
+        verification = _mapping(
+            record["verification_window"], label="resolved.verification_window"
+        )
+        _exact_keys(
+            verification,
+            {
+                "verification_before_launch",
+                "engine_may_open_different_bytes_after_launch",
+                "statement",
+            },
+            label="resolved.verification_window",
+        )
+        if verification["verification_before_launch"] != "required":
+            raise BackendEvidenceError(
+                "resolved.verification_window.verification_before_launch must be required"
+            )
+        common["verification_window"] = {
+            "verified_before_launch": True,
+            "engine_may_open_different_bytes_after_launch": verification[
+                "engine_may_open_different_bytes_after_launch"
+            ],
+            "statement": verification["statement"],
+        }
     _validate_native_resolved_record(common)
     if (
         record["backend_kind"] != COMFYUI_RESOLVED_BACKEND_KIND
@@ -2810,7 +2842,10 @@ def validate_resolved_record(
         record=record,
         expected_workflow_approval=expected_workflow_approval,
     )
-    if version == RESOLVED_RECORD_SCHEMA_VERSION:
+    if version in {
+        RESOLVED_RECORD_SCHEMA_VERSION,
+        COMFYUI_PENDING_VERIFICATION_SCHEMA_VERSION,
+    }:
         evidence = _mapping(record["privacy_evidence"], label="resolved.privacy_evidence")
         try:
             validate_comfyui_resolved_privacy_evidence(evidence)

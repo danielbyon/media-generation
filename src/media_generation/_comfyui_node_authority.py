@@ -1,7 +1,7 @@
 """Bind ComfyUI node registrations to deterministic source bundles.
 
 The module parses Python source without importing it, builds canonical ZIP
-components, and verifies those components against independently signed
+components, and verifies those components against independently approved
 ComfyUI source roots. Production callers still need a trusted runtime pin and
 a T07 candidate component; this module does not create either authority.
 """
@@ -49,7 +49,7 @@ _READ_CHUNK_BYTES = 1024 * 1024
 
 
 class NodeAuthorityError(ValueError):
-    """A node-authority document, source bundle, or signed root is invalid."""
+    """A node-authority document, source bundle, or approved root is invalid."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,7 +186,7 @@ def generate_node_authority(
 ) -> GeneratedNodeAuthority:
     """Generate a canonical node bundle and its v3 authority document.
 
-    Callers provide the independently signed source-root and T07 component
+    Callers provide the independently approved source-root and T07 component
     identities. This function returns bytes and a document for review; it does
     not publish or activate either one.
     """
@@ -266,16 +266,16 @@ def verify_node_authority(
     expected_component_size_bytes: int,
     expected_component_sha256: str,
     source_root: Path,
-    signed_source_root_sha256: str,
+    approved_source_root_sha256: str,
 ) -> None:
-    """Verify a ZIP, its AST contracts, T07 identity, and signed source root."""
+    """Verify a ZIP, its AST contracts, T07 identity, and approved source root."""
 
     if not isinstance(authority, NodeAuthority):
         raise TypeError("authority must be a NodeAuthority")
-    signed_root = _sha256(signed_source_root_sha256, label="signed source root")
-    if authority.source_root_sha256 != signed_root:
+    approved_root = _sha256(approved_source_root_sha256, label="approved source root")
+    if authority.source_root_sha256 != approved_root:
         raise NodeAuthorityError(
-            "node-authority source root does not match the signed source root"
+            "node-authority source root does not match the approved source root"
         )
     verify_node_authority_component(
         authority,
@@ -825,7 +825,7 @@ def _verify_sources(
             or hashlib.sha256(data).hexdigest() != expected.sha256
         ):
             raise NodeAuthorityError(
-                "signed ComfyUI source bytes do not match the node authority"
+                "approved ComfyUI source bytes do not match the node authority"
             )
 
 

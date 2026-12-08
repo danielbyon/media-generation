@@ -331,7 +331,7 @@ def test_metal_request_admission_binds_the_reservation(tmp_path, monkeypatch, ch
     from media_generation.admission import parse_admission_policy
 
     profile = build_admission_profile(
-        inventory_report(system_total_bytes=128 * GIB),
+        inventory_report(system_total_bytes=128 * GIB, mode="local"),
         parse_admission_policy({
             "schema": "media-generation.admission-policy", "schema_version": 1,
             "pool_headroom_bytes": {"system_ram": 8 * GIB},
@@ -418,7 +418,7 @@ def test_service_owns_metal_publication_after_child_exit(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(service_module, "MetalAttempt", FastAttempt)
     profile = build_admission_profile(
-        inventory_report(system_total_bytes=128 * GIB),
+        inventory_report(system_total_bytes=128 * GIB, mode="local"),
         parse_admission_policy({
             "schema": "media-generation.admission-policy", "schema_version": 1,
             "pool_headroom_bytes": {"system_ram": 8 * GIB},
@@ -526,3 +526,39 @@ def test_worker_refuses_mismatched_durable_reservation_before_spawning_child(
     assert provenance["artifact"] is None
     assert attempt["failure_class"] == "terminal"
     assert attempt["termination_proven"] is True
+
+
+def test_worker_refuses_synthetic_admission_origin_before_resolution_or_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, queued, adapter = _queued_metal(
+        tmp_path, monkeypatch, evidence_origin="synthetic_replay"
+    )
+    resolution_attempts = []
+    spawned_children = []
+
+    def refuse_resolution(plan: object) -> object:
+        resolution_attempts.append(plan)
+        raise AssertionError("synthetic admission evidence reached resolution")
+
+    def refuse_child_spawn(*args: object, **kwargs: object) -> None:
+        spawned_children.append((args, kwargs))
+        raise AssertionError("synthetic admission evidence reached child spawn")
+
+    monkeypatch.setattr(adapter, "resolve_execution", refuse_resolution)
+    monkeypatch.setattr(
+        ProcessSupervisor, "_spawn_and_record_launch", refuse_child_spawn
+    )
+
+    response = service.work()
+
+    provenance = service.get_provenance(queued.job_id)
+    attempt = provenance["attempts"][0]
+    assert response["status"] == "complete"
+    assert resolution_attempts == []
+    assert spawned_children == []
+    assert provenance["status"] == "failed"
+    assert provenance["artifact"] is None
+    assert attempt["failure_class"] == "terminal"
+    assert attempt["termination_proven"] is True
+    assert service._store.resource_snapshot()["state"] == "available"
