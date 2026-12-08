@@ -1038,6 +1038,10 @@ def _validate_web_runtime_configuration(
         raise InputValidationError(
             "web requires the configured admission profile and workload demand"
         )
+    if profile.origin != "local_host":
+        raise InputValidationError(
+            "web requires a local-host admission profile"
+        )
     system_pools = [pool for pool in profile.pools if pool.id == "system_ram"]
     if (
         profile.status != "ready"

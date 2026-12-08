@@ -253,7 +253,7 @@ def _verify_with_document(
         expected_component_size_bytes=int(component["size_bytes"]),
         expected_component_sha256=str(component["sha256"]),
         source_root=root,
-        signed_source_root_sha256=SOURCE_ROOT_SHA256,
+        approved_source_root_sha256=SOURCE_ROOT_SHA256,
     )
 
 
@@ -261,7 +261,7 @@ def _verify(
     generated: node_authority.GeneratedNodeAuthority,
     root: Path,
     *,
-    signed_source_root_sha256: str = SOURCE_ROOT_SHA256,
+    approved_source_root_sha256: str = SOURCE_ROOT_SHA256,
     expected_component: dict[str, object] | None = None,
 ) -> None:
     component = _component(generated)
@@ -273,7 +273,7 @@ def _verify(
         expected_component_size_bytes=int(expected["size_bytes"]),
         expected_component_sha256=str(expected["sha256"]),
         source_root=root,
-        signed_source_root_sha256=signed_source_root_sha256,
+        approved_source_root_sha256=approved_source_root_sha256,
     )
 
 
@@ -451,7 +451,7 @@ def test_v3_rejects_noncanonical_zip_member_types(
             expected_component_size_bytes=len(archive),
             expected_component_sha256=hashlib.sha256(archive).hexdigest(),
             source_root=root,
-            signed_source_root_sha256=SOURCE_ROOT_SHA256,
+            approved_source_root_sha256=SOURCE_ROOT_SHA256,
         )
 
 
@@ -499,7 +499,7 @@ def test_v3_rejects_archive_source_and_component_tampering(tmp_path: Path) -> No
             expected_component_size_bytes=len(tampered_archive),
             expected_component_sha256=hashlib.sha256(tampered_archive).hexdigest(),
             source_root=root,
-            signed_source_root_sha256=SOURCE_ROOT_SHA256,
+            approved_source_root_sha256=SOURCE_ROOT_SHA256,
         )
 
     component = _component(generated)
@@ -512,14 +512,14 @@ def test_v3_rejects_archive_source_and_component_tampering(tmp_path: Path) -> No
             expected_component_size_bytes=len(generated.archive),
             expected_component_sha256=str(component["sha256"]),
             source_root=root,
-            signed_source_root_sha256=SOURCE_ROOT_SHA256,
+            approved_source_root_sha256=SOURCE_ROOT_SHA256,
         )
 
 
-def test_v3_rejects_signed_root_mismatch_and_source_mutation(tmp_path: Path) -> None:
+def test_v3_rejects_approved_root_mismatch_and_source_mutation(tmp_path: Path) -> None:
     generated, root = _generate(tmp_path)
-    with pytest.raises(node_authority.NodeAuthorityError, match="signed source root"):
-        _verify(generated, root, signed_source_root_sha256="c" * 64)
+    with pytest.raises(node_authority.NodeAuthorityError, match="approved source root"):
+        _verify(generated, root, approved_source_root_sha256="c" * 64)
 
     nodes = root / "nodes.py"
     original = nodes.read_bytes()

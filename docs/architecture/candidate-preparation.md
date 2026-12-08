@@ -363,7 +363,7 @@ provenance and license evidence are checked against their own `TrustedEvidence`
 records. The launch contract, interpreter pin, and evidence declarations
 participate in candidate identity and the compatibility document.
 
-ComfyUI requires this explicit Python-script contract. Its signed runtime-pin
+ComfyUI requires this explicit Python-script contract. Its manifest-pinned runtime
 schema-v5 approval must match both the declared interpreter and script
 entrypoint. The stable-diffusion.cpp adapter accepts native-executable
 declarations only. Acquisition applies execute permission to the native
@@ -538,6 +538,17 @@ parent. A malformed or oversized response fails closed with a redacted transport
 error. Timeout cleanup closes the unnamed staging descriptor
 and releases the journal lock; independently pinned verification and publication
 remain required for readiness.
+
+Transport qualification keeps process and deadline claims in production-path
+tests. `test_deadline_kills_and_reaps_stalled_network_operations` and
+`test_deadline_kills_worker_stalled_during_startup` verify termination and
+reaping, while `test_slow_http_parsing_cannot_extend_absolute_deadline` checks
+the fixed expiry across response parsing. The helper tests use deterministic
+process and clock values to check that reaping requires both kill and wait
+completion and that remaining time comes from the original expiry. They no
+longer fault-inject missing production actions or deadline resets through TLS
+subprocesses. That removes recurring TLS, subprocess, and timing setup from the
+helper checks; the production behavior tests provide the remaining assurance.
 
 ## Staging, publication, and retry
 

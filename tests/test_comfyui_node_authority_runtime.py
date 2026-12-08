@@ -12,7 +12,7 @@ import pytest
 from media_generation import comfyui
 from media_generation.comfyui_runtime_pins import RuntimePinApproval
 from media_generation.errors import BackendPreparationError
-from test_comfyui_runtime_pins import _external_test_interpreter, _signed_approval
+from test_comfyui_runtime_pins import _external_test_interpreter, _root_owned_manifest
 from test_t09_support import build_comfyui_bundle
 
 
@@ -28,24 +28,24 @@ def _candidate(tmp_path: Path):
     )
 
 
-def _signed_test_approval(
+def _root_owned_test_approval(
     tmp_path: Path, candidate
 ) -> RuntimePinApproval:
-    approval_path, public_key_path, _ = _signed_approval(tmp_path, candidate)
-    raw = approval_path.read_bytes()
-    envelope = json.loads(raw)
+    manifest_path, _, _ = _root_owned_manifest(tmp_path, candidate)
+    raw = manifest_path.read_bytes()
+    manifest = json.loads(raw)
     return RuntimePinApproval(
-        payload=MappingProxyType(dict(envelope["payload"])),
+        payload=MappingProxyType(dict(manifest["payload"])),
         manifest_sha256=hashlib.sha256(raw).hexdigest(),
-        public_key_sha256=hashlib.sha256(public_key_path.read_bytes()).hexdigest(),
+        authority_id=manifest["authority"],
     )
 
 
-def test_v3_production_binding_matches_signed_source_and_archive(
+def test_v3_production_binding_matches_approved_source_and_archive(
     tmp_path: Path,
 ) -> None:
     candidate = _candidate(tmp_path)
-    approval = _signed_test_approval(tmp_path, candidate)
+    approval = _root_owned_test_approval(tmp_path, candidate)
 
     assert comfyui._require_independent_runtime_pin_binding(candidate, approval) is approval
 
@@ -54,7 +54,7 @@ def test_v3_production_binding_rejects_interpreter_mismatch_before_launch(
     tmp_path: Path,
 ) -> None:
     candidate = _candidate(tmp_path)
-    approval = _signed_test_approval(tmp_path, candidate)
+    approval = _root_owned_test_approval(tmp_path, candidate)
     payload = dict(approval.payload)
     interpreter = dict(payload["interpreter"])
     interpreter["sha256"] = "0" * 64
@@ -62,7 +62,7 @@ def test_v3_production_binding_rejects_interpreter_mismatch_before_launch(
     mismatched = RuntimePinApproval(
         payload=MappingProxyType(payload),
         manifest_sha256=approval.manifest_sha256,
-        public_key_sha256=approval.public_key_sha256,
+        authority_id=approval.authority_id,
     )
 
     with pytest.raises(BackendPreparationError) as error:
@@ -73,11 +73,11 @@ def test_v3_production_binding_rejects_interpreter_mismatch_before_launch(
     assert "candidate interpreter" in str(error.value.__cause__)
 
 
-def test_v3_production_binding_rejects_source_bytes_changed_after_signing(
+def test_v3_production_binding_rejects_source_bytes_changed_after_approval(
     tmp_path: Path,
 ) -> None:
     candidate = _candidate(tmp_path)
-    approval = _signed_test_approval(tmp_path, candidate)
+    approval = _root_owned_test_approval(tmp_path, candidate)
     source_root = candidate.declaration.engine.executable.resolved_path(
         candidate.declaration.root_index
     ).parent
@@ -95,7 +95,7 @@ def test_v3_production_binding_rejects_component_archive_tampering(
     tmp_path: Path,
 ) -> None:
     candidate = _candidate(tmp_path)
-    approval = _signed_test_approval(tmp_path, candidate)
+    approval = _root_owned_test_approval(tmp_path, candidate)
     component = next(
         item for item in candidate.declaration.components if item.role == "other"
     )

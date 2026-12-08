@@ -82,6 +82,7 @@ from .privacy import (
     invocation_privacy_settings,
 )
 from .backend_provenance import (
+    COMFYUI_PENDING_VERIFICATION_SCHEMA_VERSION,
     COMFYUI_RESOLVED_BACKEND_KIND,
     COMFYUI_RESOLVED_CLI_CONTRACT,
     COMFYUI_RESOLVED_INVOCATION_CONTRACT,
@@ -1785,7 +1786,10 @@ class GenerationService:
             self.adapter.adapter_id,
             {"configuration_version": configuration_version, "privacy": privacy},
         )
-        if schema_version == RESOLVED_RECORD_SCHEMA_VERSION:
+        if schema_version in {
+            RESOLVED_RECORD_SCHEMA_VERSION,
+            COMFYUI_PENDING_VERIFICATION_SCHEMA_VERSION,
+        }:
             try:
                 expected_privacy_evidence = comfyui_resolved_privacy_evidence(
                 result,
@@ -1976,6 +1980,11 @@ class GenerationService:
         ):
             raise BackendPreparationError("admission_mismatch", "Metal reservation does not match the claim")
         profile = parse_admission_profile(admission.profile)
+        if profile.origin != "local_host":
+            raise BackendPreparationError(
+                "admission_mismatch",
+                "Metal reservation profile is not from the local host",
+            )
         demand = parse_workload_demand(admission.demand)
         self._verify_metal_demand(profile, demand)
         if admission.reserved_bytes != {"system_ram": demand.system_ram_bytes}:

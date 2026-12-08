@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import os
-import shutil
 import stat
+import struct
 import subprocess
 import sys
+import zlib
 from dataclasses import replace
 from pathlib import Path
 
@@ -17,23 +17,39 @@ from media_generation.backend_provenance import canonical_json
 from media_generation import comfyui
 from media_generation.comfyui import ComfyUIAdapter, load_comfyui_candidate
 from media_generation import comfyui_runtime_pins
-from media_generation.domain import GenerationPlan, ResolvedReference
+from media_generation.domain import GenerationPlan, GenerationRequest, ResolvedReference
 from media_generation.errors import BackendPreparationError
 from media_generation.privacy import (
+    COMFYUI_ADAPTER_ID,
     PrivacyControl,
+    application_privacy_registration,
     application_privacy_profile,
     comfyui_invocation_privacy_settings,
 )
 from test_t09_support import build_comfyui_bundle as _build_comfyui_bundle
+from test_t08_support import heavy_admission_profile, heavy_workload_demand
+from media_generation.service import GenerationService
 
 
-_ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
-_APPROVAL_ENV = "MEDIA_GENERATION_COMFYUI_RUNTIME_APPROVAL_PATH"
-_PUBLIC_KEY_ENV = "MEDIA_GENERATION_COMFYUI_RUNTIME_PUBLIC_KEY_PATH"
+_LEGACY_APPROVAL_ENV = "MEDIA_GENERATION_COMFYUI_RUNTIME_APPROVAL_PATH"
 
 
 def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _test_rgb_png(width: int, height: int) -> bytes:
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        checksum = zlib.crc32(kind + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", checksum)
+
+    row = b"\x00" + b"\x40\x80\xc0" * width
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(row * height, level=9))
+        + chunk(b"IEND", b"")
+    )
 
 
 def _tree_sha256(root: Path) -> str:
@@ -100,7 +116,7 @@ def _external_test_interpreter() -> Path:
 
 
 def build_comfyui_bundle(tmp_path: Path, **kwargs):
-    """Build signed-runtime fixtures with an interpreter outside the checkout."""
+    """Build root-owned runtime fixtures with an interpreter outside the checkout."""
     return _build_comfyui_bundle(
         tmp_path,
         python_interpreter=_external_test_interpreter(),
@@ -108,15 +124,12 @@ def build_comfyui_bundle(tmp_path: Path, **kwargs):
     )
 
 
-def _signed_approval(
+def _root_owned_manifest(
     tmp_path: Path,
     candidate,
     *,
     interpreter_path: Path | None = None,
-) -> tuple[Path, Path, str]:
-    openssl = shutil.which("openssl")
-    assert openssl is not None, "OpenSSL is required to create isolated test keys"
-
+) -> tuple[Path, str, str]:
     runtime = tmp_path / "synthetic-runtime"
     python_base_prefix = runtime / "python-base-prefix"
     python_stdlib = python_base_prefix / "stdlib"
@@ -147,9 +160,7 @@ def _signed_approval(
     for role in root_roles:
         if role == "frontend":
             root = (
-                candidate.declaration.recipe.document.resolved_path(
-                    candidate.declaration.root_index
-                ).parent
+                declaration.recipe.document.resolved_path(declaration.root_index).parent
                 / "frontend"
             )
         elif role == "comfyui_source":
@@ -164,7 +175,6 @@ def _signed_approval(
         roots.append(
             {"role": role, "path": str(root.resolve()), "sha256": _tree_sha256(root)}
         )
-
     workflow = declaration.recipe.document.resolved_path(declaration.root_index)
     components = [
         {
@@ -179,7 +189,7 @@ def _signed_approval(
         "schema_version": comfyui_runtime_pins.RUNTIME_PIN_SCHEMA_VERSION,
         "tool_id": declaration.engine.id,
         "tool_version": declaration.engine.version,
-        "configuration_version": "comfyui-local/v2",
+        "configuration_version": "comfyui-local/v3",
         "candidate_id": candidate.candidate_id,
         "roots": roots,
         "python_base_prefix": str(python_base_prefix.resolve()),
@@ -193,10 +203,7 @@ def _signed_approval(
         ],
         "interpreter": _file_pin(interpreter),
         "entrypoint": _file_pin(executable),
-        "workflow": {
-            "id": candidate.recipe.id,
-            **_file_pin(workflow),
-        },
+        "workflow": {"id": candidate.recipe.id, **_file_pin(workflow)},
         "components": components,
         "trusted_evidence": [
             {
@@ -204,50 +211,21 @@ def _signed_approval(
                 "document_size_bytes": record.document_size_bytes,
                 "document_sha256": record.document_sha256,
             }
-            for record in sorted(candidate.trusted_evidence, key=lambda item: item.authority_id)
+            for record in sorted(
+                candidate.trusted_evidence, key=lambda item: item.authority_id
+            )
         ],
     }
-    payload_bytes = canonical_json(payload).encode("utf-8")
-    operator_dir = tmp_path / "operator"
-    operator_dir.mkdir()
-    private_key = operator_dir / "test-only-private.pem"
-    public_key = operator_dir / "runtime-public-key"
-    payload_path = operator_dir / "payload.json"
-    signature_path = operator_dir / "signature.bin"
-    subprocess.run(
-        [openssl, "genpkey", "-algorithm", "ED25519", "-out", str(private_key)],
-        check=True,
-        capture_output=True,
-    )
-    public_der = subprocess.check_output(
-        [openssl, "pkey", "-in", str(private_key), "-pubout", "-outform", "DER"]
-    )
-    assert public_der.startswith(_ED25519_SPKI_PREFIX)
-    public_key.write_bytes(base64.b64encode(public_der[len(_ED25519_SPKI_PREFIX) :]) + b"\n")
-    payload_path.write_bytes(payload_bytes)
-    subprocess.run(
-        [
-            openssl,
-            "pkeyutl",
-            "-sign",
-            "-rawin",
-            "-inkey",
-            str(private_key),
-            "-in",
-            str(payload_path),
-            "-out",
-            str(signature_path),
-        ],
-        check=True,
-        capture_output=True,
-    )
-    envelope = {
+    manifest = {
+        "schema": comfyui_runtime_pins.RUNTIME_APPROVAL_SCHEMA,
+        "authority": comfyui_runtime_pins.RUNTIME_APPROVAL_AUTHORITY,
         "payload": payload,
-        "signature": base64.b64encode(signature_path.read_bytes()).decode("ascii"),
     }
-    approval_path = operator_dir / "runtime-approval.json"
-    approval_path.write_bytes((canonical_json(envelope) + "\n").encode("utf-8"))
-    return approval_path, public_key, payload["tool_version"]
+    operator_dir = tmp_path / "operator"
+    operator_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = operator_dir / "runtime-pins.json"
+    manifest_path.write_bytes((canonical_json(manifest) + "\n").encode("utf-8"))
+    return manifest_path, comfyui_runtime_pins.RUNTIME_APPROVAL_AUTHORITY, payload["tool_version"]
 
 
 def _launch_argv(payload: dict[str, object], roots: dict[str, str], base: Path) -> list[str]:
@@ -287,7 +265,7 @@ def test_test_approval_pins_python_and_server_entrypoint_separately(
     candidate = load_comfyui_candidate(
         bundle.declaration_path, bundle.trusted_evidence_path
     )
-    approval_path, _, _ = _signed_approval(tmp_path, candidate)
+    approval_path, _, _ = _root_owned_manifest(tmp_path, candidate)
     payload = json.loads(approval_path.read_text(encoding="utf-8"))["payload"]
     entrypoint = candidate.declaration.engine.executable.resolved_path(
         candidate.declaration.root_index
@@ -307,9 +285,9 @@ def test_child_environment_replaces_inherited_path(
     candidate = load_comfyui_candidate(
         bundle.declaration_path, bundle.trusted_evidence_path
     )
-    approval_path, public_key_path, _ = _signed_approval(tmp_path, candidate)
-    _install_signed_approval_for_test(monkeypatch, approval_path, public_key_path)
-    approval = comfyui_runtime_pins.load_runtime_pin_approval(verify_paths=False)
+    approval_path, _, _ = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, approval_path)
+    approval = comfyui_runtime_pins.load_runtime_pin_approval(verification="manifest")
     attacker_path = tmp_path / "attacker-bin"
     monkeypatch.setenv("PATH", str(attacker_path))
 
@@ -319,140 +297,148 @@ def test_child_environment_replaces_inherited_path(
     assert str(attacker_path) not in environment["PATH"]
 
 
-def _install_signed_approval_for_test(
-    monkeypatch: pytest.MonkeyPatch, approval_path: Path, public_key_path: Path
+def _install_root_owned_manifest_for_test(
+    monkeypatch: pytest.MonkeyPatch, manifest_path: Path
 ) -> None:
-    monkeypatch.setenv(_APPROVAL_ENV, str(approval_path))
+    monkeypatch.setattr(comfyui_runtime_pins, "_RUNTIME_PIN_MANIFEST_PATH", manifest_path)
     monkeypatch.setattr(
-        comfyui_runtime_pins,
-        "_read_host_trust_key",
-        lambda: public_key_path.read_bytes(),
+        comfyui_runtime_pins, "_validate_root_owned_manifest", lambda _path: None
     )
 
 
-def test_signed_runtime_approval_registers_the_exact_comfyui_version(
+def test_root_owned_runtime_manifest_registers_the_exact_comfyui_version(
     tmp_path: Path, monkeypatch
 ) -> None:
     bundle = build_comfyui_bundle(tmp_path, tool_version="0.3.76")
     candidate = load_comfyui_candidate(
         bundle.declaration_path, bundle.trusted_evidence_path
     )
-    approval_path, public_key_path, approved_version = _signed_approval(
-        tmp_path, candidate
+    manifest_path, _, approved_version = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, manifest_path)
+    monkeypatch.setenv(_LEGACY_APPROVAL_ENV, str(tmp_path / "attacker-selected.json"))
+    adapter = ComfyUIAdapter(
+        candidate_path=bundle.declaration_path,
+        trusted_evidence_path=bundle.trusted_evidence_path,
+        output_directory=tmp_path / "images",
     )
-    monkeypatch.setenv(_APPROVAL_ENV, str(approval_path))
-    attacker_key_path = tmp_path / "attacker-public-key"
-    attacker_key_path.write_bytes(b"attacker-selected-key")
-    monkeypatch.setenv(_PUBLIC_KEY_ENV, str(attacker_key_path))
-    monkeypatch.setattr(
-        comfyui_runtime_pins,
-        "_read_host_trust_key",
-        lambda: public_key_path.read_bytes(),
-        raising=False,
-    )
+    assert adapter.configuration["engine"]["version"] == approved_version
+    profile = application_privacy_profile(adapter.adapter_id, adapter.configuration)
+    assert profile.tool_version == approved_version
+    assert adapter.configuration["runtime_pin_approval"]["authority"] == "root-owned-runtime-manifest"
+    assert "public_key_sha256" not in adapter.configuration["runtime_pin_approval"]
 
+
+def test_privacy_registration_does_not_hash_runtime_artifacts_or_trees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = build_comfyui_bundle(tmp_path, tool_version="0.3.76")
+    candidate = load_comfyui_candidate(
+        bundle.declaration_path, bundle.trusted_evidence_path
+    )
+    manifest_path, _, approved_version = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, manifest_path)
+
+    def unexpected_hash(*_args, **_kwargs):
+        raise AssertionError("privacy registration must not hash runtime content")
+
+    monkeypatch.setattr(comfyui_runtime_pins, "_tree_sha256", unexpected_hash)
+    monkeypatch.setattr(comfyui_runtime_pins, "_verify_file_pin", unexpected_hash)
+    monkeypatch.setattr(comfyui, "_frontend_tree_sha256", unexpected_hash)
+    registration = application_privacy_registration(COMFYUI_ADAPTER_ID)
+
+    assert registration.tool_version == approved_version
+
+
+def test_configuration_inspection_does_not_hash_model_or_stdlib_trees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = build_comfyui_bundle(tmp_path, tool_version="0.3.76")
+    candidate = load_comfyui_candidate(
+        bundle.declaration_path, bundle.trusted_evidence_path
+    )
+    manifest_path, _, approved_version = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, manifest_path)
     adapter = ComfyUIAdapter(
         candidate_path=bundle.declaration_path,
         trusted_evidence_path=bundle.trusted_evidence_path,
         output_directory=tmp_path / "images",
     )
 
-    assert adapter.configuration["engine"]["version"] == approved_version
-    profile = application_privacy_profile(adapter.adapter_id, adapter.configuration)
+    def unexpected_runtime_hash(*_args, **_kwargs):
+        raise AssertionError("configuration inspection must not hash runtime pins")
+
+    monkeypatch.setattr(comfyui_runtime_pins, "_tree_sha256", unexpected_runtime_hash)
+    monkeypatch.setattr(comfyui_runtime_pins, "_verify_file_pin", unexpected_runtime_hash)
+    configuration = adapter.configuration
+    profile = application_privacy_profile(adapter.adapter_id, configuration)
+
     assert profile.tool_version == approved_version
 
 
-def test_environment_selected_public_key_cannot_verify_an_approval(
-    tmp_path: Path, monkeypatch
+def test_environment_path_cannot_select_runtime_pin_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = build_comfyui_bundle(tmp_path, tool_version="0.3.76")
+    candidate = load_comfyui_candidate(
+        bundle.declaration_path, bundle.trusted_evidence_path
+    )
+    manifest_path, _, _ = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, manifest_path)
+    attacker_manifest = tmp_path / "attacker-runtime-pins.json"
+    attacker_manifest.write_text("not a runtime manifest\n", encoding="utf-8")
+    monkeypatch.setenv(_LEGACY_APPROVAL_ENV, str(attacker_manifest))
+    approval = comfyui_runtime_pins.load_runtime_pin_approval(verification="manifest")
+    assert approval.manifest_sha256 == hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    assert approval.authority_id == "root-owned-runtime-manifest"
+
+
+def test_unprotected_runtime_manifest_parent_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bundle = build_comfyui_bundle(tmp_path)
     candidate = load_comfyui_candidate(
         bundle.declaration_path, bundle.trusted_evidence_path
     )
-    trusted_approval, trusted_key_path, _ = _signed_approval(
-        tmp_path / "trusted", candidate
-    )
-    attacker_approval, attacker_key_path, _ = _signed_approval(
-        tmp_path / "attacker", candidate
-    )
-    monkeypatch.setenv(_APPROVAL_ENV, str(attacker_approval))
-    monkeypatch.setenv(_PUBLIC_KEY_ENV, str(attacker_key_path))
-    monkeypatch.setattr(
-        comfyui_runtime_pins,
-        "_read_host_trust_key",
-        lambda: trusted_key_path.read_bytes(),
-        raising=False,
-    )
-
-    with pytest.raises(comfyui_runtime_pins.RuntimePinError, match="signature is invalid"):
-        comfyui_runtime_pins.load_runtime_pin_approval(verify_paths=False)
+    manifest_path, _, _ = _root_owned_manifest(tmp_path, candidate)
+    monkeypatch.setattr(comfyui_runtime_pins, "_RUNTIME_PIN_MANIFEST_PATH", manifest_path)
+    with pytest.raises(comfyui_runtime_pins.RuntimePinError, match="root-owned and protected"):
+        comfyui_runtime_pins.load_runtime_pin_approval(verification="manifest")
 
 
-def test_unprotected_host_trust_root_is_rejected(
-    tmp_path: Path, monkeypatch
+def test_symlinked_runtime_manifest_path_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bundle = build_comfyui_bundle(tmp_path)
     candidate = load_comfyui_candidate(
         bundle.declaration_path, bundle.trusted_evidence_path
     )
-    approval_path, public_key_path, _ = _signed_approval(tmp_path, candidate)
-    public_key_path.parent.chmod(0o777)
-    public_key_path.chmod(0o666)
-    monkeypatch.setenv(_APPROVAL_ENV, str(approval_path))
-    monkeypatch.setenv(_PUBLIC_KEY_ENV, str(public_key_path))
-    monkeypatch.setattr(
-        comfyui_runtime_pins,
-        "_HOST_TRUST_KEY_PATH",
-        public_key_path,
-        raising=False,
-    )
-
-    with pytest.raises(comfyui_runtime_pins.RuntimePinError):
-        comfyui_runtime_pins.load_runtime_pin_approval(verify_paths=False)
+    manifest_path, _, _ = _root_owned_manifest(tmp_path, candidate)
+    alias = tmp_path / "runtime-pins-alias.json"
+    alias.symlink_to(manifest_path)
+    monkeypatch.setattr(comfyui_runtime_pins, "_RUNTIME_PIN_MANIFEST_PATH", alias)
+    with pytest.raises(comfyui_runtime_pins.RuntimePinError, match="symlinks"):
+        comfyui_runtime_pins.load_runtime_pin_approval(verification="manifest")
 
 
-def test_symlinked_host_trust_root_is_rejected(
-    tmp_path: Path, monkeypatch
+def test_missing_runtime_manifest_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    bundle = build_comfyui_bundle(tmp_path)
-    candidate = load_comfyui_candidate(
-        bundle.declaration_path, bundle.trusted_evidence_path
-    )
-    approval_path, public_key_path, _ = _signed_approval(tmp_path, candidate)
-    alias = tmp_path / "trust-root-alias"
-    alias.symlink_to(public_key_path.parent, target_is_directory=True)
-    monkeypatch.setenv(_APPROVAL_ENV, str(approval_path))
-    monkeypatch.setenv(_PUBLIC_KEY_ENV, str(public_key_path))
     monkeypatch.setattr(
         comfyui_runtime_pins,
-        "_HOST_TRUST_KEY_PATH",
-        alias / public_key_path.name,
-        raising=False,
+        "_RUNTIME_PIN_MANIFEST_PATH",
+        tmp_path / "missing-runtime-pins.json",
     )
+    with pytest.raises(comfyui_runtime_pins.RuntimePinError, match="unavailable"):
+        comfyui_runtime_pins.load_runtime_pin_approval(verification="manifest")
 
-    with pytest.raises(comfyui_runtime_pins.RuntimePinError):
-        comfyui_runtime_pins.load_runtime_pin_approval(verify_paths=False)
 
-
-def test_missing_host_trust_key_fails_closed(
-    tmp_path: Path, monkeypatch
-) -> None:
-    bundle = build_comfyui_bundle(tmp_path)
-    candidate = load_comfyui_candidate(
-        bundle.declaration_path, bundle.trusted_evidence_path
+def test_runtime_pin_manifest_uses_canonical_host_path() -> None:
+    expected = (
+        Path("/private/etc/media-generation/comfyui-runtime-pins.json")
+        if sys.platform == "darwin"
+        else Path("/etc/media-generation/comfyui-runtime-pins.json")
     )
-    approval_path, public_key_path, _ = _signed_approval(tmp_path, candidate)
-    monkeypatch.setenv(_APPROVAL_ENV, str(approval_path))
-    monkeypatch.setenv(_PUBLIC_KEY_ENV, str(public_key_path))
-    monkeypatch.setattr(
-        comfyui_runtime_pins,
-        "_HOST_TRUST_KEY_PATH",
-        tmp_path / "missing-host-trust-key",
-        raising=False,
-    )
-
-    with pytest.raises(comfyui_runtime_pins.RuntimePinError):
-        comfyui_runtime_pins.load_runtime_pin_approval(verify_paths=False)
+    assert comfyui_runtime_pins._RUNTIME_PIN_MANIFEST_PATH == expected
 
 
 def test_runtime_roots_must_match_the_child_command(
@@ -462,16 +448,9 @@ def test_runtime_roots_must_match_the_child_command(
     candidate = load_comfyui_candidate(
         bundle.declaration_path, bundle.trusted_evidence_path
     )
-    approval_path, public_key_path, _ = _signed_approval(tmp_path, candidate)
-    monkeypatch.setenv(_APPROVAL_ENV, str(approval_path))
-    monkeypatch.setenv(_PUBLIC_KEY_ENV, str(public_key_path))
-    monkeypatch.setattr(
-        comfyui_runtime_pins,
-        "_read_host_trust_key",
-        lambda: public_key_path.read_bytes(),
-        raising=False,
-    )
-    approval = comfyui_runtime_pins.load_runtime_pin_approval(verify_paths=False)
+    approval_path, _, _ = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, approval_path)
+    approval = comfyui_runtime_pins.load_runtime_pin_approval(verification="manifest")
     payload = json.loads(approval_path.read_text(encoding="utf-8"))["payload"]
     roots = {item["role"]: item["path"] for item in payload["roots"]}
     base_directory = tmp_path / "child-base"
@@ -492,22 +471,16 @@ def test_runtime_roots_must_match_the_child_command(
         )
 
 
-def test_signed_node_root_must_match_child_custom_nodes_path(
+def test_root_owned_node_root_must_match_child_custom_nodes_path(
     tmp_path: Path, monkeypatch
 ) -> None:
     bundle = build_comfyui_bundle(tmp_path, tool_version="0.3.76")
     candidate = load_comfyui_candidate(
         bundle.declaration_path, bundle.trusted_evidence_path
     )
-    approval_path, public_key_path, _ = _signed_approval(tmp_path, candidate)
-    monkeypatch.setenv(_APPROVAL_ENV, str(approval_path))
-    monkeypatch.setattr(
-        comfyui_runtime_pins,
-        "_read_host_trust_key",
-        lambda: public_key_path.read_bytes(),
-        raising=False,
-    )
-    approval = comfyui_runtime_pins.load_runtime_pin_approval(verify_paths=False)
+    approval_path, _, _ = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, approval_path)
+    approval = comfyui_runtime_pins.load_runtime_pin_approval(verification="manifest")
     payload = json.loads(approval_path.read_text(encoding="utf-8"))["payload"]
     roots = {item["role"]: item["path"] for item in payload["roots"]}
     base_directory = tmp_path / "child-base"
@@ -533,28 +506,21 @@ def test_signed_node_root_must_match_child_custom_nodes_path(
         )
 
 
-def test_inherited_import_and_native_paths_are_replaced_with_signed_roots(
+def test_inherited_import_and_native_paths_are_replaced_with_approved_roots(
     tmp_path: Path, monkeypatch
 ) -> None:
     bundle = build_comfyui_bundle(tmp_path, tool_version="0.3.76")
     candidate = load_comfyui_candidate(
         bundle.declaration_path, bundle.trusted_evidence_path
     )
-    approval_path, public_key_path, _ = _signed_approval(tmp_path, candidate)
-    monkeypatch.setenv(_APPROVAL_ENV, str(approval_path))
-    monkeypatch.setenv(_PUBLIC_KEY_ENV, str(public_key_path))
+    approval_path, _, _ = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, approval_path)
     monkeypatch.setenv("PYTHONPATH", "/attacker/python-imports")
     monkeypatch.setenv("PYTHONHOME", "/attacker/python-home")
     monkeypatch.setenv("PYTHONHASHSEED", "random")
     monkeypatch.setenv("PYTHONUSERBASE", "/attacker/user-base")
     monkeypatch.setenv("PYTHONSTARTUP", "/attacker/startup.py")
     monkeypatch.setenv("LD_LIBRARY_PATH", "/attacker/native-libraries")
-    monkeypatch.setattr(
-        comfyui_runtime_pins,
-        "_read_host_trust_key",
-        lambda: public_key_path.read_bytes(),
-        raising=False,
-    )
     envelope = json.loads(approval_path.read_text(encoding="utf-8"))
     roots = {item["role"]: item["path"] for item in envelope["payload"]["roots"]}
     adapter = ComfyUIAdapter(
@@ -772,21 +738,21 @@ def test_isolated_bootstrap_ignores_user_site_hooks_and_python_path_injection(
         timeout=10,
     )
     assert escaped.returncode != 0
-    assert "outside signed runtime roots" in escaped.stderr
+    assert "outside approved runtime roots" in escaped.stderr
     assert not marker.exists()
 
 
 @pytest.mark.parametrize(
     ("drift", "expected_error"),
     [
-        ("python_home", "sys.prefix does not match the signed Python home"),
+        ("python_home", "sys.prefix does not match the approved Python home"),
         (
             "python_base_prefix",
-            "sys.base_prefix does not match the signed Python base prefix",
+            "sys.base_prefix does not match the approved Python base prefix",
         ),
     ],
 )
-def test_isolated_bootstrap_rejects_incorrect_signed_prefixes(
+def test_isolated_bootstrap_rejects_incorrect_approved_prefixes(
     tmp_path: Path, drift: str, expected_error: str
 ) -> None:
     interpreter = Path(sys.executable).resolve(strict=True)
@@ -976,8 +942,8 @@ def test_runtime_roots_share_the_aggregate_byte_budget(
     candidate = load_comfyui_candidate(
         bundle.declaration_path, bundle.trusted_evidence_path
     )
-    approval_path, public_key_path, _ = _signed_approval(tmp_path, candidate)
-    _install_signed_approval_for_test(monkeypatch, approval_path, public_key_path)
+    approval_path, _, _ = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, approval_path)
     payload = json.loads(approval_path.read_text(encoding="utf-8"))["payload"]
     first_root = Path(payload["roots"][0]["path"])
     first_root_size = comfyui_runtime_pins._tree_sha256(first_root)[1]
@@ -1005,8 +971,8 @@ def test_standard_library_roots_share_the_runtime_tree_byte_budget(
     candidate = load_comfyui_candidate(
         bundle.declaration_path, bundle.trusted_evidence_path
     )
-    approval_path, public_key_path, _ = _signed_approval(tmp_path, candidate)
-    _install_signed_approval_for_test(monkeypatch, approval_path, public_key_path)
+    approval_path, _, _ = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, approval_path)
     payload = json.loads(approval_path.read_text(encoding="utf-8"))["payload"]
     runtime_root_bytes = sum(
         comfyui_runtime_pins._tree_sha256(Path(root["path"]))[1]
@@ -1035,14 +1001,14 @@ def test_standard_library_roots_share_the_runtime_tree_byte_budget(
         "model",
     ],
 )
-def test_signed_runtime_closure_rejects_byte_drift(
+def test_root_owned_runtime_closure_rejects_byte_drift(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drift: str
 ) -> None:
     bundle = build_comfyui_bundle(tmp_path, tool_version="0.3.76")
     candidate = load_comfyui_candidate(
         bundle.declaration_path, bundle.trusted_evidence_path
     )
-    approval_path, public_key_path, _ = _signed_approval(
+    approval_path, _, _ = _root_owned_manifest(
         tmp_path,
         candidate,
         interpreter_path=(
@@ -1051,7 +1017,7 @@ def test_signed_runtime_closure_rejects_byte_drift(
             else None
         ),
     )
-    _install_signed_approval_for_test(monkeypatch, approval_path, public_key_path)
+    _install_root_owned_manifest_for_test(monkeypatch, approval_path)
     payload = json.loads(approval_path.read_text(encoding="utf-8"))["payload"]
 
     if drift in {"comfyui_source", "python_imports", "native_dependencies", "node_implementations", "frontend"}:
@@ -1084,14 +1050,14 @@ def test_signed_runtime_closure_rejects_byte_drift(
 
 
 @pytest.mark.parametrize("metadata_field", ["size_bytes", "entry_count"])
-def test_signed_python_stdlib_tree_metadata_must_match(
+def test_root_owned_python_stdlib_tree_metadata_must_match(
     tmp_path: Path, metadata_field: str
 ) -> None:
     bundle = build_comfyui_bundle(tmp_path, tool_version="0.3.76")
     candidate = load_comfyui_candidate(
         bundle.declaration_path, bundle.trusted_evidence_path
     )
-    approval_path, _, _ = _signed_approval(tmp_path, candidate)
+    approval_path, _, _ = _root_owned_manifest(tmp_path, candidate)
     payload = json.loads(approval_path.read_text(encoding="utf-8"))["payload"]
     pin = payload["python_stdlib_pins"][0]
     pin[metadata_field] += 1
@@ -1104,44 +1070,40 @@ def test_signed_python_stdlib_tree_metadata_must_match(
 
 
 @pytest.mark.parametrize(
-    "corruption", ["bad_signature", "duplicate_key", "malformed_json", "noncanonical_json"]
+    "corruption", ["duplicate_key", "malformed_json", "noncanonical_json", "wrong_schema"]
 )
-def test_signed_runtime_manifest_rejects_signature_and_encoding_drift(
+def test_root_owned_runtime_manifest_rejects_invalid_encoding_or_schema(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corruption: str
 ) -> None:
     bundle = build_comfyui_bundle(tmp_path, tool_version="0.3.76")
     candidate = load_comfyui_candidate(
         bundle.declaration_path, bundle.trusted_evidence_path
     )
-    approval_path, public_key_path, _ = _signed_approval(tmp_path, candidate)
-    _install_signed_approval_for_test(monkeypatch, approval_path, public_key_path)
-
-    if corruption == "bad_signature":
-        envelope = json.loads(approval_path.read_text(encoding="utf-8"))
-        signature = bytearray(base64.b64decode(envelope["signature"]))
-        signature[0] ^= 1
-        envelope["signature"] = base64.b64encode(signature).decode("ascii")
-        approval_path.write_bytes((canonical_json(envelope) + "\n").encode("utf-8"))
-    elif corruption == "duplicate_key":
-        approval_path.write_bytes(b'{"payload":{},"payload":{},"signature":"bad"}\n')
+    manifest_path, _, _ = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, manifest_path)
+    if corruption == "duplicate_key":
+        manifest_path.write_bytes(b'{"schema":"bad","schema":"bad","authority":"root-owned-runtime-manifest","payload":{}}\n')
     elif corruption == "malformed_json":
-        approval_path.write_bytes(b"{not json\n")
+        manifest_path.write_bytes(b"{not json\n")
+    elif corruption == "noncanonical_json":
+        manifest_path.write_bytes(b" " + manifest_path.read_bytes())
     else:
-        approval_path.write_bytes(b" " + approval_path.read_bytes())
-
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["schema"] = "media-generation.comfyui-runtime-pin-approval/v1"
+        manifest_path.write_bytes((canonical_json(manifest) + "\n").encode("utf-8"))
     with pytest.raises(comfyui_runtime_pins.RuntimePinError):
-        comfyui_runtime_pins.load_runtime_pin_approval(verify_paths=False)
+        comfyui_runtime_pins.load_runtime_pin_approval(verification="manifest")
 
 
-def test_signed_runtime_root_path_rejects_symlink_drift(
+def test_root_owned_runtime_root_path_rejects_symlink_drift(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bundle = build_comfyui_bundle(tmp_path, tool_version="0.3.76")
     candidate = load_comfyui_candidate(
         bundle.declaration_path, bundle.trusted_evidence_path
     )
-    approval_path, public_key_path, _ = _signed_approval(tmp_path, candidate)
-    _install_signed_approval_for_test(monkeypatch, approval_path, public_key_path)
+    approval_path, _, _ = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, approval_path)
     payload = json.loads(approval_path.read_text(encoding="utf-8"))["payload"]
     pinned_root = Path(
         next(item["path"] for item in payload["roots"] if item["role"] == "python_imports")
@@ -1154,23 +1116,31 @@ def test_signed_runtime_root_path_rejects_symlink_drift(
         comfyui_runtime_pins.load_runtime_pin_approval()
 
 
-def test_signed_python_stdlib_drift_is_rejected_during_resolution(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("runtime_content", ["python_stdlib", "frontend"])
+def test_targeted_runtime_content_drift_is_rejected_during_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runtime_content: str
 ) -> None:
     bundle = build_comfyui_bundle(tmp_path, tool_version="0.3.76")
     candidate = load_comfyui_candidate(
         bundle.declaration_path, bundle.trusted_evidence_path
     )
-    approval_path, public_key_path, _ = _signed_approval(tmp_path, candidate)
-    _install_signed_approval_for_test(monkeypatch, approval_path, public_key_path)
+    approval_path, _, _ = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, approval_path)
     adapter = ComfyUIAdapter(
         candidate_path=bundle.declaration_path,
         trusted_evidence_path=bundle.trusted_evidence_path,
         output_directory=tmp_path / "images",
     )
     payload = json.loads(approval_path.read_text(encoding="utf-8"))["payload"]
-    stdlib_file = Path(payload["python_stdlib_paths"][0]) / "stdlib-fixture.py"
-    stdlib_file.write_bytes(b"XINNED_STDLIB_FIXTURE = True\n")
+    if runtime_content == "python_stdlib":
+        target = Path(payload["python_stdlib_paths"][0]) / "stdlib-fixture.py"
+        target.write_bytes(b"XINNED_STDLIB_FIXTURE = True\n")
+    else:
+        frontend_root = Path(
+            next(item["path"] for item in payload["roots"] if item["role"] == "frontend")
+        )
+        target = frontend_root / "unlisted-frontend-file.js"
+        target.write_text("unapproved frontend addition\n", encoding="utf-8")
     plan = GenerationPlan(
         job_id="job_stdlib_resolution_recheck",
         attempt_id="attempt_stdlib_resolution_recheck",
@@ -1187,15 +1157,105 @@ def test_signed_python_stdlib_drift_is_rejected_during_resolution(
         adapter.resolve_execution(plan)
 
 
-def test_signed_python_stdlib_path_rejects_symlink_drift(
+def test_unused_runtime_root_drift_before_resolution_refuses_child_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bundle = build_comfyui_bundle(tmp_path, tool_version="0.3.76")
     candidate = load_comfyui_candidate(
         bundle.declaration_path, bundle.trusted_evidence_path
     )
-    approval_path, public_key_path, _ = _signed_approval(tmp_path, candidate)
-    _install_signed_approval_for_test(monkeypatch, approval_path, public_key_path)
+    manifest_path, _, _ = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, manifest_path)
+    adapter = ComfyUIAdapter(
+        candidate_path=bundle.declaration_path,
+        trusted_evidence_path=bundle.trusted_evidence_path,
+        output_directory=tmp_path / "images",
+    )
+    service = GenerationService(
+        tmp_path / "studio.sqlite3",
+        tmp_path / "images",
+        adapter=adapter,
+        admission_profile=heavy_admission_profile(),
+    )
+    reference_root = tmp_path / "references"
+    reference_root.mkdir()
+    (reference_root / "source.png").write_bytes(_test_rgb_png(64, 64))
+    reference = service.import_image(reference_root, "source.png")
+    job_id = service.enqueue(
+        "unused root drift",
+        GenerationRequest(
+            "a synthetic red cube",
+            seed=7,
+            width=64,
+            height=64,
+            reference_ids=(reference.artifact_id,),
+            reference_roles=("reference",),
+        ),
+        workload_demand=heavy_workload_demand(),
+    ).job_id
+
+    original_resolve = adapter.resolve_execution
+
+    resolution_succeeded = False
+
+    def mutate_unused_root_before_resolution(plan: GenerationPlan):
+        nonlocal resolution_succeeded
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        import_root = Path(
+            next(
+                item["path"]
+                for item in manifest["payload"]["roots"]
+                if item["role"] == "python_imports"
+            )
+        )
+        unused_file = import_root / "approved-runtime-file.txt"
+        unused_file.write_bytes(unused_file.read_bytes() + b" changed before resolution")
+        prepared = original_resolve(plan)
+        resolution_succeeded = True
+        verification = prepared.resolved_record["verification_window"]
+        assert verification["verification_before_launch"] == "required"
+        assert "verified_before_launch" not in verification
+        return prepared
+
+    monkeypatch.setattr(adapter, "resolve_execution", mutate_unused_root_before_resolution)
+    spawn_calls = 0
+
+    def unexpected_spawn(*_args, **_kwargs):
+        nonlocal spawn_calls
+        spawn_calls += 1
+        raise AssertionError("runtime root drift reached managed child launch")
+
+    monkeypatch.setattr(
+        comfyui.ProcessSupervisor, "_spawn_and_record_launch", unexpected_spawn
+    )
+
+    report = service.work()
+
+    provenance = service.get_provenance(job_id)
+    execution = service.get_execution(job_id)
+    assert report["processed"] == 1
+    assert resolution_succeeded
+    assert spawn_calls == 0
+    assert provenance["status"] == "failed"
+    assert provenance["attempt"]["status"] == "failed"
+    assert provenance["artifact"] is None
+    assert execution["resolved"]["verification_window"][
+        "verification_before_launch"
+    ] == "required"
+    assert execution["launch"] is None
+    assert execution["observed"] is None
+    assert not (bundle.files / "prompt-count.txt").exists()
+    assert service._store.resource_snapshot()["state"] == "available"
+
+def test_approved_python_stdlib_path_rejects_symlink_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = build_comfyui_bundle(tmp_path, tool_version="0.3.76")
+    candidate = load_comfyui_candidate(
+        bundle.declaration_path, bundle.trusted_evidence_path
+    )
+    approval_path, _, _ = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, approval_path)
     payload = json.loads(approval_path.read_text(encoding="utf-8"))["payload"]
     stdlib_root = Path(payload["python_stdlib_paths"][0])
     original_root = stdlib_root.with_name("stdlib-original")
@@ -1227,7 +1287,7 @@ def test_signed_python_stdlib_path_rejects_symlink_drift(
         ("workflow", "workflow path"),
     ],
 )
-def test_signed_runtime_launch_binding_rejects_path_drift(
+def test_approved_runtime_launch_binding_rejects_path_drift(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     drift: str,
@@ -1237,9 +1297,9 @@ def test_signed_runtime_launch_binding_rejects_path_drift(
     candidate = load_comfyui_candidate(
         bundle.declaration_path, bundle.trusted_evidence_path
     )
-    approval_path, public_key_path, _ = _signed_approval(tmp_path, candidate)
-    _install_signed_approval_for_test(monkeypatch, approval_path, public_key_path)
-    approval = comfyui_runtime_pins.load_runtime_pin_approval(verify_paths=False)
+    approval_path, _, _ = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, approval_path)
+    approval = comfyui_runtime_pins.load_runtime_pin_approval(verification="manifest")
     payload = json.loads(approval_path.read_text(encoding="utf-8"))["payload"]
     roots = {item["role"]: item["path"] for item in payload["roots"]}
     base_directory = tmp_path / "child-base"
@@ -1316,8 +1376,8 @@ def test_runtime_mutation_after_upload_prevents_prompt_dispatch(
     candidate = load_comfyui_candidate(
         bundle.declaration_path, bundle.trusted_evidence_path
     )
-    approval_path, public_key_path, _ = _signed_approval(tmp_path, candidate)
-    _install_signed_approval_for_test(monkeypatch, approval_path, public_key_path)
+    approval_path, _, _ = _root_owned_manifest(tmp_path, candidate)
+    _install_root_owned_manifest_for_test(monkeypatch, approval_path)
     adapter = ComfyUIAdapter(
         candidate_path=bundle.declaration_path,
         trusted_evidence_path=bundle.trusted_evidence_path,

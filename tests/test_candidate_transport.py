@@ -1105,170 +1105,64 @@ def test_timeout_terminates_tls_socket_as_observed_by_peer(
             )
 
 
-@pytest.mark.parametrize("omission", ["termination", "reaping"])
-def test_lifecycle_assertion_detects_missing_production_action(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("missing_action", "expected_failure"),
+    [
+        (
+            "kill_completion",
+            "transport did not terminate the deliberately stalled worker",
+        ),
+        (
+            "wait_completion",
+            "transport did not complete a synchronous process wait",
+        ),
+    ],
+)
+def test_reaping_assertion_rejects_missing_lifecycle_evidence(
     monkeypatch: pytest.MonkeyPatch,
-    tls_material: tuple[Path, ssl.SSLContext],
-    omission: str,
-    record_property: Any,
+    missing_action: str,
+    expected_failure: str,
 ) -> None:
-    certificate, context = tls_material
-    peer_closed = threading.Event()
+    from types import SimpleNamespace
 
-    def respond(connection: Any, request: Any, stop: Any, observations: Any) -> None:
-        connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
-        try:
-            if connection.recv(1) == b"":
-                peer_closed.set()
-        except (ConnectionResetError, ssl.SSLEOFError):
-            peer_closed.set()
+    lifecycle = {
+        "production_claimed": True,
+        "events": [
+            {"action": "kill_completion", "at": 1.0},
+            {"action": "wait_completion", "at": 2.0},
+        ],
+        "close_returns": [3.0],
+    }
+    process = SimpleNamespace(
+        pid=123,
+        returncode=0,
+        stdin=SimpleNamespace(closed=True),
+        stdout=SimpleNamespace(closed=True),
+        _test_lifecycle=lifecycle,
+    )
+    lifecycle["events"] = [
+        event for event in lifecycle["events"] if event["action"] != missing_action
+    ]
 
-    with _server(context, respond) as (url, observations):
-        unbounded_test_read = (
-            "def _use_unbounded_prepared_connection(self):\n"
-            "    _use_prepared_connection(self)\n"
-            "    self.sock.settimeout(None)\n"
-            "http.client.HTTPSConnection.connect = _use_unbounded_prepared_connection\n"
-        )
-        processes = _install_worker(
-            tmp_path, monkeypatch,
-            _trust_certificate(certificate) + _preconnect_https(url) + unbounded_test_read,
-            preload=1,
-        )
-        with _cleanup_test_workers(processes):
-            opened_at = time.monotonic()
-            response = candidate._acquisition._open_remote(
-                url, headers={}, timeout_seconds=0.15
-            )
-            assert response.status == 200
-            body_read_started = _observe_body_read(response, monkeypatch)
-            process = processes[0]
-            record_property("lifecycle_negative_control", omission)
+    def assert_process_is_gone(_pid: int, _signal_number: int) -> None:
+        raise ProcessLookupError
 
-            with monkeypatch.context() as fault:
-                if omission == "termination":
-                    production_wait = process.wait
+    monkeypatch.setattr(os, "kill", assert_process_is_gone)
 
-                    def bounded_wait(*args: Any, **kwargs: Any) -> int:
-                        return production_wait(timeout=0.05)
-
-                    fault.setattr(process, "kill", lambda: None)
-                    fault.setattr(process, "wait", bounded_wait)
-                    expected_failure = (
-                        "transport did not terminate the deliberately stalled worker"
-                    )
-                    with pytest.raises((TimeoutError, subprocess.TimeoutExpired)):
-                        response.read(1)
-                else:
-                    fault.setattr(process, "wait", lambda *args, **kwargs: None)
-                    expected_failure = "transport did not complete a synchronous process wait"
-                    with pytest.raises(TimeoutError):
-                        response.read(1)
-
-                assert body_read_started, "control did not reach the body-read phase"
-                assert observations["requests"]
-                with pytest.raises(AssertionError, match=expected_failure):
-                    _assert_reaped(
-                        processes,
-                        stalled_workers=processes,
-                        record_property=record_property,
-                        started_at=opened_at,
-                        observations=observations,
-                    )
+    with pytest.raises(AssertionError, match=expected_failure):
+        _assert_reaped([process], stalled_workers=[process])
 
 
-@pytest.mark.parametrize("fault", ["extended", "bypassed"])
-def test_deadline_assertion_rejects_extension_or_bypass(
-    tmp_path: Path,
+def test_transport_remaining_uses_absolute_deadline(
     monkeypatch: pytest.MonkeyPatch,
-    tls_material: tuple[Path, ssl.SSLContext],
-    fault: str,
-    record_property: Any,
 ) -> None:
-    """The normal timeout assertion catches both deadline extension and reset."""
-    certificate, context = tls_material
-    original_deadlines: list[float] = []
-    headers_completed_at: list[float] = []
-    operation_returned_at: list[float] = []
-    completed_body: list[bytes] = []
+    moments = iter((10.0, 10.25, 11.0))
+    monkeypatch.setattr(transport.time, "monotonic", lambda: next(moments))
 
-    def respond(connection: Any, request: Any, stop: Any, observations: Any) -> None:
-        expires_at = original_deadlines[0]
-        while time.monotonic() <= expires_at:
-            if stop.wait(0.005):
-                return
-        observations["headers_sent_at"] = time.monotonic()
-        connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
-        try:
-            connection.recv(1)
-        except (ConnectionResetError, ssl.SSLEOFError):
-            pass
-
-    with _server(context, respond) as (url, observations):
-        processes = _install_worker(
-            tmp_path, monkeypatch,
-            _trust_certificate(certificate) + _preconnect_https(url),
-            preload=1,
-        )
-        with _cleanup_test_workers(processes):
-            original_open_response = candidate._acquisition.open_response
-
-            def faulty_open_response(
-                target: str, *, headers: Any, expires_at: float
-            ) -> Any:
-                original_deadlines.append(expires_at)
-                faulty_expiry = (
-                    expires_at + 0.25
-                    if fault == "extended"
-                    else time.monotonic() + 1.0
-                )
-                return original_open_response(
-                    target, headers=headers, expires_at=faulty_expiry
-                )
-
-            monkeypatch.setattr(
-                candidate._acquisition, "open_response", faulty_open_response
-            )
-            started_at = time.monotonic()
-
-            def read_late_response() -> None:
-                response = candidate._acquisition._open_remote(
-                    url, headers={}, timeout_seconds=0.1
-                )
-                headers_completed_at.append(time.monotonic())
-                try:
-                    assert response.status == 200
-                    completed_body.append(response.read(1))
-                finally:
-                    response.close()
-                operation_returned_at.append(time.monotonic())
-
-            with pytest.raises(
-                AssertionError,
-                match="operation completed without raising TimeoutError",
-            ):
-                _assert_times_out(read_late_response)
-            expires_at = original_deadlines[0]
-            headers_sent_at = observations["headers_sent_at"]
-            record_property("deadline_fault_mode", fault)
-            record_property("absolute_deadline_seconds", expires_at - started_at)
-            record_property(
-                "response_headers_completed_seconds",
-                headers_completed_at[0] - started_at,
-            )
-            record_property("late_headers_seconds", headers_sent_at - expires_at)
-            record_property(
-                "operation_return_seconds", operation_returned_at[0] - started_at
-            )
-            assert headers_sent_at > expires_at
-            assert completed_body == [b"x"]
-            _assert_reaped(
-                processes,
-                record_property=record_property,
-                started_at=started_at,
-                observations=observations,
-            )
+    assert transport._remaining(11.0) == pytest.approx(1.0)
+    assert transport._remaining(11.0) == pytest.approx(0.75)
+    with pytest.raises(TimeoutError, match="deadline expired"):
+        transport._remaining(11.0)
 
 
 def test_expired_artifact_deadline_does_not_start_a_worker(

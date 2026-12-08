@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-import ctypes
 import hashlib
 import json
 import os
@@ -13,21 +11,21 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 from .backend_provenance import canonical_json
 from .images import InputValidationError, open_regular
 from .privacy import is_valid_python_hash_seed
 
 
-RUNTIME_APPROVAL_ENV = "MEDIA_GENERATION_COMFYUI_RUNTIME_APPROVAL_PATH"
-# macOS exposes /etc through a symlink; use its canonical host path there.
-_HOST_TRUST_KEY_PATH = Path(
-    "/private/etc/media-generation/comfyui-runtime-public-key"
+# macOS exposes /etc through a symlink; pin the canonical host-owned location.
+_RUNTIME_PIN_MANIFEST_PATH = Path(
+    "/private/etc/media-generation/comfyui-runtime-pins.json"
     if sys.platform == "darwin"
-    else "/etc/media-generation/comfyui-runtime-public-key"
+    else "/etc/media-generation/comfyui-runtime-pins.json"
 )
-RUNTIME_APPROVAL_SCHEMA = "media-generation.comfyui-runtime-pin-approval"
+RUNTIME_APPROVAL_SCHEMA = "media-generation.comfyui-runtime-pin-approval/v2"
+RUNTIME_APPROVAL_AUTHORITY = "root-owned-runtime-manifest"
 RUNTIME_PIN_SET_SCHEMA = "media-generation.comfyui-runtime-pin-set"
 RUNTIME_PIN_SCHEMA_VERSION = 5
 COMFYUI_PYTHON_BOOTSTRAP_PATH = Path(__file__).with_name(
@@ -35,7 +33,6 @@ COMFYUI_PYTHON_BOOTSTRAP_PATH = Path(__file__).with_name(
 ).resolve()
 COMFYUI_CLOSED_PATH = os.pathsep.join(("/usr/bin", "/bin", "/usr/sbin", "/sbin"))
 _MAX_APPROVAL_BYTES = 2 * 1024 * 1024
-_MAX_PUBLIC_KEY_BYTES = 256
 _MAX_JSON_DEPTH = 48
 _MAX_ROOT_ENTRIES = 100_000
 _MAX_TREE_DEPTH = 64
@@ -58,16 +55,19 @@ _SHA256_LENGTH = 64
 
 
 class RuntimePinError(ValueError):
-    """A signed runtime approval is missing, unsafe, or does not match."""
+    """The root-owned runtime manifest is missing, unsafe, or does not match."""
+
+
+RuntimePinVerificationMode = Literal["manifest", "resolution", "full"]
 
 
 @dataclass(frozen=True, slots=True)
 class RuntimePinApproval:
-    """Authenticated runtime pins and the identity of their trust inputs."""
+    """Runtime pins and the root-owned manifest identity that authorizes them."""
 
     payload: Mapping[str, object]
     manifest_sha256: str
-    public_key_sha256: str
+    authority_id: str
 
     @property
     def tool_version(self) -> str:
@@ -82,40 +82,54 @@ class RuntimePinApproval:
         return str(self.payload["candidate_id"])
 
 
-def load_runtime_pin_approval(*, verify_paths: bool = True) -> RuntimePinApproval:
-    """Load the canonical manifest and verify it with the application trust key.
+def load_runtime_pin_approval(
+    *, verification: RuntimePinVerificationMode = "full"
+) -> RuntimePinApproval:
+    """Load the canonical runtime manifest from its protected host location.
 
-    The manifest path comes from the host environment. The trust key always
-    comes from a fixed host path with root-owned, protected, symlink-free
-    components. Runtime roots are hashed when ``verify_paths`` is true.
+    ``manifest`` checks the protected manifest and its structure. ``resolution``
+    also verifies pinned files and Python standard-library trees; adapter
+    resolution separately checks the selected frontend root. ``full`` verifies
+    every approved runtime root.
     """
 
-    approval_path = _configured_path(RUNTIME_APPROVAL_ENV)
-    raw_approval = _read_external_file(
-        approval_path, maximum=_MAX_APPROVAL_BYTES, label="runtime approval"
+    if not isinstance(verification, str) or verification not in {
+        "manifest",
+        "resolution",
+        "full",
+    }:
+        raise RuntimePinError("ComfyUI runtime verification mode is unsupported")
+    manifest_path = _RUNTIME_PIN_MANIFEST_PATH
+    _validate_root_owned_manifest(manifest_path)
+    raw_manifest = _read_external_file(
+        manifest_path, maximum=_MAX_APPROVAL_BYTES, label="runtime pin manifest"
     )
-    raw_public_key = _read_host_trust_key()
-    public_key = _decode_public_key(raw_public_key)
-    envelope = _parse_json(raw_approval, label="runtime approval")
-    if not isinstance(envelope, dict) or set(envelope) != {"payload", "signature"}:
-        raise RuntimePinError("ComfyUI runtime approval envelope is invalid")
-    if (canonical_json(envelope) + "\n").encode("utf-8") != raw_approval:
-        raise RuntimePinError("ComfyUI runtime approval is not canonical JSON")
-    payload = envelope.get("payload")
+    manifest = _parse_json(raw_manifest, label="runtime pin manifest")
+    if not isinstance(manifest, dict) or set(manifest) != {
+        "schema",
+        "authority",
+        "payload",
+    }:
+        raise RuntimePinError("ComfyUI runtime pin manifest fields are invalid")
+    if (canonical_json(manifest) + "\n").encode("utf-8") != raw_manifest:
+        raise RuntimePinError("ComfyUI runtime pin manifest is not canonical JSON")
+    if manifest.get("schema") != RUNTIME_APPROVAL_SCHEMA:
+        raise RuntimePinError("ComfyUI runtime pin manifest schema is unsupported")
+    if manifest.get("authority") != RUNTIME_APPROVAL_AUTHORITY:
+        raise RuntimePinError("ComfyUI runtime pin manifest authority is invalid")
+    payload = manifest.get("payload")
     if not isinstance(payload, dict):
-        raise RuntimePinError("ComfyUI runtime approval payload is invalid")
-    signature = _decode_signature(envelope.get("signature"))
-    payload_bytes = canonical_json(payload).encode("utf-8")
-    if not _verify_ed25519(public_key, signature, payload_bytes):
-        raise RuntimePinError("ComfyUI runtime approval signature is invalid")
+        raise RuntimePinError("ComfyUI runtime pin manifest payload is invalid")
 
     _validate_payload(payload)
-    if verify_paths:
-        _verify_runtime_paths(payload)
+    if verification != "manifest":
+        _verify_runtime_paths(
+            payload, verify_runtime_roots=verification == "full"
+        )
     return RuntimePinApproval(
         payload=MappingProxyType(payload),
-        manifest_sha256=hashlib.sha256(raw_approval).hexdigest(),
-        public_key_sha256=hashlib.sha256(public_key).hexdigest(),
+        manifest_sha256=hashlib.sha256(raw_manifest).hexdigest(),
+        authority_id=RUNTIME_APPROVAL_AUTHORITY,
     )
 
 
@@ -133,7 +147,7 @@ def verify_candidate_binding(
     trusted_evidence: list[Mapping[str, object]],
     frontend_root: Path,
 ) -> None:
-    """Require the signed approval to identify one exact ComfyUI candidate."""
+    """Require the host manifest to identify one exact ComfyUI candidate."""
 
     payload = approval.payload
     expected_workflow_root = str(_external_runtime_path(frontend_root))
@@ -164,7 +178,7 @@ def verify_candidate_binding(
         if actual != value:
             raise RuntimePinError(f"ComfyUI runtime approval does not bind candidate {key}")
     if len(frontend_roots) != 1 or frontend_roots[0]["path"] != expected_workflow_root:
-        raise RuntimePinError("ComfyUI frontend path does not match its signed pin")
+        raise RuntimePinError("ComfyUI frontend path does not match its approved pin")
 
 
 def verify_runtime_launch_binding(
@@ -176,7 +190,7 @@ def verify_runtime_launch_binding(
     models_directory: Path,
     model_files: Sequence[Mapping[str, object]],
 ) -> None:
-    """Match the child Python prefixes and import roots to the signed approval."""
+    """Match the child Python prefixes and import roots to the host manifest."""
 
     payload = approval.payload
     root_pins = payload.get("roots")
@@ -204,23 +218,23 @@ def verify_runtime_launch_binding(
         or not argv
         or argv[0] != interpreter.get("path")
     ):
-        raise RuntimePinError("ComfyUI child command does not use its signed interpreter")
+        raise RuntimePinError("ComfyUI child command does not use its approved interpreter")
     entrypoint = payload.get("entrypoint")
     if not isinstance(entrypoint, Mapping):
-        raise RuntimePinError("ComfyUI signed entrypoint is unavailable")
+        raise RuntimePinError("ComfyUI approved entrypoint is unavailable")
     python_base_prefix = _external_runtime_path(
         Path(str(payload.get("python_base_prefix")))
     )
     raw_stdlib_paths = payload.get("python_stdlib_paths")
     if not isinstance(raw_stdlib_paths, list):
-        raise RuntimePinError("ComfyUI signed Python standard library roots are unavailable")
+        raise RuntimePinError("ComfyUI approved Python standard library roots are unavailable")
     python_stdlib_paths = tuple(
         _external_runtime_path(Path(path))
         for path in raw_stdlib_paths
         if isinstance(path, str)
     )
     if len(python_stdlib_paths) != len(raw_stdlib_paths):
-        raise RuntimePinError("ComfyUI signed Python standard library roots are malformed")
+        raise RuntimePinError("ComfyUI approved Python standard library roots are malformed")
     if (
         len(argv) < 13 + len(python_stdlib_paths)
         or tuple(argv[1:4]) != ("-P", "-s", "-S")
@@ -248,7 +262,7 @@ def verify_runtime_launch_binding(
         resolved_workflow = workflow_path.resolve(strict=True)
         resolved_models = models_directory.resolve(strict=True)
     except OSError as error:
-        raise RuntimePinError("A signed ComfyUI launch path is unavailable") from error
+        raise RuntimePinError("A approved ComfyUI launch path is unavailable") from error
     if str(executable_path) != argv[0]:
         raise RuntimePinError("ComfyUI child command does not use an exact executable path")
     if str(entrypoint_path) != argv[entrypoint_index]:
@@ -261,11 +275,11 @@ def verify_runtime_launch_binding(
         or tuple(argv[imports_marker + 1 : imports_marker + 3])
         != (str(python_imports), str(source_root))
     ):
-        raise RuntimePinError("ComfyUI Python roots do not match their signed pins")
+        raise RuntimePinError("ComfyUI Python roots do not match their approved pins")
     if any(not path.is_relative_to(python_base_prefix) for path in stdlib_paths):
-        raise RuntimePinError("ComfyUI Python standard library root is outside its signed base prefix")
+        raise RuntimePinError("ComfyUI Python standard library root is outside its approved base prefix")
     if not entrypoint_path.is_relative_to(source_root):
-        raise RuntimePinError("ComfyUI entrypoint is outside its signed source root")
+        raise RuntimePinError("ComfyUI entrypoint is outside its approved source root")
 
     if environment.get("PATH") != COMFYUI_CLOSED_PATH:
         raise RuntimePinError("ComfyUI child PATH does not match the fixed system policy")
@@ -282,7 +296,7 @@ def verify_runtime_launch_binding(
     ):
         raise RuntimePinError("ComfyUI child environment contains an unapproved Python setting")
     if environment.get("LD_LIBRARY_PATH") != str(roots["native_dependencies"]):
-        raise RuntimePinError("ComfyUI native library path does not match its signed root")
+        raise RuntimePinError("ComfyUI native library path does not match its approved root")
 
     def option_value(option: str) -> str:
         positions = [index for index, value in enumerate(argv) if value == option]
@@ -291,7 +305,7 @@ def verify_runtime_launch_binding(
         return argv[positions[0] + 1]
 
     if option_value("--front-end-root") != str(roots["frontend"]):
-        raise RuntimePinError("ComfyUI frontend command path does not match its signed root")
+        raise RuntimePinError("ComfyUI frontend command path does not match its approved root")
     base_directory = Path(option_value("--base-directory"))
     try:
         resolved_base = base_directory.resolve(strict=True)
@@ -300,13 +314,13 @@ def verify_runtime_launch_binding(
     if resolved_models != resolved_base / "models":
         raise RuntimePinError("ComfyUI model search path does not match its child command")
     try:
-        signed_node_root = _external_runtime_path(roots["node_implementations"])
+        approved_node_root = _external_runtime_path(roots["node_implementations"])
         child_node_root = (resolved_base / "custom_nodes").resolve(strict=True)
     except OSError as error:
         raise RuntimePinError("ComfyUI node implementation path is unavailable") from error
-    if not child_node_root.is_dir() or child_node_root != signed_node_root:
+    if not child_node_root.is_dir() or child_node_root != approved_node_root:
         raise RuntimePinError(
-            "ComfyUI node implementation path does not match its signed root"
+            "ComfyUI node implementation path does not match its approved root"
         )
 
     workflow_pin = payload.get("workflow")
@@ -314,7 +328,7 @@ def verify_runtime_launch_binding(
         not isinstance(workflow_pin, Mapping)
         or resolved_workflow != Path(str(workflow_pin.get("path")))
     ):
-        raise RuntimePinError("ComfyUI workflow path does not match its signed pin")
+        raise RuntimePinError("ComfyUI workflow path does not match its approved pin")
 
     approved_components = {
         str(item["component_id"]): item
@@ -325,7 +339,7 @@ def verify_runtime_launch_binding(
         component_id = model_file.get("component_id")
         component = approved_components.get(str(component_id))
         if component is None:
-            raise RuntimePinError("ComfyUI model search path has no signed component")
+            raise RuntimePinError("ComfyUI model search path has no approved component")
         search_path = Path(str(model_file.get("search_path")))
         component_path = Path(str(component.get("path")))
         try:
@@ -341,56 +355,36 @@ def verify_runtime_launch_binding(
             or model_file.get("role") != component.get("role")
             or model_file.get("sha256") != component.get("sha256")
         ):
-            raise RuntimePinError("ComfyUI model search path does not match its signed component")
+            raise RuntimePinError("ComfyUI model search path does not match its approved component")
 
 
-def _configured_path(environment_name: str) -> Path:
-    raw = os.environ.get(environment_name)
-    if not isinstance(raw, str) or not raw:
-        raise RuntimePinError("ComfyUI runtime approval or host trust key is not configured")
-    path = Path(raw)
-    if not path.is_absolute() or ".." in path.parts or "\x00" in raw:
-        raise RuntimePinError("ComfyUI runtime approval paths must be absolute and normalized")
-    return path
-
-
-def _read_host_trust_key() -> bytes:
-    """Read the public key from the fixed application-owned host location."""
-
-    path = _HOST_TRUST_KEY_PATH
-    _validate_host_trust_root(path)
-    return _read_external_file(
-        path, maximum=_MAX_PUBLIC_KEY_BYTES, label="runtime public key"
-    )
-
-
-def _validate_host_trust_root(path: Path) -> None:
-    """Reject trust keys exposed through user-owned, writable, or linked paths."""
+def _validate_root_owned_manifest(path: Path) -> None:
+    """Require the fixed manifest and each parent to be root-owned and protected."""
 
     if not path.is_absolute() or ".." in path.parts or "\x00" in str(path):
-        raise RuntimePinError("ComfyUI host trust key path is invalid")
+        raise RuntimePinError("ComfyUI runtime pin manifest path is invalid")
     _reject_symlink_components(path)
     for parent in reversed(path.parents):
         try:
             info = parent.lstat()
         except OSError as error:
-            raise RuntimePinError("ComfyUI host trust key path is unavailable") from error
+            raise RuntimePinError("ComfyUI runtime pin manifest parent is unavailable") from error
         if (
             not stat.S_ISDIR(info.st_mode)
             or info.st_uid != 0
             or stat.S_IMODE(info.st_mode) & 0o022
         ):
-            raise RuntimePinError("ComfyUI host trust key parent is not root-owned and protected")
+            raise RuntimePinError("ComfyUI runtime pin manifest parent is not root-owned and protected")
     try:
         info = path.lstat()
     except OSError as error:
-        raise RuntimePinError("ComfyUI host trust key is unavailable") from error
+        raise RuntimePinError("ComfyUI runtime pin manifest is unavailable") from error
     if (
         not stat.S_ISREG(info.st_mode)
         or info.st_uid != 0
         or stat.S_IMODE(info.st_mode) & 0o022
     ):
-        raise RuntimePinError("ComfyUI host trust key is not root-owned and protected")
+        raise RuntimePinError("ComfyUI runtime pin manifest is not root-owned and protected")
 
 
 def _external_runtime_path(path: Path) -> Path:
@@ -478,103 +472,6 @@ def _check_depth(value: object, depth: int) -> None:
         raise RuntimePinError("ComfyUI runtime approval does not allow floating-point values")
 
 
-def _decode_public_key(raw: bytes) -> bytes:
-    value = raw[:-1] if raw.endswith(b"\n") else raw
-    if not value or b"\n" in value or b"\r" in value:
-        raise RuntimePinError("ComfyUI trust key must be one base64 encoded Ed25519 key")
-    try:
-        decoded = base64.b64decode(value, validate=True)
-    except (ValueError, base64.binascii.Error) as error:
-        raise RuntimePinError("ComfyUI trust key encoding is invalid") from error
-    if len(decoded) != 32 or base64.b64encode(decoded) != value:
-        raise RuntimePinError("ComfyUI trust key must contain exactly 32 raw Ed25519 bytes")
-    return decoded
-
-
-def _decode_signature(value: object) -> bytes:
-    if not isinstance(value, str):
-        raise RuntimePinError("ComfyUI runtime approval signature is missing")
-    try:
-        decoded = base64.b64decode(value.encode("ascii"), validate=True)
-    except (UnicodeEncodeError, ValueError, base64.binascii.Error) as error:
-        raise RuntimePinError("ComfyUI runtime approval signature encoding is invalid") from error
-    if len(decoded) != 64 or base64.b64encode(decoded).decode("ascii") != value:
-        raise RuntimePinError("ComfyUI runtime approval signature has an invalid length")
-    return decoded
-
-
-def _verify_ed25519(public_key: bytes, signature: bytes, message: bytes) -> bool:
-    """Verify Ed25519 through the OpenSSL library already loaded by Python ssl."""
-
-    try:
-        import _ssl
-
-        library = ctypes.CDLL(_ssl.__file__)
-        library.OBJ_txt2nid.argtypes = [ctypes.c_char_p]
-        library.OBJ_txt2nid.restype = ctypes.c_int
-        library.EVP_PKEY_new_raw_public_key.argtypes = [
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-        ]
-        library.EVP_PKEY_new_raw_public_key.restype = ctypes.c_void_p
-        library.EVP_MD_CTX_new.argtypes = []
-        library.EVP_MD_CTX_new.restype = ctypes.c_void_p
-        library.EVP_DigestVerifyInit.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-        ]
-        library.EVP_DigestVerifyInit.restype = ctypes.c_int
-        library.EVP_DigestVerify.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-        ]
-        library.EVP_DigestVerify.restype = ctypes.c_int
-        library.EVP_PKEY_free.argtypes = [ctypes.c_void_p]
-        library.EVP_MD_CTX_free.argtypes = [ctypes.c_void_p]
-        key_type = library.OBJ_txt2nid(b"ED25519")
-        key_buffer = ctypes.create_string_buffer(public_key)
-        signature_buffer = ctypes.create_string_buffer(signature)
-        message_buffer = ctypes.create_string_buffer(message)
-        key = library.EVP_PKEY_new_raw_public_key(
-            key_type, None, ctypes.cast(key_buffer, ctypes.c_void_p), len(public_key)
-        )
-        if not key:
-            return False
-        context = library.EVP_MD_CTX_new()
-        if not context:
-            library.EVP_PKEY_free(key)
-            return False
-        try:
-            digest_context = ctypes.c_void_p()
-            if library.EVP_DigestVerifyInit(
-                context, ctypes.byref(digest_context), None, None, key
-            ) != 1:
-                return False
-            return (
-                library.EVP_DigestVerify(
-                    context,
-                    ctypes.cast(signature_buffer, ctypes.c_void_p),
-                    len(signature),
-                    ctypes.cast(message_buffer, ctypes.c_void_p),
-                    len(message),
-                )
-                == 1
-            )
-        finally:
-            library.EVP_MD_CTX_free(context)
-            library.EVP_PKEY_free(key)
-    except (AttributeError, OSError, TypeError, ValueError):
-        return False
-
-
 def _validate_payload(payload: Mapping[str, object]) -> None:
     expected_keys = {
         "schema",
@@ -648,7 +545,7 @@ def _validate_roots(value: object) -> None:
 
 
 def _validate_python_runtime_paths(payload: Mapping[str, object]) -> None:
-    """Validate standard-library paths and their signed tree metadata."""
+    """Validate standard-library paths and their approved tree metadata."""
 
     base_prefix = payload.get("python_base_prefix")
     stdlib_paths = payload.get("python_stdlib_paths")
@@ -687,7 +584,7 @@ def _validate_python_runtime_paths(payload: Mapping[str, object]) -> None:
             or raw_path in paths
         ):
             raise RuntimePinError(
-                "ComfyUI Python standard library path is invalid or outside its signed base prefix"
+                "ComfyUI Python standard library path is invalid or outside its approved base prefix"
             )
         if (
             not isinstance(pin, dict)
@@ -788,7 +685,27 @@ def _is_sha256(value: object) -> bool:
     return all(character in "0123456789abcdef" for character in value)
 
 
-def _verify_runtime_paths(payload: Mapping[str, object]) -> None:
+def verify_runtime_root_pin(approval: RuntimePinApproval, role: str) -> None:
+    """Hash one selected runtime root and compare it with its manifest pin."""
+
+    roots = approval.payload["roots"]
+    matching = [root for root in roots if root["role"] == role]
+    if len(matching) != 1:
+        raise RuntimePinError("ComfyUI runtime root role is missing or duplicated")
+    root_pin = matching[0]
+    root_path = _external_runtime_path(Path(root_pin["path"]))
+    actual_digest, size, entries = _tree_sha256(
+        root_path, maximum_bytes=_MAX_ROOT_BYTES
+    )
+    if entries > _MAX_ROOT_ENTRIES or size > _MAX_ROOT_BYTES:
+        raise RuntimePinError("ComfyUI runtime root exceeds its verification bound")
+    if actual_digest != root_pin["sha256"]:
+        raise RuntimePinError("ComfyUI runtime root bytes changed after approval")
+
+
+def _verify_runtime_paths(
+    payload: Mapping[str, object], *, verify_runtime_roots: bool = True
+) -> None:
     roots = payload["roots"]
     base_prefix = _external_runtime_path(Path(payload["python_base_prefix"]))
     if not base_prefix.is_dir():
@@ -803,26 +720,29 @@ def _verify_runtime_paths(payload: Mapping[str, object]) -> None:
     if total_pinned_file_bytes > _MAX_TOTAL_PINNED_FILE_BYTES:
         raise RuntimePinError("ComfyUI pinned files exceed their aggregate byte limit")
     total_size = 0
-    for root_pin in roots:
-        root_path = _external_runtime_path(Path(root_pin["path"]))
-        remaining_root_bytes = _MAX_TOTAL_ROOT_BYTES - total_size
-        if remaining_root_bytes < 0:
-            raise RuntimePinError("ComfyUI runtime roots exceed their total verification bound")
-        actual_digest, size, entries = _tree_sha256(
-            root_path, maximum_bytes=remaining_root_bytes
-        )
-        total_size += size
-        if entries > _MAX_ROOT_ENTRIES or size > _MAX_ROOT_BYTES:
-            raise RuntimePinError("ComfyUI runtime root exceeds its verification bound")
-        if actual_digest != root_pin["sha256"]:
-            raise RuntimePinError("ComfyUI runtime root bytes changed after approval")
+    if verify_runtime_roots:
+        for root_pin in roots:
+            root_path = _external_runtime_path(Path(root_pin["path"]))
+            remaining_root_bytes = _MAX_TOTAL_ROOT_BYTES - total_size
+            if remaining_root_bytes < 0:
+                raise RuntimePinError(
+                    "ComfyUI runtime roots exceed their total verification bound"
+                )
+            actual_digest, size, entries = _tree_sha256(
+                root_path, maximum_bytes=remaining_root_bytes
+            )
+            total_size += size
+            if entries > _MAX_ROOT_ENTRIES or size > _MAX_ROOT_BYTES:
+                raise RuntimePinError("ComfyUI runtime root exceeds its verification bound")
+            if actual_digest != root_pin["sha256"]:
+                raise RuntimePinError("ComfyUI runtime root bytes changed after approval")
     for raw_path, stdlib_pin in zip(
         payload["python_stdlib_paths"], payload["python_stdlib_pins"], strict=True
     ):
         stdlib_path = _external_runtime_path(Path(raw_path))
         if not stdlib_path.is_dir() or not stdlib_path.is_relative_to(base_prefix):
             raise RuntimePinError(
-                "ComfyUI Python standard library path is unavailable or outside its signed base prefix"
+                "ComfyUI Python standard library path is unavailable or outside its approved base prefix"
             )
         remaining_root_bytes = _MAX_TOTAL_ROOT_BYTES - total_size
         if remaining_root_bytes < 0:

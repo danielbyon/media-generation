@@ -155,8 +155,8 @@ def test_synthetic_python_runtime_matches_resolved_venv_executable(
 def _allow_only_synthetic_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     approval = synthetic_runtime_approval_for_tests()
 
-    def load_synthetic_approval(*, verify_paths: bool = True) -> SimpleNamespace:
-        assert verify_paths in {True, False}
+    def load_synthetic_approval(*, verification: str = "full") -> SimpleNamespace:
+        assert verification in {"manifest", "resolution", "full"}
         return approval
 
     monkeypatch.setattr(
@@ -169,6 +169,7 @@ def _allow_only_synthetic_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
         "_require_runtime_launch_binding",
         allow_synthetic_runtime_for_tests,
     )
+    monkeypatch.setattr(comfyui, "verify_runtime_root_pin", lambda *_args: None)
     monkeypatch.setattr(
         comfyui,
         "_bind_child_node_implementations",
@@ -235,7 +236,7 @@ def test_python_bootstrap_rejects_wrong_prefix_and_accepts_fixture_prefix(
 
     with pytest.raises(
         SystemExit,
-        match="sys.prefix does not match the signed Python home",
+        match="sys.prefix does not match the approved Python home",
     ):
         comfyui_python_bootstrap._main()
 
@@ -583,6 +584,8 @@ def test_qwen_profile_v2_resolves_reference_generate_and_source_edit(
         try:
             record = prepared.resolved_record
             validate_resolved_record(record)
+            assert record["verification_window"]["verification_before_launch"] == "required"
+            assert "verified_before_launch" not in record["verification_window"]
             effective = record["effective_execution"]
             configuration = effective["configuration"]
             workflow = configuration["workflow"]
@@ -1693,7 +1696,7 @@ def test_admission_privacy_evidence_names_template_scope_and_dispatch_rechecks(
 
     evidence = adapter.configuration["privacy_validation"]
 
-    assert adapter.configuration["configuration_version"] == "comfyui-local/v2"
+    assert adapter.configuration["configuration_version"] == "comfyui-local/v3"
     assert evidence == {
         "admission_scope": "validated-durable-template",
         "pre_dispatch_scope": "exact-effective-invocation",
@@ -3536,7 +3539,7 @@ def test_blackbox_cli_refuses_synthetic_job_without_runtime_pin_binding(
     )
 
     assert result.returncode != 0
-    assert "independently approved" in result.stderr
+    assert "root-owned runtime pin manifest" in result.stderr
     assert service.get_provenance(job_id)["status"] == "queued"
     assert not (bundle.files / "prompt-count.txt").exists()
 
