@@ -50,7 +50,6 @@ jobs:
         env:
           PYTHON: ${{ github.workspace }}/.venv/bin/python
           E2E_DIAGNOSTICS_PATH: ${{ runner.temp }}/installed-wheel-browser-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}.zip
-          E2E_DIAGNOSTICS_FORCE_FAILURE: "1"
         run: |
           cd frontend
           npx playwright install --with-deps chromium
