@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, createWriteStream, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -13,6 +13,7 @@ const dataRoot = join(scratch, "data");
 const installedRoot = join(scratch, "installed");
 const wheelRoot = join(scratch, "wheels");
 const diagnosticsPath = process.env.E2E_DIAGNOSTICS_PATH;
+const backendLogPath = join(scratch, "backend.log");
 // Diagnostic runs keep raw Playwright files in scratch so cleanup removes them after sanitization.
 const testResultsRoot = diagnosticsPath
   ? join(scratch, "test-results")
@@ -23,7 +24,7 @@ delete environment.PYTHONPATH;
 delete environment.PYTHONHOME;
 let server;
 let serverExit;
-let backendLog;
+let backendLogDescriptor;
 let ownerPassword = "";
 
 function command(executable, args, cwd = scratch) {
@@ -55,16 +56,12 @@ try {
     E2E_BASE_URL: baseURL,
     E2E_OWNER_PASSWORD: ownerPassword,
   };
+  if (diagnosticsPath) backendLogDescriptor = openSync(backendLogPath, "w");
   server = spawn(python, ["-I", join(frontendRoot, "e2e_server.py")], {
     cwd: scratch,
     env: testEnvironment,
-    stdio: diagnosticsPath ? ["ignore", "pipe", "pipe"] : "inherit",
+    stdio: diagnosticsPath ? ["ignore", backendLogDescriptor, backendLogDescriptor] : "inherit",
   });
-  if (diagnosticsPath) {
-    backendLog = createWriteStream(join(scratch, "backend.log"));
-    server.stdout.pipe(backendLog);
-    server.stderr.pipe(backendLog);
-  }
   serverExit = new Promise((resolve) => {
     server.once("close", (code) => resolve(code));
     server.once("error", () => resolve(1));
@@ -112,10 +109,11 @@ try {
       await serverExit;
     }
   }
-  if (backendLog) {
-    await new Promise((resolve) => backendLog.end(resolve));
+  if (backendLogDescriptor !== undefined) {
+    closeSync(backendLogDescriptor);
+    backendLogDescriptor = undefined;
   }
-  if (diagnosticsPath && backendLog) {
+  if (diagnosticsPath && existsSync(backendLogPath)) {
     const sanitizer = spawnSync(
       python,
       [
@@ -124,7 +122,7 @@ try {
         "--test-results-dir",
         testResultsRoot,
         "--backend-log",
-        join(scratch, "backend.log"),
+        backendLogPath,
         "--output",
         diagnosticsPath,
         ...(process.exitCode === 0 ? [] : ["--browser-failed"]),

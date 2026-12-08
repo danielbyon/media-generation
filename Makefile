@@ -51,6 +51,7 @@ frontend-build:
 	@cd frontend && npm run typecheck && npm run build
 
 frontend-check: frontend-build
+	@cd frontend && PYTHON="$$(cd .. && "$$PYTHON" -c 'import sys; print(sys.executable)')" node --test run_e2e_diagnostics.test.mjs
 	@cd frontend && PYTHON="$$(cd .. && "$$PYTHON" -c 'import sys; print(sys.executable)')" npm run test:e2e
 
 clean:
