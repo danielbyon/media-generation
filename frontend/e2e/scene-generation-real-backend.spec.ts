@@ -124,6 +124,7 @@ test("installed wheel saves and reopens a Scene generation with its exact prompt
     height: 64,
   });
   await expect(scenes.getByText("1 requests")).toBeVisible();
+  await generatedImage.scrollIntoViewIfNeeded();
   const imageResponse = await generatedImageResponse;
   expect(imageResponse.status()).toBe(200);
   await expectImageDecoded(generatedImage);
