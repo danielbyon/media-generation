@@ -742,24 +742,30 @@ def _scene_generation_response(
     output_slot_id: str,
     artifact_id: str | None,
 ) -> dict[str, object]:
-    """Build the browser receipt for one durable Scene generation."""
+    """Build a durable Scene receipt without reconstructing missing legacy snapshots."""
     binding = request.scene_revision_binding
     if binding is None:
         raise RuntimeError("scene generation receipt has no SceneRevision binding")
-    if request.effective_scene_snapshot_json is None:
-        raise RuntimeError("scene generation receipt has no accepted effective snapshot")
-    effective_scene_snapshot = json.loads(request.effective_scene_snapshot_json)
-    preview_digest = request.scene_preview_digest or effective_scene_snapshot.get(
-        "snapshot_digest"
+    effective_scene_snapshot = (
+        None
+        if request.effective_scene_snapshot_json is None
+        else json.loads(request.effective_scene_snapshot_json)
     )
-    if not isinstance(preview_digest, str):
-        raise RuntimeError("scene generation receipt has no accepted preview digest")
-    provenance = {
-        **execution_provenance,
-        "preview_digest": preview_digest,
-        "effective_scene_snapshot": effective_scene_snapshot,
-    }
-    return {
+    if effective_scene_snapshot is not None and not isinstance(effective_scene_snapshot, dict):
+        raise RuntimeError("scene generation receipt has an invalid accepted snapshot")
+    preview_digest = request.scene_preview_digest
+    if preview_digest is None and effective_scene_snapshot is not None:
+        preview_digest = effective_scene_snapshot.get("snapshot_digest")
+    if preview_digest is not None and not isinstance(preview_digest, str):
+        raise RuntimeError("scene generation receipt has an invalid accepted preview digest")
+    provenance = dict(execution_provenance)
+    provenance.pop("preview_digest", None)
+    provenance.pop("effective_scene_snapshot", None)
+    if preview_digest is not None:
+        provenance["preview_digest"] = preview_digest
+    if effective_scene_snapshot is not None:
+        provenance["effective_scene_snapshot"] = effective_scene_snapshot
+    response = {
         "durable_admission": True,
         "project_id": binding.project_id,
         "scene_id": binding.scene_id,
@@ -767,7 +773,6 @@ def _scene_generation_response(
         "request_id": request_id,
         "job_id": job_id,
         "request_digest": request.digest(),
-        "preview_digest": preview_digest,
         "effective_scene_snapshot": effective_scene_snapshot,
         "operation_key": operation_key,
         "status": execution_status,
@@ -794,6 +799,9 @@ def _scene_generation_response(
         "width": request.width,
         "height": request.height,
     }
+    if preview_digest is not None:
+        response["preview_digest"] = preview_digest
+    return response
 
 
 def _scene_preview_fields(

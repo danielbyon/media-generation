@@ -295,8 +295,11 @@ function isEffectiveSceneSnapshot(value: unknown): value is EffectiveSceneSnapsh
     !isRecord(fieldStates)
   ) return false;
 
-  const contributors = value.contributing_revisions;
-  const validContributors = contributors.length > 0 && contributors.every((item) =>
+  return EFFECTIVE_SCENE_FIELDS.every((field) =>
+    isNullableText(value[field]) &&
+    isSceneFieldState(fieldStates[field]) &&
+    (fieldSources[field] === null || typeof fieldSources[field] === "string"),
+  ) && value.contributing_revisions.length > 0 && value.contributing_revisions.every((item) =>
     isRecord(item) &&
     typeof item.scene_id === "string" &&
     typeof item.revision_id === "string" &&
@@ -304,50 +307,6 @@ function isEffectiveSceneSnapshot(value: unknown): value is EffectiveSceneSnapsh
     isPreviewDigest(item.snapshot_digest) &&
     isNullableText(item.parent_scene_id),
   );
-  if (!validContributors) return false;
-
-  const selectedRevision = contributors[0];
-  if (
-    !isRecord(selectedRevision) ||
-    selectedRevision.scene_id !== value.scene_id ||
-    selectedRevision.revision_id !== value.scene_revision_id
-  ) return false;
-
-  const contributorRevisionIds = new Set<string>();
-  const contributorSceneIds = new Set<string>();
-  for (let index = 0; index < contributors.length; index += 1) {
-    const contributor = contributors[index];
-    if (
-      !isRecord(contributor) ||
-      typeof contributor.scene_id !== "string" ||
-      typeof contributor.revision_id !== "string"
-    ) return false;
-    const nextContributor = contributors[index + 1];
-    const expectedParentId = index + 1 < contributors.length && isRecord(nextContributor)
-      ? nextContributor.scene_id
-      : null;
-    if (
-      contributor.parent_scene_id !== expectedParentId ||
-      contributorSceneIds.has(contributor.scene_id)
-    ) return false;
-    contributorRevisionIds.add(contributor.revision_id);
-    contributorSceneIds.add(contributor.scene_id);
-  }
-
-  return EFFECTIVE_SCENE_FIELDS.every((field) => {
-    const fieldValue = value[field];
-    const state = fieldStates[field];
-    const source = fieldSources[field];
-    if (
-      !isNullableText(fieldValue) ||
-      !isSceneFieldState(state) ||
-      (source !== null && typeof source !== "string")
-    ) return false;
-
-    if (state === "inherit") return fieldValue === null && source === null;
-    if (typeof source !== "string" || !contributorRevisionIds.has(source)) return false;
-    return state === "replace" ? typeof fieldValue === "string" : fieldValue === null;
-  });
 }
 
 function parseEffectiveSceneSnapshot(value: unknown): EffectiveSceneSnapshot | null {

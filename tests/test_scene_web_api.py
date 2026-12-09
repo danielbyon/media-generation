@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import threading
 import time
+from dataclasses import replace
 from uuid import uuid4
 
 import pytest
@@ -92,6 +93,67 @@ def _scene_generation_with_artifact(client, csrf: str) -> tuple[dict, dict, dict
     assert accepted.json()["durable_admission"] is True
     generated = _wait_for_generation_operation(client, project_id, operation_key)
     return project, scene, generated
+
+
+def test_legacy_scene_generation_receipts_without_snapshots_remain_readable(
+    tmp_path, monkeypatch,
+) -> None:
+    with _client(tmp_path, adapter=DeterministicCpuAdapter()) as client:
+        csrf = _login(client)
+        project, scene, accepted = _scene_generation_with_artifact(client, csrf)
+        service = client.app.state.service
+        operation_key = accepted["operation_key"]
+
+        def legacy_record(record):
+            return replace(
+                record,
+                request=replace(
+                    record.request,
+                    scene_preview_digest=None,
+                    effective_scene_snapshot_json=None,
+                ),
+            )
+
+        original_operation = service.get_scene_generation_operation
+
+        def legacy_operation(project_id, key):
+            result = original_operation(project_id, key)
+            return None if result is None else (legacy_record(result[0]), result[1])
+
+        original_history = service.list_scene_generations
+
+        def legacy_history(project_id, scene_id):
+            return tuple(
+                (legacy_record(record), job)
+                for record, job in original_history(project_id, scene_id)
+            )
+
+        original_provenance = service.get_scene_generation_provenance
+
+        def legacy_provenance(job_id):
+            provenance = dict(original_provenance(job_id))
+            provenance.pop("preview_digest", None)
+            provenance.pop("effective_scene_snapshot", None)
+            return provenance
+
+        monkeypatch.setattr(service, "get_scene_generation_operation", legacy_operation)
+        monkeypatch.setattr(service, "list_scene_generations", legacy_history)
+        monkeypatch.setattr(service, "get_scene_generation_provenance", legacy_provenance)
+
+        receipt = client.get(
+            f"/api/projects/{project['project_id']}/generation-operations/{operation_key}"
+        )
+        assert receipt.status_code == 200
+        assert receipt.json()["effective_scene_snapshot"] is None
+        assert "preview_digest" not in receipt.json()
+
+        history = client.get(
+            f"/api/projects/{project['project_id']}/scenes/{scene['scene_id']}/generations"
+        )
+        assert history.status_code == 200
+        assert len(history.json()) == 1
+        assert history.json()[0]["effective_scene_snapshot"] is None
+        assert "preview_digest" not in history.json()[0]
 
 
 def test_generation_admission_returns_before_the_lifespan_worker_finishes(

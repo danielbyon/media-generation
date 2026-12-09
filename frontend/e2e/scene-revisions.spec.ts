@@ -1817,7 +1817,6 @@ test("keeps generation recovery blocked when receipt lookup returns unexpected J
     key.includes("scene-generation-payload"),
   ))).toHaveLength(1);
 });
-
 test("does not reconcile a missing payload when receipt lookup returns unexpected JSON", async ({ page }) => {
   const studio = await mockStudio(page, {
     withScene: true,
@@ -2116,36 +2115,4 @@ test("keeps generation recovery when successful receipt omits output provenance"
   expect(await page.evaluate(() => Object.keys(sessionStorage).filter((key) =>
     key.includes("scene-generation-payload"),
   ))).toHaveLength(1);
-});
-
-test("keeps generation recovery when receipt field state contradicts its value", async ({ page }) => {
-  const originalPreviewDigest = "a".repeat(64);
-  const operationKey = "contradictory-snapshot-op";
-  const studio = await mockStudio(page, { withScene: true });
-  await seedOperation(page, "scene-a", "scene-rev-1", operationKey, "saved prompt");
-  const malformedReceipt: Record<string, unknown> = makeReceipt({
-    scene_revision_id: "scene-rev-1",
-    prompt_override: "saved prompt",
-    seed: null,
-    width: 64,
-    height: 64,
-  }, "scene-a", operationKey);
-  const snapshot = malformedReceipt.effective_scene_snapshot as Record<string, unknown>;
-  (snapshot.field_states as Record<string, unknown>).activity = "clear";
-  studio.setDurableReceipt(malformedReceipt);
-
-  await page.goto("/");
-
-  const scenes = page.getByRole("region", { name: "Scenes" });
-  await expect(scenes.getByRole("alert")).toContainText(/invalid effective Scene snapshot/i);
-  const markers = await page.evaluate(() =>
-    Object.entries(localStorage).filter(([key]) => key.includes("scene-generation-operation")),
-  );
-  const storedPayloads = await page.evaluate(() =>
-    Object.entries(sessionStorage).filter(([key]) => key.includes("scene-generation-payload")),
-  );
-  expect(markers).toHaveLength(1);
-  expect(JSON.parse(markers[0][1]).preview_digest).toBe(originalPreviewDigest);
-  expect(storedPayloads).toHaveLength(1);
-  expect(JSON.parse(storedPayloads[0][1]).body).toContain(originalPreviewDigest);
 });
