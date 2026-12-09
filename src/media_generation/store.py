@@ -64,15 +64,19 @@ from .domain import (
 from .scenes import (
     Scene,
     SceneConflictError,
+    SceneFieldState,
+    SceneHierarchyCycleError,
     SceneNotFoundError,
     SceneOperationConflictError,
     SceneRevision,
+    build_effective_scene_snapshot,
 )
 from .errors import (
     BackendEvidenceError,
     GenerationError,
     IdempotencyConflictError,
     RecordNotFoundError,
+    ScenePreviewStaleError,
     UnknownReferenceError,
 )
 from .privacy import (
@@ -202,7 +206,7 @@ def _validate_persisted_comfyui_privacy_configuration(
         )
 _WRITER_EPOCH = 10
 _WRITER_EPOCH_FUNCTION = "media_generation_writer_epoch"
-_CURRENT_SCHEMA_VERSION = 15
+_CURRENT_SCHEMA_VERSION = 16
 _METAL_RESTART_RECOVERY_SCHEMA = "media-generation.metal-restart-recovery"
 _METAL_RESTART_RECOVERY_VERSION = 1
 _METAL_RESTART_RECOVERY_REASON = "verified host restart"
@@ -1048,6 +1052,7 @@ _SCENE_REVISIONS_DDL = """CREATE TABLE scene_revisions (
     project_id TEXT NOT NULL,
     revision_number INTEGER NOT NULL CHECK (revision_number > 0),
     predecessor_revision_id TEXT,
+    parent_scene_id TEXT,
     character_id TEXT NOT NULL,
     character_revision_id TEXT NOT NULL,
     character_revision_digest TEXT NOT NULL CHECK (
@@ -1055,6 +1060,11 @@ _SCENE_REVISIONS_DDL = """CREATE TABLE scene_revisions (
         AND character_revision_digest NOT GLOB '*[^0-9a-f]*'
     ),
     created_at TEXT NOT NULL,
+    activity_state TEXT NOT NULL CHECK (activity_state IN ('inherit', 'replace', 'clear')),
+    location_state TEXT NOT NULL CHECK (location_state IN ('inherit', 'replace', 'clear')),
+    camera_state TEXT NOT NULL CHECK (camera_state IN ('inherit', 'replace', 'clear')),
+    lighting_state TEXT NOT NULL CHECK (lighting_state IN ('inherit', 'replace', 'clear')),
+    mood_state TEXT NOT NULL CHECK (mood_state IN ('inherit', 'replace', 'clear')),
     activity TEXT CHECK (activity IS NULL OR length(trim(activity)) > 0),
     location TEXT CHECK (location IS NULL OR length(trim(location)) > 0),
     camera TEXT CHECK (camera IS NULL OR length(trim(camera)) > 0),
@@ -1070,6 +1080,26 @@ _SCENE_REVISIONS_DDL = """CREATE TABLE scene_revisions (
         AND mutation_request_digest NOT GLOB '*[^0-9a-f]*'
     ),
     CHECK (
+        (activity_state = 'replace' AND activity IS NOT NULL)
+        OR (activity_state IN ('inherit', 'clear') AND activity IS NULL)
+    ),
+    CHECK (
+        (location_state = 'replace' AND location IS NOT NULL)
+        OR (location_state IN ('inherit', 'clear') AND location IS NULL)
+    ),
+    CHECK (
+        (camera_state = 'replace' AND camera IS NOT NULL)
+        OR (camera_state IN ('inherit', 'clear') AND camera IS NULL)
+    ),
+    CHECK (
+        (lighting_state = 'replace' AND lighting IS NOT NULL)
+        OR (lighting_state IN ('inherit', 'clear') AND lighting IS NULL)
+    ),
+    CHECK (
+        (mood_state = 'replace' AND mood IS NOT NULL)
+        OR (mood_state IN ('inherit', 'clear') AND mood IS NULL)
+    ),
+    CHECK (
         (revision_number = 1 AND predecessor_revision_id IS NULL
             AND operation_kind = 'create')
         OR (revision_number > 1 AND predecessor_revision_id IS NOT NULL
@@ -1078,6 +1108,9 @@ _SCENE_REVISIONS_DDL = """CREATE TABLE scene_revisions (
     UNIQUE (scene_id, revision_number),
     UNIQUE (scene_id, revision_id),
     FOREIGN KEY (project_id, scene_id)
+        REFERENCES scenes(project_id, scene_id)
+        DEFERRABLE INITIALLY DEFERRED,
+    FOREIGN KEY (project_id, parent_scene_id)
         REFERENCES scenes(project_id, scene_id)
         DEFERRABLE INITIALLY DEFERRED,
     FOREIGN KEY (project_id, character_id)
@@ -2355,6 +2388,7 @@ END"""
                 connection, request, references
             )
             self._validate_scene_revision_binding(connection, request)
+            self._validate_effective_scene_snapshot(connection, request)
             parameters = json.loads(effective_parameters_json)
             parameters[_RESOLVED_OUTPUT_DIRECTORY_KEY] = str(
                 Path(resolved_output_directory).expanduser().resolve()
@@ -2709,6 +2743,77 @@ END"""
         ):
             raise ValueError(
                 "generation CharacterRevision does not match the SceneRevision binding"
+            )
+
+    @staticmethod
+    def _validate_effective_scene_snapshot(
+        connection: sqlite3.Connection,
+        request: GenerationRequest,
+    ) -> None:
+        """Require a new Scene admission to match its selected current ancestry."""
+        binding = request.scene_revision_binding
+        if binding is None:
+            return
+        character_binding = request.character_binding
+        if character_binding is None:
+            raise ValueError("Scene admission requires its CharacterRevision binding")
+        snapshot = request.effective_scene_snapshot
+        if snapshot is None:
+            raise ValueError("Scene admission requires a resolved effective snapshot")
+        if snapshot.get("character_binding") != character_binding.to_dict():
+            raise ValueError("effective Scene snapshot has a different CharacterRevision binding")
+
+        row = connection.execute(
+            """SELECT * FROM scene_revisions
+               WHERE project_id = ? AND scene_id = ? AND revision_id = ?""",
+            (binding.project_id, binding.scene_id, binding.revision_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("SceneRevision binding no longer identifies a saved revision")
+
+        ancestry: list[sqlite3.Row] = []
+        visited_scene_ids: set[str] = set()
+        while True:
+            scene_id = str(row["scene_id"])
+            if scene_id in visited_scene_ids:
+                raise SceneHierarchyCycleError(
+                    "the selected SceneRevision ancestry contains a cycle"
+                )
+            visited_scene_ids.add(scene_id)
+            ancestry.append(row)
+            parent_scene_id = row["parent_scene_id"]
+            if parent_scene_id is None:
+                break
+            head = connection.execute(
+                """SELECT current_revision_id FROM scenes
+                   WHERE project_id = ? AND scene_id = ?""",
+                (binding.project_id, str(parent_scene_id)),
+            ).fetchone()
+            if head is None:
+                raise SceneNotFoundError("parent Scene was not found in Project")
+            row = connection.execute(
+                """SELECT * FROM scene_revisions
+                   WHERE project_id = ? AND scene_id = ? AND revision_id = ?""",
+                (binding.project_id, str(parent_scene_id), str(head["current_revision_id"])),
+            ).fetchone()
+            if row is None:
+                raise SceneNotFoundError("parent Scene current revision was not found")
+
+        scene_revisions = tuple(
+            SQLiteStore._scene_revision_from_row(revision) for revision in ancestry
+        )
+        expected_snapshot = build_effective_scene_snapshot(
+            binding.project_id, scene_revisions
+        ).to_dict()
+        if snapshot.get("contributing_revisions") != expected_snapshot[
+            "contributing_revisions"
+        ]:
+            raise ScenePreviewStaleError(
+                "the selected Scene ancestry changed after its preview was produced"
+            )
+        if snapshot != expected_snapshot:
+            raise ValueError(
+                "effective Scene snapshot does not match its revision ancestry"
             )
 
     def create_pending_execution(
@@ -6963,6 +7068,9 @@ resource.reason AS resource_reason
                 (scene.scene_id, project_id, scene.created_at, revision.revision_id),
             )
             self._insert_scene_revision(connection, revision)
+            self._validate_current_scene_hierarchy(
+                connection, project_id, scene.scene_id
+            )
         return revision
 
     def append_scene_revision(
@@ -7013,7 +7121,37 @@ resource.reason AS resource_reason
             ).rowcount
             if changed != 1:
                 raise SceneConflictError("Scene revision head has changed")
+            self._validate_current_scene_hierarchy(connection, project_id, scene_id)
         return revision
+
+    @staticmethod
+    def _validate_current_scene_hierarchy(
+        connection: sqlite3.Connection, project_id: str, start_scene_id: str
+    ) -> None:
+        """Validate only the proposed current chain using stable Scene identities."""
+        visited: set[str] = set()
+        scene_id = start_scene_id
+        while True:
+            if scene_id in visited:
+                raise SceneHierarchyCycleError(
+                    "the proposed current Scene hierarchy contains a cycle"
+                )
+            visited.add(scene_id)
+            row = connection.execute(
+                """SELECT revisions.parent_scene_id
+                FROM scenes
+                JOIN scene_revisions AS revisions
+                    ON revisions.scene_id = scenes.scene_id
+                    AND revisions.revision_id = scenes.current_revision_id
+                WHERE scenes.project_id = ? AND scenes.scene_id = ?""",
+                (project_id, scene_id),
+            ).fetchone()
+            if row is None:
+                raise SceneNotFoundError("parent Scene was not found in Project")
+            parent_scene_id = row["parent_scene_id"]
+            if parent_scene_id is None:
+                return
+            scene_id = str(parent_scene_id)
 
     def list_project_scenes(self, project_id: str) -> tuple[Scene, ...]:
         """List stable Scene identities owned by a Project."""
@@ -7063,6 +7201,45 @@ resource.reason AS resource_reason
         if row is None:
             raise SceneNotFoundError("SceneRevision was not found in this Project")
         return self._scene_revision_from_row(row)
+
+    def get_scene_revision_ancestry(
+        self, project_id: str, scene_revision_id: str
+    ) -> tuple[SceneRevision, ...]:
+        """Read a selected revision and each ancestor's current revision atomically."""
+        with self._connection(read_transaction=True) as connection:
+            row = connection.execute(
+                """SELECT * FROM scene_revisions
+                WHERE project_id = ? AND revision_id = ?""",
+                (project_id, scene_revision_id),
+            ).fetchone()
+            if row is None:
+                raise SceneNotFoundError("SceneRevision not found in Project")
+            current = self._scene_revision_from_row(row)
+            ancestry: list[SceneRevision] = []
+            visited_scene_ids: set[str] = set()
+            while True:
+                if current.scene_id in visited_scene_ids:
+                    raise SceneHierarchyCycleError(
+                        "the selected SceneRevision ancestry contains a cycle"
+                    )
+                visited_scene_ids.add(current.scene_id)
+                ancestry.append(current)
+                parent_scene_id = current.parent_scene_id
+                if parent_scene_id is None:
+                    break
+                row = connection.execute(
+                    """SELECT revisions.*
+                    FROM scenes
+                    JOIN scene_revisions AS revisions
+                        ON revisions.scene_id = scenes.scene_id
+                        AND revisions.revision_id = scenes.current_revision_id
+                    WHERE scenes.project_id = ? AND scenes.scene_id = ?""",
+                    (project_id, parent_scene_id),
+                ).fetchone()
+                if row is None:
+                    raise SceneNotFoundError("parent Scene was not found in Project")
+                current = self._scene_revision_from_row(row)
+        return tuple(ancestry)
 
     def get_scene_operation(
         self, project_id: str, operation_key: str
@@ -7270,6 +7447,9 @@ resource.reason AS resource_reason
                 if row["predecessor_revision_id"] is None
                 else str(row["predecessor_revision_id"])
             ),
+            parent_scene_id=(
+                None if row["parent_scene_id"] is None else str(row["parent_scene_id"])
+            ),
             character_binding=binding,
             created_at=str(row["created_at"]),
             activity=None if row["activity"] is None else str(row["activity"]),
@@ -7277,6 +7457,11 @@ resource.reason AS resource_reason
             camera=None if row["camera"] is None else str(row["camera"]),
             lighting=None if row["lighting"] is None else str(row["lighting"]),
             mood=None if row["mood"] is None else str(row["mood"]),
+            activity_state=SceneFieldState(str(row["activity_state"])),
+            location_state=SceneFieldState(str(row["location_state"])),
+            camera_state=SceneFieldState(str(row["camera_state"])),
+            lighting_state=SceneFieldState(str(row["lighting_state"])),
+            mood_state=SceneFieldState(str(row["mood_state"])),
             snapshot_digest=str(row["snapshot_digest"]),
             operation_key=str(row["operation_key"]),
             operation_kind=str(row["operation_kind"]),
@@ -7291,21 +7476,28 @@ resource.reason AS resource_reason
         connection.execute(
             """INSERT INTO scene_revisions (
                 revision_id, scene_id, project_id, revision_number,
-                predecessor_revision_id, character_id, character_revision_id,
-                character_revision_digest, created_at, activity, location, camera,
-                lighting, mood, snapshot_digest, operation_key, operation_kind,
-                mutation_request_digest
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                predecessor_revision_id, parent_scene_id, character_id,
+                character_revision_id, character_revision_digest, created_at,
+                activity_state, location_state, camera_state, lighting_state, mood_state,
+                activity, location, camera, lighting, mood, snapshot_digest,
+                operation_key, operation_kind, mutation_request_digest
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 revision.revision_id,
                 revision.scene_id,
                 revision.project_id,
                 revision.revision_number,
                 revision.predecessor_revision_id,
+                revision.parent_scene_id,
                 binding.character_id,
                 binding.revision_id,
                 binding.revision_digest,
                 revision.created_at,
+                revision.activity_state.value,
+                revision.location_state.value,
+                revision.camera_state.value,
+                revision.lighting_state.value,
+                revision.mood_state.value,
                 revision.activity,
                 revision.location,
                 revision.camera,

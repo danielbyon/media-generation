@@ -15,6 +15,7 @@ import {
 import { useSceneRecovery } from "./useSceneRecovery";
 import type {
   SceneEnvelope,
+  SceneFieldState,
   SceneFields,
   SceneGenerationPayload,
   SceneGenerationReceipt,
@@ -30,6 +31,7 @@ type Props = {
 };
 
 type CharacterRevisionMap = Record<string, CharacterRevision[]>;
+type SceneFieldStates = Record<keyof SceneFields, SceneFieldState>;
 
 const EMPTY_FIELDS: SceneFields = {
   activity: "",
@@ -37,6 +39,14 @@ const EMPTY_FIELDS: SceneFields = {
   camera: "",
   lighting: "",
   mood: "",
+};
+
+const EMPTY_FIELD_STATES: SceneFieldStates = {
+  activity: "inherit",
+  location: "inherit",
+  camera: "inherit",
+  lighting: "inherit",
+  mood: "inherit",
 };
 
 const FIELD_LABELS: { key: keyof SceneFields; label: string }[] = [
@@ -53,14 +63,35 @@ function fieldsFromRevision(revision: SceneRevision): SceneFields {
   ) as SceneFields;
 }
 
+function fieldStatesFromRevision(revision: SceneRevision): SceneFieldStates {
+  return {
+    activity: revision.activity_state,
+    location: revision.location_state,
+    camera: revision.camera_state,
+    lighting: revision.lighting_state,
+    mood: revision.mood_state,
+  };
+}
+
 function sameFields(first: SceneFields, second: SceneFields): boolean {
   return FIELD_LABELS.every(({ key }) => first[key] === second[key]);
 }
 
-function optionalFields(fields: SceneFields): Record<string, string | null> {
-  return Object.fromEntries(
-    FIELD_LABELS.map(({ key }) => [key, fields[key].trim() === "" ? null : fields[key]]),
-  );
+function sameFieldStates(first: SceneFieldStates, second: SceneFieldStates): boolean {
+  return FIELD_LABELS.every(({ key }) => first[key] === second[key]);
+}
+
+function sceneFieldPayload(fields: SceneFields, states: SceneFieldStates): Record<string, unknown> {
+  const payload: Record<string, unknown> = {};
+  for (const { key, label } of FIELD_LABELS) {
+    const state = states[key];
+    if (state === "replace" && fields[key].trim() === "") {
+      throw new Error(`${label} needs a value when its field state is Set value.`);
+    }
+    payload[key] = state === "replace" ? fields[key] : null;
+    payload[`${key}_state`] = state;
+  }
+  return payload;
 }
 
 function upsertGeneration(
@@ -91,7 +122,9 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
   const [sceneRevisions, setSceneRevisions] = useState<SceneRevision[]>([]);
   const [selectedRevision, setSelectedRevision] = useState<SceneRevision | null>(null);
   const [compiledPrompt, setCompiledPrompt] = useState("");
+  const [previewDigest, setPreviewDigest] = useState<string | null>(null);
   const [draft, setDraft] = useState<SceneFields>(EMPTY_FIELDS);
+  const [fieldStates, setFieldStates] = useState<SceneFieldStates>({ ...EMPTY_FIELD_STATES });
   const [characterId, setCharacterId] = useState("");
   const [characterRevisionId, setCharacterRevisionId] = useState("");
   const [promptOverride, setPromptOverride] = useState("");
@@ -157,6 +190,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
   const isNewScene = sceneEnvelope === null;
   const dirty = isNewScene || selectedRevision === null ||
     !sameFields(draft, fieldsFromRevision(selectedRevision)) ||
+    !sameFieldStates(fieldStates, fieldStatesFromRevision(selectedRevision)) ||
     characterId !== selectedRevision.character_binding.character_id ||
     characterRevisionId !== selectedRevision.character_binding.revision_id;
   const generationRecoveryIsCurrent = operationMarker !== null &&
@@ -190,7 +224,9 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     setSceneRevisions(revisions);
     setSelectedRevision(envelope.revision);
     setCompiledPrompt(envelope.compiled_prompt);
+    setPreviewDigest(envelope.preview_digest);
     setDraft(fieldsFromRevision(envelope.revision));
+    setFieldStates(fieldStatesFromRevision(envelope.revision));
     setCharacterId(envelope.revision.character_binding.character_id);
     setCharacterRevisionId(envelope.revision.character_binding.revision_id);
     setHistory(recoveredReceipts.reduce(
@@ -233,7 +269,9 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     setSceneRevisions([]);
     setSelectedRevision(null);
     setCompiledPrompt("");
+    setPreviewDigest(null);
     setDraft({ ...EMPTY_FIELDS });
+    setFieldStates({ ...EMPTY_FIELD_STATES });
     setCharacterId(firstCharacter?.character_id ?? "");
     setCharacterRevisionId(firstRevision?.revision_id ?? "");
     setPromptOverride("");
@@ -373,7 +411,9 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
       selectedRevisionIdRef.current = detail.revision.revision_id;
       setSelectedRevision(detail.revision);
       setCompiledPrompt(detail.compiled_prompt);
+      setPreviewDigest(detail.preview_digest);
       setDraft(fieldsFromRevision(detail.revision));
+      setFieldStates(fieldStatesFromRevision(detail.revision));
       setCharacterId(detail.revision.character_binding.character_id);
       setCharacterRevisionId(detail.revision.character_binding.revision_id);
       setPromptOverride("");
@@ -389,6 +429,17 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
 
   function changeField(key: keyof SceneFields, value: string): void {
     setDraft((current) => ({ ...current, [key]: value }));
+    setFieldStates((current) => {
+      if (value.trim() === "" && current[key] === "clear") return current;
+      return { ...current, [key]: value.trim() === "" ? "inherit" : "replace" };
+    });
+  }
+
+  function changeFieldState(key: keyof SceneFields, state: SceneFieldState): void {
+    setFieldStates((current) => ({ ...current, [key]: state }));
+    if (state !== "replace") {
+      setDraft((current) => ({ ...current, [key]: "" }));
+    }
   }
 
   function applySavedScene(envelope: SceneEnvelope): void {
@@ -410,7 +461,8 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     const body: Record<string, unknown> = {
       character_id: characterId,
       character_revision_id: characterRevisionId,
-      ...optionalFields(draft),
+      parent_scene_id: selectedRevision?.parent_scene_id ?? null,
+      ...sceneFieldPayload(draft, fieldStates),
     };
     if (sceneEnvelope) body.expected_current_revision_id = sceneEnvelope.scene.current_revision_id;
     return body;
@@ -429,7 +481,12 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
   function buildGenerationPayload(
     revision: SceneRevision,
     continuation: SceneSaveContinuation | null = null,
+    savedPreviewDigest?: string,
   ): SceneGenerationPayload {
+    const requestPreviewDigest = savedPreviewDigest ?? previewDigest;
+    if (!requestPreviewDigest || !/^[0-9a-f]{64}$/.test(requestPreviewDigest)) {
+      throw new Error("The current Scene preview is unavailable. Refresh the selected revision before generating.");
+    }
     const parsedSeed = continuation
       ? continuation.seed
       : seed.trim() === "" ? null : Number(seed);
@@ -438,6 +495,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     }
     return {
       scene_revision_id: revision.revision_id,
+      preview_digest: requestPreviewDigest,
       prompt_override: continuation
         ? continuation.prompt_override
         : promptOverride === "" ? null : promptOverride,
@@ -584,6 +642,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
       return;
     }
     setDraft(fieldsFromRevision(selectedRevision));
+    setFieldStates(fieldStatesFromRevision(selectedRevision));
     setCharacterId(selectedRevision.character_binding.character_id);
     setCharacterRevisionId(selectedRevision.character_binding.revision_id);
     setMessage("Unsaved structured changes were discarded.");
@@ -845,7 +904,18 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
               {FIELD_LABELS.map(({ key, label }) => (
                 <label key={key}>
                   {label}
+                  <select
+                    aria-label={`${label} field state`}
+                    value={fieldStates[key]}
+                    onChange={(event) => changeFieldState(key, event.target.value as SceneFieldState)}
+                    disabled={busy || recoveryBlocksEditing}
+                  >
+                    <option value="inherit">Inherit from parent</option>
+                    <option value="replace">Set value</option>
+                    <option value="clear">Clear inherited value</option>
+                  </select>
                   <input
+                    aria-label={label}
                     value={draft[key]}
                     onChange={(event) => changeField(key, event.target.value)}
                     maxLength={4000}

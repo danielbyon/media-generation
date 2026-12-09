@@ -66,6 +66,7 @@ from .errors import (
     ReferenceImportConflictError,
     ResourceBusyError,
     RetryableGenerationError,
+    ScenePreviewStaleError,
     UnsupportedCapabilityError,
 )
 from .privacy import (
@@ -110,6 +111,8 @@ from .supervisor import (
 )
 from .images import ImageInfo, open_approved_source, copy_source
 from .publication import PublicationManager, Checkpoint
+from .scene_service import SceneService
+from .scenes import SceneConflictError
 
 MAX_REFERENCE_IMAGE_BYTES = 32 * 1024 * 1024
 
@@ -453,6 +456,7 @@ class GenerationService:
             self._require_privacy_pass = require_privacy_pass
         self._current_privacy_snapshot()
         self._store = SQLiteStore(database_path)
+        self._scene_service = SceneService(self._store)
         self._project_reference_imports_blocked = threading.Event()
         # Pair reference-import admission with publication failures and recovery.
         self._project_reference_import_lock = threading.Lock()
@@ -564,6 +568,153 @@ class GenerationService:
         )
 
     def _admit(
+        self,
+        idempotency_key: str,
+        request: GenerationRequest,
+        *,
+        max_attempts: int | None,
+        workload_demand: WorkloadDemand | None = None,
+    ) -> QueuedExecution:
+        """Resolve new Scene intent and reconcile matching accepted operations."""
+        key = _validate_idempotency_key(idempotency_key)
+        binding = request.scene_revision_binding
+        if binding is None:
+            return self._admit_canonical_request(
+                key,
+                request,
+                max_attempts=max_attempts,
+                workload_demand=workload_demand,
+            )
+
+        try:
+            replay = self.reconcile_scene_generation_operation(
+                binding.project_id,
+                key,
+                request,
+                max_attempts=max_attempts,
+                workload_demand=workload_demand,
+            )
+            if replay is not None:
+                return replay
+            if request.effective_scene_snapshot_json is not None:
+                raise InputValidationError(
+                    "effective Scene snapshots can only be replayed from an accepted receipt"
+                )
+        except (ScenePreviewStaleError, SceneConflictError):
+            replay = self.reconcile_scene_generation_operation(
+                binding.project_id,
+                key,
+                request,
+                max_attempts=max_attempts,
+                workload_demand=workload_demand,
+            )
+            if replay is not None:
+                return replay
+            raise
+
+        try:
+            resolved_request = self._resolve_scene_request(request)
+            return self._admit_canonical_request(
+                key,
+                resolved_request,
+                max_attempts=max_attempts,
+                workload_demand=workload_demand,
+            )
+        except (ScenePreviewStaleError, SceneConflictError, IdempotencyConflictError):
+            replay = self.reconcile_scene_generation_operation(
+                binding.project_id,
+                key,
+                request,
+                max_attempts=max_attempts,
+                workload_demand=workload_demand,
+            )
+            if replay is not None:
+                return replay
+            raise
+
+    def _resolve_scene_request(self, request: GenerationRequest) -> GenerationRequest:
+        """Build a server-authoritative request from its selected Scene preview."""
+        binding = request.scene_revision_binding
+        if binding is None:
+            return request
+        snapshot, prompt = self._scene_service.preview(
+            binding.project_id, binding.scene_id, binding.revision_id
+        )
+        if (
+            request.scene_preview_digest is not None
+            and request.scene_preview_digest != snapshot.snapshot_digest
+        ):
+            raise ScenePreviewStaleError(
+                "the selected Scene ancestry changed after its preview was produced"
+            )
+        authored_digest = request.authored_scene_intent_digest()
+        snapshot_json = json.dumps(
+            snapshot.to_dict(),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return replace(
+            request,
+            prompt=prompt,
+            scene_authored_intent_digest=authored_digest,
+            effective_scene_snapshot_json=snapshot_json,
+        )
+
+    @staticmethod
+    def _matching_scene_replay_request(
+        submitted: GenerationRequest,
+        stored: GenerationRequest,
+    ) -> GenerationRequest:
+        """Accept a receipt only for the same submitted preview and authored fields."""
+        try:
+            submitted_intent_digest = submitted.authored_scene_intent_digest()
+            stored_intent_digest = stored.authored_scene_intent_digest()
+        except InputValidationError as error:
+            raise IdempotencyConflictError(
+                "operation key receipt does not match the submitted Scene intent"
+            ) from error
+        if (
+            stored.effective_scene_snapshot_json is None
+            or stored.scene_authored_intent_digest is None
+            or stored.scene_authored_intent_digest != stored_intent_digest
+            or stored.scene_preview_digest != submitted.scene_preview_digest
+            or submitted_intent_digest != stored.scene_authored_intent_digest
+        ):
+            raise IdempotencyConflictError(
+                "operation key receipt does not match the submitted Scene intent"
+            )
+        return stored
+
+    def reconcile_scene_generation_operation(
+        self,
+        project_id: str,
+        operation_key: str,
+        request: GenerationRequest,
+        *,
+        max_attempts: int | None = None,
+        workload_demand: WorkloadDemand | None = None,
+    ) -> QueuedExecution | None:
+        """Replay an accepted Scene request without resolving current ancestry."""
+        key = _validate_idempotency_key(operation_key)
+        if request.scene_revision_binding is None:
+            return None
+        receipt = self.get_scene_generation_operation(project_id, key)
+        if receipt is None:
+            return None
+        request_record, _ = receipt
+        stored_request = self._matching_scene_replay_request(
+            request, request_record.request
+        )
+        return self._admit_canonical_request(
+            key,
+            stored_request,
+            max_attempts=max_attempts,
+            workload_demand=workload_demand,
+        )
+
+    def _admit_canonical_request(
         self,
         idempotency_key: str,
         request: GenerationRequest,

@@ -32,10 +32,12 @@ type Callbacks = {
     revision: SceneRevision,
     continuation: SceneSaveContinuation,
     createdAt: string,
+    previewDigest: string,
   ) => void;
   onContinuationSubmitted: (
     revision: SceneRevision,
     continuation: SceneSaveContinuation,
+    previewDigest: string,
   ) => Promise<void>;
 };
 
@@ -88,6 +90,7 @@ export function useSceneMutationRecovery(callbacks: Callbacks) {
         stored.has_generation_continuation === (stored.continuation !== null) &&
         body.character_id === revision.character_binding.character_id &&
         body.character_revision_id === revision.character_binding.revision_id &&
+        (body.parent_scene_id ?? null) === revision.parent_scene_id &&
         SCENE_FIELDS.every((key) => {
           const submitted = typeof body[key] === "string" && body[key].trim() === ""
             ? null
@@ -95,7 +98,7 @@ export function useSceneMutationRecovery(callbacks: Callbacks) {
           const saved = typeof revision[key] === "string" && revision[key].trim() === ""
             ? null
             : revision[key] ?? null;
-          return submitted === saved;
+          return submitted === saved && body[`${key}_state`] === revision[`${key}_state`];
         }) &&
         (marker.operation_kind === "create" ||
           body.expected_current_revision_id === revision.predecessor_revision_id)
@@ -103,6 +106,17 @@ export function useSceneMutationRecovery(callbacks: Callbacks) {
     } catch {
       return false;
     }
+  }
+
+  function sceneEnvelopeFromReceipt(
+    receipt: Extract<SceneOperationReceipt, { status: "committed" }>,
+  ): SceneEnvelope {
+    return {
+      scene: receipt.scene,
+      revision: receipt.revision,
+      compiled_prompt: receipt.compiled_prompt,
+      preview_digest: receipt.preview_digest,
+    };
   }
 
   async function acceptSceneMutation(
@@ -117,6 +131,7 @@ export function useSceneMutationRecovery(callbacks: Callbacks) {
       scene: envelope.scene,
       revision: envelope.revision,
       compiled_prompt: envelope.compiled_prompt,
+      preview_digest: envelope.preview_digest,
     };
     if (!receiptMatches(marker, receipt, stored)) {
       if (isCurrentProject) {
@@ -131,7 +146,12 @@ export function useSceneMutationRecovery(callbacks: Callbacks) {
     callbacks.onSceneSaved(envelope);
     callbacks.setMessage(`Saved Scene revision ${envelope.revision.revision_number}. Saving records intent; it does not accept an image.`);
     if (stored.continuation) {
-      callbacks.onContinuationPrepared(envelope.revision, stored.continuation, marker.created_at);
+      callbacks.onContinuationPrepared(
+        envelope.revision,
+        stored.continuation,
+        marker.created_at,
+        envelope.preview_digest,
+      );
     }
     clearSceneMutationOperation(marker);
     setSceneMutationMarker(null);
@@ -171,11 +191,11 @@ export function useSceneMutationRecovery(callbacks: Callbacks) {
           setSceneMutationRecoveryState("conflict");
           throw new Error("The server receipt does not match the submitted Scene save.");
         }
-        return acceptSceneMutation(marker, stored, {
-          scene: receipt.scene,
-          revision: receipt.revision,
-          compiled_prompt: receipt.compiled_prompt,
-        });
+        return acceptSceneMutation(
+          marker,
+          stored,
+          sceneEnvelopeFromReceipt(receipt),
+        );
       }
       if (cause instanceof SceneApiError && (cause.status === 409 || cause.status === 422)) {
         clearSceneMutationOperation(marker);
@@ -241,16 +261,13 @@ export function useSceneMutationRecovery(callbacks: Callbacks) {
           setError("The Scene operation receipt differs from the saved request. Do not replay it; reconcile the conflict.");
         } else {
           recoverySceneId = receipt.scene.scene_id;
-          recoveredEnvelope = {
-            scene: receipt.scene,
-            revision: receipt.revision,
-            compiled_prompt: receipt.compiled_prompt,
-          };
+          recoveredEnvelope = sceneEnvelopeFromReceipt(receipt);
           if (stored.continuation) {
             callbacksRef.current.onContinuationPrepared(
               receipt.revision,
               stored.continuation,
               marker.created_at,
+              recoveredEnvelope.preview_digest,
             );
           }
           clearSceneMutationOperation(marker);
@@ -282,7 +299,11 @@ export function useSceneMutationRecovery(callbacks: Callbacks) {
     try {
       const saved = await submitSceneMutation(sceneMutationMarker, stored);
       if (stored.continuation) {
-        await callbacksRef.current.onContinuationSubmitted(saved.revision, stored.continuation);
+        await callbacksRef.current.onContinuationSubmitted(
+          saved.revision,
+          stored.continuation,
+          saved.preview_digest,
+        );
       }
     } catch (cause) {
       callbacksRef.current.setError(cause instanceof Error ? cause.message : "Could not replay the exact Scene save.");
@@ -316,11 +337,11 @@ export function useSceneMutationRecovery(callbacks: Callbacks) {
         setError("The Scene operation receipt differs from the saved request. Do not replay it; reconcile the conflict.");
         return;
       }
-      await acceptSceneMutation(sceneMutationMarker, stored, {
-        scene: receipt.scene,
-        revision: receipt.revision,
-        compiled_prompt: receipt.compiled_prompt,
-      });
+      await acceptSceneMutation(
+        sceneMutationMarker,
+        stored,
+        sceneEnvelopeFromReceipt(receipt),
+      );
     } catch (cause) {
       setSceneMutationRecoveryState("check_failed");
       setError(cause instanceof Error ? cause.message : "Could not check the Scene save receipt.");
@@ -341,11 +362,7 @@ export function useSceneMutationRecovery(callbacks: Callbacks) {
         setError("The server receipt no longer matches this Scene operation marker.");
         return;
       }
-      const envelope = {
-        scene: receipt.scene,
-        revision: receipt.revision,
-        compiled_prompt: receipt.compiled_prompt,
-      };
+      const envelope = sceneEnvelopeFromReceipt(receipt);
       clearSceneMutationOperation(sceneMutationMarker);
       setSceneMutationMarker(null);
       setSceneMutationRecoveryState(null);

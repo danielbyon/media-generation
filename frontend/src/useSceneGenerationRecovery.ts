@@ -302,7 +302,9 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
       }
       if (cause instanceof SceneApiError && cause.status === 409) {
         setRecoveryState("conflict");
-        setError("The operation key was rejected because it conflicts with stored content. Reconcile before creating a new request.");
+        setError(cause.message.toLowerCase().includes("preview")
+          ? cause.message
+          : "The operation key was rejected because it conflicts with stored content. Reconcile before creating a new request.");
         return;
       }
       if (cause instanceof SceneApiError && cause.status === 422) {
@@ -320,6 +322,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
   function prepareGeneration(
     revision: SceneRevision,
     continuation: SceneSaveContinuation,
+    payload: SceneGenerationPayload,
     createdAt: string,
   ): void {
     const marker: SceneGenerationMarker = {
@@ -329,13 +332,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
       operation_key: continuation.operation_key,
       created_at: createdAt,
     };
-    const body = JSON.stringify({
-      scene_revision_id: revision.revision_id,
-      prompt_override: continuation.prompt_override,
-      seed: continuation.seed,
-      width: continuation.width,
-      height: continuation.height,
-    });
+    const body = JSON.stringify(payload);
     writeSceneGenerationOperation(marker, body);
     setOperationMarker(marker);
     setRecoveryState("replay");

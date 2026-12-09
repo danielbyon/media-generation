@@ -9,7 +9,7 @@ frontend; it is not a production server.
 
 Choose three owner-only paths that do not overlap: one for the application
 database, one for published media, and one for upload staging. Use a fresh
-schema-15 application database. Also identify the existing qualification
+schema-16 application database. Also identify the existing qualification
 database, media directory, and evidence directory. Supply all three protected
 paths to both web commands below. Each protected path must be absolute and
 already exist. The application resolves aliases and rejects path overlap or
@@ -181,15 +181,59 @@ responses contain bytes read and verified from one pinned file descriptor.
 Project references do not expose filesystem paths. Unknown API and media paths
 return errors instead of the frontend page.
 
+### Scene revisions and generation previews
+
+`POST /api/projects/{project_id}/scenes` and
+`POST /api/projects/{project_id}/scenes/{scene_id}/revisions` accept
+`parent_scene_id` and the structured fields `activity`, `location`, `camera`,
+`lighting`, and `mood`. Each field has a matching `*_state` value of `inherit`,
+`replace`, or `clear`. `inherit` resolves the nearest ancestor value,
+`replace` uses the value saved on the revision, and `clear` stops inheritance
+with no value. If a state is omitted, a null field defaults to `inherit` and a
+field with a value defaults to `replace`. Parent Scene IDs belong to the same
+Project. Setting `parent_scene_id` to null makes the revision a root. The
+mutation validates the proposed current hierarchy before commit, with cycle
+detection based on stable Scene IDs.
+
+Scene list and detail responses, individual revision reads, and scene save
+receipts include `compiled_prompt` and `preview_digest`. The digest is
+calculated from the selected revision's resolved fields and ancestry
+provenance, including the current heads of ancestor Scenes. A parent or
+ancestor revision change can make a prior preview stale. Preview and new
+generation admission validate the selected revision's actual ancestry,
+including historical revisions submitted after the hierarchy changes.
+
+The browser sends the preview's `preview_digest` with its generation request.
+The HTTP field remains optional for compatibility, but clients should send it
+to bind the request to the preview they reviewed. A supplied digest that no
+longer matches the resolved ancestry is rejected before queueing. The server
+stores the resolved fields, selected SceneRevision and CharacterRevision
+binding, ancestry revision identities and digests, and each field's source in
+the accepted request's immutable effective snapshot. The preview response
+includes `preview_digest`; the snapshot is stored with the accepted request.
+Operation receipts identify the accepted request by `request_digest` and retain
+the existing execution provenance projection. Replays use the stored snapshot
+without resolving current ancestry.
+
+An optional `prompt_override` is preserved exactly and replaces the compiled
+prompt for that request. Structured lock checks apply to effective Scene
+fields; arbitrary prompt text is not parsed. See
+[`ADR 0009`](../adr/0009-character-profiles-and-revisions.md) for the D01 lock
+contract.
+
 Scene generation POSTs return HTTP 202 once the request and its exact prompt,
 revision, and ordered reference bindings are durably admitted. That receipt
 does not mean inference succeeded. The browser polls the authenticated
 `/api/projects/${project_id}/generation-operations/${operation_key}` endpoint
 while the request remains dispatchable. It stops polling for blocked, ambiguous,
 or attention-required outcomes and retains the operation key, request ID, job
-ID, and request digest in its local recovery marker. The marker contains no
-prompt or payload. The owner can check the receipt again after correcting the
-runtime or reconciling the execution. Polling also pauses when the session
+ID, and request digest in its local recovery marker. A separate session-scoped
+record preserves the original submission body, including its preview digest
+and authored inputs. After an ambiguous response, the browser checks the
+operation receipt or replays that exact submission with the same operation key;
+it does not refresh the preview and submit changed intent. The owner can check
+the receipt again after correcting the runtime or reconciling the execution.
+Polling also pauses when the session
 expires or a different Project or Scene is selected; it resumes after sign-in
 or return to the matching Scene. Only a verified terminal artifact is available
 from the authenticated image endpoint, which uses private no-store caching.

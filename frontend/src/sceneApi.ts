@@ -9,6 +9,8 @@ export type SceneFields = {
   mood: string;
 };
 
+export type SceneFieldState = "inherit" | "replace" | "clear";
+
 export type Scene = {
   scene_id: string;
   project_id: string;
@@ -22,11 +24,17 @@ export type SceneRevision = {
   camera: string | null;
   lighting: string | null;
   mood: string | null;
+  activity_state: SceneFieldState;
+  location_state: SceneFieldState;
+  camera_state: SceneFieldState;
+  lighting_state: SceneFieldState;
+  mood_state: SceneFieldState;
   revision_id: string;
   scene_id: string;
   project_id: string;
   revision_number: number;
   predecessor_revision_id: string | null;
+  parent_scene_id: string | null;
   character_binding: {
     project_id: string;
     character_id: string;
@@ -41,15 +49,18 @@ export type SceneEnvelope = {
   scene: Scene;
   revision: SceneRevision;
   compiled_prompt: string;
+  preview_digest: string;
 };
 
 export type SceneRevisionEnvelope = {
   revision: SceneRevision;
   compiled_prompt: string;
+  preview_digest: string;
 };
 
 export type SceneGenerationPayload = {
   scene_revision_id: string;
+  preview_digest: string;
   prompt_override: string | null;
   seed: number | null;
   width: number;
@@ -134,6 +145,7 @@ export type SceneOperationReceipt =
       scene: Scene;
       revision: SceneRevision;
       compiled_prompt: string;
+      preview_digest: string;
     };
 
 export type SceneRuntimeInfo = {
@@ -215,6 +227,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isPreviewDigest(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
 async function requestJson(path: string, init: RequestInit = {}): Promise<unknown> {
   const response = await fetch(path, { credentials: "same-origin", ...init });
   if (!response.ok) {
@@ -283,12 +299,17 @@ export async function getSceneRevision(
   const value = await requestJson(
     `/api/projects/${encodeURIComponent(projectId)}/scenes/${encodeURIComponent(sceneId)}/revisions/${encodeURIComponent(revisionId)}`,
   );
-  if (!isRecord(value) || typeof value.compiled_prompt !== "string") {
+  if (
+    !isRecord(value) ||
+    typeof value.compiled_prompt !== "string" ||
+    !isPreviewDigest(value.preview_digest)
+  ) {
     throw new Error("The server returned an invalid Scene revision.");
   }
   return {
     revision: unwrapSceneRevision(value.revision),
     compiled_prompt: value.compiled_prompt,
+    preview_digest: value.preview_digest,
   };
 }
 
@@ -335,13 +356,15 @@ export async function getSceneOperation(
   if (value.status === "absent") return { status: "absent" };
   if (
     value.status !== "committed" ||
-    typeof value.compiled_prompt !== "string"
+    typeof value.compiled_prompt !== "string" ||
+    !isPreviewDigest(value.preview_digest)
   ) throw new Error("The server returned an invalid Scene operation receipt.");
   return {
     status: "committed",
     scene: unwrapScene(value.scene),
     revision: unwrapSceneRevision(value.revision),
     compiled_prompt: value.compiled_prompt,
+    preview_digest: value.preview_digest,
   };
 }
 
@@ -921,7 +944,11 @@ function payloadStorageKey(marker: SceneGenerationMarker): string {
 }
 
 function unwrapSceneEnvelope(value: unknown): SceneEnvelope {
-  if (!isRecord(value) || typeof value.compiled_prompt !== "string") {
+  if (
+    !isRecord(value) ||
+    typeof value.compiled_prompt !== "string" ||
+    !isPreviewDigest(value.preview_digest)
+  ) {
     throw new Error("The server returned an invalid Scene.");
   }
   const scene = unwrapScene(value.scene);
@@ -929,6 +956,7 @@ function unwrapSceneEnvelope(value: unknown): SceneEnvelope {
     scene,
     revision: unwrapSceneRevision(value.revision),
     compiled_prompt: value.compiled_prompt,
+    preview_digest: value.preview_digest,
   };
 }
 
@@ -964,5 +992,16 @@ function unwrapSceneRevision(value: unknown): SceneRevision {
     character_binding: value.character_binding as SceneRevision["character_binding"],
     predecessor_revision_id:
       typeof value.predecessor_revision_id === "string" ? value.predecessor_revision_id : null,
+    parent_scene_id: typeof value.parent_scene_id === "string" ? value.parent_scene_id : null,
+    activity_state: sceneFieldState(value.activity_state, value.activity),
+    location_state: sceneFieldState(value.location_state, value.location),
+    camera_state: sceneFieldState(value.camera_state, value.camera),
+    lighting_state: sceneFieldState(value.lighting_state, value.lighting),
+    mood_state: sceneFieldState(value.mood_state, value.mood),
   };
+}
+
+function sceneFieldState(value: unknown, fieldValue: unknown): SceneFieldState {
+  if (value === "inherit" || value === "replace" || value === "clear") return value;
+  return typeof fieldValue === "string" ? "replace" : "inherit";
 }

@@ -57,6 +57,7 @@ from .errors import (
     GenerationError,
     IdempotencyConflictError,
     PrivacyComplianceError,
+    ScenePreviewStaleError,
     UnsupportedCapabilityError,
 )
 from .service import (
@@ -200,6 +201,12 @@ class _SceneFieldsBody(BaseModel):
     camera: str | None = Field(default=None, max_length=4000)
     lighting: str | None = Field(default=None, max_length=4000)
     mood: str | None = Field(default=None, max_length=4000)
+    parent_scene_id: str | None = Field(default=None, min_length=1, max_length=200)
+    activity_state: Literal["inherit", "replace", "clear"] | None = None
+    location_state: Literal["inherit", "replace", "clear"] | None = None
+    camera_state: Literal["inherit", "replace", "clear"] | None = None
+    lighting_state: Literal["inherit", "replace", "clear"] | None = None
+    mood_state: Literal["inherit", "replace", "clear"] | None = None
 
     @field_validator("activity", "location", "camera", "lighting", "mood")
     @classmethod
@@ -219,6 +226,7 @@ class _SceneGenerationBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     scene_revision_id: str = Field(min_length=1, max_length=200)
+    preview_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     prompt_override: str | None = Field(default=None, max_length=48_000)
     seed: StrictInt | None = None
     width: StrictInt = Field(default=64, ge=1, le=8192)
@@ -770,6 +778,17 @@ def _scene_generation_response(
         "width": request.width,
         "height": request.height,
     }
+
+
+def _scene_preview_fields(
+    scene_profiles: SceneService,
+    project_id: str,
+    scene_id: str,
+    revision_id: str,
+) -> dict[str, object]:
+    """Return prompt text and the digest binding it to resolved ancestry."""
+    snapshot, prompt = scene_profiles.preview(project_id, scene_id, revision_id)
+    return {"compiled_prompt": prompt, "preview_digest": snapshot.snapshot_digest}
 
 
 def create_app(
@@ -1639,8 +1658,8 @@ def create_app(
                 {
                     "scene": scene.to_dict(),
                     "revision": revision.to_dict(),
-                    "compiled_prompt": scene_profiles.compile_prompt(
-                        project_id, scene.scene_id, revision.revision_id
+                    **_scene_preview_fields(
+                        scene_profiles, project_id, scene.scene_id, revision.revision_id
                     ),
                 }
             )
@@ -1666,6 +1685,12 @@ def create_app(
             camera=body.camera,
             lighting=body.lighting,
             mood=body.mood,
+            parent_scene_id=body.parent_scene_id,
+            activity_state=body.activity_state,
+            location_state=body.location_state,
+            camera_state=body.camera_state,
+            lighting_state=body.lighting_state,
+            mood_state=body.mood_state,
         )
         scene = scene_profiles.get_scene(project_id, revision.scene_id)
         return JSONResponse(
@@ -1673,8 +1698,8 @@ def create_app(
             content={
                 "scene": scene.to_dict(),
                 "revision": revision.to_dict(),
-                "compiled_prompt": scene_profiles.compile_prompt(
-                    project_id, revision.scene_id, revision.revision_id
+                **_scene_preview_fields(
+                    scene_profiles, project_id, revision.scene_id, revision.revision_id
                 ),
             },
         )
@@ -1692,8 +1717,8 @@ def create_app(
         return {
             "scene": scene.to_dict(),
             "revision": revision.to_dict(),
-            "compiled_prompt": scene_profiles.compile_prompt(
-                project_id, scene_id, revision.revision_id
+        **_scene_preview_fields(
+            scene_profiles, project_id, scene_id, revision.revision_id
             ),
         }
 
@@ -1720,8 +1745,8 @@ def create_app(
         revision = scene_profiles.get_revision(project_id, scene_id, revision_id)
         return {
             "revision": revision.to_dict(),
-            "compiled_prompt": scene_profiles.compile_prompt(
-                project_id, scene_id, revision_id
+        **_scene_preview_fields(
+            scene_profiles, project_id, scene_id, revision_id
             ),
         }
 
@@ -1750,6 +1775,12 @@ def create_app(
             camera=body.camera,
             lighting=body.lighting,
             mood=body.mood,
+        parent_scene_id=body.parent_scene_id,
+        activity_state=body.activity_state,
+        location_state=body.location_state,
+        camera_state=body.camera_state,
+        lighting_state=body.lighting_state,
+        mood_state=body.mood_state,
         )
         scene = scene_profiles.get_scene(project_id, scene_id)
         return JSONResponse(
@@ -1757,8 +1788,8 @@ def create_app(
             content={
                 "scene": scene.to_dict(),
                 "revision": revision.to_dict(),
-                "compiled_prompt": scene_profiles.compile_prompt(
-                    project_id, scene_id, revision.revision_id
+            **_scene_preview_fields(
+                scene_profiles, project_id, scene_id, revision.revision_id
                 ),
             },
         )
@@ -1777,8 +1808,8 @@ def create_app(
             "status": "committed",
             "scene": scene_profiles.get_scene(project_id, revision.scene_id).to_dict(),
             "revision": revision.to_dict(),
-            "compiled_prompt": scene_profiles.compile_prompt(
-                project_id, revision.scene_id, revision.revision_id
+    **_scene_preview_fields(
+        scene_profiles, project_id, revision.scene_id, revision.revision_id
             ),
         }
 
@@ -1855,11 +1886,8 @@ def create_app(
             character_binding.character_id,
             character_binding.revision_id,
         )
-        compiled_prompt = scene_profiles.compile_prompt(
-            project_id, scene_id, revision.revision_id
-        )
         request = GenerationRequest(
-            compiled_prompt,
+            "Scene prompt pending server resolution",
             seed=body.seed,
             width=body.width,
             height=body.height,
@@ -1882,6 +1910,7 @@ def create_app(
                 revision.revision_id,
                 revision.snapshot_digest,
             ),
+            scene_preview_digest=body.preview_digest,
         )
         try:
             submission = await run_in_threadpool(
@@ -1892,51 +1921,57 @@ def create_app(
             )
             worker_wakeup.set()
         except GenerationError as error:
-            if isinstance(error, IdempotencyConflictError):
-                raise HTTPException(
-                    status_code=409,
-                    detail="operation key conflicts with stored request content",
-                ) from error
-            receipt = await run_in_threadpool(
-                service.get_scene_generation_operation,
-                project_id,
-                operation_key,
-            )
-            if receipt is not None:
+            try:
+                reconciled = await run_in_threadpool(
+                    service.reconcile_scene_generation_operation,
+                    project_id,
+                    operation_key,
+                    request,
+                    workload_demand=workload_demand,
+                )
+            except GenerationError as reconciliation_error:
+                error = reconciliation_error
+                reconciled = None
+            if reconciled is not None:
+                receipt = await run_in_threadpool(
+                    service.get_scene_generation_operation,
+                    project_id,
+                    operation_key,
+                )
+                if receipt is None:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="generation receipt could not be reconciled",
+                    ) from error
                 request_record, job = receipt
-                if (
-                    request_record.request_digest == request.digest()
-                    and request_record.request.digest() == request.digest()
-                    and request_record.request.scene_revision_binding
-                    == request.scene_revision_binding
-                ):
-                    worker_wakeup.set()
-                    _, dispatch_status = await run_in_threadpool(
-                        scene_generation_dispatch_status,
-                        job.job_id,
-                        job.execution_status or job.status,
-                    )
-                    execution_provenance = await run_in_threadpool(
-                        service.get_scene_generation_provenance,
-                        job.job_id,
-                    )
-                    receipt_body = await run_in_threadpool(
-                        scene_generation_receipt,
-                        request_record.request,
-                        operation_key=operation_key,
-                        request_id=request_record.request_id,
-                        job_id=job.job_id,
-                        dispatch_status=dispatch_status,
-                        worker_status=scene_worker_status(),
-                        execution_provenance=execution_provenance,
-                    )
-                    return JSONResponse(
-                        status_code=202,
-                        content=receipt_body,
-                    )
+                worker_wakeup.set()
+                _, dispatch_status = await run_in_threadpool(
+                    scene_generation_dispatch_status,
+                    job.job_id,
+                    job.execution_status or job.status,
+                )
+                execution_provenance = await run_in_threadpool(
+                    service.get_scene_generation_provenance,
+                    job.job_id,
+                )
+                receipt_body = await run_in_threadpool(
+                    scene_generation_receipt,
+                    request_record.request,
+                    operation_key=operation_key,
+                    request_id=request_record.request_id,
+                    job_id=job.job_id,
+                    dispatch_status=dispatch_status,
+                    worker_status=scene_worker_status(),
+                    execution_provenance=execution_provenance,
+                )
+                return JSONResponse(
+                    status_code=202,
+                    content=receipt_body,
+                )
+            if isinstance(error, (IdempotencyConflictError, ScenePreviewStaleError)):
                 raise HTTPException(
                     status_code=409,
-                    detail="operation key receipt does not match the submitted request",
+                    detail="Scene preview or operation key conflicts with accepted intent",
                 ) from error
             if isinstance(
                 error,
@@ -1958,12 +1993,23 @@ def create_app(
             service.get_scene_generation_provenance,
             submission.job_id,
         )
+        accepted_receipt = await run_in_threadpool(
+            service.get_scene_generation_operation,
+            project_id,
+            operation_key,
+        )
+        if accepted_receipt is None:
+            raise HTTPException(
+                status_code=503,
+                detail="generation receipt could not be reconciled",
+            )
+        request_record, accepted_job = accepted_receipt
         receipt_body = await run_in_threadpool(
             scene_generation_receipt,
-            request,
+            request_record.request,
             operation_key=operation_key,
-            request_id=submission.request_id,
-            job_id=submission.job_id,
+            request_id=request_record.request_id,
+            job_id=accepted_job.job_id,
             dispatch_status=dispatch_status,
             worker_status=scene_worker_status(),
             execution_provenance=execution_provenance,

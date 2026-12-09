@@ -356,7 +356,7 @@ def test_historical_source_role_round_trips_and_stays_immutable(tmp_path) -> Non
     assert [reference.role for reference in loaded.references] == ["source", "reference"]
     assert loaded.snapshot_digest == revision.snapshot_digest
     with sqlite3.connect(service.database_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 16
     with store._connection(transaction=True) as connection:
         with pytest.raises(sqlite3.IntegrityError, match="character revision references are immutable"):
             connection.execute(

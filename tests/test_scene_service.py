@@ -2,7 +2,14 @@ from __future__ import annotations
 
 import pytest
 
-from media_generation.scenes import SceneOperationConflictError
+from media_generation.character_service import CharacterProfileService
+from media_generation.characters import CharacterAttribute
+from media_generation.scenes import (
+    SceneFieldState,
+    SceneHierarchyCycleError,
+    SceneLockedFieldConflictError,
+    SceneOperationConflictError,
+)
 from media_generation.scene_service import SceneService
 from test_scene_store import PROJECT_ID, _store
 
@@ -87,3 +94,176 @@ def test_save_revision_uses_explicit_head_and_character_revision(tmp_path) -> No
     assert second.predecessor_revision_id == first.revision_id
     assert store.get_scene(PROJECT_ID, first.scene_id).current_revision_id == second.revision_id
     assert store.list_scene_revisions(PROJECT_ID, first.scene_id) == (first, second)
+
+
+def test_effective_scene_resolves_field_states_and_records_provenance(tmp_path) -> None:
+    store, character = _store(tmp_path)
+    scenes = SceneService(store)
+    parent = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="parent-create",
+        activity="walking",
+        location="Forest",
+    )
+    child = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="child-create",
+        parent_scene_id=parent.scene_id,
+        activity="running",
+        location_state=SceneFieldState.CLEAR,
+    )
+
+    snapshot = scenes.resolve_effective_scene(PROJECT_ID, child.revision_id)
+    payload = snapshot.to_dict()
+
+    assert payload["activity"] == "running"
+    assert payload["location"] is None
+    assert payload["field_sources"]["activity"] == child.revision_id
+    assert payload["field_sources"]["location"] == child.revision_id
+    assert [item["revision_id"] for item in payload["contributing_revisions"]] == [
+        child.revision_id,
+        parent.revision_id,
+    ]
+    stored = store.get_scene_revision(PROJECT_ID, child.scene_id, child.revision_id)
+    assert stored.parent_scene_id == parent.scene_id
+    assert stored.location_state is SceneFieldState.CLEAR
+
+
+def test_locked_scene_field_uses_exact_casefolded_key_and_allows_optional_clear(tmp_path) -> None:
+    store, character = _store(tmp_path)
+    characters = CharacterProfileService(
+        store,
+        project_reference_artifacts=lambda _project_id: (),
+        get_project_reference_image=lambda _project_id, _artifact_id: None,
+    )
+    locked = characters.revise_character(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        expected_current_revision_id=character.revision_id,
+        attributes=(
+            CharacterAttribute("species", "fox"),
+            CharacterAttribute("LOCATION", "Forest", locked=True),
+            CharacterAttribute("mood", "cheerful", locked=False),
+            CharacterAttribute("location.temperature", "warm", locked=True),
+        ),
+        references=(),
+        operation_key="lock-location",
+    )
+    scenes = SceneService(store)
+    matching = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=locked.revision_id,
+        operation_key="locked-location-match",
+        location="Forest",
+        mood="somber",
+    )
+    assert scenes.resolve_effective_scene(PROJECT_ID, matching.revision_id).location == "Forest"
+    assert scenes.resolve_effective_scene(PROJECT_ID, matching.revision_id).mood == "somber"
+
+    parent = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=locked.revision_id,
+        operation_key="locked-parent",
+        location="Beach",
+    )
+
+    with pytest.raises(SceneLockedFieldConflictError):
+        scenes.resolve_effective_scene(PROJECT_ID, parent.revision_id)
+
+    cleared = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=locked.revision_id,
+        operation_key="locked-clear",
+        parent_scene_id=parent.scene_id,
+        location_state=SceneFieldState.CLEAR,
+    )
+    assert scenes.resolve_effective_scene(PROJECT_ID, cleared.revision_id).location is None
+
+    relaxed = characters.revise_character(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        expected_current_revision_id=locked.revision_id,
+        attributes=(
+            CharacterAttribute("species", "fox"),
+            CharacterAttribute("LOCATION", "Forest", locked=False),
+            CharacterAttribute("mood", "cheerful", locked=False),
+            CharacterAttribute("location.temperature", "warm", locked=True),
+        ),
+        references=(),
+        operation_key="relax-location-lock",
+    )
+    relaxed_scene = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=relaxed.revision_id,
+        operation_key="relaxed-location-scene",
+        location="Beach",
+    )
+    assert relaxed.revision_id != locked.revision_id
+    assert scenes.resolve_effective_scene(PROJECT_ID, relaxed_scene.revision_id).location == "Beach"
+    with pytest.raises(SceneLockedFieldConflictError):
+        scenes.resolve_effective_scene(PROJECT_ID, parent.revision_id)
+
+
+def test_current_hierarchy_validation_allows_valid_edit_but_rejects_old_cycle_on_resolve(
+    tmp_path,
+) -> None:
+    store, character = _store(tmp_path)
+    scenes = SceneService(store)
+    scene_b = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="scene-b-create",
+    )
+    scene_a = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="scene-a-create",
+        parent_scene_id=scene_b.scene_id,
+    )
+
+    with pytest.raises(SceneHierarchyCycleError):
+        scenes.save_revision(
+            project_id=PROJECT_ID,
+            scene_id=scene_b.scene_id,
+            expected_current_revision_id=scene_b.revision_id,
+            character_id=character.character_id,
+            character_revision_id=character.revision_id,
+            operation_key="scene-b-cycle",
+            parent_scene_id=scene_a.scene_id,
+        )
+
+    scene_a_without_parent = scenes.save_revision(
+        project_id=PROJECT_ID,
+        scene_id=scene_a.scene_id,
+        expected_current_revision_id=scene_a.revision_id,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="scene-a-unlink",
+        parent_scene_id=None,
+    )
+    scene_b_with_parent = scenes.save_revision(
+        project_id=PROJECT_ID,
+        scene_id=scene_b.scene_id,
+        expected_current_revision_id=scene_b.revision_id,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="scene-b-link",
+        parent_scene_id=scene_a.scene_id,
+    )
+
+    assert scenes.resolve_effective_scene(PROJECT_ID, scene_a_without_parent.revision_id)
+    assert store.get_scene(PROJECT_ID, scene_b.scene_id).current_revision_id == (
+        scene_b_with_parent.revision_id
+    )
+    with pytest.raises(SceneHierarchyCycleError):
+        scenes.resolve_effective_scene(PROJECT_ID, scene_a.revision_id)

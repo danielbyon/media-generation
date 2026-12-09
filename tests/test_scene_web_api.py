@@ -8,9 +8,15 @@ from uuid import uuid4
 import pytest
 import media_generation.web as web
 from media_generation.adapters import DeterministicCpuAdapter
-from media_generation.domain import GenerationRequest
+from media_generation.domain import (
+    CharacterRevisionBinding,
+    GenerationRequest,
+    SceneRevisionBinding,
+)
 from media_generation.errors import BackendEvidenceError, GenerationError
+from media_generation.scene_service import SceneService
 from media_generation.service import GenerationService
+from media_generation.scenes import SceneFieldState
 from media_generation.store import SQLiteStore
 from test_web_api import ORIGIN, _client, _login, _png_bytes
 
@@ -198,8 +204,9 @@ def test_generation_receipt_recovers_when_enqueue_raises_after_durable_admission
             max_attempts=max_attempts,
             workload_demand=workload_demand,
         )
+        saved_request = service._store.get_request(submission.request_id)
         persisted_admissions.append(
-            (operation_key, request.digest(), submission)
+            (operation_key, saved_request.request_digest, submission)
         )
         raise GenerationError("simulated acknowledgment loss after admission")
 
@@ -277,6 +284,147 @@ def test_generation_receipt_recovers_when_enqueue_raises_after_durable_admission
         assert history.json()[0]["request_id"] == receipt["request_id"]
         assert history.json()[0]["job_id"] == receipt["job_id"]
         assert len(history.json()[0]["execution_provenance"]["attempts"]) == 1
+
+
+@pytest.mark.parametrize("entrypoint", ["direct", "http"])
+def test_stale_scene_preview_race_reconciles_matching_operation(
+    tmp_path, monkeypatch, entrypoint: str
+) -> None:
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        project, character_document = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        service = client.app.state.service
+        character_summary = character_document["character"]
+        character = service._store.get_character_revision(
+            project_id,
+            character_summary["character_id"],
+            character_document["revision"]["revision_id"],
+        )
+        scenes = SceneService(service._store)
+        parent = scenes.create_scene(
+            project_id=project_id,
+            character_id=character.character_id,
+            character_revision_id=character.revision_id,
+            operation_key=f"{uuid4()}-parent-create",
+            activity="walking",
+        )
+        child = scenes.create_scene(
+            project_id=project_id,
+            character_id=character.character_id,
+            character_revision_id=character.revision_id,
+            operation_key=f"{uuid4()}-child-create",
+            parent_scene_id=parent.scene_id,
+            activity_state=SceneFieldState.INHERIT,
+        )
+        preview, compiled_prompt = scenes.preview(project_id, child.scene_id, child.revision_id)
+        operation_key = str(uuid4())
+        prompt_override = "preserve this exact caller prompt"
+        submitted_body = {
+            "scene_revision_id": child.revision_id,
+            "preview_digest": preview.snapshot_digest,
+            "prompt_override": prompt_override,
+            "seed": 71,
+        }
+        submitted_request = GenerationRequest(
+            "caller prompt is resolved from the selected Scene",
+            seed=71,
+            reference_ids=tuple(item.artifact_id for item in character.references),
+            reference_roles=tuple(item.role for item in character.references),
+            character_binding=CharacterRevisionBinding(
+                project_id,
+                character.character_id,
+                character.revision_id,
+                character.snapshot_digest,
+            ),
+            prompt_override=prompt_override,
+            scene_revision_binding=SceneRevisionBinding(
+                project_id,
+                child.scene_id,
+                child.revision_id,
+                child.snapshot_digest,
+            ),
+            scene_preview_digest=preview.snapshot_digest,
+        )
+        endpoint = (
+            f"/api/projects/{project_id}/scenes/{child.scene_id}/generations"
+        )
+        entered_resolution = threading.Event()
+        release_resolution = threading.Event()
+        first_call_lock = threading.Lock()
+        first_call = True
+        original_resolve = GenerationService._resolve_scene_request
+
+        def pause_first_resolution(service_instance, request):
+            nonlocal first_call
+            with first_call_lock:
+                pause = first_call
+                first_call = False
+            if pause:
+                entered_resolution.set()
+                if not release_resolution.wait(timeout=5):
+                    raise TimeoutError("the controlled Scene resolution was not released")
+            return original_resolve(service_instance, request)
+
+        monkeypatch.setattr(
+            GenerationService, "_resolve_scene_request", pause_first_resolution
+        )
+
+        def submit_original_intent():
+            if entrypoint == "direct":
+                return service.enqueue(operation_key, submitted_request)
+            return client.post(
+                endpoint,
+                headers={**headers, "Idempotency-Key": operation_key},
+                json=submitted_body,
+            )
+
+        def assert_accepted(result):
+            if entrypoint == "direct":
+                return result.request_id, result.job_id
+            assert result.status_code == 202
+            receipt = result.json()
+            return receipt["request_id"], receipt["job_id"]
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as workers:
+                first = workers.submit(submit_original_intent)
+                assert entered_resolution.wait(timeout=3)
+                accepted = submit_original_intent()
+                accepted_ids = assert_accepted(accepted)
+                revised_parent = scenes.save_revision(
+                    project_id=project_id,
+                    scene_id=parent.scene_id,
+                    expected_current_revision_id=parent.revision_id,
+                    character_id=character.character_id,
+                    character_revision_id=character.revision_id,
+                    operation_key=f"{operation_key}-parent-revision",
+                    activity="walking",
+                )
+                assert revised_parent.revision_id != parent.revision_id
+                revised_preview, revised_prompt = scenes.preview(
+                    project_id, child.scene_id, child.revision_id
+                )
+                assert revised_prompt == compiled_prompt
+                assert revised_preview.snapshot_digest != preview.snapshot_digest
+                release_resolution.set()
+                recovered = first.result(timeout=5)
+        finally:
+            release_resolution.set()
+
+        assert assert_accepted(recovered) == accepted_ids
+        receipt = service.get_scene_generation_operation(project_id, operation_key)
+        assert receipt is not None
+        request_record, job = receipt
+        snapshot = request_record.request.effective_scene_snapshot
+        assert snapshot is not None
+        assert snapshot["activity"] == "walking"
+        assert snapshot["contributing_revisions"][1]["revision_id"] == parent.revision_id
+        assert request_record.request.scene_preview_digest == preview.snapshot_digest
+        assert request_record.request.effective_prompt == prompt_override
+        assert job.resolved_prompt == prompt_override
+        assert len(service._store.list_scene_generations(project_id, child.scene_id)) == 1
 
 
 @pytest.mark.parametrize(

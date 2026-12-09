@@ -7,8 +7,19 @@ import hashlib
 import json
 from uuid import uuid4
 
+from .characters import CharacterRevision
 from .domain import CharacterRevisionBinding, InputValidationError
-from .scenes import Scene, SceneRevision, compile_scene_prompt, scene_revision_digest
+from .scenes import (
+    EffectiveSceneSnapshot,
+    Scene,
+    SceneFieldState,
+    SceneLockedFieldConflictError,
+    SceneRevision,
+    SceneNotFoundError,
+    build_effective_scene_snapshot,
+    compile_scene_prompt,
+    scene_revision_digest,
+)
 from .store import SQLiteStore
 
 
@@ -23,6 +34,14 @@ def _normalize_descriptor(value: str | None) -> str | None:
     return value
 
 
+def _effective_state(
+    state: SceneFieldState | str | None, value: str | None
+) -> SceneFieldState:
+    if state is None:
+        return SceneFieldState.REPLACE if value is not None else SceneFieldState.INHERIT
+    return SceneFieldState(state)
+
+
 def _mutation_digest(
     *,
     operation_kind: str,
@@ -35,6 +54,12 @@ def _mutation_digest(
     camera: str | None,
     lighting: str | None,
     mood: str | None,
+    parent_scene_id: str | None,
+    activity_state: SceneFieldState | str | None,
+    location_state: SceneFieldState | str | None,
+    camera_state: SceneFieldState | str | None,
+    lighting_state: SceneFieldState | str | None,
+    mood_state: SceneFieldState | str | None,
 ) -> str:
     payload = {
         "operation_kind": operation_kind,
@@ -42,11 +67,19 @@ def _mutation_digest(
         "scene_id": scene_id,
         "expected_current_revision_id": expected_current_revision_id,
         "character_binding": character_binding.to_dict(),
+        "parent_scene_id": parent_scene_id,
         "activity": activity,
         "location": location,
         "camera": camera,
         "lighting": lighting,
         "mood": mood,
+        "field_states": {
+            "activity": _effective_state(activity_state, activity).value,
+            "location": _effective_state(location_state, location).value,
+            "camera": _effective_state(camera_state, camera).value,
+            "lighting": _effective_state(lighting_state, lighting).value,
+            "mood": _effective_state(mood_state, mood).value,
+        },
     }
     encoded = json.dumps(
         payload,
@@ -109,6 +142,12 @@ class SceneService:
         camera: str | None = None,
         lighting: str | None = None,
         mood: str | None = None,
+        parent_scene_id: str | None = None,
+        activity_state: SceneFieldState | str | None = None,
+        location_state: SceneFieldState | str | None = None,
+        camera_state: SceneFieldState | str | None = None,
+        lighting_state: SceneFieldState | str | None = None,
+        mood_state: SceneFieldState | str | None = None,
     ) -> SceneRevision:
         """Create a Scene with its first saved structured revision."""
         operation_key = _validate_operation_key(operation_key)
@@ -136,6 +175,12 @@ class SceneService:
             camera=camera,
             lighting=lighting,
             mood=mood,
+            parent_scene_id=parent_scene_id,
+            activity_state=activity_state,
+            location_state=location_state,
+            camera_state=camera_state,
+            lighting_state=lighting_state,
+            mood_state=mood_state,
         )
         scene_id = f"scene_{uuid4().hex}"
         revision = self._build_revision(
@@ -153,6 +198,12 @@ class SceneService:
             camera=camera,
             lighting=lighting,
             mood=mood,
+            parent_scene_id=parent_scene_id,
+            activity_state=activity_state,
+            location_state=location_state,
+            camera_state=camera_state,
+            lighting_state=lighting_state,
+            mood_state=mood_state,
         )
         scene = Scene(scene_id, project_id, revision.created_at, revision.revision_id)
         return self._store.create_scene(project_id, scene, revision)
@@ -171,6 +222,12 @@ class SceneService:
         camera: str | None = None,
         lighting: str | None = None,
         mood: str | None = None,
+        parent_scene_id: str | None = None,
+        activity_state: SceneFieldState | str | None = None,
+        location_state: SceneFieldState | str | None = None,
+        camera_state: SceneFieldState | str | None = None,
+        lighting_state: SceneFieldState | str | None = None,
+        mood_state: SceneFieldState | str | None = None,
     ) -> SceneRevision:
         """Append a revision from editor fields and an explicitly selected pin."""
         operation_key = _validate_operation_key(operation_key)
@@ -201,6 +258,12 @@ class SceneService:
             camera=camera,
             lighting=lighting,
             mood=mood,
+            parent_scene_id=parent_scene_id,
+            activity_state=activity_state,
+            location_state=location_state,
+            camera_state=camera_state,
+            lighting_state=lighting_state,
+            mood_state=mood_state,
         )
         revision = self._build_revision(
             scene_id=scene_id,
@@ -217,23 +280,74 @@ class SceneService:
             camera=camera,
             lighting=lighting,
             mood=mood,
+            parent_scene_id=parent_scene_id,
+            activity_state=activity_state,
+            location_state=location_state,
+            camera_state=camera_state,
+            lighting_state=lighting_state,
+            mood_state=mood_state,
         )
         return self._store.append_scene_revision(
             project_id, scene_id, expected_current_revision_id, revision
         )
 
-    def compile_prompt(
-        self, project_id: str, scene_id: str, revision_id: str
-    ) -> str:
-        """Compile model-facing text from the selected saved revision pair."""
-        scene_revision = self._store.get_scene_revision(
-            project_id, scene_id, revision_id
+    def resolve_effective_scene(
+        self, project_id: str, scene_revision_id: str
+    ) -> EffectiveSceneSnapshot:
+        """Resolve one saved revision through the current selected ancestry."""
+        ancestry = self._store.get_scene_revision_ancestry(project_id, scene_revision_id)
+        if not ancestry:
+            raise SceneNotFoundError("the selected SceneRevision does not exist")
+        selected = ancestry[0]
+        binding = selected.character_binding
+        character = self._store.get_character_revision(
+            project_id, binding.character_id, binding.revision_id
         )
-        binding = scene_revision.character_binding
+        if character.snapshot_digest != binding.revision_digest:
+            raise ValueError("CharacterRevision does not match the selected SceneRevision binding")
+
+        snapshot = build_effective_scene_snapshot(project_id, ancestry)
+        self._validate_locked_scene_fields(snapshot, character)
+        return snapshot
+
+    @staticmethod
+    def _validate_locked_scene_fields(
+        snapshot: EffectiveSceneSnapshot, character: CharacterRevision
+    ) -> None:
+        """Apply D01 to structured fields without parsing arbitrary prompt text."""
+        canonical_fields = {
+            name.casefold(): name
+            for name in ("activity", "location", "camera", "lighting", "mood")
+        }
+        for attribute in character.attributes:
+            field_name = canonical_fields.get(attribute.key.casefold())
+            if field_name is None or not attribute.locked:
+                continue
+            scene_value = getattr(snapshot, field_name)
+            if scene_value is not None and scene_value != attribute.value:
+                raise SceneLockedFieldConflictError(
+                    f"effective scene field {field_name!r} conflicts with a locked character value"
+                )
+
+    def preview(
+        self, project_id: str, scene_id: str, revision_id: str
+    ) -> tuple[EffectiveSceneSnapshot, str]:
+        """Return the resolved snapshot and prompt used for a Scene preview."""
+        snapshot = self.resolve_effective_scene(project_id, revision_id)
+        if snapshot.scene_id != scene_id:
+            raise SceneNotFoundError("the selected SceneRevision does not belong to this Scene")
+        binding = snapshot.character_binding
         character_revision = self._store.get_character_revision(
             project_id, binding.character_id, binding.revision_id
         )
-        return compile_scene_prompt(character_revision, scene_revision)
+        return snapshot, compile_scene_prompt(character_revision, snapshot)
+
+    def compile_prompt(
+        self, project_id: str, scene_id: str, revision_id: str
+    ) -> str:
+        """Compile model-facing text from a saved revision and its current ancestry."""
+        _, prompt = self.preview(project_id, scene_id, revision_id)
+        return prompt
 
     @staticmethod
     def _build_revision(
@@ -252,6 +366,12 @@ class SceneService:
         camera: str | None,
         lighting: str | None,
         mood: str | None,
+        parent_scene_id: str | None,
+        activity_state: SceneFieldState | str | None,
+        location_state: SceneFieldState | str | None,
+        camera_state: SceneFieldState | str | None,
+        lighting_state: SceneFieldState | str | None,
+        mood_state: SceneFieldState | str | None,
     ) -> SceneRevision:
         created_at = _now()
         digest = scene_revision_digest(
@@ -263,6 +383,12 @@ class SceneService:
             camera=camera,
             lighting=lighting,
             mood=mood,
+            parent_scene_id=parent_scene_id,
+            activity_state=activity_state,
+            location_state=location_state,
+            camera_state=camera_state,
+            lighting_state=lighting_state,
+            mood_state=mood_state,
         )
         return SceneRevision(
             revision_id=revision_id,
@@ -277,6 +403,12 @@ class SceneService:
             camera=camera,
             lighting=lighting,
             mood=mood,
+            parent_scene_id=parent_scene_id,
+            activity_state=activity_state,
+            location_state=location_state,
+            camera_state=camera_state,
+            lighting_state=lighting_state,
+            mood_state=mood_state,
             snapshot_digest=digest,
             operation_key=operation_key,
             operation_kind=operation_kind,

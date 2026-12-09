@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 import hashlib
 import json
 import re
@@ -16,6 +18,34 @@ _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _SCENE_FIELDS = ("activity", "location", "camera", "lighting", "mood")
 
 
+class SceneFieldState(StrEnum):
+    """Describe whether a revision inherits, replaces, or clears one scene field."""
+
+    INHERIT = "inherit"
+    REPLACE = "replace"
+    CLEAR = "clear"
+
+
+def _canonical_field_state(
+    name: str,
+    state: SceneFieldState | str | None,
+    value: str | None,
+) -> SceneFieldState:
+    if value is not None:
+        _require_text(value, name)
+    if state is None:
+        return SceneFieldState.REPLACE if value is not None else SceneFieldState.INHERIT
+    try:
+        selected = SceneFieldState(state)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{name}_state must be a supported scene field state") from error
+    if selected is SceneFieldState.REPLACE and value is None:
+        raise ValueError(f"{name} is required when its state is replace")
+    if selected is not SceneFieldState.REPLACE and value is not None:
+        raise ValueError(f"{name} must be absent unless its state is replace")
+    return selected
+
+
 class SceneNotFoundError(LookupError):
     """The requested Scene or revision is outside the selected Project."""
 
@@ -26,6 +56,14 @@ class SceneConflictError(RuntimeError):
 
 class SceneOperationConflictError(SceneConflictError):
     """An operation key already belongs to different saved scene intent."""
+
+
+class SceneHierarchyCycleError(SceneConflictError):
+    """The selected current hierarchy or resolved ancestry contains a cycle."""
+
+
+class SceneLockedFieldConflictError(SceneConflictError):
+    """A structured effective scene field conflicts with a locked character value."""
 
 
 def _require_text(value: object, label: str) -> str:
@@ -80,17 +118,35 @@ def scene_revision_digest(
     camera: str | None,
     lighting: str | None,
     mood: str | None,
+    parent_scene_id: str | None = None,
+    activity_state: SceneFieldState | str | None = None,
+    location_state: SceneFieldState | str | None = None,
+    camera_state: SceneFieldState | str | None = None,
+    lighting_state: SceneFieldState | str | None = None,
+    mood_state: SceneFieldState | str | None = None,
 ) -> str:
     """Hash the exact saved identity and structured values in a scene snapshot."""
+    field_states = {
+        name: _canonical_field_state(name, state, value).value
+        for name, state, value in (
+            ("activity", activity_state, activity),
+            ("location", location_state, location),
+            ("camera", camera_state, camera),
+            ("lighting", lighting_state, lighting),
+            ("mood", mood_state, mood),
+        )
+    }
     payload = {
         "project_id": project_id,
         "scene_id": scene_id,
         "character_binding": character_binding.to_dict(),
+        "parent_scene_id": parent_scene_id,
         "activity": activity,
         "location": location,
         "camera": camera,
         "lighting": lighting,
         "mood": mood,
+        "field_states": field_states,
     }
     encoded = json.dumps(
         payload,
@@ -122,6 +178,12 @@ class SceneRevision:
     operation_key: str
     operation_kind: str
     mutation_request_digest: str
+    parent_scene_id: str | None = None
+    activity_state: SceneFieldState | str | None = None
+    location_state: SceneFieldState | str | None = None
+    camera_state: SceneFieldState | str | None = None
+    lighting_state: SceneFieldState | str | None = None
+    mood_state: SceneFieldState | str | None = None
 
     def __post_init__(self) -> None:
         for name in ("revision_id", "scene_id", "project_id", "operation_key"):
@@ -147,6 +209,10 @@ class SceneRevision:
             value = getattr(self, name)
             if value is not None:
                 _require_text(value, name)
+            state = _canonical_field_state(name, getattr(self, f"{name}_state"), value)
+            object.__setattr__(self, f"{name}_state", state)
+        if self.parent_scene_id is not None:
+            _require_text(self.parent_scene_id, "parent_scene_id")
         for name in ("snapshot_digest", "mutation_request_digest"):
             if not isinstance(getattr(self, name), str) or not _DIGEST.fullmatch(
                 getattr(self, name)
@@ -161,6 +227,12 @@ class SceneRevision:
             camera=self.camera,
             lighting=self.lighting,
             mood=self.mood,
+            parent_scene_id=self.parent_scene_id,
+            activity_state=self.activity_state,
+            location_state=self.location_state,
+            camera_state=self.camera_state,
+            lighting_state=self.lighting_state,
+            mood_state=self.mood_state,
         )
         if self.snapshot_digest != expected:
             raise ValueError("snapshot_digest does not match the saved SceneRevision")
@@ -175,18 +247,166 @@ class SceneRevision:
             "predecessor_revision_id": self.predecessor_revision_id,
             "character_binding": self.character_binding.to_dict(),
             "created_at": self.created_at,
+            "parent_scene_id": self.parent_scene_id,
             "activity": self.activity,
             "location": self.location,
             "camera": self.camera,
             "lighting": self.lighting,
             "mood": self.mood,
+            "activity_state": self.activity_state.value,
+            "location_state": self.location_state.value,
+            "camera_state": self.camera_state.value,
+            "lighting_state": self.lighting_state.value,
+            "mood_state": self.mood_state.value,
             "snapshot_digest": self.snapshot_digest,
         }
 
 
+@dataclass(frozen=True, slots=True)
+class SceneRevisionProvenance:
+    """Identify one immutable revision that contributed to effective scene intent."""
+
+    scene_id: str
+    revision_id: str
+    revision_number: int
+    snapshot_digest: str
+    parent_scene_id: str | None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "scene_id": self.scene_id,
+            "revision_id": self.revision_id,
+            "revision_number": self.revision_number,
+            "snapshot_digest": self.snapshot_digest,
+            "parent_scene_id": self.parent_scene_id,
+        }
+
+
+def _resolve_effective_scene_fields(
+    ancestry: Sequence[SceneRevision],
+) -> tuple[dict[str, str | None], dict[str, str | None]]:
+    """Resolve field values and provenance from selected revision to root."""
+    if not ancestry:
+        raise ValueError("Scene ancestry must contain at least one revision")
+
+    values: dict[str, str | None] = {}
+    sources: dict[str, str | None] = {}
+    for name in _SCENE_FIELDS:
+        for revision in ancestry:
+            state = SceneFieldState(getattr(revision, f"{name}_state"))
+            if state is SceneFieldState.INHERIT:
+                continue
+            values[name] = (
+                getattr(revision, name)
+                if state is SceneFieldState.REPLACE
+                else None
+            )
+            sources[name] = revision.revision_id
+            break
+        else:
+            values[name] = None
+            sources[name] = None
+    return values, sources
+
+
+@dataclass(frozen=True, slots=True)
+class EffectiveSceneSnapshot:
+    """Freeze resolved fields and the revision chain used to produce them."""
+
+    project_id: str
+    scene_id: str
+    scene_revision_id: str
+    character_binding: CharacterRevisionBinding
+    activity: str | None
+    location: str | None
+    camera: str | None
+    lighting: str | None
+    mood: str | None
+    contributing_revisions: tuple[SceneRevisionProvenance, ...]
+    field_sources: tuple[tuple[str, str | None], ...]
+
+    def __post_init__(self) -> None:
+        for name in ("project_id", "scene_id", "scene_revision_id"):
+            _require_text(getattr(self, name), name)
+        for name in _SCENE_FIELDS:
+            value = getattr(self, name)
+            if value is not None:
+                _require_text(value, name)
+        if not self.contributing_revisions:
+            raise ValueError("an effective scene snapshot requires revision provenance")
+        root = self.contributing_revisions[0]
+        if root.scene_id != self.scene_id or root.revision_id != self.scene_revision_id:
+            raise ValueError("effective scene provenance must begin with its selected revision")
+        if tuple(name for name, _ in self.field_sources) != _SCENE_FIELDS:
+            raise ValueError("effective scene field sources must follow canonical field order")
+
+    def _payload(self) -> dict[str, object]:
+        return {
+            "format_version": 1,
+            "project_id": self.project_id,
+            "scene_id": self.scene_id,
+            "scene_revision_id": self.scene_revision_id,
+            "character_binding": self.character_binding.to_dict(),
+            "activity": self.activity,
+            "location": self.location,
+            "camera": self.camera,
+            "lighting": self.lighting,
+            "mood": self.mood,
+            "contributing_revisions": [item.to_dict() for item in self.contributing_revisions],
+            "field_sources": dict(self.field_sources),
+        }
+
+    @property
+    def snapshot_digest(self) -> str:
+        encoded = json.dumps(
+            self._payload(),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    def to_dict(self) -> dict[str, object]:
+        payload = self._payload()
+        payload["snapshot_digest"] = self.snapshot_digest
+        return payload
+
+
+def build_effective_scene_snapshot(
+    project_id: str,
+    ancestry: Sequence[SceneRevision],
+) -> EffectiveSceneSnapshot:
+    """Build the canonical snapshot from selected-first revision ancestry."""
+    values, sources = _resolve_effective_scene_fields(ancestry)
+    selected = ancestry[0]
+    return EffectiveSceneSnapshot(
+        project_id=project_id,
+        scene_id=selected.scene_id,
+        scene_revision_id=selected.revision_id,
+        character_binding=selected.character_binding,
+        activity=values["activity"],
+        location=values["location"],
+        camera=values["camera"],
+        lighting=values["lighting"],
+        mood=values["mood"],
+        contributing_revisions=tuple(
+            SceneRevisionProvenance(
+                scene_id=revision.scene_id,
+                revision_id=revision.revision_id,
+                revision_number=revision.revision_number,
+                snapshot_digest=revision.snapshot_digest,
+                parent_scene_id=revision.parent_scene_id,
+            )
+            for revision in ancestry
+        ),
+        field_sources=tuple((name, sources[name]) for name in values),
+    )
+
+
 def compile_scene_prompt(
     character_revision: CharacterRevision,
-    scene_revision: SceneRevision,
+    scene_revision: SceneRevision | EffectiveSceneSnapshot,
 ) -> str:
     """Build a stable prompt from one saved CharacterRevision and SceneRevision."""
     binding = scene_revision.character_binding

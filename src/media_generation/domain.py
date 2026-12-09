@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, Mapping
@@ -162,6 +162,9 @@ class GenerationRequest:
     character_binding: CharacterRevisionBinding | None = None
     prompt_override: str | None = None
     scene_revision_binding: SceneRevisionBinding | None = None
+    scene_preview_digest: str | None = None
+    scene_authored_intent_digest: str | None = None
+    effective_scene_snapshot_json: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.prompt, str):
@@ -260,6 +263,71 @@ class GenerationRequest:
                 raise InputValidationError(
                     "SceneRevision and CharacterRevision bindings must use one Project"
                 )
+        scene_fields_present = any(
+            value is not None
+            for value in (
+                self.scene_preview_digest,
+                self.scene_authored_intent_digest,
+                self.effective_scene_snapshot_json,
+            )
+        )
+        if scene_fields_present and self.scene_revision_binding is None:
+            raise InputValidationError("effective scene data requires a SceneRevision binding")
+        for name, value in (
+            ("scene_preview_digest", self.scene_preview_digest),
+            ("scene_authored_intent_digest", self.scene_authored_intent_digest),
+        ):
+            if value is not None and (
+                not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
+            ):
+                raise InputValidationError(f"{name} must be a lowercase SHA-256 digest")
+        if self.effective_scene_snapshot_json is not None:
+            if not isinstance(self.effective_scene_snapshot_json, str):
+                raise InputValidationError("effective scene snapshot must be canonical JSON")
+            try:
+                snapshot = json.loads(self.effective_scene_snapshot_json)
+            except (TypeError, ValueError) as error:
+                raise InputValidationError("effective scene snapshot must be valid JSON") from error
+            if (
+                not isinstance(snapshot, dict)
+                or type(snapshot.get("format_version")) is not int
+                or snapshot["format_version"] != 1
+            ):
+                raise InputValidationError("effective scene snapshot has an unsupported format")
+            snapshot_digest = snapshot.get("snapshot_digest")
+            if not isinstance(snapshot_digest, str) or re.fullmatch(
+                r"[0-9a-f]{64}", snapshot_digest
+            ) is None:
+                raise InputValidationError("effective scene snapshot requires a SHA-256 digest")
+            payload = dict(snapshot)
+            payload.pop("snapshot_digest")
+            snapshot_json = json.dumps(
+                payload,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+            expected_snapshot_digest = hashlib.sha256(snapshot_json.encode("utf-8")).hexdigest()
+            if expected_snapshot_digest != snapshot_digest:
+                raise InputValidationError("effective scene snapshot digest does not match its content")
+            binding = self.scene_revision_binding
+            if (
+                snapshot.get("scene_id") != binding.scene_id
+                or snapshot.get("scene_revision_id") != binding.revision_id
+            ):
+                raise InputValidationError("effective scene snapshot does not match its scene binding")
+            object.__setattr__(
+                self,
+                "effective_scene_snapshot_json",
+                json.dumps(
+                    snapshot,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ),
+            )
 
     @classmethod
     def from_dict(cls, value: object) -> GenerationRequest:
@@ -278,6 +346,9 @@ class GenerationRequest:
             "character_binding",
             "prompt_override",
             "scene_revision_binding",
+            "scene_preview_digest",
+            "scene_authored_intent_digest",
+            "effective_scene_snapshot",
         }
         if set(value) - fields:
             raise InputValidationError("generation request contains unknown fields")
@@ -293,6 +364,23 @@ class GenerationRequest:
             if scene_binding_value is None
             else SceneRevisionBinding.from_dict(scene_binding_value)
         )
+        snapshot_value = value.get("effective_scene_snapshot")
+        try:
+            snapshot_json = (
+                None
+                if snapshot_value is None
+                else json.dumps(
+                    snapshot_value,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+            )
+        except (TypeError, ValueError) as error:
+            raise InputValidationError(
+                "effective scene snapshot must contain valid finite JSON values"
+            ) from error
         return cls(
             prompt=value.get("prompt"),
             seed=value.get("seed"),
@@ -305,6 +393,9 @@ class GenerationRequest:
             character_binding=binding,
             prompt_override=value.get("prompt_override"),
             scene_revision_binding=scene_binding,
+            scene_preview_digest=value.get("scene_preview_digest"),
+            scene_authored_intent_digest=value.get("scene_authored_intent_digest"),
+            effective_scene_snapshot_json=snapshot_json,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -325,7 +416,51 @@ class GenerationRequest:
             payload["prompt_override"] = self.prompt_override
         if self.scene_revision_binding is not None:
             payload["scene_revision_binding"] = self.scene_revision_binding.to_dict()
+        if self.scene_preview_digest is not None:
+            payload["scene_preview_digest"] = self.scene_preview_digest
+        if self.scene_authored_intent_digest is not None:
+            payload["scene_authored_intent_digest"] = self.scene_authored_intent_digest
+        if self.effective_scene_snapshot_json is not None:
+            payload["effective_scene_snapshot"] = json.loads(
+                self.effective_scene_snapshot_json
+            )
         return payload
+
+    @property
+    def effective_scene_snapshot(self) -> Mapping[str, object] | None:
+        """Return a fresh view of the immutable effective scene snapshot."""
+        if self.effective_scene_snapshot_json is None:
+            return None
+        return json.loads(self.effective_scene_snapshot_json)
+
+    def authored_scene_intent_digest(self) -> str:
+        """Hash scene-bound fields submitted by a caller before resolution."""
+        if self.scene_revision_binding is None or self.character_binding is None:
+            raise InputValidationError("authored scene intent requires both scene bindings")
+        payload = {
+            "scene_revision_binding": self.scene_revision_binding.to_dict(),
+            "character_binding": self.character_binding.to_dict(),
+            "prompt_override": self.prompt_override,
+            "seed": self.seed,
+            "width": self.width,
+            "height": self.height,
+            "reference_ids": list(self.reference_ids),
+            "reference_roles": (
+                []
+                if all(role == "reference" for role in self.reference_roles)
+                else list(self.reference_roles)
+            ),
+            "output_slot": self.output_slot,
+            "operation": None if self.operation == "generate" else self.operation,
+        }
+        encoded = json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
     @property
     def effective_prompt(self) -> str:

@@ -87,7 +87,7 @@ test("installed wheel saves and reopens a Scene generation with its exact prompt
     scenes.getByText("The adapter sends the effective prompt unchanged."),
   ).toBeVisible();
 
-  await scenes.getByLabel("Activity").fill("walking beside a river");
+  await scenes.getByLabel("Activity", { exact: true }).fill("walking beside a river");
   const overrideEditor = scenes.getByLabel(/Exact prompt override/);
   await overrideEditor.fill("  Exact override: Café 雪\nsecond line  ");
   const exactOverride = await overrideEditor.inputValue();
@@ -118,6 +118,7 @@ test("installed wheel saves and reopens a Scene generation with its exact prompt
   expect(submittedGeneration.headers()["idempotency-key"]).toBeTruthy();
   expect(submittedGeneration.postDataJSON()).toEqual({
     scene_revision_id: savedEnvelope.revision.revision_id,
+    preview_digest: savedEnvelope.preview_digest,
     prompt_override: exactOverride,
     seed: null,
     width: 64,

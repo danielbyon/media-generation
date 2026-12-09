@@ -14,6 +14,10 @@ class InputValidationError(GenerationError):
     """The submitted request or idempotency key is malformed."""
 
 
+class ScenePreviewStaleError(GenerationError):
+    """The selected Scene ancestry changed after its preview was produced."""
+
+
 class UnsupportedCapabilityError(GenerationError):
     """The selected adapter cannot provide a requested capability."""
 
