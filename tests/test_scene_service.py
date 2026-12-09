@@ -8,10 +8,12 @@ from media_generation.scenes import (
     SceneFieldState,
     SceneHierarchyCycleError,
     SceneLockedFieldConflictError,
+    SceneNotFoundError,
     SceneOperationConflictError,
 )
 from media_generation.scene_service import SceneService
-from test_scene_store import PROJECT_ID, _store
+from media_generation.service import Project
+from test_scene_store import CREATED_AT, OTHER_PROJECT_ID, PROJECT_ID, _character, _store
 
 
 def test_create_scene_persists_revision_and_compiles_from_saved_character(tmp_path) -> None:
@@ -274,3 +276,49 @@ def test_current_hierarchy_validation_allows_valid_edit_but_rejects_old_cycle_on
     )
     with pytest.raises(SceneHierarchyCycleError):
         scenes.resolve_effective_scene(PROJECT_ID, scene_a.revision_id)
+
+
+@pytest.mark.parametrize("parent_kind", ["nonexistent", "cross-project"])
+def test_revision_rejects_parent_outside_project_without_committing(
+    tmp_path, parent_kind: str
+) -> None:
+    store, character = _store(tmp_path)
+    scenes = SceneService(store)
+    child = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key=f"invalid-parent-child-{parent_kind}",
+        activity="standing",
+    )
+
+    if parent_kind == "nonexistent":
+        from uuid import uuid4
+
+        parent_scene_id = f"scene_{uuid4().hex}"
+    else:
+        store.create_project(Project(OTHER_PROJECT_ID, "Other Project", CREATED_AT))
+        other_character = _character(store, tmp_path, project_id=OTHER_PROJECT_ID)
+        other_parent = scenes.create_scene(
+            project_id=OTHER_PROJECT_ID,
+            character_id=other_character.character_id,
+            character_revision_id=other_character.revision_id,
+            operation_key="cross-project-parent-create",
+            activity="walking",
+        )
+        parent_scene_id = other_parent.scene_id
+
+    with pytest.raises(SceneNotFoundError):
+        scenes.save_revision(
+            project_id=PROJECT_ID,
+            scene_id=child.scene_id,
+            expected_current_revision_id=child.revision_id,
+            character_id=character.character_id,
+            character_revision_id=character.revision_id,
+            operation_key=f"invalid-parent-revision-{parent_kind}",
+            parent_scene_id=parent_scene_id,
+        )
+
+    assert store.get_scene(PROJECT_ID, child.scene_id).current_revision_id == child.revision_id
+    assert store.list_scene_revisions(PROJECT_ID, child.scene_id) == (child,)
+    assert scenes.get_operation(PROJECT_ID, f"invalid-parent-revision-{parent_kind}") is None

@@ -203,17 +203,21 @@ ancestor revision change can make a prior preview stale. Preview and new
 generation admission validate the selected revision's actual ancestry,
 including historical revisions submitted after the hierarchy changes.
 
-The browser sends the preview's `preview_digest` with its generation request.
-The HTTP field remains optional for compatibility, but clients should send it
-to bind the request to the preview they reviewed. A supplied digest that no
-longer matches the resolved ancestry is rejected before queueing. The server
-stores the resolved fields, selected SceneRevision and CharacterRevision
-binding, ancestry revision identities and digests, and each field's source in
-the accepted request's immutable effective snapshot. The preview response
-includes `preview_digest`; the snapshot is stored with the accepted request.
-Operation receipts identify the accepted request by `request_digest` and retain
-the existing execution provenance projection. Replays use the stored snapshot
-without resolving current ancestry.
+Every new web generation request must include the preview's `preview_digest`.
+The server rejects a missing or malformed digest before admission and rejects a
+digest that no longer matches the resolved ancestry. The server stores the
+resolved fields, selected SceneRevision and CharacterRevision binding, ancestry
+revision identities and digests, and each field's source in the accepted
+request's immutable effective snapshot. Generation receipts and provenance
+expose that accepted preview digest and effective snapshot. Replays use the
+stored snapshot without resolving current ancestry.
+
+An ancestor edit can make a child's resolved fields invalid under the D01 lock
+rules, or a selected historical revision can have invalid ancestry. In either
+case, preview and new generation admission fail for that intent. A successful
+scene mutation receipt still records the committed revision, and saved scene
+revisions remain available through the list, detail, and revision APIs. The
+editor can save a correcting revision and preview it for a later generation.
 
 An optional `prompt_override` is preserved exactly and replaces the compiled
 prompt for that request. Structured lock checks apply to effective Scene

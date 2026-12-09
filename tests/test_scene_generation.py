@@ -428,6 +428,85 @@ def test_queued_scene_generation_stays_pinned_after_head_advance_and_restart(tmp
     assert _effective_reference_roles(recovered_request) == _effective_reference_roles(request)
 
 
+def test_three_level_scene_snapshot_and_request_identity_survive_ancestor_revision_and_restart(
+    tmp_path,
+) -> None:
+    service, store, character = _store_with_published_reference(tmp_path)
+    scenes = SceneService(store)
+    grandparent = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="three-level-grandparent-create",
+        activity="walking",
+        location="Forest",
+    )
+    parent = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="three-level-parent-create",
+        parent_scene_id=grandparent.scene_id,
+        activity="running",
+    )
+    child = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="three-level-child-create",
+        parent_scene_id=parent.scene_id,
+    )
+
+    preview, _ = scenes.preview(PROJECT_ID, child.scene_id, child.revision_id)
+    request, _ = _request_with_scene_preview(character, child, scenes)
+    accepted = service.enqueue("three-level-scene-generation", request)
+    accepted_record = store.get_request(accepted.request_id)
+    accepted_snapshot = accepted_record.request.effective_scene_snapshot
+    assert accepted_snapshot is not None
+    assert accepted_snapshot["activity"] == "running"
+    assert accepted_snapshot["location"] == "Forest"
+    assert accepted_snapshot["field_sources"]["activity"] == parent.revision_id
+    assert accepted_snapshot["field_sources"]["location"] == grandparent.revision_id
+    assert [
+        item["revision_id"] for item in accepted_snapshot["contributing_revisions"]
+    ] == [child.revision_id, parent.revision_id, grandparent.revision_id]
+
+    accepted_identity = (
+        accepted.request_id,
+        accepted.job_id,
+        accepted_record.request_digest,
+        accepted_record.request.scene_preview_digest,
+    )
+    assert accepted_record.request.scene_preview_digest == preview.snapshot_digest
+
+    revised_grandparent = scenes.save_revision(
+        project_id=PROJECT_ID,
+        scene_id=grandparent.scene_id,
+        expected_current_revision_id=grandparent.revision_id,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="three-level-grandparent-revise",
+        location="Canyon",
+    )
+    current_preview, _ = scenes.preview(PROJECT_ID, child.scene_id, child.revision_id)
+    assert current_preview.snapshot_digest != preview.snapshot_digest
+    assert current_preview.to_dict()["field_sources"]["location"] == (
+        revised_grandparent.revision_id
+    )
+
+    restarted = GenerationService(store.database_path, tmp_path / "images")
+    persisted_record = restarted._store.get_request(accepted.request_id)
+    persisted_identity = (
+        persisted_record.request_id,
+        accepted.job_id,
+        persisted_record.request_digest,
+        persisted_record.request.scene_preview_digest,
+    )
+    assert persisted_identity == accepted_identity
+    assert persisted_record.request.digest() == accepted_record.request.digest()
+    assert persisted_record.request.effective_scene_snapshot == accepted_snapshot
+
+
 def test_generation_rejects_character_revision_that_differs_from_scene_pin(tmp_path) -> None:
     store, character = _store(tmp_path)
     scenes = SceneService(store)
