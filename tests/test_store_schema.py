@@ -232,9 +232,21 @@ def test_current_schema_contains_batch_tables_and_writer_guards(tmp_path: Path) 
     SQLiteStore(database)
 
     objects = _objects(database)
-    assert _CURRENT_SCHEMA_VERSION == 15
+    assert _CURRENT_SCHEMA_VERSION == 16
     assert {"generation_batches", "generation_batch_slots"} <= objects["table"]
     assert {"scenes", "scene_revisions"} <= objects["table"]
+    with sqlite3.connect(database) as connection:
+        scene_revision_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(scene_revisions)")
+        }
+    assert {
+        "parent_scene_id",
+        "activity_state",
+        "location_state",
+        "camera_state",
+        "lighting_state",
+        "mood_state",
+    } <= scene_revision_columns
     assert {"scenes", "scene_revisions"} <= {
         table for table, _operation in _WRITER_GUARDS
     }

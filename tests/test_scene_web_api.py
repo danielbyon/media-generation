@@ -3,14 +3,21 @@ from __future__ import annotations
 import concurrent.futures
 import threading
 import time
+from dataclasses import replace
 from uuid import uuid4
 
 import pytest
 import media_generation.web as web
 from media_generation.adapters import DeterministicCpuAdapter
-from media_generation.domain import GenerationRequest
+from media_generation.domain import (
+    CharacterRevisionBinding,
+    GenerationRequest,
+    SceneRevisionBinding,
+)
 from media_generation.errors import BackendEvidenceError, GenerationError
+from media_generation.scene_service import SceneService
 from media_generation.service import GenerationService
+from media_generation.scenes import SceneFieldState
 from media_generation.store import SQLiteStore
 from test_web_api import ORIGIN, _client, _login, _png_bytes
 
@@ -77,12 +84,76 @@ def _scene_generation_with_artifact(client, csrf: str) -> tuple[dict, dict, dict
     accepted = client.post(
         f"/api/projects/{project_id}/scenes/{scene['scene_id']}/generations",
         headers={**headers, "Idempotency-Key": operation_key},
-        json={"scene_revision_id": created.json()["revision"]["revision_id"]},
+        json={
+            "scene_revision_id": created.json()["revision"]["revision_id"],
+            "preview_digest": created.json()["preview_digest"],
+        },
     )
     assert accepted.status_code == 202
     assert accepted.json()["durable_admission"] is True
     generated = _wait_for_generation_operation(client, project_id, operation_key)
     return project, scene, generated
+
+
+def test_legacy_scene_generation_receipts_without_snapshots_remain_readable(
+    tmp_path, monkeypatch,
+) -> None:
+    with _client(tmp_path, adapter=DeterministicCpuAdapter()) as client:
+        csrf = _login(client)
+        project, scene, accepted = _scene_generation_with_artifact(client, csrf)
+        service = client.app.state.service
+        operation_key = accepted["operation_key"]
+
+        def legacy_record(record):
+            return replace(
+                record,
+                request=replace(
+                    record.request,
+                    scene_preview_digest=None,
+                    effective_scene_snapshot_json=None,
+                ),
+            )
+
+        original_operation = service.get_scene_generation_operation
+
+        def legacy_operation(project_id, key):
+            result = original_operation(project_id, key)
+            return None if result is None else (legacy_record(result[0]), result[1])
+
+        original_history = service.list_scene_generations
+
+        def legacy_history(project_id, scene_id):
+            return tuple(
+                (legacy_record(record), job)
+                for record, job in original_history(project_id, scene_id)
+            )
+
+        original_provenance = service.get_scene_generation_provenance
+
+        def legacy_provenance(job_id):
+            provenance = dict(original_provenance(job_id))
+            provenance.pop("preview_digest", None)
+            provenance.pop("effective_scene_snapshot", None)
+            return provenance
+
+        monkeypatch.setattr(service, "get_scene_generation_operation", legacy_operation)
+        monkeypatch.setattr(service, "list_scene_generations", legacy_history)
+        monkeypatch.setattr(service, "get_scene_generation_provenance", legacy_provenance)
+
+        receipt = client.get(
+            f"/api/projects/{project['project_id']}/generation-operations/{operation_key}"
+        )
+        assert receipt.status_code == 200
+        assert receipt.json()["effective_scene_snapshot"] is None
+        assert "preview_digest" not in receipt.json()
+
+        history = client.get(
+            f"/api/projects/{project['project_id']}/scenes/{scene['scene_id']}/generations"
+        )
+        assert history.status_code == 200
+        assert len(history.json()) == 1
+        assert history.json()[0]["effective_scene_snapshot"] is None
+        assert "preview_digest" not in history.json()[0]
 
 
 def test_generation_admission_returns_before_the_lifespan_worker_finishes(
@@ -134,7 +205,10 @@ def test_generation_admission_returns_before_the_lifespan_worker_finishes(
                 client.post,
                 generation_path,
                 headers={**headers, "Idempotency-Key": operation_key},
-                json={"scene_revision_id": created.json()["revision"]["revision_id"]},
+            json={
+                "scene_revision_id": created.json()["revision"]["revision_id"],
+                "preview_digest": created.json()["preview_digest"],
+            },
             )
             try:
                 accepted = pending.result(timeout=0.5)
@@ -198,8 +272,9 @@ def test_generation_receipt_recovers_when_enqueue_raises_after_durable_admission
             max_attempts=max_attempts,
             workload_demand=workload_demand,
         )
+        saved_request = service._store.get_request(submission.request_id)
         persisted_admissions.append(
-            (operation_key, request.digest(), submission)
+            (operation_key, saved_request.request_digest, submission)
         )
         raise GenerationError("simulated acknowledgment loss after admission")
 
@@ -241,7 +316,10 @@ def test_generation_receipt_recovers_when_enqueue_raises_after_durable_admission
             accepted = client.post(
                 endpoint,
                 headers={**headers, "Idempotency-Key": operation_key},
-                json={"scene_revision_id": created.json()["revision"]["revision_id"]},
+            json={
+                "scene_revision_id": created.json()["revision"]["revision_id"],
+                "preview_digest": created.json()["preview_digest"],
+            },
             )
         finally:
             release_generation.set()
@@ -277,6 +355,147 @@ def test_generation_receipt_recovers_when_enqueue_raises_after_durable_admission
         assert history.json()[0]["request_id"] == receipt["request_id"]
         assert history.json()[0]["job_id"] == receipt["job_id"]
         assert len(history.json()[0]["execution_provenance"]["attempts"]) == 1
+
+
+@pytest.mark.parametrize("entrypoint", ["direct", "http"])
+def test_stale_scene_preview_race_reconciles_matching_operation(
+    tmp_path, monkeypatch, entrypoint: str
+) -> None:
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        project, character_document = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        service = client.app.state.service
+        character_summary = character_document["character"]
+        character = service._store.get_character_revision(
+            project_id,
+            character_summary["character_id"],
+            character_document["revision"]["revision_id"],
+        )
+        scenes = SceneService(service._store)
+        parent = scenes.create_scene(
+            project_id=project_id,
+            character_id=character.character_id,
+            character_revision_id=character.revision_id,
+            operation_key=f"{uuid4()}-parent-create",
+            activity="walking",
+        )
+        child = scenes.create_scene(
+            project_id=project_id,
+            character_id=character.character_id,
+            character_revision_id=character.revision_id,
+            operation_key=f"{uuid4()}-child-create",
+            parent_scene_id=parent.scene_id,
+            activity_state=SceneFieldState.INHERIT,
+        )
+        preview, compiled_prompt = scenes.preview(project_id, child.scene_id, child.revision_id)
+        operation_key = str(uuid4())
+        prompt_override = "preserve this exact caller prompt"
+        submitted_body = {
+            "scene_revision_id": child.revision_id,
+            "preview_digest": preview.snapshot_digest,
+            "prompt_override": prompt_override,
+            "seed": 71,
+        }
+        submitted_request = GenerationRequest(
+            "caller prompt is resolved from the selected Scene",
+            seed=71,
+            reference_ids=tuple(item.artifact_id for item in character.references),
+            reference_roles=tuple(item.role for item in character.references),
+            character_binding=CharacterRevisionBinding(
+                project_id,
+                character.character_id,
+                character.revision_id,
+                character.snapshot_digest,
+            ),
+            prompt_override=prompt_override,
+            scene_revision_binding=SceneRevisionBinding(
+                project_id,
+                child.scene_id,
+                child.revision_id,
+                child.snapshot_digest,
+            ),
+            scene_preview_digest=preview.snapshot_digest,
+        )
+        endpoint = (
+            f"/api/projects/{project_id}/scenes/{child.scene_id}/generations"
+        )
+        entered_resolution = threading.Event()
+        release_resolution = threading.Event()
+        first_call_lock = threading.Lock()
+        first_call = True
+        original_resolve = GenerationService._resolve_scene_request
+
+        def pause_first_resolution(service_instance, request):
+            nonlocal first_call
+            with first_call_lock:
+                pause = first_call
+                first_call = False
+            if pause:
+                entered_resolution.set()
+                if not release_resolution.wait(timeout=5):
+                    raise TimeoutError("the controlled Scene resolution was not released")
+            return original_resolve(service_instance, request)
+
+        monkeypatch.setattr(
+            GenerationService, "_resolve_scene_request", pause_first_resolution
+        )
+
+        def submit_original_intent():
+            if entrypoint == "direct":
+                return service.enqueue(operation_key, submitted_request)
+            return client.post(
+                endpoint,
+                headers={**headers, "Idempotency-Key": operation_key},
+                json=submitted_body,
+            )
+
+        def assert_accepted(result):
+            if entrypoint == "direct":
+                return result.request_id, result.job_id
+            assert result.status_code == 202
+            receipt = result.json()
+            return receipt["request_id"], receipt["job_id"]
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as workers:
+                first = workers.submit(submit_original_intent)
+                assert entered_resolution.wait(timeout=3)
+                accepted = submit_original_intent()
+                accepted_ids = assert_accepted(accepted)
+                revised_parent = scenes.save_revision(
+                    project_id=project_id,
+                    scene_id=parent.scene_id,
+                    expected_current_revision_id=parent.revision_id,
+                    character_id=character.character_id,
+                    character_revision_id=character.revision_id,
+                    operation_key=f"{operation_key}-parent-revision",
+                    activity="walking",
+                )
+                assert revised_parent.revision_id != parent.revision_id
+                revised_preview, revised_prompt = scenes.preview(
+                    project_id, child.scene_id, child.revision_id
+                )
+                assert revised_prompt == compiled_prompt
+                assert revised_preview.snapshot_digest != preview.snapshot_digest
+                release_resolution.set()
+                recovered = first.result(timeout=5)
+        finally:
+            release_resolution.set()
+
+        assert assert_accepted(recovered) == accepted_ids
+        receipt = service.get_scene_generation_operation(project_id, operation_key)
+        assert receipt is not None
+        request_record, job = receipt
+        snapshot = request_record.request.effective_scene_snapshot
+        assert snapshot is not None
+        assert snapshot["activity"] == "walking"
+        assert snapshot["contributing_revisions"][1]["revision_id"] == parent.revision_id
+        assert request_record.request.scene_preview_digest == preview.snapshot_digest
+        assert request_record.request.effective_prompt == prompt_override
+        assert job.resolved_prompt == prompt_override
+        assert len(service._store.list_scene_generations(project_id, child.scene_id)) == 1
 
 
 @pytest.mark.parametrize(
@@ -403,7 +622,10 @@ def test_scene_generation_receipts_reconcile_publication_across_read_boundaries(
             initial = client.post(
                 generation_path,
                 headers={**headers, "Idempotency-Key": operation_key},
-                json={"scene_revision_id": created.json()["revision"]["revision_id"]},
+            json={
+                "scene_revision_id": created.json()["revision"]["revision_id"],
+                "preview_digest": created.json()["preview_digest"],
+            },
             )
             assert initial.status_code == 202
             assert admissions and admissions[0].artifact_id is None
@@ -853,6 +1075,11 @@ def test_generation_uses_saved_revision_exact_override_and_verified_artifact_rou
         assert created.status_code == 201
         scene = created.json()["scene"]
         saved_revision = created.json()["revision"]
+        preview = created.json()
+        assert preview["preview_digest"] == preview["effective_scene_snapshot"]["snapshot_digest"]
+        assert preview["effective_scene_snapshot"]["activity"] == "walking"
+        assert preview["effective_scene_snapshot"]["field_sources"]["activity"] == saved_revision["revision_id"]
+        assert preview["effective_scene_snapshot"]["field_states"]["activity"] == "replace"
         changed = client.post(
             f"/api/projects/{project_id}/scenes/{scene['scene_id']}/revisions",
             headers={**headers, "Idempotency-Key": str(uuid4())},
@@ -871,6 +1098,7 @@ def test_generation_uses_saved_revision_exact_override_and_verified_artifact_rou
             headers={**headers, "Idempotency-Key": operation_key},
             json={
                 "scene_revision_id": saved_revision["revision_id"],
+                "preview_digest": preview["preview_digest"],
                 "prompt_override": override,
             },
         )
@@ -879,9 +1107,13 @@ def test_generation_uses_saved_revision_exact_override_and_verified_artifact_rou
         result = _wait_for_generation_operation(client, project_id, operation_key)
         assert result["scene_revision_id"] == saved_revision["revision_id"]
         assert result["compiled_prompt"] == "Character: species — fox\nActivity: walking"
+        assert result["preview_digest"] == preview["preview_digest"]
+        assert result["effective_scene_snapshot"] == preview["effective_scene_snapshot"]
         assert result["prompt_override"] == override
         assert result["effective_prompt"] == override
         provenance = result["execution_provenance"]
+        assert provenance["preview_digest"] == preview["preview_digest"]
+        assert provenance["effective_scene_snapshot"] == preview["effective_scene_snapshot"]
         assert provenance["compiled_prompt"] == result["compiled_prompt"]
         assert provenance["effective_pre_transform_prompt"] == override
         assert provenance["attempts"][0]["backend_prompt_template"] == "none"
@@ -896,11 +1128,15 @@ def test_generation_uses_saved_revision_exact_override_and_verified_artifact_rou
         )
         assert receipt.status_code == 200
         assert receipt.json()["effective_prompt"] == override
+        assert receipt.json()["preview_digest"] == preview["preview_digest"]
+        assert receipt.json()["effective_scene_snapshot"] == preview["effective_scene_snapshot"]
         history = client.get(
             f"/api/projects/{project_id}/scenes/{scene['scene_id']}/generations"
         )
         assert len(history.json()) == 1
         assert history.json()[0]["scene_revision_id"] == saved_revision["revision_id"]
+        assert history.json()[0]["preview_digest"] == preview["preview_digest"]
+        assert history.json()[0]["effective_scene_snapshot"] == preview["effective_scene_snapshot"]
 
         artifact_id = result["artifact_id"]
         image = client.get(
@@ -1053,6 +1289,7 @@ def test_generation_idempotency_conflicts_do_not_return_or_create_a_receipt(tmp_
 
         original = {
             "scene_revision_id": first_revision["revision_id"],
+        "preview_digest": created.json()["preview_digest"],
             "prompt_override": "the exact first prompt",
             "seed": 7,
             "width": 64,
@@ -1139,7 +1376,10 @@ def test_compiled_prompt_preview_matches_the_normalized_admitted_prompt(tmp_path
         generated = client.post(
             f"/api/projects/{project_id}/scenes/{scene['scene_id']}/generations",
             headers={**headers, "Idempotency-Key": operation_key},
-            json={"scene_revision_id": revision["revision_id"]},
+        json={
+            "scene_revision_id": revision["revision_id"],
+            "preview_digest": created.json()["preview_digest"],
+        },
         )
         assert generated.status_code == 202
         assert generated.json()["durable_admission"] is True
@@ -1194,6 +1434,7 @@ def test_generation_body_cannot_supply_compiled_prompt_or_references(tmp_path) -
         )
         body = {
             "scene_revision_id": created.json()["revision"]["revision_id"],
+        "preview_digest": created.json()["preview_digest"],
             "compiled_prompt": "caller-controlled",
             "reference_ids": [],
         }
@@ -1281,3 +1522,189 @@ def test_generation_provenance_skips_malformed_and_missing_reference_evidence(
 
     assert result["compiled_prompt"] == "compiled prompt"
     assert [attempt["ordered_inputs"] for attempt in result["attempts"]] == [[], []]
+
+
+def test_web_generation_rejects_missing_or_malformed_preview_digest_before_admission(tmp_path) -> None:
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        project, character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        created = client.post(
+            f"/api/projects/{project_id}/scenes",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={
+                "character_id": character["character"]["character_id"],
+                "character_revision_id": character["revision"]["revision_id"],
+                "activity": "standing",
+            },
+        )
+        assert created.status_code == 201
+        scene_id = created.json()["scene"]["scene_id"]
+        revision_id = created.json()["revision"]["revision_id"]
+
+        for body in (
+            {"scene_revision_id": revision_id},
+            {"scene_revision_id": revision_id, "preview_digest": None},
+            {"scene_revision_id": revision_id, "preview_digest": "not-a-sha256-digest"},
+        ):
+            response = client.post(
+                f"/api/projects/{project_id}/scenes/{scene_id}/generations",
+                headers={**headers, "Idempotency-Key": str(uuid4())},
+                json=body,
+            )
+            assert response.status_code == 422
+            history = client.get(
+                f"/api/projects/{project_id}/scenes/{scene_id}/generations"
+            )
+            assert history.status_code == 200
+            assert history.json() == []
+
+
+def test_invalid_child_preview_preserves_scene_access_mutation_receipts_and_history(tmp_path) -> None:
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        project, parent_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        child_character_response = client.post(
+            f"/api/projects/{project_id}/characters",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={
+                "name": "Locked child",
+                "attributes": [{"key": "Activity", "value": "walking", "locked": True}],
+                "references": [
+                    {"artifact_id": parent_character["revision"]["references"][0]["artifact_id"]}
+                ],
+            },
+        )
+        assert child_character_response.status_code == 201
+        child_character = child_character_response.json()
+
+        parent_response = client.post(
+            f"/api/projects/{project_id}/scenes",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={
+                "character_id": parent_character["character"]["character_id"],
+                "character_revision_id": parent_character["revision"]["revision_id"],
+                "activity": "walking",
+            },
+        )
+        assert parent_response.status_code == 201
+        parent_scene = parent_response.json()["scene"]
+        parent_revision = parent_response.json()["revision"]
+
+        child_response = client.post(
+            f"/api/projects/{project_id}/scenes",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={
+                "character_id": child_character["character"]["character_id"],
+                "character_revision_id": child_character["revision"]["revision_id"],
+                "parent_scene_id": parent_scene["scene_id"],
+                "activity_state": "inherit",
+            },
+        )
+        assert child_response.status_code == 201
+        child_scene = child_response.json()["scene"]
+        child_revision = child_response.json()["revision"]
+        initial_snapshot = child_response.json()["effective_scene_snapshot"]
+        assert initial_snapshot["activity"] == "walking"
+
+        generation_key = str(uuid4())
+        generated = client.post(
+            f"/api/projects/{project_id}/scenes/{child_scene['scene_id']}/generations",
+            headers={**headers, "Idempotency-Key": generation_key},
+            json={
+                "scene_revision_id": child_revision["revision_id"],
+                "preview_digest": child_response.json()["preview_digest"],
+            },
+        )
+        assert generated.status_code == 202
+        _wait_for_generation_operation(client, project_id, generation_key)
+
+        parent_edit = client.post(
+            f"/api/projects/{project_id}/scenes/{parent_scene['scene_id']}/revisions",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={
+                "expected_current_revision_id": parent_revision["revision_id"],
+                "character_id": parent_character["character"]["character_id"],
+                "character_revision_id": parent_character["revision"]["revision_id"],
+                "activity": "running",
+                "activity_state": "replace",
+            },
+        )
+        assert parent_edit.status_code == 201
+        assert parent_edit.json()["revision"]["activity"] == "running"
+
+        rejected_generation = client.post(
+            f"/api/projects/{project_id}/scenes/{child_scene['scene_id']}/generations",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={
+                "scene_revision_id": child_revision["revision_id"],
+                "preview_digest": child_response.json()["preview_digest"],
+            },
+        )
+        assert rejected_generation.status_code == 409
+
+        listed = client.get(f"/api/projects/{project_id}/scenes")
+        assert listed.status_code == 200
+        child_listing = next(
+            item for item in listed.json() if item["scene"]["scene_id"] == child_scene["scene_id"]
+        )
+        assert "preview_error" in child_listing
+        detail = client.get(
+            f"/api/projects/{project_id}/scenes/{child_scene['scene_id']}"
+        )
+        assert detail.status_code == 200
+        assert detail.json()["revision"]["revision_id"] == child_revision["revision_id"]
+        assert "preview_error" in detail.json()
+
+        invalid_mutation_key = str(uuid4())
+        invalid_mutation = client.post(
+            f"/api/projects/{project_id}/scenes/{child_scene['scene_id']}/revisions",
+            headers={**headers, "Idempotency-Key": invalid_mutation_key},
+            json={
+                "expected_current_revision_id": child_revision["revision_id"],
+                "character_id": child_character["character"]["character_id"],
+                "character_revision_id": child_character["revision"]["revision_id"],
+                "parent_scene_id": parent_scene["scene_id"],
+                "activity_state": "inherit",
+                "location": "near the bridge",
+                "location_state": "replace",
+            },
+        )
+        assert invalid_mutation.status_code == 201
+        invalid_revision = invalid_mutation.json()["revision"]
+        assert "preview_error" in invalid_mutation.json()
+        operation_receipt = client.get(
+            f"/api/projects/{project_id}/scene-operations/{invalid_mutation_key}"
+        )
+        assert operation_receipt.status_code == 200
+        assert operation_receipt.json()["status"] == "committed"
+        assert operation_receipt.json()["revision"]["revision_id"] == invalid_revision["revision_id"]
+
+        correction = client.post(
+            f"/api/projects/{project_id}/scenes/{child_scene['scene_id']}/revisions",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={
+                "expected_current_revision_id": invalid_revision["revision_id"],
+                "character_id": child_character["character"]["character_id"],
+                "character_revision_id": child_character["revision"]["revision_id"],
+                "parent_scene_id": parent_scene["scene_id"],
+                "activity": "walking",
+                "activity_state": "replace",
+                "location": "near the bridge",
+                "location_state": "replace",
+            },
+        )
+        assert correction.status_code == 201
+        assert correction.json()["preview_digest"] == correction.json()["effective_scene_snapshot"]["snapshot_digest"]
+
+        history = client.get(
+            f"/api/projects/{project_id}/scenes/{child_scene['scene_id']}/generations"
+        )
+        assert history.status_code == 200
+        assert len(history.json()) == 1
+        assert history.json()[0]["effective_scene_snapshot"] == initial_snapshot
+        assert history.json()[0]["preview_digest"] == initial_snapshot["snapshot_digest"]
+        assert initial_snapshot["contributing_revisions"][1]["revision_id"] == parent_revision["revision_id"]

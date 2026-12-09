@@ -28,6 +28,7 @@ type Callbacks = {
   buildGenerationPayload: (
     revision: SceneRevision,
     continuation?: SceneSaveContinuation | null,
+    previewDigest?: string,
   ) => SceneGenerationPayload;
 };
 
@@ -53,13 +54,18 @@ export function useSceneRecovery(callbacks: Callbacks) {
     setError: callbacks.setError,
     setMessage: callbacks.setMessage,
     onSceneSaved: callbacks.onSceneSaved,
-    onContinuationPrepared(revision, continuation, createdAt) {
-      generationRef.current.prepareGeneration(revision, continuation, createdAt);
+    onContinuationPrepared(revision, continuation, createdAt, previewDigest) {
+      generationRef.current.prepareGeneration(
+        revision,
+        continuation,
+        callbacksRef.current.buildGenerationPayload(revision, continuation, previewDigest),
+        createdAt,
+      );
     },
-    onContinuationSubmitted(revision, continuation) {
+    onContinuationSubmitted(revision, continuation, previewDigest) {
       return generationRef.current.startGeneration(
         revision,
-        callbacksRef.current.buildGenerationPayload(revision, continuation),
+        callbacksRef.current.buildGenerationPayload(revision, continuation, previewDigest),
         continuation.operation_key,
       );
     },
@@ -156,7 +162,12 @@ export function useSceneRecovery(callbacks: Callbacks) {
       const projectId = callbacksRef.current.projectId;
       const saved = await mutationRef.current.saveRevision(sceneId, body, continuation);
       if (callbacksRef.current.projectId !== projectId) return;
-      const payload = callbacksRef.current.buildGenerationPayload(saved.revision, continuation);
+      if (!saved.preview_digest || !/^[0-9a-f]{64}$/.test(saved.preview_digest)) return;
+      const payload = callbacksRef.current.buildGenerationPayload(
+        saved.revision,
+        continuation,
+        saved.preview_digest,
+      );
       await generationRef.current.startGeneration(
         saved.revision,
         payload,

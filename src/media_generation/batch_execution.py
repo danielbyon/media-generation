@@ -89,6 +89,12 @@ def _request_document(request: GenerationRequest) -> dict[str, object]:
             document.pop("prompt_override")
         if request.scene_revision_binding is None:
             document.pop("scene_revision_binding")
+        for field in ("scene_preview_digest", "scene_authored_intent_digest"):
+            if document[field] is None:
+                document.pop(field)
+        snapshot_json = document.pop("effective_scene_snapshot_json")
+        if snapshot_json is not None:
+            document["effective_scene_snapshot"] = json.loads(snapshot_json)
         return json.loads(_canonical_json(document))
     except (TypeError, ValueError, RecursionError) as error:
         raise InputValidationError("batch request is not strict JSON") from error

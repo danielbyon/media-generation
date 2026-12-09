@@ -8,6 +8,7 @@ from media_generation.characters import CharacterAttribute, CharacterRevision
 from media_generation.domain import CharacterRevisionBinding
 from media_generation.scenes import (
     Scene,
+    SceneFieldState,
     SceneRevision,
     compile_scene_prompt,
     scene_revision_digest,
@@ -50,6 +51,12 @@ def _scene_revision(
     camera: str | None = None,
     lighting: str | None = None,
     mood: str | None = None,
+    parent_scene_id: str | None = None,
+    activity_state: SceneFieldState | None = None,
+    location_state: SceneFieldState | None = None,
+    camera_state: SceneFieldState | None = None,
+    lighting_state: SceneFieldState | None = None,
+    mood_state: SceneFieldState | None = None,
     operation_key: str = "scene-save-1",
     operation_kind: str = "create",
     mutation_request_digest: str = "d" * 64,
@@ -69,6 +76,12 @@ def _scene_revision(
         camera=camera,
         lighting=lighting,
         mood=mood,
+        parent_scene_id=parent_scene_id,
+        activity_state=activity_state,
+        location_state=location_state,
+        camera_state=camera_state,
+        lighting_state=lighting_state,
+        mood_state=mood_state,
     )
     return SceneRevision(
         revision_id=revision_id,
@@ -87,7 +100,74 @@ def _scene_revision(
         operation_key=operation_key,
         operation_kind=operation_kind,
         mutation_request_digest=mutation_request_digest,
+        parent_scene_id=parent_scene_id,
+        activity_state=activity_state,
+        location_state=location_state,
+        camera_state=camera_state,
+        lighting_state=lighting_state,
+        mood_state=mood_state,
     )
+
+
+def test_scene_revision_preserves_parent_and_explicit_field_states() -> None:
+    character = _character_revision()
+    revision = _scene_revision(
+        character,
+        parent_scene_id="scene-parent",
+        location="Forest",
+        location_state=SceneFieldState.REPLACE,
+        mood_state=SceneFieldState.CLEAR,
+    )
+
+    payload = revision.to_dict()
+
+    assert payload["parent_scene_id"] == "scene-parent"
+    assert payload["location_state"] == "replace"
+    assert payload["mood_state"] == "clear"
+
+
+def test_scene_revision_digest_distinguishes_clear_from_inherit() -> None:
+    character = _character_revision()
+    inherited = _scene_revision(
+        character,
+        parent_scene_id="scene-parent",
+        activity_state=SceneFieldState.INHERIT,
+    )
+    cleared = _scene_revision(
+        character,
+        parent_scene_id="scene-parent",
+        activity_state=SceneFieldState.CLEAR,
+    )
+
+    assert inherited.snapshot_digest != cleared.snapshot_digest
+
+
+@pytest.mark.parametrize(
+    ("state", "activity"),
+    [
+        ("unsupported", None),
+        (SceneFieldState.REPLACE, None),
+        (SceneFieldState.INHERIT, "walking"),
+    ],
+)
+def test_scene_revision_rejects_inconsistent_field_state(
+    state: str | SceneFieldState, activity: str | None
+) -> None:
+    character = _character_revision()
+    binding = _scene_revision(character).character_binding
+
+    with pytest.raises(ValueError, match="activity"):
+        scene_revision_digest(
+            project_id=PROJECT_ID,
+            scene_id="scene-1",
+            character_binding=binding,
+            activity=activity,
+            location=None,
+            camera=None,
+            lighting=None,
+            mood=None,
+            activity_state=state,
+        )
 
 
 def test_scene_revision_allows_all_five_descriptors_to_be_absent() -> None:

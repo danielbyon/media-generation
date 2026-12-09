@@ -33,23 +33,23 @@ A generation request that names one explicit CharacterRevision and uses that rev
 _Avoid_: current Character head as historical request identity.
 
 **Scene**:
-A persistent unit of structured creative intent, including character, activity, location, camera, lighting, and mood. A scene can inherit defaults from a parent scene and supply explicit overrides.
+A Project-owned unit of structured creative intent, including a CharacterRevision binding and the fields activity, location, camera, lighting, and mood. Each saved revision can name a parent Scene by its stable identity.
 _Avoid_: prompt, artifact, video shot as substitutes for a scene.
 
 **Scene hierarchy**:
-The parent-child relationship through which scenes inherit structured defaults. It is distinct from the artifact derivation DAG and from future video timelines.
+The parent-child relationship through which Scenes inherit structured defaults. Preview and new admission resolve the selected revision with the current heads of ancestor Scenes. Cycle checks use stable Scene identities. The hierarchy is distinct from the artifact derivation DAG and from future video timelines.
 _Avoid_: folder tree, artifact lineage as substitutes for scene inheritance.
 
 **SceneRevision**:
-An immutable saved version of a scene's structured intent and pinned CharacterRevision. Later edits create a new revision and leave earlier intent intact. Saving records creative intent; it does not accept the generated image.
+An immutable saved version of a Scene's structured fields, field states, optional parent Scene identity, and pinned CharacterRevision. Later edits create a new revision and leave earlier intent intact. Saving records creative intent; it does not accept the generated image.
 _Avoid_: latest scene as the identity of a historical revision.
 
 **Scene draft**:
-Unsaved edits to a scene's structured fields. A draft must be saved as a SceneRevision or discarded before generation.
+Unsaved edits to a Scene's parent and structured fields. Each field can inherit, replace, or clear its value. A draft must be saved as a SceneRevision or discarded before generation.
 _Avoid_: a draft snapshot as generation lineage.
 
 **Scene-bound request**:
-A generation request that names one saved SceneRevision and uses the CharacterRevision pinned by it. Later scene edits do not change the request's recorded intent.
+A generation request that names one saved SceneRevision and uses the CharacterRevision pinned by it. Admission stores the resolved effective Scene and its ancestry provenance with the request, so later hierarchy edits do not change accepted intent.
 _Avoid_: current scene head as historical request identity.
 
 **Prompt override**:
@@ -57,12 +57,24 @@ Exact free-text prompt text stored on one immutable GenerationRequest. It replac
 _Avoid_: scene edit as a synonym.
 
 **Scene override**:
-An explicit child-scene value that replaces an inherited structured default for that scene. It is distinct from a free-text prompt override.
+An explicit child-field value or clear state that replaces or suppresses an inherited structured default. It is distinct from a free-text prompt override.
 _Avoid_: prompt override as a synonym.
 
+**Scene field state**:
+The saved resolution rule for one structured Scene field. `inherit` uses the nearest ancestor value, `replace` uses the value on that revision, and `clear` stops inheritance and resolves to no value. When omitted, state defaults to `inherit` for a null field and `replace` for a field with a value.
+_Avoid_: empty field as an implicit clear.
+
+**Scene preview digest**:
+A digest of the selected SceneRevision's resolved field values and current ancestry provenance at preview time. A client sends it with generation intent to detect a changed hierarchy. It identifies the preview state; the GenerationRequest digest identifies the complete accepted request.
+_Avoid_: request digest as a synonym.
+
 **Effective scene**:
-The complete structured intent resolved from inherited defaults and explicit child overrides for a particular generation. Its recorded snapshot preserves the values and contributing revision identities used by that generation.
+The complete structured intent resolved from the selected SceneRevision and its current ancestry for a particular preview or new admission. The resolved fields are used for prompt compilation and structured lock validation.
 _Avoid_: current parent values as a substitute for a historical effective scene.
+
+**Effective scene snapshot**:
+The immutable effective Scene stored with an accepted GenerationRequest. It records resolved field values, the selected SceneRevision and CharacterRevision binding, ancestry revision identities and digests, and the source revision for each field. Replays use this snapshot even if the hierarchy later changes.
+_Avoid_: a fresh ancestry resolution as a substitute for accepted request intent.
 
 **ModelVariant**:
 An explicitly selected identity for an exact model/component bundle and its provenance, distinct from its model family or stock release. Different weight hashes can be valid variants of the same family; a variant's own approved pins determine its integrity.

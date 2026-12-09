@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import uuid
 from dataclasses import replace
 from io import BytesIO
-import uuid
 
 from PIL import Image
 
@@ -14,8 +16,17 @@ from media_generation.domain import (
     GenerationRequest,
     SceneRevisionBinding,
 )
+from media_generation.errors import (
+    InputValidationError,
+    ScenePreviewStaleError,
+)
 from media_generation.scene_service import SceneService
 from media_generation.service import GenerationService, Project
+from media_generation.scenes import (
+    SceneFieldState,
+    SceneHierarchyCycleError,
+    SceneNotFoundError,
+)
 from test_scene_store import CREATED_AT, PROJECT_ID, _character, _store
 
 
@@ -63,6 +74,40 @@ def _scene_request(character, scene_revision, *, prompt, character_revision=None
     )
 
 
+def _request_with_scene_preview(character, scene_revision, scenes):
+    snapshot, prompt = scenes.preview(
+        PROJECT_ID, scene_revision.scene_id, scene_revision.revision_id
+    )
+    request = _scene_request(character, scene_revision, prompt=prompt)
+    return (
+        replace(
+            request,
+            scene_preview_digest=snapshot.snapshot_digest,
+            scene_authored_intent_digest=request.authored_scene_intent_digest(),
+        ),
+        snapshot,
+    )
+
+
+def _canonical_snapshot_json(snapshot: dict[str, object]) -> str:
+    return json.dumps(
+        snapshot,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+
+
+def _snapshot_json_with_fresh_digest(snapshot: dict[str, object]) -> str:
+    payload = dict(snapshot)
+    payload.pop("snapshot_digest", None)
+    payload["snapshot_digest"] = hashlib.sha256(
+        _canonical_snapshot_json(payload).encode("utf-8")
+    ).hexdigest()
+    return _canonical_snapshot_json(payload)
+
+
 def test_generation_persists_exact_scene_revision_binding_and_prompt(tmp_path) -> None:
     store, character = _store(tmp_path)
     scenes = SceneService(store)
@@ -84,6 +129,10 @@ def test_generation_persists_exact_scene_revision_binding_and_prompt(tmp_path) -
     assert saved_request.scene_revision_binding == request.scene_revision_binding
     assert saved_request.character_binding == request.character_binding
     assert job.resolved_prompt == prompt
+    assert saved_request.scene_authored_intent_digest == request.authored_scene_intent_digest()
+    assert saved_request.effective_scene_snapshot is not None
+    assert GenerationRequest.from_dict(saved_request.to_dict()).digest() == saved_request.digest()
+    assert job.resolved_seed == int(saved_request.digest()[:8], 16)
     with service._store._connection() as connection:
         row = connection.execute(
             "SELECT project_id, scene_id, scene_revision_id, scene_revision_digest "
@@ -96,6 +145,240 @@ def test_generation_persists_exact_scene_revision_binding_and_prompt(tmp_path) -
         scene_revision.revision_id,
         scene_revision.snapshot_digest,
     )
+
+
+def test_store_rejects_effective_snapshot_with_wrong_project_id(tmp_path) -> None:
+    store, character = _store(tmp_path)
+    scenes = SceneService(store)
+    scene_revision = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="snapshot-project-binding",
+        activity="walking",
+    )
+    request, _ = _request_with_scene_preview(character, scene_revision, scenes)
+    service = GenerationService(store.database_path, tmp_path / "images")
+    resolved_request = service._resolve_scene_request(request)
+
+    snapshot = resolved_request.effective_scene_snapshot
+    assert snapshot is not None
+    tampered_snapshot = dict(snapshot)
+    tampered_snapshot["project_id"] = "project_other"
+    tampered_request = replace(
+        resolved_request,
+        effective_scene_snapshot_json=_snapshot_json_with_fresh_digest(
+            tampered_snapshot
+        ),
+    )
+
+    with store._connection(transaction=True) as connection:
+        with pytest.raises(
+            ValueError, match="does not match its revision ancestry"
+        ):
+            store._validate_effective_scene_snapshot(connection, tampered_request)
+
+
+def test_scene_request_rejects_preview_metadata_without_scene_binding() -> None:
+    with pytest.raises(InputValidationError, match="effective scene data requires a SceneRevision binding"):
+        GenerationRequest("A blue cube", scene_preview_digest="a" * 64)
+
+
+def test_scene_request_rejects_malformed_preview_digest(tmp_path) -> None:
+    store, character = _store(tmp_path)
+    scenes = SceneService(store)
+    scene_revision = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="invalid-preview-digest",
+        activity="walking",
+    )
+    request, _snapshot = _request_with_scene_preview(character, scene_revision, scenes)
+
+    with pytest.raises(InputValidationError, match="lowercase SHA-256 digest"):
+        replace(request, scene_preview_digest="not-a-digest")
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("wrong_type", "must be canonical JSON"),
+        ("invalid_json", "must be valid JSON"),
+        ("non_object", "unsupported format"),
+        ("boolean_version", "unsupported format"),
+        ("missing_digest", "requires.*digest"),
+        ("digest_mismatch", "digest does not match"),
+        ("binding_mismatch", "does not match its scene binding"),
+    ],
+)
+def test_scene_request_rejects_malformed_effective_snapshot(
+    tmp_path, case: str, message: str
+) -> None:
+    store, character = _store(tmp_path)
+    scenes = SceneService(store)
+    scene_revision = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key=f"invalid-snapshot-{case}",
+        activity="walking",
+    )
+    request, snapshot = _request_with_scene_preview(character, scene_revision, scenes)
+    payload = snapshot.to_dict()
+
+    if case == "wrong_type":
+        snapshot_json: object = 42
+    elif case == "invalid_json":
+        snapshot_json = "{"
+    elif case == "non_object":
+        snapshot_json = "[]"
+    elif case == "boolean_version":
+        payload["format_version"] = True
+        snapshot_json = _canonical_snapshot_json(payload)
+    elif case == "missing_digest":
+        payload.pop("snapshot_digest")
+        snapshot_json = _canonical_snapshot_json(payload)
+    elif case == "digest_mismatch":
+        payload["scene_id"] = "scene_other"
+        snapshot_json = _canonical_snapshot_json(payload)
+    else:
+        payload["scene_id"] = "scene_other"
+        snapshot_json = _snapshot_json_with_fresh_digest(payload)
+
+    with pytest.raises(InputValidationError, match=message):
+        replace(request, effective_scene_snapshot_json=snapshot_json)
+
+
+def test_generation_request_from_dict_rejects_non_finite_scene_snapshot() -> None:
+    with pytest.raises(InputValidationError, match="effective scene snapshot"):
+        GenerationRequest.from_dict(
+            {
+                "prompt": "A blue cube",
+                "effective_scene_snapshot": {"activity": float("nan")},
+            }
+        )
+
+
+def test_unbound_scene_request_accessors_are_explicit() -> None:
+    request = GenerationRequest("A blue cube")
+
+    assert request.effective_scene_snapshot is None
+    with pytest.raises(InputValidationError, match="requires both scene bindings"):
+        request.authored_scene_intent_digest()
+
+
+def test_scene_resolution_rejects_a_missing_selected_revision(tmp_path) -> None:
+    store, _character = _store(tmp_path)
+
+    with pytest.raises(SceneNotFoundError, match="SceneRevision not found"):
+        SceneService(store).resolve_effective_scene(PROJECT_ID, "scene_rev_missing")
+
+
+def test_new_generation_rejects_a_stale_effective_preview(tmp_path) -> None:
+    store, character = _store(tmp_path)
+    scenes = SceneService(store)
+    parent = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="stale-preview-parent",
+        activity="walking",
+    )
+    child = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="stale-preview-child",
+        parent_scene_id=parent.scene_id,
+        activity_state=SceneFieldState.INHERIT,
+    )
+    preview, prompt = scenes.preview(PROJECT_ID, child.scene_id, child.revision_id)
+    request = replace(
+        _scene_request(character, child, prompt=prompt),
+        scene_preview_digest=preview.snapshot_digest,
+    )
+    service = GenerationService(store.database_path, tmp_path / "images")
+    scenes.save_revision(
+        project_id=PROJECT_ID,
+        scene_id=parent.scene_id,
+        expected_current_revision_id=parent.revision_id,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="stale-preview-parent-revision",
+        activity="running",
+    )
+
+    with pytest.raises(ScenePreviewStaleError):
+        service.enqueue("stale-preview-operation", request)
+
+    assert store.list_scene_generations(PROJECT_ID, child.scene_id) == ()
+
+
+def test_accepted_generation_replays_its_snapshot_after_hierarchy_cycles(tmp_path) -> None:
+    store, character = _store(tmp_path)
+    scenes = SceneService(store)
+    scene_b = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="cycle-replay-b-create",
+        activity="walking",
+    )
+    scene_a = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="cycle-replay-a-create",
+        parent_scene_id=scene_b.scene_id,
+        activity_state=SceneFieldState.INHERIT,
+    )
+    preview, prompt = scenes.preview(PROJECT_ID, scene_a.scene_id, scene_a.revision_id)
+    request = replace(
+        _scene_request(character, scene_a, prompt=prompt),
+        scene_preview_digest=preview.snapshot_digest,
+        operation="generate",
+    )
+    service = GenerationService(store.database_path, tmp_path / "images")
+    accepted = service.enqueue("accepted-before-cycle", request)
+
+    current_a = scenes.save_revision(
+        project_id=PROJECT_ID,
+        scene_id=scene_a.scene_id,
+        expected_current_revision_id=scene_a.revision_id,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="cycle-replay-a-root",
+        parent_scene_id=None,
+        activity_state=SceneFieldState.INHERIT,
+    )
+    scenes.save_revision(
+        project_id=PROJECT_ID,
+        scene_id=scene_b.scene_id,
+        expected_current_revision_id=scene_b.revision_id,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="cycle-replay-b-inherits-a",
+        parent_scene_id=scene_a.scene_id,
+        activity_state=SceneFieldState.INHERIT,
+    )
+
+    with pytest.raises(SceneHierarchyCycleError):
+        scenes.resolve_effective_scene(PROJECT_ID, scene_a.revision_id)
+
+    replay = service.enqueue("accepted-before-cycle", request)
+
+    assert replay.request_id == accepted.request_id
+    assert replay.job_id == accepted.job_id
+    stored = store.get_request(accepted.request_id).request
+    snapshot = stored.effective_scene_snapshot
+    assert snapshot is not None
+    assert snapshot["activity"] == "walking"
+    assert (
+        snapshot["contributing_revisions"][0]["revision_id"]
+        == scene_a.revision_id
+    )
+    assert store.get_scene(PROJECT_ID, scene_a.scene_id).current_revision_id == current_a.revision_id
 
 
 def test_queued_scene_generation_stays_pinned_after_head_advance_and_restart(tmp_path) -> None:
@@ -143,6 +426,85 @@ def test_queued_scene_generation_stays_pinned_after_head_advance_and_restart(tmp
     assert recovered_request.character_binding == request.character_binding
     assert recovered_request.reference_ids == request.reference_ids
     assert _effective_reference_roles(recovered_request) == _effective_reference_roles(request)
+
+
+def test_three_level_scene_snapshot_and_request_identity_survive_ancestor_revision_and_restart(
+    tmp_path,
+) -> None:
+    service, store, character = _store_with_published_reference(tmp_path)
+    scenes = SceneService(store)
+    grandparent = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="three-level-grandparent-create",
+        activity="walking",
+        location="Forest",
+    )
+    parent = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="three-level-parent-create",
+        parent_scene_id=grandparent.scene_id,
+        activity="running",
+    )
+    child = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="three-level-child-create",
+        parent_scene_id=parent.scene_id,
+    )
+
+    preview, _ = scenes.preview(PROJECT_ID, child.scene_id, child.revision_id)
+    request, _ = _request_with_scene_preview(character, child, scenes)
+    accepted = service.enqueue("three-level-scene-generation", request)
+    accepted_record = store.get_request(accepted.request_id)
+    accepted_snapshot = accepted_record.request.effective_scene_snapshot
+    assert accepted_snapshot is not None
+    assert accepted_snapshot["activity"] == "running"
+    assert accepted_snapshot["location"] == "Forest"
+    assert accepted_snapshot["field_sources"]["activity"] == parent.revision_id
+    assert accepted_snapshot["field_sources"]["location"] == grandparent.revision_id
+    assert [
+        item["revision_id"] for item in accepted_snapshot["contributing_revisions"]
+    ] == [child.revision_id, parent.revision_id, grandparent.revision_id]
+
+    accepted_identity = (
+        accepted.request_id,
+        accepted.job_id,
+        accepted_record.request_digest,
+        accepted_record.request.scene_preview_digest,
+    )
+    assert accepted_record.request.scene_preview_digest == preview.snapshot_digest
+
+    revised_grandparent = scenes.save_revision(
+        project_id=PROJECT_ID,
+        scene_id=grandparent.scene_id,
+        expected_current_revision_id=grandparent.revision_id,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="three-level-grandparent-revise",
+        location="Canyon",
+    )
+    current_preview, _ = scenes.preview(PROJECT_ID, child.scene_id, child.revision_id)
+    assert current_preview.snapshot_digest != preview.snapshot_digest
+    assert current_preview.to_dict()["field_sources"]["location"] == (
+        revised_grandparent.revision_id
+    )
+
+    restarted = GenerationService(store.database_path, tmp_path / "images")
+    persisted_record = restarted._store.get_request(accepted.request_id)
+    persisted_identity = (
+        persisted_record.request_id,
+        accepted.job_id,
+        persisted_record.request_digest,
+        persisted_record.request.scene_preview_digest,
+    )
+    assert persisted_identity == accepted_identity
+    assert persisted_record.request.digest() == accepted_record.request.digest()
+    assert persisted_record.request.effective_scene_snapshot == accepted_snapshot
 
 
 def test_generation_rejects_character_revision_that_differs_from_scene_pin(tmp_path) -> None:
