@@ -54,6 +54,10 @@ const SCENE_FIELDS: (keyof SceneFields)[] = [
   "mood",
 ];
 
+function hasEligiblePreview(envelope: SceneEnvelope): envelope is SceneEnvelope & { preview_digest: string } {
+  return typeof envelope.preview_digest === "string" && /^[0-9a-f]{64}$/.test(envelope.preview_digest);
+}
+
 export function useSceneMutationRecovery(callbacks: Callbacks) {
   const callbacksRef = useRef(callbacks);
   callbacksRef.current = callbacks;
@@ -116,6 +120,8 @@ export function useSceneMutationRecovery(callbacks: Callbacks) {
       revision: receipt.revision,
       compiled_prompt: receipt.compiled_prompt,
       preview_digest: receipt.preview_digest,
+      effective_scene_snapshot: receipt.effective_scene_snapshot,
+      preview_error: receipt.preview_error,
     };
   }
 
@@ -132,6 +138,8 @@ export function useSceneMutationRecovery(callbacks: Callbacks) {
       revision: envelope.revision,
       compiled_prompt: envelope.compiled_prompt,
       preview_digest: envelope.preview_digest,
+      effective_scene_snapshot: envelope.effective_scene_snapshot,
+      preview_error: envelope.preview_error,
     };
     if (!receiptMatches(marker, receipt, stored)) {
       if (isCurrentProject) {
@@ -144,15 +152,20 @@ export function useSceneMutationRecovery(callbacks: Callbacks) {
 
     if (!isCurrentProject) return envelope;
     callbacks.onSceneSaved(envelope);
-    callbacks.setMessage(`Saved Scene revision ${envelope.revision.revision_number}. Saving records intent; it does not accept an image.`);
     if (stored.continuation) {
-      callbacks.onContinuationPrepared(
-        envelope.revision,
-        stored.continuation,
-        marker.created_at,
-        envelope.preview_digest,
-      );
+      if (hasEligiblePreview(envelope)) {
+        callbacks.onContinuationPrepared(
+          envelope.revision,
+          stored.continuation,
+          marker.created_at,
+          envelope.preview_digest,
+        );
+      }
     }
+    const savedMessage = `Saved Scene revision ${envelope.revision.revision_number}. Saving records intent; it does not accept an image.`;
+    callbacks.setMessage(stored.continuation && !hasEligiblePreview(envelope)
+      ? `${savedMessage} Generation was not started because this revision has no eligible preview.`
+      : savedMessage);
     clearSceneMutationOperation(marker);
     setSceneMutationMarker(null);
     setSceneMutationRecoveryState(null);
@@ -262,7 +275,7 @@ export function useSceneMutationRecovery(callbacks: Callbacks) {
         } else {
           recoverySceneId = receipt.scene.scene_id;
           recoveredEnvelope = sceneEnvelopeFromReceipt(receipt);
-          if (stored.continuation) {
+          if (stored.continuation && hasEligiblePreview(recoveredEnvelope)) {
             callbacksRef.current.onContinuationPrepared(
               receipt.revision,
               stored.continuation,
@@ -273,7 +286,9 @@ export function useSceneMutationRecovery(callbacks: Callbacks) {
           clearSceneMutationOperation(marker);
           setSceneMutationMarker(null);
           setSceneMutationRecoveryState(null);
-          setMessage("Recovered the saved Scene revision from its server receipt.");
+          setMessage(stored.continuation && !hasEligiblePreview(recoveredEnvelope)
+            ? "Recovered the committed Scene revision. Generation was not started because the revision has no eligible preview."
+            : "Recovered the saved Scene revision from its server receipt.");
         }
       } else {
         setSceneMutationRecoveryState(
@@ -298,7 +313,7 @@ export function useSceneMutationRecovery(callbacks: Callbacks) {
     }
     try {
       const saved = await submitSceneMutation(sceneMutationMarker, stored);
-      if (stored.continuation) {
+      if (stored.continuation && hasEligiblePreview(saved)) {
         await callbacksRef.current.onContinuationSubmitted(
           saved.revision,
           stored.continuation,

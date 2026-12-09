@@ -45,17 +45,44 @@ export type SceneRevision = {
   snapshot_digest: string;
 };
 
+export type EffectiveSceneSnapshot = {
+  format_version: 1;
+  project_id: string;
+  scene_id: string;
+  scene_revision_id: string;
+  character_binding: SceneRevision["character_binding"];
+  activity: string | null;
+  location: string | null;
+  camera: string | null;
+  lighting: string | null;
+  mood: string | null;
+  contributing_revisions: Array<{
+    scene_id: string;
+    revision_id: string;
+    revision_number: number;
+    snapshot_digest: string;
+    parent_scene_id: string | null;
+  }>;
+  field_sources: Record<keyof SceneFields, string | null>;
+  field_states: Record<keyof SceneFields, SceneFieldState>;
+  snapshot_digest: string;
+};
+
 export type SceneEnvelope = {
   scene: Scene;
   revision: SceneRevision;
-  compiled_prompt: string;
-  preview_digest: string;
+  compiled_prompt: string | null;
+  preview_digest: string | null;
+  effective_scene_snapshot: EffectiveSceneSnapshot | null;
+  preview_error: string | null;
 };
 
 export type SceneRevisionEnvelope = {
   revision: SceneRevision;
-  compiled_prompt: string;
-  preview_digest: string;
+  compiled_prompt: string | null;
+  preview_digest: string | null;
+  effective_scene_snapshot: EffectiveSceneSnapshot | null;
+  preview_error: string | null;
 };
 
 export type SceneGenerationPayload = {
@@ -89,6 +116,8 @@ export type SceneGenerationReceipt = {
   scene_revision_id?: string;
   request_id?: string;
   request_digest?: string;
+  preview_digest?: string;
+  effective_scene_snapshot?: EffectiveSceneSnapshot;
   job_id?: string;
   artifact_id?: string | null;
   compiled_prompt?: string;
@@ -110,6 +139,7 @@ export type SceneGenerationMarker = {
   request_id?: string;
   job_id?: string;
   request_digest?: string;
+  preview_digest?: string;
 };
 
 export type StoredSceneGeneration = SceneGenerationMarker & {
@@ -144,8 +174,10 @@ export type SceneOperationReceipt =
       status: "committed";
       scene: Scene;
       revision: SceneRevision;
-      compiled_prompt: string;
-      preview_digest: string;
+      compiled_prompt: string | null;
+      preview_digest: string | null;
+      effective_scene_snapshot: EffectiveSceneSnapshot | null;
+      preview_error: string | null;
     };
 
 export type SceneRuntimeInfo = {
@@ -173,6 +205,8 @@ export type SceneRuntimeInfo = {
 };
 
 export type SceneGenerationProvenance = {
+  preview_digest?: string;
+  effective_scene_snapshot?: EffectiveSceneSnapshot;
   compiled_prompt?: string;
   prompt_override?: string | null;
   effective_pre_transform_prompt?: string;
@@ -229,6 +263,122 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isPreviewDigest(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
+const EFFECTIVE_SCENE_FIELDS = ["activity", "location", "camera", "lighting", "mood"] as const;
+
+function isNullableText(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function isSceneFieldState(value: unknown): value is SceneFieldState {
+  return value === "inherit" || value === "replace" || value === "clear";
+}
+
+function isEffectiveSceneSnapshot(value: unknown): value is EffectiveSceneSnapshot {
+  if (!isRecord(value)) return false;
+  const fieldSources = value.field_sources;
+  const fieldStates = value.field_states;
+  if (
+    value.format_version !== 1 ||
+    typeof value.project_id !== "string" ||
+    typeof value.scene_id !== "string" ||
+    typeof value.scene_revision_id !== "string" ||
+    !isRecord(value.character_binding) ||
+    typeof value.character_binding.project_id !== "string" ||
+    typeof value.character_binding.character_id !== "string" ||
+    typeof value.character_binding.revision_id !== "string" ||
+    typeof value.character_binding.revision_digest !== "string" ||
+    !isPreviewDigest(value.snapshot_digest) ||
+    !Array.isArray(value.contributing_revisions) ||
+    !isRecord(fieldSources) ||
+    !isRecord(fieldStates)
+  ) return false;
+
+  const contributors = value.contributing_revisions;
+  const validContributors = contributors.length > 0 && contributors.every((item) =>
+    isRecord(item) &&
+    typeof item.scene_id === "string" &&
+    typeof item.revision_id === "string" &&
+    Number.isSafeInteger(item.revision_number) &&
+    isPreviewDigest(item.snapshot_digest) &&
+    isNullableText(item.parent_scene_id),
+  );
+  if (!validContributors) return false;
+
+  const selectedRevision = contributors[0];
+  if (
+    !isRecord(selectedRevision) ||
+    selectedRevision.scene_id !== value.scene_id ||
+    selectedRevision.revision_id !== value.scene_revision_id
+  ) return false;
+
+  const contributorRevisionIds = new Set<string>();
+  const contributorSceneIds = new Set<string>();
+  for (let index = 0; index < contributors.length; index += 1) {
+    const contributor = contributors[index];
+    if (
+      !isRecord(contributor) ||
+      typeof contributor.scene_id !== "string" ||
+      typeof contributor.revision_id !== "string"
+    ) return false;
+    const nextContributor = contributors[index + 1];
+    const expectedParentId = index + 1 < contributors.length && isRecord(nextContributor)
+      ? nextContributor.scene_id
+      : null;
+    if (
+      contributor.parent_scene_id !== expectedParentId ||
+      contributorSceneIds.has(contributor.scene_id)
+    ) return false;
+    contributorRevisionIds.add(contributor.revision_id);
+    contributorSceneIds.add(contributor.scene_id);
+  }
+
+  return EFFECTIVE_SCENE_FIELDS.every((field) => {
+    const fieldValue = value[field];
+    const state = fieldStates[field];
+    const source = fieldSources[field];
+    if (
+      !isNullableText(fieldValue) ||
+      !isSceneFieldState(state) ||
+      (source !== null && typeof source !== "string")
+    ) return false;
+
+    if (state === "inherit") return fieldValue === null && source === null;
+    if (typeof source !== "string" || !contributorRevisionIds.has(source)) return false;
+    return state === "replace" ? typeof fieldValue === "string" : fieldValue === null;
+  });
+}
+
+function parseEffectiveSceneSnapshot(value: unknown): EffectiveSceneSnapshot | null {
+  if (value === undefined || value === null) return null;
+  if (!isEffectiveSceneSnapshot(value)) {
+    throw new Error("The server returned an invalid effective Scene snapshot.");
+  }
+  return value;
+}
+
+function scenePreviewFields(value: Record<string, unknown>): Pick<
+  SceneEnvelope,
+  "compiled_prompt" | "preview_digest" | "effective_scene_snapshot" | "preview_error"
+> {
+  const compiledPrompt = value.compiled_prompt;
+  const previewDigest = value.preview_digest;
+  const snapshot = parseEffectiveSceneSnapshot(value.effective_scene_snapshot);
+  const previewError = value.preview_error;
+  if (
+    (compiledPrompt !== undefined && compiledPrompt !== null && typeof compiledPrompt !== "string") ||
+    (previewDigest !== undefined && previewDigest !== null && !isPreviewDigest(previewDigest)) ||
+    (previewError !== undefined && previewError !== null && typeof previewError !== "string") ||
+    (snapshot !== null && previewDigest !== undefined && previewDigest !== null &&
+      snapshot.snapshot_digest !== previewDigest)
+  ) throw new Error("The server returned invalid Scene preview provenance.");
+  return {
+    compiled_prompt: typeof compiledPrompt === "string" ? compiledPrompt : null,
+    preview_digest: isPreviewDigest(previewDigest) ? previewDigest : null,
+    effective_scene_snapshot: snapshot,
+    preview_error: typeof previewError === "string" ? previewError : null,
+  };
 }
 
 async function requestJson(path: string, init: RequestInit = {}): Promise<unknown> {
@@ -299,17 +449,12 @@ export async function getSceneRevision(
   const value = await requestJson(
     `/api/projects/${encodeURIComponent(projectId)}/scenes/${encodeURIComponent(sceneId)}/revisions/${encodeURIComponent(revisionId)}`,
   );
-  if (
-    !isRecord(value) ||
-    typeof value.compiled_prompt !== "string" ||
-    !isPreviewDigest(value.preview_digest)
-  ) {
+  if (!isRecord(value)) {
     throw new Error("The server returned an invalid Scene revision.");
   }
   return {
     revision: unwrapSceneRevision(value.revision),
-    compiled_prompt: value.compiled_prompt,
-    preview_digest: value.preview_digest,
+    ...scenePreviewFields(value),
   };
 }
 
@@ -354,17 +499,12 @@ export async function getSceneOperation(
   );
   if (!isRecord(value)) throw new Error("The server returned an invalid Scene operation receipt.");
   if (value.status === "absent") return { status: "absent" };
-  if (
-    value.status !== "committed" ||
-    typeof value.compiled_prompt !== "string" ||
-    !isPreviewDigest(value.preview_digest)
-  ) throw new Error("The server returned an invalid Scene operation receipt.");
+  if (value.status !== "committed") throw new Error("The server returned an invalid Scene operation receipt.");
   return {
     status: "committed",
     scene: unwrapScene(value.scene),
     revision: unwrapSceneRevision(value.revision),
-    compiled_prompt: value.compiled_prompt,
-    preview_digest: value.preview_digest,
+    ...scenePreviewFields(value),
   };
 }
 
@@ -442,8 +582,37 @@ function parseDurableGenerationReceipt(value: unknown): SceneGenerationReceipt {
     value.execution_provenance !== undefined &&
     !isRecord(value.execution_provenance)
   ) throw new Error("The server returned an invalid generation receipt.");
+  const previewDigest = value.preview_digest;
+  const snapshot = parseEffectiveSceneSnapshot(value.effective_scene_snapshot);
+  if (
+    (previewDigest !== undefined && !isPreviewDigest(previewDigest)) ||
+    (snapshot !== null && previewDigest !== undefined && snapshot.snapshot_digest !== previewDigest) ||
+    (snapshot !== null && value.scene_id !== undefined && snapshot.scene_id !== value.scene_id) ||
+    (snapshot !== null && value.scene_revision_id !== undefined &&
+      snapshot.scene_revision_id !== value.scene_revision_id)
+  ) throw new Error("The server returned inconsistent effective Scene receipt provenance.");
+  let provenance = value.execution_provenance as SceneGenerationProvenance | undefined;
+  if (isRecord(value.execution_provenance)) {
+    const provenanceDigest = value.execution_provenance.preview_digest;
+    const provenanceSnapshot = parseEffectiveSceneSnapshot(
+      value.execution_provenance.effective_scene_snapshot,
+    );
+    if (
+      (provenanceDigest !== undefined && !isPreviewDigest(provenanceDigest)) ||
+      (previewDigest !== undefined && provenanceDigest !== undefined && provenanceDigest !== previewDigest) ||
+      (snapshot !== null && provenanceSnapshot !== null &&
+        provenanceSnapshot.snapshot_digest !== snapshot.snapshot_digest)
+    ) throw new Error("The server returned inconsistent execution provenance.");
+    provenance = {
+      ...value.execution_provenance,
+      ...(provenanceSnapshot ? { effective_scene_snapshot: provenanceSnapshot } : {}),
+    } as SceneGenerationProvenance;
+  }
   return {
     ...value,
+    ...(isPreviewDigest(previewDigest) ? { preview_digest: previewDigest } : {}),
+    ...(snapshot ? { effective_scene_snapshot: snapshot } : {}),
+    ...(provenance ? { execution_provenance: provenance } : {}),
     execution_status:
       typeof value.execution_status === "string"
         ? value.execution_status
@@ -651,6 +820,7 @@ export function readSceneGenerationMarker(projectId: string): SceneGenerationMar
           ...(typeof value.request_digest === "string" && /^[0-9a-f]{64}$/.test(value.request_digest)
             ? { request_digest: value.request_digest }
             : {}),
+          ...(isPreviewDigest(value.preview_digest) ? { preview_digest: value.preview_digest } : {}),
         });
       } catch {
         continue;
@@ -704,7 +874,12 @@ export function readSceneGenerationPayload(
       typeof value.body !== "string"
     ) return null;
     const payload: unknown = JSON.parse(value.body);
-    if (!isRecord(payload) || payload.scene_revision_id !== marker.scene_revision_id) return null;
+    if (
+      !isRecord(payload) ||
+      payload.scene_revision_id !== marker.scene_revision_id ||
+      !isPreviewDigest(payload.preview_digest) ||
+      (marker.preview_digest !== undefined && marker.preview_digest !== payload.preview_digest)
+    ) return null;
     return { ...marker, body: value.body };
   } catch {
     return null;
@@ -725,7 +900,9 @@ export function markSceneGenerationAdmitted(
     typeof receipt.job_id !== "string" ||
     !receipt.job_id ||
     typeof receipt.request_digest !== "string" ||
-    !/^[0-9a-f]{64}$/.test(receipt.request_digest)
+    !/^[0-9a-f]{64}$/.test(receipt.request_digest) ||
+    !isPreviewDigest(receipt.preview_digest) ||
+    receipt.effective_scene_snapshot?.snapshot_digest !== receipt.preview_digest
   ) return marker;
   const admitted = {
     ...marker,
@@ -733,6 +910,7 @@ export function markSceneGenerationAdmitted(
     request_id: receipt.request_id,
     job_id: receipt.job_id,
     request_digest: receipt.request_digest,
+    preview_digest: marker.preview_digest ?? receipt.preview_digest,
   };
   try {
     const key = operationStorageKey(marker.project_id, marker.operation_key);
@@ -944,19 +1122,14 @@ function payloadStorageKey(marker: SceneGenerationMarker): string {
 }
 
 function unwrapSceneEnvelope(value: unknown): SceneEnvelope {
-  if (
-    !isRecord(value) ||
-    typeof value.compiled_prompt !== "string" ||
-    !isPreviewDigest(value.preview_digest)
-  ) {
+  if (!isRecord(value)) {
     throw new Error("The server returned an invalid Scene.");
   }
   const scene = unwrapScene(value.scene);
   return {
     scene,
     revision: unwrapSceneRevision(value.revision),
-    compiled_prompt: value.compiled_prompt,
-    preview_digest: value.preview_digest,
+    ...scenePreviewFields(value),
   };
 }
 

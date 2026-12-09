@@ -70,6 +70,7 @@ async function mockStudio(
     generationDispatchState?: string;
     generationDispatchReason?: string;
     previewDigestAfterFirstGeneration?: string;
+    alterFirstGenerationReceipt?: (receipt: Record<string, unknown>) => void;
     rejectReplayAsStale?: boolean;
     beforeGenerationSubmit?: () => Promise<void>;
     beforeGenerationOperationLookup?: (lookup: number, operationKey: string) => Promise<void>;
@@ -273,6 +274,9 @@ async function mockStudio(
           options.generationDispatchState,
           options.generationDispatchReason,
         );
+        if (requests.length === 1) {
+          options.alterFirstGenerationReceipt?.(receipt as unknown as Record<string, unknown>);
+        }
         if (requests.length === 2 && options.rejectReplayAsStale) {
           await route.fulfill({
             status: 409,
@@ -445,6 +449,48 @@ function makeReceipt(
 ) {
   const promptOverride = typeof payload.prompt_override === "string" ? payload.prompt_override : null;
   const compiledPrompt = "Character: species — fox\nActivity: walking";
+  const previewDigest = typeof payload.preview_digest === "string"
+    ? payload.preview_digest
+    : "a".repeat(64);
+  const effectiveSceneSnapshot = {
+    format_version: 1,
+    project_id: project.project_id,
+    scene_id: sceneId,
+    scene_revision_id: payload.scene_revision_id,
+    character_binding: {
+      project_id: project.project_id,
+      character_id: character.character_id,
+      revision_id: characterRevision.revision_id,
+      revision_digest: characterRevision.snapshot_digest,
+    },
+    activity: "walking",
+    location: null,
+    camera: null,
+    lighting: null,
+    mood: null,
+    contributing_revisions: [{
+      scene_id: sceneId,
+      revision_id: payload.scene_revision_id,
+      revision_number: 1,
+      snapshot_digest: "b".repeat(64),
+      parent_scene_id: null,
+    }],
+    field_sources: {
+      activity: payload.scene_revision_id,
+      location: null,
+      camera: null,
+      lighting: null,
+      mood: null,
+    },
+    field_states: {
+      activity: "replace",
+      location: "inherit",
+      camera: "inherit",
+      lighting: "inherit",
+      mood: "inherit",
+    },
+    snapshot_digest: previewDigest,
+  };
   return {
     durable_admission: true,
     project_id: project.project_id,
@@ -454,6 +500,8 @@ function makeReceipt(
     request_id: "request-a",
     job_id: "job-a",
     request_digest: "d".repeat(64),
+    preview_digest: previewDigest,
+    effective_scene_snapshot: effectiveSceneSnapshot,
     status: executionStatus,
     execution_status: executionStatus,
     dispatch_state: dispatchState,
@@ -467,6 +515,8 @@ function makeReceipt(
     prompt_override: promptOverride,
     effective_prompt: promptOverride ?? compiledPrompt,
     execution_provenance: {
+      preview_digest: previewDigest,
+      effective_scene_snapshot: effectiveSceneSnapshot,
       compiled_prompt: compiledPrompt,
       prompt_override: promptOverride,
       effective_pre_transform_prompt: promptOverride ?? compiledPrompt,
@@ -514,14 +564,19 @@ function seedOperation(
     requestId?: string;
     jobId?: string;
     requestDigest?: string;
+    omitMarkerPreviewDigest?: boolean;
   } = {},
 ): Promise<void> {
+  const originalPreviewDigest = "a".repeat(64);
   const marker = {
     project_id: project.project_id,
     scene_id: sceneId,
     scene_revision_id: revisionId,
     operation_key: operationKey,
     created_at: createdAt,
+    ...(!generationOptions.omitMarkerPreviewDigest && {
+      preview_digest: originalPreviewDigest,
+    }),
     ...(generationOptions.requestId && {
       durable_admission: true,
       request_id: generationOptions.requestId,
@@ -531,6 +586,7 @@ function seedOperation(
   };
   const body = JSON.stringify({
     scene_revision_id: revisionId,
+    preview_digest: originalPreviewDigest,
     prompt_override: promptOverride,
     seed: generationOptions.seed ?? null,
     width: generationOptions.width ?? 64,
@@ -565,19 +621,23 @@ async function seedCurrentTabOperation(
   operationKey: string,
   payload: {
     scene_revision_id: string;
+    preview_digest?: string;
     prompt_override: string | null;
     seed: number | null;
     width: number;
     height: number;
   },
 ): Promise<void> {
+  const previewDigest = payload.preview_digest ?? "a".repeat(64);
   const marker = {
     project_id: project.project_id,
     scene_id: sceneId,
     scene_revision_id: revisionId,
     operation_key: operationKey,
     created_at: new Date().toISOString(),
+    preview_digest: previewDigest,
   };
+  const savedPayload = { ...payload, preview_digest: previewDigest };
   await page.evaluate(({ savedMarker, savedPayload }) => {
     const ownerTabId = sessionStorage.getItem("media-generation.scene-tab-id");
     if (!ownerTabId) throw new Error("The current tab did not register its operation identity.");
@@ -594,7 +654,7 @@ async function seedCurrentTabOperation(
       `media-generation.scene-generation-owner.${savedMarker.project_id}.${savedMarker.operation_key}`,
       "1",
     );
-  }, { savedMarker: marker, savedPayload: payload });
+  }, { savedMarker: marker, savedPayload });
 }
 
 function seedSceneSaveOperation(page: Page): Promise<void> {
@@ -1309,6 +1369,59 @@ test("retains the original request after an operation conflict for explicit repl
   expect(studio.requests[1]).toEqual(original);
 });
 
+test("rejects a matching generation receipt with different effective Scene ancestry", async ({ page }) => {
+  const submittedDigest = "a".repeat(64);
+  const acceptedDigest = "f".repeat(64);
+  const studio = await mockStudio(page, {
+    withScene: true,
+    fulfillFirstGeneration: true,
+    alterFirstGenerationReceipt: (receipt) => {
+      const snapshot = receipt.effective_scene_snapshot as Record<string, unknown>;
+      const contributors = snapshot.contributing_revisions as Record<string, unknown>[];
+      const changedSnapshot = {
+        ...snapshot,
+        contributing_revisions: [
+          { ...contributors[0], parent_scene_id: "scene-parent" },
+          {
+            scene_id: "scene-parent",
+            revision_id: "scene-parent-rev-2",
+            revision_number: 2,
+            snapshot_digest: "c".repeat(64),
+            parent_scene_id: null,
+          },
+        ],
+        field_sources: {
+          ...(snapshot.field_sources as Record<string, unknown>),
+          activity: "scene-parent-rev-2",
+        },
+        snapshot_digest: acceptedDigest,
+      };
+      receipt.preview_digest = acceptedDigest;
+      receipt.effective_scene_snapshot = changedSnapshot;
+      const provenance = receipt.execution_provenance as Record<string, unknown>;
+      provenance.preview_digest = acceptedDigest;
+      provenance.effective_scene_snapshot = changedSnapshot;
+    },
+  });
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+
+  await expect(scenes.getByRole("button", { name: "Dismiss local conflict marker" })).toBeVisible();
+  await expect(scenes.getByRole("alert")).toContainText(/different request content/i);
+  expect(studio.requests).toHaveLength(1);
+  const operationMarkers = await page.evaluate(() =>
+    Object.entries(localStorage).filter(([key]) => key.includes("scene-generation-operation")),
+  );
+  const storedPayloads = await page.evaluate(() =>
+    Object.entries(sessionStorage).filter(([key]) => key.includes("scene-generation-payload")),
+  );
+  expect(operationMarkers).toHaveLength(1);
+  expect(JSON.parse(operationMarkers[0][1]).preview_digest).toBe(submittedDigest);
+  expect(storedPayloads).toHaveLength(1);
+  expect(JSON.parse(storedPayloads[0][1]).body).toContain(submittedDigest);
+});
+
 test("replays the exact generation payload after the current preview changes", async ({ page }) => {
   const originalPreviewDigest = "a".repeat(64);
   const refreshedPreviewDigest = "f".repeat(64);
@@ -1758,6 +1871,33 @@ test("uses the durable receipt after refresh instead of submitting again", async
   expect(await page.evaluate(() => Object.keys(sessionStorage).filter((key) => key.includes("scene-generation-payload")))).toEqual([]);
 });
 
+test("recovers a legacy marker from its saved request preview digest", async ({ page }) => {
+  const operationKey = "legacy-marker-preview-digest";
+  const studio = await mockStudio(page, { withScene: true });
+  await seedOperation(page, "scene-a", "scene-rev-1", operationKey, "legacy saved prompt", "2026-01-04T00:00:00Z", {
+    omitMarkerPreviewDigest: true,
+  });
+  studio.setDurableReceipt(makeReceipt({
+    scene_revision_id: "scene-rev-1",
+    preview_digest: "a".repeat(64),
+    prompt_override: "legacy saved prompt",
+    seed: null,
+    width: 64,
+    height: 64,
+  }, "scene-a", operationKey));
+
+  await page.goto("/");
+
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByRole("region", { name: "Generation history" })).toContainText(
+    "legacy saved prompt",
+  );
+  expect(studio.requests).toHaveLength(0);
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((key) =>
+    key.includes("scene-generation-operation"),
+  ))).toEqual([]);
+});
+
 test("shows runtime limits and attempt-bound output provenance", async ({ page }) => {
   await mockStudio(page, { withScene: true, fulfillFirstGeneration: true });
   await page.goto("/");
@@ -1976,4 +2116,36 @@ test("keeps generation recovery when successful receipt omits output provenance"
   expect(await page.evaluate(() => Object.keys(sessionStorage).filter((key) =>
     key.includes("scene-generation-payload"),
   ))).toHaveLength(1);
+});
+
+test("keeps generation recovery when receipt field state contradicts its value", async ({ page }) => {
+  const originalPreviewDigest = "a".repeat(64);
+  const operationKey = "contradictory-snapshot-op";
+  const studio = await mockStudio(page, { withScene: true });
+  await seedOperation(page, "scene-a", "scene-rev-1", operationKey, "saved prompt");
+  const malformedReceipt: Record<string, unknown> = makeReceipt({
+    scene_revision_id: "scene-rev-1",
+    prompt_override: "saved prompt",
+    seed: null,
+    width: 64,
+    height: 64,
+  }, "scene-a", operationKey);
+  const snapshot = malformedReceipt.effective_scene_snapshot as Record<string, unknown>;
+  (snapshot.field_states as Record<string, unknown>).activity = "clear";
+  studio.setDurableReceipt(malformedReceipt);
+
+  await page.goto("/");
+
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByRole("alert")).toContainText(/invalid effective Scene snapshot/i);
+  const markers = await page.evaluate(() =>
+    Object.entries(localStorage).filter(([key]) => key.includes("scene-generation-operation")),
+  );
+  const storedPayloads = await page.evaluate(() =>
+    Object.entries(sessionStorage).filter(([key]) => key.includes("scene-generation-payload")),
+  );
+  expect(markers).toHaveLength(1);
+  expect(JSON.parse(markers[0][1]).preview_digest).toBe(originalPreviewDigest);
+  expect(storedPayloads).toHaveLength(1);
+  expect(JSON.parse(storedPayloads[0][1]).body).toContain(originalPreviewDigest);
 });

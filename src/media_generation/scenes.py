@@ -284,13 +284,18 @@ class SceneRevisionProvenance:
 
 def _resolve_effective_scene_fields(
     ancestry: Sequence[SceneRevision],
-) -> tuple[dict[str, str | None], dict[str, str | None]]:
-    """Resolve field values and provenance from selected revision to root."""
+) -> tuple[
+    dict[str, str | None],
+    dict[str, str | None],
+    dict[str, SceneFieldState],
+]:
+    """Resolve field values, source revisions, and source field states."""
     if not ancestry:
         raise ValueError("Scene ancestry must contain at least one revision")
 
     values: dict[str, str | None] = {}
     sources: dict[str, str | None] = {}
+    states: dict[str, SceneFieldState] = {}
     for name in _SCENE_FIELDS:
         for revision in ancestry:
             state = SceneFieldState(getattr(revision, f"{name}_state"))
@@ -302,11 +307,13 @@ def _resolve_effective_scene_fields(
                 else None
             )
             sources[name] = revision.revision_id
+            states[name] = state
             break
         else:
             values[name] = None
             sources[name] = None
-    return values, sources
+            states[name] = SceneFieldState.INHERIT
+    return values, sources, states
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,6 +331,7 @@ class EffectiveSceneSnapshot:
     mood: str | None
     contributing_revisions: tuple[SceneRevisionProvenance, ...]
     field_sources: tuple[tuple[str, str | None], ...]
+    field_states: tuple[tuple[str, SceneFieldState], ...]
 
     def __post_init__(self) -> None:
         for name in ("project_id", "scene_id", "scene_revision_id"):
@@ -339,6 +347,8 @@ class EffectiveSceneSnapshot:
             raise ValueError("effective scene provenance must begin with its selected revision")
         if tuple(name for name, _ in self.field_sources) != _SCENE_FIELDS:
             raise ValueError("effective scene field sources must follow canonical field order")
+        if tuple(name for name, _ in self.field_states) != _SCENE_FIELDS:
+            raise ValueError("effective scene field states must follow canonical field order")
 
     def _payload(self) -> dict[str, object]:
         return {
@@ -354,6 +364,9 @@ class EffectiveSceneSnapshot:
             "mood": self.mood,
             "contributing_revisions": [item.to_dict() for item in self.contributing_revisions],
             "field_sources": dict(self.field_sources),
+            "field_states": {
+                name: state.value for name, state in self.field_states
+            },
         }
 
     @property
@@ -378,7 +391,7 @@ def build_effective_scene_snapshot(
     ancestry: Sequence[SceneRevision],
 ) -> EffectiveSceneSnapshot:
     """Build the canonical snapshot from selected-first revision ancestry."""
-    values, sources = _resolve_effective_scene_fields(ancestry)
+    values, sources, states = _resolve_effective_scene_fields(ancestry)
     selected = ancestry[0]
     return EffectiveSceneSnapshot(
         project_id=project_id,
@@ -401,6 +414,7 @@ def build_effective_scene_snapshot(
             for revision in ancestry
         ),
         field_sources=tuple((name, sources[name]) for name in values),
+        field_states=tuple((name, states[name]) for name in _SCENE_FIELDS),
     )
 
 

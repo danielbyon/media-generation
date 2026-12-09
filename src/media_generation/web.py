@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import ipaddress
 import logging
 import os
@@ -226,7 +227,7 @@ class _SceneGenerationBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     scene_revision_id: str = Field(min_length=1, max_length=200)
-    preview_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    preview_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     prompt_override: str | None = Field(default=None, max_length=48_000)
     seed: StrictInt | None = None
     width: StrictInt = Field(default=64, ge=1, le=8192)
@@ -745,6 +746,19 @@ def _scene_generation_response(
     binding = request.scene_revision_binding
     if binding is None:
         raise RuntimeError("scene generation receipt has no SceneRevision binding")
+    if request.effective_scene_snapshot_json is None:
+        raise RuntimeError("scene generation receipt has no accepted effective snapshot")
+    effective_scene_snapshot = json.loads(request.effective_scene_snapshot_json)
+    preview_digest = request.scene_preview_digest or effective_scene_snapshot.get(
+        "snapshot_digest"
+    )
+    if not isinstance(preview_digest, str):
+        raise RuntimeError("scene generation receipt has no accepted preview digest")
+    provenance = {
+        **execution_provenance,
+        "preview_digest": preview_digest,
+        "effective_scene_snapshot": effective_scene_snapshot,
+    }
     return {
         "durable_admission": True,
         "project_id": binding.project_id,
@@ -753,6 +767,8 @@ def _scene_generation_response(
         "request_id": request_id,
         "job_id": job_id,
         "request_digest": request.digest(),
+        "preview_digest": preview_digest,
+        "effective_scene_snapshot": effective_scene_snapshot,
         "operation_key": operation_key,
         "status": execution_status,
         "execution_status": execution_status,
@@ -773,7 +789,7 @@ def _scene_generation_response(
         "compiled_prompt": request.prompt,
         "prompt_override": request.prompt_override,
         "effective_prompt": request.effective_prompt,
-        "execution_provenance": execution_provenance,
+        "execution_provenance": provenance,
         "seed": request.seed,
         "width": request.width,
         "height": request.height,
@@ -786,9 +802,22 @@ def _scene_preview_fields(
     scene_id: str,
     revision_id: str,
 ) -> dict[str, object]:
-    """Return prompt text and the digest binding it to resolved ancestry."""
-    snapshot, prompt = scene_profiles.preview(project_id, scene_id, revision_id)
-    return {"compiled_prompt": prompt, "preview_digest": snapshot.snapshot_digest}
+    """Return preview provenance without hiding an ineligible saved revision."""
+    try:
+        snapshot, prompt = scene_profiles.preview(project_id, scene_id, revision_id)
+    except SceneConflictError as error:
+        return {
+            "compiled_prompt": None,
+            "preview_digest": None,
+            "effective_scene_snapshot": None,
+            "preview_error": str(error),
+        }
+    return {
+        "compiled_prompt": prompt,
+        "preview_digest": snapshot.snapshot_digest,
+        "effective_scene_snapshot": snapshot.to_dict(),
+        "preview_error": None,
+    }
 
 
 def create_app(

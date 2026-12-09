@@ -3,6 +3,31 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test, type Locator, type Request } from "@playwright/test";
 
+type SceneSaveResponse = {
+  scene: { scene_id: string };
+  revision: { revision_id: string; parent_scene_id?: string | null };
+  preview_digest: string | null;
+  effective_scene_snapshot: {
+    activity: string | null;
+    field_sources: Record<string, string | null>;
+    field_states: Record<string, string>;
+    contributing_revisions: Array<{ revision_id: string }>;
+  } | null;
+};
+
+async function saveSceneRevision(page: import("@playwright/test").Page, scenes: Locator): Promise<SceneSaveResponse> {
+  const responsePromise = page.waitForResponse((response) => {
+    const request = response.request();
+    const path = new URL(response.url()).pathname;
+    return request.method() === "POST" &&
+      /\/api\/projects\/[^/]+\/scenes(?:\/[^/]+\/revisions)?$/.test(path);
+  });
+  await scenes.getByRole("button", { name: "Save Revision" }).click();
+  const response = await responsePromise;
+  expect(response.status()).toBe(201);
+  return response.json() as Promise<SceneSaveResponse>;
+}
+
 async function expectImageDecoded(image: Locator): Promise<void> {
   await image.scrollIntoViewIfNeeded();
   await expect.poll(() => image.evaluate((element) => {
@@ -73,8 +98,7 @@ test("installed wheel saves and reopens a Scene generation with its exact prompt
   await expect(characterPanel.getByLabel("Revision history").locator("option")).toHaveCount(2);
 
   const scenes = page.getByRole("region", { name: "Scenes" });
-  const characterSelect = scenes.locator(".scene-form-grid label").nth(0).locator("select");
-  await expect(characterSelect.locator("option", { hasText: characterName })).toHaveCount(1);
+  const characterSelect = scenes.getByRole("combobox", { name: "Character", exact: true });
   await characterSelect.selectOption({ label: characterName });
   const characterRevisionSelect = scenes.getByLabel("Character revision");
   await expect(characterRevisionSelect.locator("option")).toHaveCount(2);
@@ -87,16 +111,47 @@ test("installed wheel saves and reopens a Scene generation with its exact prompt
     scenes.getByText("The adapter sends the effective prompt unchanged."),
   ).toBeVisible();
 
-  await scenes.getByLabel("Activity", { exact: true }).fill("walking beside a river");
+  const parentActivity = "walking beside a river";
+  const childActivity = "running along the riverbank";
+  await scenes.getByLabel("Activity", { exact: true }).fill(parentActivity);
+  const parentEnvelope = await saveSceneRevision(page, scenes);
+  const parentSceneId = parentEnvelope.scene.scene_id;
+  const parentRevisionId = parentEnvelope.revision.revision_id;
+
+  const savedSceneSelection = page.getByRole("complementary", { name: "Saved Scenes" })
+    .getByLabel("Saved Scenes");
+  await savedSceneSelection.selectOption("");
+  await scenes.getByLabel("Parent Scene").selectOption(parentSceneId);
+  let childEnvelope = await saveSceneRevision(page, scenes);
+  const childSceneId = childEnvelope.scene.scene_id;
+  const effectiveScene = scenes.getByTestId("scene-effective-snapshot");
+  await expect(effectiveScene).toContainText(parentActivity);
+  await expect(effectiveScene).toContainText(parentRevisionId);
+
+  await scenes.getByLabel("Activity field state").selectOption("replace");
+  await scenes.getByLabel("Activity", { exact: true }).fill(childActivity);
+  childEnvelope = await saveSceneRevision(page, scenes);
+  await expect(effectiveScene).toContainText(childActivity);
+  expect(childEnvelope.effective_scene_snapshot?.field_states.activity).toBe("replace");
+  expect(childEnvelope.effective_scene_snapshot?.field_sources.activity).toBe(childEnvelope.revision.revision_id);
+
+  await scenes.getByLabel("Activity field state").selectOption("clear");
+  childEnvelope = await saveSceneRevision(page, scenes);
+  await expect(effectiveScene).toContainText("Cleared");
+  expect(childEnvelope.effective_scene_snapshot?.activity).toBeNull();
+  expect(childEnvelope.effective_scene_snapshot?.field_states.activity).toBe("clear");
+
+  await scenes.getByLabel("Activity field state").selectOption("inherit");
+  childEnvelope = await saveSceneRevision(page, scenes);
+  await expect(effectiveScene).toContainText(parentActivity);
+  expect(childEnvelope.effective_scene_snapshot?.field_sources.activity).toBe(parentRevisionId);
+  expect(childEnvelope.effective_scene_snapshot?.contributing_revisions.map((item) => item.revision_id))
+    .toContain(parentRevisionId);
+  const generatedChildRevisionId = childEnvelope.revision.revision_id;
+
   const overrideEditor = scenes.getByLabel(/Exact prompt override/);
   await overrideEditor.fill("  Exact override: Café 雪\nsecond line  ");
   const exactOverride = await overrideEditor.inputValue();
-  const savedSceneResponse = page.waitForResponse((response) => {
-    const request = response.request();
-    const path = new URL(response.url()).pathname;
-    return request.method() === "POST" &&
-      /\/api\/projects\/[^/]+\/scenes$/.test(path);
-  });
   const generationRequest = page.waitForRequest((request) =>
     request.method() === "POST" &&
     /\/api\/projects\/[^/]+\/scenes\/[^/]+\/generations$/.test(new URL(request.url()).pathname),
@@ -107,18 +162,13 @@ test("installed wheel saves and reopens a Scene generation with its exact prompt
       new URL(response.url()).pathname,
     ),
   );
-  await scenes.getByRole("button", { name: "Save & Generate" }).click();
+  await scenes.getByRole("button", { name: "Generate", exact: true }).click();
 
-  const [saveResponse, submittedGeneration] = await Promise.all([
-    savedSceneResponse,
-    generationRequest,
-  ]);
-  expect(saveResponse.status()).toBe(201);
-  const savedEnvelope = await saveResponse.json();
+  const submittedGeneration = await generationRequest;
   expect(submittedGeneration.headers()["idempotency-key"]).toBeTruthy();
   expect(submittedGeneration.postDataJSON()).toEqual({
-    scene_revision_id: savedEnvelope.revision.revision_id,
-    preview_digest: savedEnvelope.preview_digest,
+    scene_revision_id: childEnvelope.revision.revision_id,
+    preview_digest: childEnvelope.preview_digest,
     prompt_override: exactOverride,
     seed: null,
     width: 64,
@@ -132,11 +182,16 @@ test("installed wheel saves and reopens a Scene generation with its exact prompt
   expect(generationRequests).toHaveLength(1);
   expect(imageStatuses).toContain(200);
 
+  await scenes.getByLabel("Parent Scene").selectOption("");
+  const detachedChild = await saveSceneRevision(page, scenes);
+  expect(detachedChild.revision.parent_scene_id).toBeNull();
+  await expect(scenes.getByLabel("Parent Scene")).toHaveValue("");
+
   await page.reload();
   const reopenedScenes = page.getByRole("region", { name: "Scenes" });
-  await expect(page.getByRole("complementary", { name: "Saved Scenes" })
-    .getByLabel("Saved Scenes").locator("option", { hasText: "walking beside a river" }))
-    .toContainText("walking beside a river");
+  await page.getByRole("complementary", { name: "Saved Scenes" })
+    .getByLabel("Saved Scenes").selectOption(childSceneId);
+  await expect(reopenedScenes.getByLabel("Parent Scene")).toHaveValue("");
   await expect(reopenedScenes.getByText("1 requests")).toBeVisible();
   await expect(reopenedScenes.getByText("Pinned CharacterRevision 2 attributes")).toBeVisible();
   const generationHistory = reopenedScenes.locator(".scene-history");
@@ -146,6 +201,10 @@ test("installed wheel saves and reopens a Scene generation with its exact prompt
   await expect(promptLines.nth(0)).toContainText("walking beside a river");
   await expect.poll(() => promptLines.nth(1).textContent()).toBe(exactOverride);
   await expect.poll(() => promptLines.nth(2).textContent()).toBe(exactOverride);
+  const historicalSnapshot = generationHistory.getByTestId("generation-effective-scene-snapshot");
+  await expect(historicalSnapshot).toContainText(parentActivity);
+  await expect(historicalSnapshot).toContainText(parentRevisionId);
+  await expect(historicalSnapshot).toContainText(generatedChildRevisionId);
   await expectImageDecoded(
     reopenedScenes.getByRole("img", { name: /Generated image from Scene revision/ }),
   );

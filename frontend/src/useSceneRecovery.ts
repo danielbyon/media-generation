@@ -162,6 +162,7 @@ export function useSceneRecovery(callbacks: Callbacks) {
       const projectId = callbacksRef.current.projectId;
       const saved = await mutationRef.current.saveRevision(sceneId, body, continuation);
       if (callbacksRef.current.projectId !== projectId) return;
+      if (!saved.preview_digest || !/^[0-9a-f]{64}$/.test(saved.preview_digest)) return;
       const payload = callbacksRef.current.buildGenerationPayload(
         saved.revision,
         continuation,

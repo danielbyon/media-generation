@@ -124,6 +124,13 @@ def test_effective_scene_resolves_field_states_and_records_provenance(tmp_path) 
     assert payload["location"] is None
     assert payload["field_sources"]["activity"] == child.revision_id
     assert payload["field_sources"]["location"] == child.revision_id
+    assert payload["field_states"] == {
+        "activity": "replace",
+        "location": "clear",
+        "camera": "inherit",
+        "lighting": "inherit",
+        "mood": "inherit",
+    }
     assert [item["revision_id"] for item in payload["contributing_revisions"]] == [
         child.revision_id,
         parent.revision_id,

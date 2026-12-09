@@ -15,6 +15,7 @@ import {
 import { useSceneRecovery } from "./useSceneRecovery";
 import type {
   SceneEnvelope,
+  EffectiveSceneSnapshot,
   SceneFieldState,
   SceneFields,
   SceneGenerationPayload,
@@ -112,6 +113,46 @@ function formatScene(envelope: SceneEnvelope): string {
     : `Scene ${envelope.revision.revision_number}`;
 }
 
+/** Show the immutable resolved values and revision evidence used by a Scene preview or generation. */
+function SceneSnapshotDetails({
+  snapshot,
+  summary,
+  testId,
+}: {
+  snapshot: EffectiveSceneSnapshot;
+  summary: string;
+  testId?: string;
+}) {
+  return (
+    <details className="scene-prompt-preview" data-testid={testId}>
+      <summary>{summary}</summary>
+      <dl>
+        {FIELD_LABELS.map(({ key, label }) => {
+          const value = snapshot[key];
+          const state = snapshot.field_states[key];
+          return (
+            <div key={key}>
+              <dt>{label}</dt>
+              <dd>{state === "clear" ? "Cleared" : value ?? "No value"} · {state}</dd>
+              <dd>Source revision: {snapshot.field_sources[key] ?? "none"}</dd>
+            </div>
+          );
+        })}
+      </dl>
+      <p><strong>Contributing revisions</strong></p>
+      <ol>
+        {snapshot.contributing_revisions.map((revision) => (
+          <li key={revision.revision_id}>
+            Scene {revision.scene_id} · revision {revision.revision_number} · {revision.revision_id}
+            {revision.parent_scene_id ? ` · parent Scene ${revision.parent_scene_id}` : ""}
+          </li>
+        ))}
+      </ol>
+      <p>Snapshot SHA-256: {snapshot.snapshot_digest}</p>
+    </details>
+  );
+}
+
 export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshVersion }: Props) {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -123,8 +164,11 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
   const [selectedRevision, setSelectedRevision] = useState<SceneRevision | null>(null);
   const [compiledPrompt, setCompiledPrompt] = useState("");
   const [previewDigest, setPreviewDigest] = useState<string | null>(null);
+  const [effectiveSceneSnapshot, setEffectiveSceneSnapshot] = useState<EffectiveSceneSnapshot | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [draft, setDraft] = useState<SceneFields>(EMPTY_FIELDS);
   const [fieldStates, setFieldStates] = useState<SceneFieldStates>({ ...EMPTY_FIELD_STATES });
+  const [parentSceneId, setParentSceneId] = useState<string | null>(null);
   const [characterId, setCharacterId] = useState("");
   const [characterRevisionId, setCharacterRevisionId] = useState("");
   const [promptOverride, setPromptOverride] = useState("");
@@ -191,6 +235,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
   const dirty = isNewScene || selectedRevision === null ||
     !sameFields(draft, fieldsFromRevision(selectedRevision)) ||
     !sameFieldStates(fieldStates, fieldStatesFromRevision(selectedRevision)) ||
+    parentSceneId !== selectedRevision.parent_scene_id ||
     characterId !== selectedRevision.character_binding.character_id ||
     characterRevisionId !== selectedRevision.character_binding.revision_id;
   const generationRecoveryIsCurrent = operationMarker !== null &&
@@ -223,10 +268,13 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     setSceneEnvelope(envelope);
     setSceneRevisions(revisions);
     setSelectedRevision(envelope.revision);
-    setCompiledPrompt(envelope.compiled_prompt);
+    setCompiledPrompt(envelope.compiled_prompt ?? "");
     setPreviewDigest(envelope.preview_digest);
+    setEffectiveSceneSnapshot(envelope.effective_scene_snapshot);
+    setPreviewError(envelope.preview_error);
     setDraft(fieldsFromRevision(envelope.revision));
     setFieldStates(fieldStatesFromRevision(envelope.revision));
+    setParentSceneId(envelope.revision.parent_scene_id);
     setCharacterId(envelope.revision.character_binding.character_id);
     setCharacterRevisionId(envelope.revision.character_binding.revision_id);
     setHistory(recoveredReceipts.reduce(
@@ -270,8 +318,11 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     setSelectedRevision(null);
     setCompiledPrompt("");
     setPreviewDigest(null);
+    setEffectiveSceneSnapshot(null);
+    setPreviewError(null);
     setDraft({ ...EMPTY_FIELDS });
     setFieldStates({ ...EMPTY_FIELD_STATES });
+    setParentSceneId(null);
     setCharacterId(firstCharacter?.character_id ?? "");
     setCharacterRevisionId(firstRevision?.revision_id ?? "");
     setPromptOverride("");
@@ -410,10 +461,13 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
       if (currentProjectIdRef.current !== requestedProjectId) return;
       selectedRevisionIdRef.current = detail.revision.revision_id;
       setSelectedRevision(detail.revision);
-      setCompiledPrompt(detail.compiled_prompt);
+      setCompiledPrompt(detail.compiled_prompt ?? "");
       setPreviewDigest(detail.preview_digest);
+      setEffectiveSceneSnapshot(detail.effective_scene_snapshot);
+      setPreviewError(detail.preview_error);
       setDraft(fieldsFromRevision(detail.revision));
       setFieldStates(fieldStatesFromRevision(detail.revision));
+      setParentSceneId(detail.revision.parent_scene_id);
       setCharacterId(detail.revision.character_binding.character_id);
       setCharacterRevisionId(detail.revision.character_binding.revision_id);
       setPromptOverride("");
@@ -461,7 +515,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     const body: Record<string, unknown> = {
       character_id: characterId,
       character_revision_id: characterRevisionId,
-      parent_scene_id: selectedRevision?.parent_scene_id ?? null,
+      parent_scene_id: parentSceneId,
       ...sceneFieldPayload(draft, fieldStates),
     };
     if (sceneEnvelope) body.expected_current_revision_id = sceneEnvelope.scene.current_revision_id;
@@ -643,6 +697,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     }
     setDraft(fieldsFromRevision(selectedRevision));
     setFieldStates(fieldStatesFromRevision(selectedRevision));
+    setParentSceneId(selectedRevision.parent_scene_id);
     setCharacterId(selectedRevision.character_binding.character_id);
     setCharacterRevisionId(selectedRevision.character_binding.revision_id);
     setMessage("Unsaved structured changes were discarded.");
@@ -848,6 +903,24 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
             </div>
 
             <div className="scene-form-grid">
+              <label htmlFor="scene-parent-selection">
+                Parent Scene
+                <select
+                  id="scene-parent-selection"
+                  value={parentSceneId ?? ""}
+                  onChange={(event) => setParentSceneId(event.target.value || null)}
+                  disabled={busy || recoveryBlocksEditing}
+                >
+                  <option value="">No parent</option>
+                  {scenes
+                    .filter((item) => item.scene.scene_id !== sceneEnvelope?.scene.scene_id)
+                    .map((item) => (
+                      <option key={item.scene.scene_id} value={item.scene.scene_id}>
+                        {formatScene(item)}
+                      </option>
+                    ))}
+                </select>
+              </label>
               <label>
                 Character
                 <select
@@ -930,6 +1003,19 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
                 <summary>Compiled structured prompt for selected saved revision</summary>
                 <pre>{compiledPrompt || "No structured prompt text. Add a descriptor or use an exact prompt override."}</pre>
               </details>
+            )}
+
+            {previewError && (
+              <p className="notice" role="status" data-testid="scene-preview-error">
+                Generation preview unavailable: {previewError}
+              </p>
+            )}
+            {effectiveSceneSnapshot && (
+              <SceneSnapshotDetails
+                snapshot={effectiveSceneSnapshot}
+                summary="Resolved effective Scene and field provenance"
+                testId="scene-effective-snapshot"
+              />
             )}
 
             <label className="scene-override-label" htmlFor="scene-prompt-override">
@@ -1045,6 +1131,13 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
                     <p><strong>Effective prompt</strong></p>
                     <pre>{item.effective_prompt ?? "Prompt unavailable"}</pre>
                   </details>
+                  {item.effective_scene_snapshot && (
+                    <SceneSnapshotDetails
+                      snapshot={item.effective_scene_snapshot}
+                      summary="Effective Scene snapshot"
+                      testId="generation-effective-scene-snapshot"
+                    />
+                  )}
                   {item.execution_provenance && (
                     <details>
                       <summary>Execution provenance</summary>

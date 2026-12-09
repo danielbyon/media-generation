@@ -87,6 +87,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
   function generationReceiptIdentityMatches(
     marker: SceneGenerationMarker,
     receipt: SceneGenerationReceipt,
+    originalPreviewDigest: string | undefined = marker.preview_digest,
   ): boolean {
     // Recovery needs an explicit value for every request field before clearing its marker.
     return receipt.operation_key === marker.operation_key &&
@@ -100,6 +101,12 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
       (marker.request_id === undefined || marker.request_id === receipt.request_id) &&
       (marker.job_id === undefined || marker.job_id === receipt.job_id) &&
       (marker.request_digest === undefined || marker.request_digest === receipt.request_digest) &&
+      typeof originalPreviewDigest === "string" &&
+      /^[0-9a-f]{64}$/.test(originalPreviewDigest) &&
+      receipt.preview_digest === originalPreviewDigest &&
+      receipt.effective_scene_snapshot?.snapshot_digest === originalPreviewDigest &&
+      receipt.effective_scene_snapshot.scene_id === marker.scene_id &&
+      receipt.effective_scene_snapshot.scene_revision_id === marker.scene_revision_id &&
       typeof receipt.compiled_prompt === "string" &&
       typeof receipt.effective_prompt === "string" &&
       (receipt.prompt_override === null || typeof receipt.prompt_override === "string") &&
@@ -131,18 +138,23 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
     receipt: SceneGenerationReceipt,
     stored: StoredSceneGeneration | null,
   ): boolean {
-    if (!generationReceiptIdentityMatches(marker, receipt) || stored === null) return false;
+    if (stored === null) return false;
     try {
       const payload = JSON.parse(stored.body) as SceneGenerationPayload;
       if (
         typeof payload.scene_revision_id !== "string" ||
+        typeof payload.preview_digest !== "string" ||
+        !/^[0-9a-f]{64}$/.test(payload.preview_digest) ||
+        (marker.preview_digest !== undefined && marker.preview_digest !== payload.preview_digest) ||
         (payload.prompt_override !== null && typeof payload.prompt_override !== "string") ||
         (payload.seed !== null && !(typeof payload.seed === "number" && Number.isSafeInteger(payload.seed))) ||
         typeof payload.width !== "number" || !Number.isInteger(payload.width) || payload.width <= 0 ||
         typeof payload.height !== "number" || !Number.isInteger(payload.height) || payload.height <= 0
       ) return false;
+      if (!generationReceiptIdentityMatches(marker, receipt, payload.preview_digest)) return false;
       return (
         payload.scene_revision_id === receipt.scene_revision_id &&
+        payload.preview_digest === receipt.preview_digest &&
         payload.prompt_override === receipt.prompt_override &&
         payload.seed === receipt.seed &&
         payload.width === receipt.width &&
@@ -182,10 +194,10 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
       }
       return false;
     }
-    if (
-      !generationReceiptIdentityMatches(marker, receipt) ||
-      (stored !== null && !receiptMatches(marker, receipt, stored))
-    ) {
+    const matchesOriginalRequest = stored === null
+      ? generationReceiptIdentityMatches(marker, receipt)
+      : receiptMatches(marker, receipt, stored);
+    if (!matchesOriginalRequest) {
       setOperationMarker(marker);
       setRecoveryState("conflict");
       if (callbacks.projectId === marker.project_id) {
@@ -331,6 +343,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
       scene_revision_id: revision.revision_id,
       operation_key: continuation.operation_key,
       created_at: createdAt,
+      preview_digest: payload.preview_digest,
     };
     const body = JSON.stringify(payload);
     writeSceneGenerationOperation(marker, body);
@@ -349,6 +362,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
       scene_revision_id: revision.revision_id,
       operation_key: operationKey ?? crypto.randomUUID(),
       created_at: new Date().toISOString(),
+      preview_digest: payload.preview_digest,
     };
     const body = JSON.stringify(payload);
     writeSceneGenerationOperation(marker, body);

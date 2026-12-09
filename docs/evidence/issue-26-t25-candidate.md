@@ -22,41 +22,37 @@ The implementation follows the approved T25 plan and the existing assurance cont
 
 Generation admission retains the existing request validation, capability and privacy checks, workload and containment checks, reference validation, canonical digest and seed derivation, and adapter-specific preflight outside the SQLite write transaction where possible. Operation-key replay retains the existing idempotency comparisons and uses the accepted stored snapshot without resolving current ancestry. Stale-preview reconciliation checks for an already accepted matching operation for HTTP and direct service callers. Frontend recovery retains the submitted preview digest and authored inputs.
 
-D01 structured lock behavior is enforced at the application conflict-validation layer and in inference. The approved optional-field clearing, case-insensitive exact key matching, inherited-value validation, versioned lock relaxation, and exact prompt override preservation remain in scope.
+Under approved D01, application-level structured conflict validation uses case-insensitive exact key matching, allows optional fields to be cleared, validates inherited effective values, and requires a new CharacterRevision to relax a lock. Exact prompt overrides remain unchanged. Validation happens before queueing. The inference backend receives no structured lock-enforcement contract, and generated pixels may still differ from locked attributes.
 
 Q01–Q10 remain required. Q11–Q13 remain excluded: Metal inference, physical APEX/GPD qualification, and comparative or perceptual evaluation. No additional subsystem or threat-model expansion is included.
 
 ## 3. Baseline observations
 
-The verified starting commit was `7563315dc50f326ed7a8432d9980d50cc8831a1a`.
+The verified clean starting commit was `7563315dc50f326ed7a8432d9980d50cc8831a1a`.
 
-- Baseline `make check` reported 2,718 passed, 5 skipped, and 2 failures. The failures were `test_lost_post_response_reconciles_from_positive_server_observation[mode1-/queue]` (expected `succeeded`, observed `ambiguous`) and `test_deeply_nested_reconciliation_json_is_ambiguous_without_retry[queue-observation_mode1]` (expected `ambiguous`, observed `failed`). Their cause was not established.
-- The baseline log is `.superpowers/sdd/issue-26-t25-candidate/make-check-baseline.log`.
-- Baseline CLI smoke output was not observed. `npm ci` exited successfully.
-
-The final candidate `make check PYTHON=./.venv/bin/python` run passed: 2,745 passed and 5 expected native Linux/APEX skips in 308.64 seconds. The `check` target also ran the CLI smoke target. This later pass does not establish the cause of the two baseline failures.
+- Baseline `make check` reported 2,718 passed, 5 skipped, and 2 failures: `test_lost_post_response_reconciles_from_positive_server_observation[mode1-/queue]` expected `succeeded` but observed `ambiguous`; `test_deeply_nested_reconciliation_json_is_ambiguous_without_retry[queue-observation_mode1]` expected `ambiguous` but observed `failed`. Their cause was not established.
+- Baseline log: `.superpowers/sdd/issue-26-t25-candidate/make-check-baseline.log`.
+- The corrected candidate's full Python suite now reports 2,747 passed, 5 skipped, and no failures. Neither recorded baseline failure recurred in this run; the second also did not recur in the earlier candidate run. The T25 diff does not touch the ComfyUI adapter test or its fixture. Their causes remain unexplained, so no unrelated ComfyUI changes were made.
+- `make smoke PYTHON=./.venv/bin/python` passed separately.
 
 ## 4. Candidate local qualification
 
-- `make check PYTHON=./.venv/bin/python`: 2,745 passed, with 5 expected native Linux/APEX skips. The CLI smoke target ran.
-- `make frontend-check PYTHON=./.venv/bin/python`: frontend typecheck and build passed; 69 installed-wheel Playwright tests passed. The installed API and 9 packaged static assets were verified. Wheel SHA-256: `61541ab95646eeee61a908893232fc9669ea77858b84df22083b6ccafcab6def`.
-- The real-backend scenario `e2e/scene-generation-real-backend.spec.ts` passed in the installed-wheel suite.
-- The inherited-parent save regression failed before the fix because the POST omitted `parent_scene_id`; it passed after the selected revision's parent was included.
-- Field-state browser tests verify that `clear` survives unrelated edits, users can explicitly select `clear`, and emptying a replacement changes its state to `inherit`. The empty-field regression failed before the state transition fix and passed afterward.
-- Receipt recovery tests reject committed receipts with a different field state or parent while preserving the existing committed-save recovery cases. Six focused browser cases passed.
-- `GenerationRequest.from_dict` maps non-finite snapshot JSON to the existing `InputValidationError` path. Its regression failed first with an uncaught `ValueError`; the focused scene-generation and prompt-override suites then passed (27 tests), followed by the full Python suite.
-- Controlled race regression `test_stale_scene_preview_race_reconciles_matching_operation`: 2 passed for HTTP and direct `GenerationService` callers. Submission A pauses during resolution; B accepts the same authored operation; the parent receives a new revision with the same compiled prompt; the preview digest changes; A recovers B's accepted receipt and snapshot.
-- Snapshot project-identity regression `test_store_rejects_effective_snapshot_with_wrong_project_id` passed. It changes the snapshot project ID, recomputes the digest, and verifies rejection at the SQLite admission boundary.
-- Focused coverage: 358 tests passed. Changed executable Python lines covered: 330/359 (91.9%). This percentage covers added executable lines in `src/media_generation`, not whole-module coverage.
-- `git diff --check` passed after code and test changes; it will be rerun after this evidence update.
+- `make check PYTHON=./.venv/bin/python`: 2,747 passed, 5 skipped, and no failures. The separate CLI smoke command passed.
+- `make frontend-check PYTHON=./.venv/bin/python`: typecheck and build passed; all 72 installed-wheel Playwright tests passed. The installed API and 13 packaged static assets were verified. Wheel SHA-256: `996bf1dd35ff5333ae152b489a08684e4645d3ea1e3b0d1274bb68e728f61071`.
+- The installed-wheel browser acceptance creates parent and child Scenes through the application, exercises inheritance, override, clear, restoration, and parent removal, generates from the inherited child, reloads, and inspects the historical generation's persisted snapshot.
+- Generation receipts and provenance expose the accepted preview digest and effective snapshot. Recovery rejects a receipt whose request identity fields match but whose effective ancestry and digest differ, and retains the original recovery state. The regression passed in the full Playwright suite.
+- Frontend receipt parsing rejects an internally inconsistent effective snapshot, including a cleared field with a non-null value, without clearing the original recovery marker or payload.
+- A legacy marker without its own preview digest recovers through the retained exact request body, whose digest is compared with the receipt before adoption. If both marker and saved body lack the original digest, receipt adoption remains prohibited by R01.
+- The editor and preview API expose resolved field values, clear states, contributing revisions, and field sources. Historical generation inspection reads the stored snapshot.
+- Web generation rejects missing, null, and malformed preview digests before admission. Direct `GenerationService` behavior and accepted-operation replay remain covered by the full Python suite.
+- The invalid-effective-intent regression changes a parent so a child conflicts with a locked field, verifies scene listing, editor reads, and the committed mutation receipt remain available, corrects the child, and confirms the earlier generation snapshot is unchanged.
+- `test_stale_scene_preview_race_reconciles_matching_operation` passed for HTTP and direct `GenerationService` callers. Submission A pauses during resolution; B accepts the same authored operation; a parent revision changes ancestry without changing the compiled prompt; A recovers B's receipt and accepted snapshot.
+- `test_store_rejects_effective_snapshot_with_wrong_project_id` passed. It changes the snapshot project ID, recomputes the digest, and verifies rejection at the SQLite admission boundary.
+- The focused coverage run passed all 94 tests. It covered 347 of 379 added executable Python lines since the verified base (91.6%). `git diff --check` will be rerun after the final evidence update.
 
-Earlier Cubic reviews led to shared receipt reconciliation, the canonical effective-snapshot builder, full snapshot validation in SQLite, and preserving the selected parent in the editor payload. Findings that hierarchy conflicts could escape as HTTP 500 or that snapshot ancestry was resolved redundantly were disputed: `SceneConflictError` maps to HTTP 409, and admission compares the canonical snapshot inside the transaction. The unmeasured suggestion to avoid a second bound `CharacterRevision` read during preview was also disputed.
+Earlier independent reviews covered candidate `82d33f9858be214131b5b0a6d9f56c48081f2c27`. They led to shared receipt reconciliation, canonical effective-snapshot construction, complete snapshot validation at admission, and parent persistence in the editor. The prior hierarchy-conflict and duplicate ancestry-validation findings were disputed against the HTTP 409 mapping and transaction-boundary validation; the suggestion to avoid a second bound-CharacterRevision read during preview was not supported by evidence. The final local independent review covers the cumulative T25 diff from the verified baseline, including the R01–R04 corrections and the receipt consistency fix. The exact reviewed commit and review result are recorded in the updated draft PR.
 
-The latest preview-digest P1 claim was not a defect. The canonical digest includes the selected revision and each contributing revision's identity, number, snapshot digest, and parent identity. `GenerationService._resolve_scene_request` compares the submitted digest with the freshly resolved snapshot, while SQLite admission revalidates the full snapshot against current ancestry. The race test now keeps effective prompt text unchanged across a parent revision and verifies that the preview digest changes.
-
-A later P1 finding was valid: frontend receipt matching compared field values but omitted field states and `parent_scene_id`. It now compares both, while retaining the existing identity, character binding, field value, continuation, and predecessor checks. Two regressions demonstrated the mismatch before the fix; six focused cases passed after it. The latest P2 about emptying a replacement field was also fixed while preserving explicit `clear`.
-
-Commit, push, draft PR, and hosted CI checks remain pending. No merge is authorized. The pushed candidate must pass macOS, Linux, and web CI before hosted qualification is complete.
+The approved assurance contract still excludes physical inference qualification and unrelated stabilization. No merge is authorized. Hosted CI must be refreshed on the corrected commit after push.
 
 ## 5. Qualification map
 
