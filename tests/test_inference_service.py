@@ -403,6 +403,34 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             "from these sentences."
         )
     request = LlamaCppRequest(kind, prompt, image_path)
+    expected_result = (
+        {
+            "status": "ok",
+            "observations": [
+                {
+                    "label": "red rectangle",
+                    "normalized_box": [0.1, 0.1, 0.3, 0.3],
+                },
+                {
+                    "label": "blue circle",
+                    "normalized_box": [0.4, 0.4, 0.6, 0.6],
+                },
+                {
+                    "label": "green triangle",
+                    "normalized_box": [0.7, 0.7, 0.9, 0.9],
+                },
+            ],
+        }
+        if kind is InferenceKind.VISION
+        else {
+            "status": "ok",
+            "answer": "7 brass keys; 3 maps.",
+            "evidence_spans": [
+                "The cedar box contains 7 brass keys.",
+                "The blue folder contains 3 maps.",
+            ],
+        }
+    )
     configuration = replace(
         _configuration(tmp_path, profile),
         metal_device="MTL0",
@@ -660,9 +688,25 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
 
     ordinary = restarted.enqueue(f"{kind.value}-ordinary", request, deadline_seconds=45)
     assert ordinary["status"] == "queued"
-    execution = restarted.work(job_id=str(ordinary["job_id"]))
+    ordinary_job_id = str(ordinary["job_id"])
+    execution = restarted.work(job_id=ordinary_job_id)
     assert execution["status"] == "complete"
     assert execution["jobs"][0]["status"] == "complete"
+    persisted_ordinary = restarted._store.get_inference_provenance(ordinary_job_id)
+    assert persisted_ordinary["status"] == "succeeded"
+    ordinary_attempt = persisted_ordinary["attempt"]
+    assert ordinary_attempt is not None
+    assert ordinary_attempt["status"] == "succeeded"
+    ordinary_result = ordinary_attempt["result"]
+    assert ordinary_result is not None
+    assert ordinary_result["outcome"] == "succeeded"
+    assert ordinary_result["validation"]["category"] == "valid_output"
+    assert ordinary_result["value"] == expected_result
+    assert persisted_ordinary["execution"]["resource_state"] == "available"
+    resource = restarted._store.resource_snapshot()
+    assert resource["state"] == "available"
+    assert resource["job_id"] is None
+    assert resource["attempt_id"] is None
     assert counter_path.read_text(encoding="utf-8") == "2"
 
 
