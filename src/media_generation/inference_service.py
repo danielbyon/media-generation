@@ -505,6 +505,8 @@ class InferenceService:
             )
         except IdempotencyConflictError:
             return {"status": "preflight_blocked", "reason": "idempotency_conflict"}
+        except _PreflightBlocked as error:
+            return {"status": "preflight_blocked", "reason": error.reason}
         except Exception:
             return {"status": "preflight_blocked", "reason": "request_validation_failed"}
         if queued.created:
@@ -822,9 +824,12 @@ class InferenceService:
     ) -> dict[str, str]:
         if self.candidate_declaration_path is None:
             raise _PreflightBlocked("candidate_missing")
-        candidate_size, candidate_digest = _hash_regular_file(
-            self.candidate_declaration_path
-        )
+        try:
+            candidate_size, candidate_digest = _hash_regular_file(
+                self.candidate_declaration_path
+            )
+        except Exception as error:
+            raise _PreflightBlocked("candidate_verification_failed") from error
         evidence = [
             {
                 "authority_id": item.authority_id,

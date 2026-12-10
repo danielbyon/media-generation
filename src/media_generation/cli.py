@@ -413,6 +413,16 @@ def build_parser() -> argparse.ArgumentParser:
     inference_enqueue.add_argument("--deadline-seconds", type=float, default=300.0)
     inference_enqueue.add_argument("--runtime-config", required=True, type=Path)
     inference_enqueue.add_argument("--runtime-qualification", required=True, type=Path)
+    inference_enqueue.add_argument(
+        "--candidate",
+        type=Path,
+        help="candidate declaration used to match calibration evidence",
+    )
+    inference_enqueue.add_argument(
+        "--trusted-evidence",
+        type=Path,
+        help="trusted candidate evidence used to match calibration evidence",
+    )
     inference_enqueue.add_argument("--inventory-report", required=True, type=Path)
     inference_enqueue.add_argument("--admission-policy", required=True, type=Path)
     inference_enqueue.add_argument("--workload-demands", required=True, type=Path)
@@ -1092,6 +1102,19 @@ def _run_inference(options: argparse.Namespace) -> int:
     from .inference_service import InferenceService
 
     command = options.inference_command
+    candidate_path = getattr(options, "candidate", None)
+    trusted_evidence_path = getattr(options, "trusted_evidence", None)
+    if command == "enqueue" and (candidate_path is None) != (
+        trusted_evidence_path is None
+    ):
+        _write_json(
+            {
+                "status": "preflight_blocked",
+                "reason": "candidate_evidence_inputs_incomplete",
+            },
+            sys.stdout,
+        )
+        return 1
     output_directory = getattr(options, "output_dir", Path.cwd())
     service_arguments: dict[str, object] = {}
     if command in {"enqueue", "worker", "calibrate"}:
@@ -1108,11 +1131,29 @@ def _run_inference(options: argparse.Namespace) -> int:
                 options.workload_demands
             ),
         }
-        if command in {"worker", "calibrate"}:
+        if command == "enqueue" and candidate_path is not None:
+            try:
+                candidate_trusted_evidence = parse_trusted_evidence(
+                    trusted_evidence_path
+                )
+            except (CandidateValidationError, OSError, UnicodeError, ValueError, TypeError):
+                _write_json(
+                    {
+                        "status": "preflight_blocked",
+                        "reason": "candidate_trusted_evidence_invalid",
+                    },
+                    sys.stdout,
+                )
+                return 1
             service_arguments.update(
-                candidate_declaration_path=options.candidate,
+                candidate_declaration_path=candidate_path,
+                candidate_trusted_evidence=candidate_trusted_evidence,
+            )
+        elif command in {"worker", "calibrate"}:
+            service_arguments.update(
+                candidate_declaration_path=candidate_path,
                 candidate_trusted_evidence=parse_trusted_evidence(
-                    options.trusted_evidence
+                    trusted_evidence_path
                 ),
             )
     service = InferenceService(

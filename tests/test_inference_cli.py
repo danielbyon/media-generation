@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from media_generation.cli import (
@@ -8,6 +10,7 @@ from media_generation.cli import (
     _load_inference_workload_demands,
     _parse_inference_request_file,
     build_parser,
+    main as cli_main,
 )
 from media_generation.errors import InputValidationError
 from media_generation.inference import InferenceKind, response_contract
@@ -85,6 +88,43 @@ def test_enqueue_requires_output_dir_to_bind_worker_staging_path():
         )
 
     assert error.value.code == 2
+
+
+def test_enqueue_rejects_incomplete_candidate_evidence_inputs(
+    tmp_path, capsys
+):
+    request_file = tmp_path / "request.json"
+    request_file.write_text(
+        '{"kind":"text","prompt":"private request prompt"}',
+        encoding="utf-8",
+    )
+    database_path = tmp_path / "jobs.sqlite3"
+
+    exit_code = cli_main(
+        [
+            "inference", "enqueue",
+            "--db", str(database_path),
+            "--output-dir", str(tmp_path / "private-stage"),
+            "--idempotency-key", "incomplete-candidate-inputs",
+            "--request-file", str(request_file),
+            "--runtime-config", str(tmp_path / "runtime.json"),
+            "--runtime-qualification", str(tmp_path / "qualification.json"),
+            "--inventory-report", str(tmp_path / "inventory.json"),
+            "--admission-policy", str(tmp_path / "policy.json"),
+            "--workload-demands", str(tmp_path / "demands.json"),
+            "--candidate", str(tmp_path / "candidate.json"),
+        ]
+    )
+
+    output = capsys.readouterr().out
+    assert exit_code == 1
+    assert json.loads(output) == {
+        "status": "preflight_blocked",
+        "reason": "candidate_evidence_inputs_incomplete",
+    }
+    assert "private request prompt" not in output
+    assert str(tmp_path) not in output
+    assert not database_path.exists()
 
 
 @pytest.mark.parametrize(

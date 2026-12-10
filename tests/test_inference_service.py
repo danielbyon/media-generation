@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from PIL import Image
 import pytest
 
+import media_generation.cli as inference_cli_module
 import media_generation.inference_service as inference_service_module
 from media_generation.admission import (
     CapacityPool,
@@ -395,11 +396,86 @@ def _runtime_qualification(tmp_path: Path, kind: InferenceKind, profile):
     return configuration, qualification
 
 
+def _run_inference_enqueue_cli(
+    *,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+    database_path: Path,
+    output_directory: Path,
+    request: LlamaCppRequest,
+    configuration: LlamaCppConfiguration,
+    qualification,
+    admission_profile,
+    workload_demand,
+    idempotency_key: str,
+    candidate_path: Path | None = None,
+    trusted_evidence_path: Path | None = None,
+    trusted_evidence=(),
+):
+    request_file = database_path.parent / f"{idempotency_key}-request.json"
+    request_document = {"kind": request.kind.value, "prompt": request.prompt}
+    if request.image_path is not None:
+        request_document["image_path"] = str(request.image_path)
+    request_file.write_text(json.dumps(request_document), encoding="utf-8")
+
+    monkeypatch.setattr(
+        inference_cli_module,
+        "_load_llama_cpp_configuration",
+        lambda _path: configuration,
+    )
+    monkeypatch.setattr(
+        inference_cli_module,
+        "_load_runtime_qualifications",
+        lambda _path: {request.kind: qualification},
+    )
+    monkeypatch.setattr(
+        inference_cli_module,
+        "load_admission_profile",
+        lambda *_paths: admission_profile,
+    )
+    monkeypatch.setattr(
+        inference_cli_module,
+        "_load_inference_workload_demands",
+        lambda _path: {request.kind: workload_demand},
+    )
+    parsed_evidence_paths: list[Path] = []
+
+    def parse_test_trusted_evidence(path: Path):
+        parsed_evidence_paths.append(path)
+        return tuple(trusted_evidence)
+
+    monkeypatch.setattr(
+        inference_cli_module, "parse_trusted_evidence", parse_test_trusted_evidence
+    )
+
+    arguments = [
+        "inference", "enqueue",
+        "--db", str(database_path),
+        "--output-dir", str(output_directory),
+        "--idempotency-key", idempotency_key,
+        "--request-file", str(request_file),
+        "--runtime-config", str(database_path.parent / "runtime.json"),
+        "--runtime-qualification", str(database_path.parent / "qualification.json"),
+        "--inventory-report", str(database_path.parent / "inventory.json"),
+        "--admission-policy", str(database_path.parent / "policy.json"),
+        "--workload-demands", str(database_path.parent / "demands.json"),
+    ]
+    if candidate_path is not None:
+        assert trusted_evidence_path is not None
+        arguments.extend(["--candidate", str(candidate_path)])
+        arguments.extend(["--trusted-evidence", str(trusted_evidence_path)])
+
+    exit_code = inference_cli_module.main(arguments)
+    output = capsys.readouterr().out
+    return exit_code, json.loads(output), parsed_evidence_paths, output
+
+
 @pytest.mark.parametrize("kind", [InferenceKind.TEXT, InferenceKind.VISION])
 @pytest.mark.parametrize("calibration_reply", ["valid", "refusal", "invalid"])
 def test_calibration_transition_persists_restores_and_executes_with_shared_memory_alias(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys,
     kind: InferenceKind,
     calibration_reply: str,
 ) -> None:
@@ -555,6 +631,8 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     )
     candidate = tmp_path / "candidate.json"
     candidate.write_text("controlled candidate declaration", encoding="utf-8")
+    trusted_evidence_path = tmp_path / "trusted-evidence.json"
+    trusted_evidence_path.write_text("controlled trusted evidence", encoding="utf-8")
     monkeypatch.setattr(
         inference_service_module,
         "sys",
@@ -731,8 +809,98 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     assert restored.hardware is not None
     assert restored.resources is not None
 
-    ordinary = restarted.enqueue(f"{kind.value}-ordinary", request, deadline_seconds=45)
+    missing_code, missing_candidate, _, missing_output = _run_inference_enqueue_cli(
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+        database_path=database_path,
+        output_directory=output_directory,
+        request=request,
+        configuration=configuration,
+        qualification=static_qualification,
+        admission_profile=profile,
+        workload_demand=demand,
+        idempotency_key=f"{kind.value}-ordinary-missing-candidate",
+    )
+    assert missing_code == 1
+    assert missing_candidate == {
+        "status": "preflight_blocked",
+        "reason": "candidate_missing",
+    }
+    assert str(tmp_path) not in missing_output
+
+    incompatible_candidate_path = tmp_path / "incompatible-candidate.json"
+    incompatible_candidate_path.write_text(
+        "different controlled candidate declaration", encoding="utf-8"
+    )
+    incompatible_code, incompatible_candidate, parsed_evidence, incompatible_output = (
+        _run_inference_enqueue_cli(
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+            database_path=database_path,
+            output_directory=output_directory,
+            request=request,
+            configuration=configuration,
+            qualification=static_qualification,
+            admission_profile=profile,
+            workload_demand=demand,
+            idempotency_key=f"{kind.value}-ordinary-incompatible-candidate",
+            candidate_path=incompatible_candidate_path,
+            trusted_evidence_path=trusted_evidence_path,
+        )
+    )
+    assert incompatible_code == 1
+    assert incompatible_candidate["status"] == "blocked"
+    assert incompatible_candidate["reason"] == "runtime_qualification_mismatch"
+    assert parsed_evidence == [trusted_evidence_path]
+    assert str(tmp_path) not in incompatible_output
+    assert counter_path.read_text(encoding="utf-8") == "1"
+
+    missing_candidate_path = tmp_path / "missing-candidate.json"
+    missing_file_code, missing_file_candidate, _, missing_file_output = (
+        _run_inference_enqueue_cli(
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+            database_path=database_path,
+            output_directory=output_directory,
+            request=request,
+            configuration=configuration,
+            qualification=static_qualification,
+            admission_profile=profile,
+            workload_demand=demand,
+            idempotency_key=f"{kind.value}-ordinary-missing-candidate-file",
+            candidate_path=missing_candidate_path,
+            trusted_evidence_path=trusted_evidence_path,
+        )
+    )
+    assert missing_file_code == 1
+    assert missing_file_candidate == {
+        "status": "preflight_blocked",
+        "reason": "candidate_verification_failed",
+    }
+    assert str(tmp_path) not in missing_file_output
+    assert counter_path.read_text(encoding="utf-8") == "1"
+
+    ordinary_exit_code, ordinary, parsed_evidence, ordinary_output = (
+        _run_inference_enqueue_cli(
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+            database_path=database_path,
+            output_directory=output_directory,
+            request=request,
+            configuration=configuration,
+            qualification=static_qualification,
+            admission_profile=profile,
+            workload_demand=demand,
+            idempotency_key=f"{kind.value}-ordinary",
+            candidate_path=candidate,
+            trusted_evidence_path=trusted_evidence_path,
+        )
+    )
+    assert ordinary_exit_code == 0
     assert ordinary["status"] == "queued"
+    assert parsed_evidence == [trusted_evidence_path]
+    assert request.prompt not in ordinary_output
+    assert str(tmp_path) not in ordinary_output
     ordinary_job_id = str(ordinary["job_id"])
     execution = restarted.work(job_id=ordinary_job_id)
     assert execution["status"] == "complete"
@@ -1128,6 +1296,8 @@ def test_missing_apex_evidence_blocks_before_claim(tmp_path: Path) -> None:
 
 def test_admission_accepts_matching_runtime_evidence_without_profile_override(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
 ) -> None:
     profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
     configuration, qualification = _runtime_qualification(
@@ -1142,12 +1312,26 @@ def test_admission_accepts_matching_runtime_evidence_without_profile_override(
         workload_demand={InferenceKind.TEXT: demand},
     )
 
-    queued = service.enqueue(
-        "matching-runtime-evidence",
-        LlamaCppRequest(InferenceKind.TEXT, "A deterministic source."),
-    )
+    request = LlamaCppRequest(InferenceKind.TEXT, "A deterministic source.")
+    queued = service.enqueue("matching-runtime-evidence", request)
 
     assert queued["status"] == "queued"
+    assert configuration.metal_device is None
+    cli_exit_code, cli_queued, parsed_evidence, _ = _run_inference_enqueue_cli(
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+        database_path=tmp_path / "matching-cli-evidence.sqlite3",
+        output_directory=tmp_path / "matching-cli-evidence-output",
+        request=request,
+        configuration=configuration,
+        qualification=qualification,
+        admission_profile=profile,
+        workload_demand=demand,
+        idempotency_key="matching-runtime-evidence-cli",
+    )
+    assert cli_exit_code == 0
+    assert cli_queued["status"] == "queued"
+    assert parsed_evidence == []
     assert profile.apex_qualification == "unverified"
     assert profile.apex_evidence is False
 

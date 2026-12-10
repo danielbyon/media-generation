@@ -151,6 +151,13 @@ request is bound to that directory, which the worker uses for private execution
 staging. The enqueue directory must be absolute because the worker may start
 from a different current directory.
 
+Pass `--candidate` and `--trusted-evidence` together when enqueue restores
+execution evidence from a calibration receipt. Use the same files supplied to
+calibration so the service can match the receipt to the current candidate and
+runtime configuration. A fully qualified runtime record can be enqueued
+without these options. An incomplete pair is rejected, and a pair that does not
+match the receipt leaves the request blocked.
+
 ```sh
 media-generation inference enqueue \
   --db /var/lib/media-generation/jobs.sqlite3 \
@@ -159,6 +166,8 @@ media-generation inference enqueue \
   --request-file /var/lib/media-generation/requests/request-001.json \
   --runtime-config /etc/media-generation/llama-runtime.json \
   --runtime-qualification /etc/media-generation/llama-qualification.json \
+  --candidate /etc/media-generation/smolvlm2-candidate.json \
+  --trusted-evidence /etc/media-generation/trusted-evidence.json \
   --inventory-report /var/lib/media-generation/apex-inventory.json \
   --admission-policy /etc/media-generation/admission-policy.json \
   --workload-demands /etc/media-generation/inference-demands.json
