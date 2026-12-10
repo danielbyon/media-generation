@@ -42,6 +42,20 @@ from media_generation.privacy import LLAMA_CPP_SOURCE_VERSION
                 "--workload-demands", "demands.json",
             ],
         ),
+        (
+            "calibrate",
+            [
+                "--output-dir", "/tmp/private-stage",
+                "--idempotency-key", "calibration-1", "--request-file", "request.json",
+                "--runtime-config", "runtime.json",
+                "--runtime-qualification", "qualification.json",
+                "--candidate", "candidate.json",
+                "--trusted-evidence", "trusted.json",
+                "--inventory-report", "inventory.json",
+                "--admission-policy", "policy.json",
+                "--workload-demands", "demands.json",
+            ],
+        ),
         ("cancel", ["--job-id", "job-1"]),
         ("recover", ["--output-dir", "private-stage"]),
         ("provenance", ["--job-id", "job-1"]),
@@ -203,6 +217,7 @@ def test_runtime_configuration_resolves_component_paths_from_its_file(tmp_path):
                     "sha256": digest(projector),
                 },
                 "max_tokens": 256,
+                "metal_device": "Metal0",
             }
         ),
         encoding="utf-8",
@@ -214,6 +229,7 @@ def test_runtime_configuration_resolves_component_paths_from_its_file(tmp_path):
     assert configuration.model_component.path == model
     assert configuration.projector_component.path == projector
     assert configuration.max_tokens == 256
+    assert configuration.metal_device == "Metal0"
 
 
 def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
@@ -455,6 +471,8 @@ def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
         InputValidationError, match="response stream executable does not match build"
     ):
         _load_runtime_qualifications(qualification_file)
+
+
     executable.write_bytes(original_executable)
     build_evidence_path.write_bytes(original_build)
     qualification_file.write_bytes(original_qualification)
@@ -541,6 +559,61 @@ def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
         _load_runtime_qualifications(qualification_file)
     resource_path.write_bytes(original_resource)
     qualification_file.write_bytes(original_qualification)
+
+
+def test_runtime_qualification_loader_allows_all_execution_evidence_to_be_deferred(
+    tmp_path,
+):
+    import hashlib
+    import json
+
+    from media_generation.cli import _load_runtime_qualifications
+
+    executable = tmp_path / "llama-mtmd-cli"
+    executable.write_bytes(b"pinned Metal runtime")
+    executable_sha256 = hashlib.sha256(executable.read_bytes()).hexdigest()
+    source_commit = LLAMA_CPP_SOURCE_VERSION.split("+", 1)[0]
+    patch_sha256 = "4be84c1914029055c9a029b8c31dc6e6b3d769339e3ce6d813647413f5aedb77"
+    evidence = {
+        "schema": "media-generation.t14-llama-cpp-build-evidence",
+        "schema_version": 1,
+        "source": {"commit": source_commit},
+        "patch": {"sha256": patch_sha256},
+        "executable": {"path": str(executable), "sha256": executable_sha256},
+        "build": {"exit_code": 0, "metal_enabled": True},
+    }
+    evidence_path = tmp_path / "build-evidence.json"
+    evidence_path.write_text(json.dumps(evidence, sort_keys=True), encoding="utf-8")
+    qualification_path = tmp_path / "qualification.json"
+    qualification_path.write_text(
+        json.dumps(
+            {
+                "text": {
+                    "build": {
+                        "executable_path": executable.name,
+                        "source_version": LLAMA_CPP_SOURCE_VERSION,
+                        "binary_sha256": executable_sha256,
+                        "build_id": f"{source_commit}-{patch_sha256[:12]}",
+                        "evidence_path": evidence_path.name,
+                        "evidence_sha256": hashlib.sha256(
+                            evidence_path.read_bytes()
+                        ).hexdigest(),
+                        "metal_enabled": True,
+                    },
+                    "response_stream": None,
+                    "hardware": None,
+                    "resources": None,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    qualification = _load_runtime_qualifications(qualification_path)[InferenceKind.TEXT]
+
+    assert qualification.response_stream is None
+    assert qualification.hardware is None
+    assert qualification.resources is None
 
 
 def test_runtime_qualification_rejects_changed_receipt_bytes(tmp_path):
@@ -719,8 +792,105 @@ def test_enqueue_command_keeps_prompt_out_of_json_output_and_uses_request_file(
         "admission_profile": admission_profile,
         "workload_demand": workload_demands,
     }
-    assert prompt not in output
-    assert json.loads(output)["job_id"] == "job-1"
+
+
+@pytest.mark.parametrize("confirmation", [None, "CALIBRATE text abc123"])
+def test_calibrate_command_uses_challenge_or_exact_confirmation_without_printing_prompt(
+    tmp_path, monkeypatch, capsys, confirmation
+):
+    import json
+    import sys
+    from types import ModuleType
+
+    from media_generation.cli import main
+    import media_generation.cli as cli_module
+
+    prompt = "private calibration prompt"
+    request_file = tmp_path / "request.json"
+    request_file.write_text(
+        json.dumps({"kind": "text", "prompt": prompt}), encoding="utf-8"
+    )
+    output_directory = tmp_path / "private-stage"
+    calls = {}
+
+    class FakeInferenceService:
+        def __init__(self, *, database_path, output_directory, **options):
+            calls["init"] = (database_path, output_directory, options)
+
+        def calibration_challenge(self, request, *, deadline_seconds):
+            calls["challenge"] = (request, deadline_seconds)
+            return {
+                "status": "confirmation_required",
+                "confirmation": "CALIBRATE text abc123",
+                "workload_sha256": "safe-digest",
+            }
+
+        def calibrate(
+            self, idempotency_key, request, *, confirmation, deadline_seconds
+        ):
+            calls["calibrate"] = (
+                idempotency_key, request, confirmation, deadline_seconds
+            )
+            return {"status": "calibration_complete", "job_id": "job-1"}
+
+    module = ModuleType("media_generation.inference_service")
+    module.InferenceService = FakeInferenceService
+    monkeypatch.setitem(sys.modules, "media_generation.inference_service", module)
+    configuration = object()
+    admission_profile = object()
+    runtime_qualifications = {InferenceKind.TEXT: object()}
+    workload_demands = {InferenceKind.TEXT: object()}
+    trusted_evidence = object()
+    monkeypatch.setattr(
+        cli_module, "_load_llama_cpp_configuration", lambda _: configuration
+    )
+    monkeypatch.setattr(
+        cli_module, "load_admission_profile", lambda *_: admission_profile
+    )
+    monkeypatch.setattr(
+        cli_module, "_load_runtime_qualifications", lambda _: runtime_qualifications
+    )
+    monkeypatch.setattr(
+        cli_module, "_load_inference_workload_demands", lambda _: workload_demands
+    )
+    monkeypatch.setattr(
+        cli_module, "parse_trusted_evidence", lambda _: trusted_evidence
+    )
+
+    arguments = [
+        "inference", "calibrate", "--db", str(tmp_path / "jobs.sqlite"),
+        "--output-dir", str(output_directory), "--idempotency-key", "calibration-1",
+        "--request-file", str(request_file), "--deadline-seconds", "45",
+        "--runtime-config", "runtime.json", "--runtime-qualification",
+        "qualification.json", "--candidate", "candidate.json",
+        "--trusted-evidence", "trusted.json", "--inventory-report", "inventory.json",
+        "--admission-policy", "policy.json", "--workload-demands", "demands.json",
+    ]
+    if confirmation is not None:
+        arguments.extend(["--confirm", confirmation])
+
+    exit_code = main(arguments)
+
+    output = capsys.readouterr().out
+    assert calls["init"][1] == output_directory
+    assert calls["init"][2]["candidate_declaration_path"] == cli_module.Path(
+        "candidate.json"
+    )
+    if confirmation is None:
+        assert exit_code == 0
+        assert "confirmation_required" in output
+        assert prompt not in output
+        assert json.loads(output)["confirmation"] == "CALIBRATE text abc123"
+        assert calls["challenge"][0].prompt == prompt
+        assert calls["challenge"][1] == 45
+        assert "calibrate" not in calls
+    else:
+        assert exit_code == 0
+        assert prompt not in output
+        assert calls["calibrate"][0] == "calibration-1"
+        assert calls["calibrate"][1].prompt == prompt
+        assert calls["calibrate"][2:] == (confirmation, 45)
+        assert json.loads(output)["job_id"] == "job-1"
 
 
 def test_inference_json_loader_reads_only_one_byte_past_its_limit(

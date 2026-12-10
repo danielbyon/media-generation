@@ -178,6 +178,60 @@ def test_metal_observation_requires_closed_nullable_stop_reason() -> None:
             backend_provenance.validate_observed_record(dict(metal, stop_reason=reason))
 
 
+def test_darwin_resource_observation_requires_complete_exit_bound_evidence() -> None:
+    resource = {
+        "method": "proc_pid_rusage-v4-lifetime-max-phys-footprint",
+        "status": "complete",
+        "lifetime_max_phys_footprint_bytes": 4096,
+        "sample_count": 2,
+        "exit_sample_attempted": True,
+        "exit_sample_succeeded": True,
+    }
+    record = dict(
+        _observed("att_darwin_resource"),
+        schema_version=backend_provenance.DARWIN_PROCESS_RESOURCE_OBSERVED_RECORD_SCHEMA_VERSION,
+        stop_reason=None,
+        darwin_process_resource=resource,
+    )
+    backend_provenance.validate_observed_record(record)
+
+    missing_resource = dict(record)
+    del missing_resource["darwin_process_resource"]
+    missing_stop_reason = dict(record)
+    del missing_stop_reason["stop_reason"]
+    wrong_version = dict(record, schema_version=backend_provenance.METAL_OBSERVED_RECORD_SCHEMA_VERSION)
+    invalid_peak = dict(
+        record,
+        darwin_process_resource={**resource, "lifetime_max_phys_footprint_bytes": True},
+    )
+    peak_over_uint64 = dict(
+        record,
+        darwin_process_resource={
+            **resource,
+            "lifetime_max_phys_footprint_bytes": 1 << 64,
+        },
+    )
+    invalid_exit = dict(
+        record,
+        darwin_process_resource={**resource, "exit_sample_succeeded": False},
+    )
+    unexpected_field = dict(
+        record,
+        darwin_process_resource={**resource, "process_tree_bytes": 4096},
+    )
+    for invalid in (
+        missing_resource,
+        missing_stop_reason,
+        wrong_version,
+        invalid_peak,
+        peak_over_uint64,
+        invalid_exit,
+        unexpected_field,
+    ):
+        with pytest.raises(BackendEvidenceError):
+            backend_provenance.validate_observed_record(invalid)
+
+
 def test_metal_candidate_with_untrusted_recipe_cannot_resolve(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

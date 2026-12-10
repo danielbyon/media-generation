@@ -39,6 +39,7 @@ _SCHEMA_VERSION = "json-schema-draft-2020-12/v1"
 _MAX_GENERATION_TOKENS = 512
 MAX_CONTEXT_TOKENS = 4096
 MAX_INFERENCE_IMAGE_PIXELS = 8_388_608
+_MAX_CALIBRATION_STDERR_BYTES = 64 * 1024
 _DEFAULT_GENERATION_TOKENS = 512
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
@@ -151,13 +152,14 @@ class LlamaCppComponent:
 
 @dataclass(frozen=True, slots=True)
 class LlamaCppConfiguration:
-    """Hold the exact local paths and finite generation limit for execution."""
+    """Hold local runtime files, an optional Metal device, and a finite token limit."""
 
     executable_path: Path
     model_component: LlamaCppComponent
     projector_component: LlamaCppComponent
     max_tokens: int = _DEFAULT_GENERATION_TOKENS
     hardware_fingerprint_sha256: str | None = None
+    metal_device: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -183,6 +185,20 @@ class LlamaCppConfiguration:
             )
         if self.hardware_fingerprint_sha256 is not None:
             _digest(self.hardware_fingerprint_sha256, "hardware fingerprint sha256")
+        if self.metal_device is not None:
+            if (
+                not isinstance(self.metal_device, str)
+                or not self.metal_device
+                or self.metal_device != self.metal_device.strip()
+                or not self.metal_device.isprintable()
+            ):
+                raise ValueError("metal_device must be a printable enumerated device name")
+            try:
+                encoded_device = self.metal_device.encode("utf-8")
+            except UnicodeEncodeError as error:
+                raise ValueError("metal_device must be valid UTF-8 text") from error
+            if len(encoded_device) > 128:
+                raise ValueError("metal_device exceeds the supported name length")
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,7 +295,14 @@ class PreparedInvocation:
                 "version": LLAMA_CPP_SOURCE_VERSION,
             },
             "source_commit": LLAMA_CPP_SOURCE_COMMIT,
-            "runtime": {"executable_path": str(self.runtime_config.executable_path)},
+            "runtime": {
+                "executable_path": str(self.runtime_config.executable_path),
+                **(
+                    {"metal_device": self.runtime_config.metal_device}
+                    if self.runtime_config.metal_device is not None
+                    else {}
+                ),
+            },
             "components": {
                 "model": {
                     "role": self.runtime_config.model_component.role,
@@ -317,6 +340,7 @@ class RuntimeBuildEvidence:
     binary_sha256: str
     build_id: str
     evidence_sha256: str
+    metal_enabled: bool | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -328,6 +352,8 @@ class RuntimeBuildEvidence:
         _digest(self.evidence_sha256, "build evidence sha256")
         if not isinstance(self.build_id, str) or not self.build_id.strip():
             raise ValueError("build_id must identify the runtime build")
+        if self.metal_enabled is not None and type(self.metal_enabled) is not bool:
+            raise ValueError("metal_enabled must be a boolean or None")
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,6 +399,7 @@ class HardwareCompatibilityEvidence:
     hardware_fingerprint_sha256: str
     assessment: str
     evidence_sha256: str
+    metal_device: str | None = None
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -385,6 +412,20 @@ class HardwareCompatibilityEvidence:
             _digest(getattr(self, field_name), field_name)
         if self.assessment != "compatible":
             raise ValueError("hardware evidence must report compatible")
+        if self.metal_device is not None and (
+            not isinstance(self.metal_device, str)
+            or not self.metal_device
+            or self.metal_device != self.metal_device.strip()
+            or not self.metal_device.isprintable()
+        ):
+            raise ValueError("metal_device must be a printable enumerated device name")
+        if self.metal_device is not None:
+            try:
+                encoded_device = self.metal_device.encode("utf-8")
+            except UnicodeEncodeError as error:
+                raise ValueError("metal_device must be valid UTF-8 text") from error
+            if len(encoded_device) > 128:
+                raise ValueError("metal_device exceeds the supported name length")
 
 
 @dataclass(frozen=True, slots=True)
@@ -432,23 +473,63 @@ class ResourceDemandEvidence:
 
 @dataclass(frozen=True, slots=True)
 class RuntimeQualification:
-    """Require separate build, stream, hardware, and resource evidence."""
+    """Bind static runtime identity and optional execution qualification records."""
 
     build: RuntimeBuildEvidence
-    response_stream: ResponseStreamVerification
-    hardware: HardwareCompatibilityEvidence
-    resources: ResourceDemandEvidence
+    response_stream: ResponseStreamVerification | None
+    hardware: HardwareCompatibilityEvidence | None
+    resources: ResourceDemandEvidence | None
 
     def __post_init__(self) -> None:
-        expected = (
-            ("build", self.build, RuntimeBuildEvidence),
+        if not isinstance(self.build, RuntimeBuildEvidence):
+            raise TypeError("build must be an explicit evidence record")
+        dynamic_records = (
             ("response_stream", self.response_stream, ResponseStreamVerification),
             ("hardware", self.hardware, HardwareCompatibilityEvidence),
             ("resources", self.resources, ResourceDemandEvidence),
         )
-        for name, record, record_type in expected:
-            if not isinstance(record, record_type):
-                raise TypeError(f"{name} must be an explicit evidence record")
+        absent = [record is None for _, record, _ in dynamic_records]
+        if any(absent) and not all(absent):
+            raise TypeError("execution qualification evidence must be complete or deferred")
+        for name, record, record_type in dynamic_records:
+            if record is not None and not isinstance(record, record_type):
+                raise TypeError(f"{name} must be an explicit evidence record or None")
+
+    def require_static_for(
+        self,
+        configuration: LlamaCppConfiguration,
+        kind: InferenceKind,
+    ) -> None:
+        """Require exact build, component, host and Metal selection before calibration."""
+        if not isinstance(configuration, LlamaCppConfiguration):
+            raise TypeError("configuration must be a LlamaCppConfiguration")
+        if not isinstance(kind, InferenceKind):
+            raise TypeError("kind must be an InferenceKind")
+        _verify_component_hashes(configuration)
+        binary_sha256 = _sha256_file(configuration.executable_path)
+        if (
+            self.build.executable_path != configuration.executable_path
+            or self.build.source_version != LLAMA_CPP_SOURCE_VERSION
+            or self.build.binary_sha256 != binary_sha256
+        ):
+            raise RuntimeQualificationError("runtime build evidence does not match binary")
+        if configuration.hardware_fingerprint_sha256 is None:
+            raise RuntimeQualificationError("hardware fingerprint evidence is required")
+        if configuration.metal_device is not None and self.build.metal_enabled is not True:
+            raise RuntimeQualificationError("Metal build evidence is required for calibration")
+        if self.hardware is not None and (
+            self.hardware.executable_sha256 != binary_sha256
+            or self.hardware.model_sha256 != configuration.model_component.sha256
+            or self.hardware.projector_sha256 != configuration.projector_component.sha256
+            or self.hardware.hardware_fingerprint_sha256
+            != configuration.hardware_fingerprint_sha256
+            or self.hardware.assessment != "compatible"
+            or (
+                configuration.metal_device is not None
+                and self.hardware.metal_device != configuration.metal_device
+            )
+        ):
+            raise RuntimeQualificationError("hardware evidence does not match configuration")
 
     def require_for(
         self,
@@ -499,6 +580,13 @@ class RuntimeQualification:
         model_sha256 = configuration.model_component.sha256
         projector_sha256 = configuration.projector_component.sha256
         build = self.build
+        stream = self.response_stream
+        hardware = self.hardware
+        resources = self.resources
+        if stream is None or hardware is None or resources is None:
+            raise RuntimeQualificationError(
+                "stream, hardware, and resource evidence are required for ordinary dispatch"
+            )
         if (
             build.executable_path != configuration.executable_path
             or build.source_version != LLAMA_CPP_SOURCE_VERSION
@@ -506,7 +594,6 @@ class RuntimeQualification:
         ):
             raise RuntimeQualificationError("runtime build evidence does not match binary")
 
-        stream = self.response_stream
         if (
             stream.executable_sha256 != binary_sha256
             or stream.source_version != LLAMA_CPP_SOURCE_VERSION
@@ -519,8 +606,13 @@ class RuntimeQualification:
         ):
             raise RuntimeQualificationError("response stream evidence does not match invocation")
 
-        hardware = self.hardware
-        resources = self.resources
+        if configuration.metal_device is not None and (
+            build.metal_enabled is not True
+            or hardware.metal_device != configuration.metal_device
+        ):
+            raise RuntimeQualificationError(
+                "Metal build and selected-device evidence do not match invocation"
+            )
         if configuration.hardware_fingerprint_sha256 is None:
             raise RuntimeQualificationError("hardware fingerprint evidence is required")
         if (
@@ -588,14 +680,19 @@ class LlamaCppOutcome:
 
     response: ResponseResult
     observation: ProcessObservation
-    qualification: DispatchQualificationReceipt
+    qualification: DispatchQualificationReceipt | None
     stdout_prefix: bytes
     stdout_bytes: int
     stdout_sha256: str
+    stderr_prefix: bytes = b""
 
     def __post_init__(self) -> None:
         if not isinstance(self.stdout_prefix, bytes):
             raise TypeError("stdout_prefix must be bytes")
+        if not isinstance(self.stderr_prefix, bytes):
+            raise TypeError("stderr_prefix must be bytes")
+        if len(self.stderr_prefix) > _MAX_CALIBRATION_STDERR_BYTES:
+            raise ValueError("stderr_prefix exceeds the calibration diagnostic bound")
         if len(self.stdout_prefix) > _MAX_RESPONSE_BYTES:
             raise ValueError("stdout_prefix exceeds the capture limit")
         if (
@@ -707,6 +804,7 @@ def execute_invocation(
     supervisor: ProcessSupervisor,
     *,
     qualification: RuntimeQualification | None,
+    calibration: bool = False,
 ) -> LlamaCppOutcome:
     """Run once after all evidence matches, then validate the captured JSON."""
     if not isinstance(prepared, PreparedInvocation):
@@ -716,14 +814,29 @@ def execute_invocation(
         raise RuntimeQualificationError(
             "explicit build, stream, hardware, and resource evidence is required"
         )
+    if not isinstance(calibration, bool):
+        raise TypeError("calibration must be a bool")
     if not isinstance(supervisor, ProcessSupervisor):
         raise TypeError("supervisor must be a ProcessSupervisor")
-    receipt = qualification.require_for(prepared.runtime_config, prepared)
+    receipt = (
+        None
+        if calibration
+        else qualification.require_for(prepared.runtime_config, prepared)
+    )
+    if calibration:
+        qualification.require_static_for(
+            prepared.runtime_config, prepared.request.kind
+        )
     captured = supervisor.run_capturing_streams(
         prepared.argv,
         env=prepared.environment,
         cwd=prepared.workspace,
         max_stdout_bytes=_MAX_RESPONSE_BYTES,
+        max_stderr_bytes=(
+            _MAX_CALIBRATION_STDERR_BYTES
+            if calibration and prepared.runtime_config.metal_device is not None
+            else 0
+        ),
     )
     response = _validate_captured(prepared, captured)
     return LlamaCppOutcome(
@@ -733,7 +846,88 @@ def execute_invocation(
         stdout_prefix=captured.stdout_prefix,
         stdout_bytes=captured.observation.stdout_bytes,
         stdout_sha256=captured.observation.stdout_sha256,
+        stderr_prefix=captured.stderr_prefix,
     )
+
+
+def summarize_metal_calibration_diagnostics(
+    stderr_prefix: bytes,
+    *,
+    stderr_bytes: int,
+    kind: InferenceKind,
+    device: str,
+    projector_offload_requested: bool = False,
+) -> dict[str, object]:
+    """Extract bounded Metal allocation and offload facts without retaining logs."""
+    if not isinstance(stderr_prefix, bytes):
+        raise TypeError("stderr_prefix must be bytes")
+    if (
+        isinstance(stderr_bytes, bool)
+        or not isinstance(stderr_bytes, int)
+        or stderr_bytes != len(stderr_prefix)
+    ):
+        raise RuntimeQualificationError("complete Metal diagnostics are required")
+    if not isinstance(kind, InferenceKind):
+        raise TypeError("kind must be an InferenceKind")
+    if type(projector_offload_requested) is not bool:
+        raise TypeError("projector_offload_requested must be a boolean")
+    if not isinstance(device, str) or not device:
+        raise ValueError("device must be a non-empty backend device name")
+    try:
+        diagnostics = stderr_prefix.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as error:
+        raise RuntimeQualificationError("Metal diagnostics are not valid UTF-8") from error
+
+    selected_device = re.compile(
+        rf"\busing device\s+{re.escape(device)}\s+\([^\r\n]*\)"
+    )
+    if selected_device.search(diagnostics) is None:
+        raise RuntimeQualificationError("runtime did not report the selected Metal device")
+
+    offload_records = [
+        (int(offloaded), int(total))
+        for offloaded, total in re.findall(
+            r"\boffloaded\s+(\d+)\s*/\s*(\d+)\s+layers to GPU\b",
+            diagnostics,
+        )
+    ]
+    if not offload_records:
+        raise RuntimeQualificationError("runtime did not report complete GPU layer offload")
+    offloaded_layers, total_layers = max(offload_records, key=lambda pair: pair[1])
+    if offloaded_layers <= 0 or total_layers <= 0 or offloaded_layers != total_layers:
+        raise RuntimeQualificationError("runtime did not offload all model layers to Metal")
+
+    buffer_pattern = re.compile(
+        rf"\b{re.escape(device)}(?:_[A-Za-z0-9]+)?\s+"
+        r"(model|KV|compute|output) buffer size\s*=\s*([0-9]+(?:\.[0-9]+)?) MiB\b"
+    )
+    buffer_bytes = 0
+    buffer_counts = {"model": 0, "KV": 0, "compute": 0, "output": 0}
+    for category, size_mib in buffer_pattern.findall(diagnostics):
+        size_bytes = int(round(float(size_mib) * 1024 * 1024))
+        if size_bytes <= 0:
+            continue
+        buffer_bytes += size_bytes
+        buffer_counts[category] += 1
+    if buffer_counts["model"] == 0 or buffer_bytes == 0:
+        raise RuntimeQualificationError("runtime Metal buffer allocation evidence is missing")
+    if kind is InferenceKind.VISION and (
+        buffer_counts["compute"] == 0 or not projector_offload_requested
+    ):
+        raise RuntimeQualificationError("vision request lacks Metal compute-buffer evidence")
+
+    return {
+        "version": 1,
+        "selected_device": device,
+        "offloaded_layers": offloaded_layers,
+        "total_layers": total_layers,
+        "metal_buffer_bytes": buffer_bytes,
+        "model_buffer_count": buffer_counts["model"],
+        "kv_buffer_count": buffer_counts["KV"],
+        "compute_buffer_count": buffer_counts["compute"],
+        "output_buffer_count": buffer_counts["output"],
+        "projector_offload_requested": projector_offload_requested,
+    }
 
 
 def _owned_environment() -> Mapping[str, str]:
@@ -771,6 +965,18 @@ def _build_argv(
         str(configuration.max_tokens),
         "--no-perf",
     ]
+    if configuration.metal_device is not None:
+        argv.extend(
+            (
+                "--n-gpu-layers",
+                "all",
+                "--device",
+                configuration.metal_device,
+                "--mmproj-offload",
+                "--log-verbosity",
+                "3",
+            )
+        )
     if image_path is not None:
         argv.extend(("--image", str(image_path)))
     if request.prompt in argv:

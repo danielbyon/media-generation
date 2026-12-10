@@ -1906,14 +1906,14 @@ def test_selector_construction_failure_reaps_child_and_closes_pipes(
     pipes_closed_before_outer_cleanup: list[tuple[bool, bool]] = []
     real_terminate = ProcessSupervisor._terminate_after_drain_failure
 
-    def recording_terminate(process) -> None:
+    def recording_terminate(process, child_reaper=None) -> None:
         terminated.append(process)
         assert process.stdout is not None
         assert process.stderr is not None
         pipes_closed_before_outer_cleanup.append(
             (process.stdout.closed, process.stderr.closed)
         )
-        real_terminate(process)
+        real_terminate(process, child_reaper)
 
     monkeypatch.setattr(
         supervisor_module.selectors,

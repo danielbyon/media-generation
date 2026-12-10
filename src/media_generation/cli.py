@@ -433,6 +433,32 @@ def build_parser() -> argparse.ArgumentParser:
     inference_worker.add_argument("--admission-policy", required=True, type=Path)
     inference_worker.add_argument("--workload-demands", required=True, type=Path)
 
+    inference_calibrate = inference_commands.add_parser(
+        "calibrate", help="confirm and run one single-use local Metal calibration"
+    )
+    inference_calibrate.add_argument("--db", required=True, type=Path)
+    inference_calibrate.add_argument(
+        "--output-dir", required=True, type=_absolute_path_argument
+    )
+    inference_calibrate.add_argument("--idempotency-key", required=True)
+    inference_calibrate.add_argument("--request-file", required=True, type=Path)
+    inference_calibrate.add_argument(
+        "--deadline-seconds", type=float, default=300.0
+    )
+    inference_calibrate.add_argument("--runtime-config", required=True, type=Path)
+    inference_calibrate.add_argument(
+        "--runtime-qualification", required=True, type=Path
+    )
+    inference_calibrate.add_argument("--candidate", required=True, type=Path)
+    inference_calibrate.add_argument("--trusted-evidence", required=True, type=Path)
+    inference_calibrate.add_argument("--inventory-report", required=True, type=Path)
+    inference_calibrate.add_argument("--admission-policy", required=True, type=Path)
+    inference_calibrate.add_argument("--workload-demands", required=True, type=Path)
+    inference_calibrate.add_argument(
+        "--confirm",
+        help="exact confirmation phrase returned by a prior calibration challenge",
+    )
+
     inference_cancel = inference_commands.add_parser(
         "cancel", help="fence a queued or active inference request"
     )
@@ -1068,7 +1094,7 @@ def _run_inference(options: argparse.Namespace) -> int:
     command = options.inference_command
     output_directory = getattr(options, "output_dir", Path.cwd())
     service_arguments: dict[str, object] = {}
-    if command in {"enqueue", "worker"}:
+    if command in {"enqueue", "worker", "calibrate"}:
         profile = load_admission_profile(
             options.inventory_report, options.admission_policy
         )
@@ -1082,7 +1108,7 @@ def _run_inference(options: argparse.Namespace) -> int:
                 options.workload_demands
             ),
         }
-        if command == "worker":
+        if command in {"worker", "calibrate"}:
             service_arguments.update(
                 candidate_declaration_path=options.candidate,
                 candidate_trusted_evidence=parse_trusted_evidence(
@@ -1104,6 +1130,19 @@ def _run_inference(options: argparse.Namespace) -> int:
         )
     elif command == "worker":
         response = service.work(limit=options.limit)
+    elif command == "calibrate":
+        request = _parse_inference_request_file(options.request_file)
+        if options.confirm is None:
+            response = service.calibration_challenge(
+                request, deadline_seconds=options.deadline_seconds
+            )
+        else:
+            response = service.calibrate(
+                options.idempotency_key,
+                request,
+                confirmation=options.confirm,
+                deadline_seconds=options.deadline_seconds,
+            )
     elif command == "cancel":
         response = service.cancel(options.job_id)
     elif command == "recover":
@@ -1120,6 +1159,8 @@ def _run_inference(options: argparse.Namespace) -> int:
         return 0 if status == "complete" else 1
     if command == "enqueue":
         return 0 if status == "queued" else 1
+    if command == "calibrate":
+        return 0 if status in {"confirmation_required", "calibration_complete"} else 1
     if command in {"cancel", "provenance"} and status == "not_found":
         return 4
     return 0
@@ -1393,7 +1434,7 @@ def _load_llama_cpp_configuration(source: Path) -> LlamaCppConfiguration:
     """Load the exact local runtime and component paths from one JSON file."""
     payload = _load_inference_json_object(source, "runtime configuration")
     required = {"executable_path", "model_component", "projector_component"}
-    optional = {"max_tokens", "hardware_fingerprint_sha256"}
+    optional = {"max_tokens", "hardware_fingerprint_sha256", "metal_device"}
     if not required <= set(payload) or set(payload) - required - optional:
         raise InputValidationError("runtime configuration has an invalid shape")
     base = source.expanduser().resolve().parent
@@ -1499,18 +1540,26 @@ def _verify_runtime_qualification_evidence(
     kind: InferenceKind,
     base: Path,
     build: dict[str, object],
-    stream: dict[str, object],
-    hardware: dict[str, object],
-    resources: dict[str, object],
+    stream: dict[str, object] | None,
+    hardware: dict[str, object] | None,
+    resources: dict[str, object] | None,
 ) -> None:
     """Match private build, run, hardware, and resource receipts to one workload."""
-    references = (
-        ("build", build, "evidence_path", "evidence_sha256"),
-        ("response stream", stream, "evidence_path", "evidence_sha256"),
-        ("native run", stream, "run_evidence_path", "run_evidence_sha256"),
-        ("hardware", hardware, "evidence_path", "evidence_sha256"),
-        ("resource", resources, "evidence_path", "evidence_sha256"),
-    )
+    deferred = stream is None and hardware is None and resources is None
+    if deferred:
+        references = (("build", build, "evidence_path", "evidence_sha256"),)
+    else:
+        if stream is None or hardware is None or resources is None:
+            raise InputValidationError(
+                "runtime execution evidence must be complete or deferred"
+            )
+        references = (
+            ("build", build, "evidence_path", "evidence_sha256"),
+            ("response stream", stream, "evidence_path", "evidence_sha256"),
+            ("native run", stream, "run_evidence_path", "run_evidence_sha256"),
+            ("hardware", hardware, "evidence_path", "evidence_sha256"),
+            ("resource", resources, "evidence_path", "evidence_sha256"),
+        )
     schemas = {
         "build": ("media-generation.t14-llama-cpp-build-evidence", 1),
         "response stream": ("media-generation.t14-response-stream-evidence", 1),
@@ -1535,10 +1584,14 @@ def _verify_runtime_qualification_evidence(
         )
         documents[label] = document
     build_doc = documents["build"]
-    stream_doc = documents["response stream"]
-    run_doc = documents["native run"]
-    hardware_doc = documents["hardware"]
-    resource_doc = documents["resource"]
+    stream_doc = documents.get("response stream", {})
+    run_doc = documents.get("native run", {})
+    hardware_doc = documents.get("hardware", {})
+    resource_doc = documents.get("resource", {})
+    if hardware is not None and hardware_doc.get("metal_device") != hardware.get("metal_device"):
+        raise InputValidationError(
+            "Metal device evidence does not match runtime qualification"
+        )
 
     source_commit = LLAMA_CPP_SOURCE_VERSION.split("+", 1)[0]
     build_source = build_doc.get("source")
@@ -1574,7 +1627,7 @@ def _verify_runtime_qualification_evidence(
         raise InputValidationError(
             "runtime executable bytes do not match runtime qualification"
         )
-    if stream.get("executable_sha256") != build.get("binary_sha256"):
+    if stream is not None and stream.get("executable_sha256") != build.get("binary_sha256"):
         raise InputValidationError(
             "response stream executable does not match build evidence"
         )
@@ -1595,7 +1648,19 @@ def _verify_runtime_qualification_evidence(
         or patch_sha256[:12] not in build_id
     ):
         raise InputValidationError("build evidence does not match runtime qualification")
+    metal_enabled = build.get("metal_enabled")
+    if metal_enabled is not None and (
+        type(metal_enabled) is not bool
+        or build_result.get("metal_enabled") is not metal_enabled
+    ):
+        raise InputValidationError(
+            "Metal build evidence does not match runtime qualification"
+        )
 
+    if deferred:
+        return
+
+    assert stream is not None and hardware is not None and resources is not None
     identity = {
         "executable_sha256": stream.get("executable_sha256"),
         "model_sha256": stream.get("model_sha256"),
@@ -1749,76 +1814,91 @@ def _load_runtime_qualifications(
             {"build", "response_stream", "hardware", "resources"},
             label=f"{name} qualification",
         )
-        build_raw = _require_inference_object(
-            record["build"],
-            {
-                "executable_path", "source_version", "binary_sha256", "build_id",
-                "evidence_path", "evidence_sha256",
-            },
-            label=f"{name} build evidence",
-        )
-        stream_raw = _require_inference_object(
-            record["response_stream"],
-            {
-                "executable_sha256", "source_version", "model_sha256",
-                "projector_sha256", "inference_kind", "schema_sha256",
-                "stdout_contract", "stderr_contract", "evidence_path",
-                "run_evidence_path", "run_evidence_sha256", "evidence_sha256",
-            },
-            label=f"{name} response-stream evidence",
-        )
-        hardware_raw = _require_inference_object(
-            record["hardware"],
-            {
-                "executable_sha256", "model_sha256", "projector_sha256",
-                "hardware_fingerprint_sha256", "assessment", "evidence_path",
-                "evidence_sha256",
-            },
-            label=f"{name} hardware evidence",
-        )
-        resources_raw = _require_inference_object(
-            record["resources"],
-            {
-                "executable_sha256", "model_sha256", "projector_sha256",
-                "hardware_fingerprint_sha256", "max_tokens", "measured_peak_bytes",
-            "available_memory_bytes", "context_tokens", "max_image_pixels",
+        build_keys = {
+            "executable_path", "source_version", "binary_sha256", "build_id",
             "evidence_path", "evidence_sha256",
-            },
-            label=f"{name} resource evidence",
+        }
+        if isinstance(record["build"], dict) and "metal_enabled" in record["build"]:
+            build_keys.add("metal_enabled")
+        build_raw = _require_inference_object(
+            record["build"], build_keys, label=f"{name} build evidence"
+        )
+        stream_raw = (
+            None
+            if record["response_stream"] is None
+            else _require_inference_object(
+                record["response_stream"],
+                {
+                    "executable_sha256", "source_version", "model_sha256",
+                    "projector_sha256", "inference_kind", "schema_sha256",
+                    "stdout_contract", "stderr_contract", "evidence_path",
+                    "run_evidence_path", "run_evidence_sha256", "evidence_sha256",
+                },
+                label=f"{name} response-stream evidence",
+            )
+        )
+        hardware_keys = {
+            "executable_sha256", "model_sha256", "projector_sha256",
+            "hardware_fingerprint_sha256", "assessment", "evidence_path",
+            "evidence_sha256",
+        }
+        if isinstance(record["hardware"], dict) and "metal_device" in record["hardware"]:
+            hardware_keys.add("metal_device")
+        hardware_raw = (
+            None
+            if record["hardware"] is None
+            else _require_inference_object(
+                record["hardware"], hardware_keys, label=f"{name} hardware evidence"
+            )
+        )
+        resources_raw = (
+            None
+            if record["resources"] is None
+            else _require_inference_object(
+                record["resources"],
+                {
+                    "executable_sha256", "model_sha256", "projector_sha256",
+                    "hardware_fingerprint_sha256", "max_tokens", "measured_peak_bytes",
+                    "available_memory_bytes", "context_tokens", "max_image_pixels",
+                    "evidence_path", "evidence_sha256",
+                },
+                label=f"{name} resource evidence",
+            )
         )
         _verify_runtime_qualification_evidence(
             kind, base, build_raw, stream_raw, hardware_raw, resources_raw
         )
         try:
-            stream_kind = InferenceKind(stream_raw["inference_kind"])
-            if stream_kind is not kind:
-                raise ValueError("response stream kind does not match its key")
             build_values = {
                 key: value
                 for key, value in build_raw.items()
                 if key not in {"executable_path", "evidence_path"}
             }
-            stream_values = {
-                key: value
-                for key, value in stream_raw.items()
-                if key
-                not in {
-                    "evidence_path",
-                    "run_evidence_path",
-                    "run_evidence_sha256",
+            stream_values = None
+            if stream_raw is not None:
+                stream_kind = InferenceKind(stream_raw["inference_kind"])
+                if stream_kind is not kind:
+                    raise ValueError("response stream kind does not match its key")
+                stream_values = {
+                    key: value
+                    for key, value in stream_raw.items()
+                    if key not in {
+                        "evidence_path",
+                        "run_evidence_path",
+                        "run_evidence_sha256",
+                    }
                 }
-            }
-            stream_values["inference_kind"] = stream_kind
-            hardware_values = {
-                key: value
-                for key, value in hardware_raw.items()
-                if key != "evidence_path"
-            }
-            resource_values = {
-                key: value
-                for key, value in resources_raw.items()
-                if key != "evidence_path"
-            }
+                stream_values["inference_kind"] = stream_kind
+            hardware_values = (
+                None
+                if hardware_raw is None
+                else {key: value for key, value in hardware_raw.items() if key != "evidence_path"}
+            )
+            resource_values = (
+                None
+                if resources_raw is None
+                else {key: value for key, value in resources_raw.items() if key != "evidence_path"}
+            )
             qualifications[kind] = RuntimeQualification(
                 build=RuntimeBuildEvidence(
                     executable_path=_relative_path(
@@ -1826,9 +1906,18 @@ def _load_runtime_qualifications(
                     ),
                     **build_values,
                 ),
-                response_stream=ResponseStreamVerification(**stream_values),
-                hardware=HardwareCompatibilityEvidence(**hardware_values),
-                resources=ResourceDemandEvidence(**resource_values),
+                response_stream=(
+                    None if stream_values is None
+                    else ResponseStreamVerification(**stream_values)
+                ),
+                hardware=(
+                    None if hardware_values is None
+                    else HardwareCompatibilityEvidence(**hardware_values)
+                ),
+                resources=(
+                    None if resource_values is None
+                    else ResourceDemandEvidence(**resource_values)
+                ),
             )
         except (TypeError, ValueError) as error:
             raise InputValidationError(

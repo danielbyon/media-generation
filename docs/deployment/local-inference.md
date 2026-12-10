@@ -45,30 +45,79 @@ publication outcomes, and resource states.
 
 ## Text and vision inference
 
-The provisional multimodal candidate is SmolVLM2-2.2B-Instruct Q4_K_M with
-`mmproj-SmolVLM2-2.2B-Instruct-f16.gguf`, published by ggml-org at revision
-[`dee053fcacd753963eb4997eef2c176ee8bb2bf7`](https://huggingface.co/ggml-org/SmolVLM2-2.2B-Instruct-GGUF/tree/dee053fcacd753963eb4997eef2c176ee8bb2bf7).
-The model file is the T07 `checkpoint`; the projector file is a T07
-`projector` component. T07 accepted these exact published files and recorded
-their digests. The original weight lineage and conversion or quantization
-history remain unknown. Use the accepted files as published; do not convert
-the model during application setup.
+V1 uses the F16 `SmolVLM2-2.2B-Instruct-f16.gguf` checkpoint and the F16
+`mmproj-SmolVLM2-2.2B-Instruct-f16.gguf` projector from ggml-org repository
+revision [`1bc3c9f74ceafd4c8d4411cc9cf188bba3798f91`](https://huggingface.co/ggml-org/SmolVLM2-2.2B-Instruct-GGUF/tree/1bc3c9f74ceafd4c8d4411cc9cf188bba3798f91).
+The checkpoint is 3,627,118,624 bytes with SHA-256
+`130fa481047c0e680e6e6d6a13a67210b747f16b722084fdac8f23f5e9fe6122`. The
+projector is 872,303,680 bytes with SHA-256
+`db9a3a1648cab1ebc3af4a2b0c8145dd8faebf6f7dd7b16e7dc1842229f14ac4`. The
+conversion history for the published GGUF files is not established here. Use
+these files as published and do not convert them during setup.
 
-The llama.cpp MTMD CLI build is experimental. Its supported build applies the
-one-line single-turn change at the pinned source revision
-[`1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e`](https://github.com/ggml-org/llama.cpp/blob/1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e/tools/mtmd/mtmd-cli.cpp#L301).
-The patch SHA-256 is pinned to
-`4be84c1914029055c9a029b8c31dc6e6b3d769339e3ce6d813647413f5aedb77`.
-The worker passes `--offline` and `--ctx-size 4096`, and caps output at 512
-tokens. A lower output limit is allowed. Each request uses one absolute
-deadline of at most 300 seconds from enqueue; a shorter deadline is allowed.
-Vision inference accepts images up to 8,388,608 pixels. Image generation keeps
+V1 keeps the existing patched `llama-mtmd-cli` adapter on Mac and Linux. The
+adapter uses the pinned llama.cpp source revision
+[`1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e`](https://github.com/ggml-org/llama.cpp/tree/1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e)
+with the existing single-turn patch, SHA-256
+`4be84c1914029055c9a029b8c31dc6e6b3d769339e3ce6d813647413f5aedb77`. The
+upstream project labels this CLI as a testing and development tool. V1 accepts
+that maintenance constraint and keeps the same executable contract on both
+platforms. Qualify the exact built binary against the deployed response and
+privacy contracts before physical dispatch.
+
+Standard `llama-cli` is not part of this adapter. Its console output has not
+been shown to meet the one-document stdout contract. Selecting it would require
+a parser tied to upstream transcript formatting. If calibration shows that the
+pinned MTMD build cannot meet the current contract, stop and report the specific
+incompatibility for an owner decision.
+
+The Mac invocation adds `--n-gpu-layers all`, the configured Metal device, and
+`--mmproj-offload`. The device name comes from `llama-mtmd-cli --list-devices`;
+the prepared host reports `MTL0`. The worker passes `--offline` and
+`--ctx-size 4096`, and caps output at 512 tokens. A lower output limit is
+allowed. Each request has one absolute deadline of at most 300 seconds from
+enqueue. Vision accepts images up to 8,388,608 pixels. Image generation keeps
 its 16,777,216-pixel limit. Captured stdout is capped at 1 MiB and stderr at
-64 KiB.
-Do not dispatch real requests until the exact binary, model and projector
-hashes, hardware compatibility, resource demand, and response stream have
-been verified. Stream evidence must show one JSON document on stdout and
-diagnostics on stderr for each supported request kind.
+64 KiB. The response contract remains one JSON document on stdout, with
+diagnostics on stderr.
+
+Mac admission uses one physical unified-memory pool. T02 records installed
+memory as `system_ram` and marks Metal's `unified_memory` pool as a shared
+alias. The profile applies one 8 GiB configurable reserve, and each workload
+records its demand once under `system_ram`. The provisional demand floor is
+16 GiB for text and 24 GiB for vision.
+The 16 GiB floor leaves room for the 3.63 GiB checkpoint and 0.87 GiB
+projector, context and output buffers, and runtime working memory. The vision
+floor adds 8 GiB for image decoding, projector activations and vision working
+buffers at the image limit. These are provisional admission demands, not
+measured peaks. Record unified-memory demand once; do not add the same bytes
+again as separate accelerator memory. Do not lower the floors from a sampled
+peak alone.
+
+Before launch, `hw.memsize` must match the selected unified-memory pool total.
+Metal preflight reads three pressure samples, five seconds apart, and measures
+normal idle paging before launch. During an attempt, the existing five-second
+sampler reads the Darwin pressure level, free swap bytes, and cumulative swap-in
+and swap-out page counts. It stops on critical pressure, paging while swap is
+exhausted, two warning samples with paging above the idle baseline, two missing
+samples, or a sample that has gone stale. It does not promise a continuous
+memory reservation or enforce an exact available-memory threshold.
+
+Calibration also reads the child's lifetime maximum physical footprint through
+`proc_pid_rusage` with `RUSAGE_INFO_V4`. The supervisor samples the live child
+and takes a final sample after `waitid(..., WNOWAIT)` observes exit and before
+`Popen.poll()` reaps it. The final high-water value covers short requests that
+finish between five-second pressure samples. If the exit sample fails, the
+measurement is unavailable. Metal buffer diagnostics provide a second runtime
+observation; because it overlaps process footprint, use the larger value
+instead of adding the two. Process footprint does not bound memory owned by the
+driver or the rest of the system. Keep the demand floors and reserve during
+qualification. [Apple documents the `rusage_info_v4` footprint fields](https://developer.apple.com/documentation/kernel/rusage_info_v4).
+
+Do not dispatch a real request until the binary, model and projector hashes,
+Metal device, hardware compatibility, resource demand, and response stream
+have passed the qualification campaign. The software build and device listing
+do not establish physical inference compatibility.
 
 The worker checks the candidate against independently trusted T07 evidence.
 Its T05 profile must match the effective llama.cpp settings. Admission also
@@ -136,3 +185,53 @@ Use `inference cancel` to fence a request and `inference recover` to reconcile
 an interrupted worker. Inspect `inference provenance` for redacted request,
 attempt, qualification, and termination evidence. Raw prompts, image paths,
 and response text do not belong in public provenance.
+
+### Mac calibration
+
+Calibration runs real model inference. The owner must authorize the physical
+qualification campaign before using the confirmation command. Prepare one
+text request file and one vision request file with the exact workload for each
+calibration. The challenge step validates the request and prints a confirmation
+phrase plus hashes for the candidate, configuration, and workload. It does not
+queue a job or start the runtime. The output omits prompt text and local image
+paths.
+
+Run the challenge for text with the same runtime and admission files used by
+the worker:
+
+```sh
+media-generation inference calibrate \
+  --db /var/lib/media-generation/jobs.sqlite3 \
+  --output-dir /var/lib/media-generation/private-stage \
+  --idempotency-key text-calibration-v1 \
+  --request-file /var/lib/media-generation/requests/text-calibration.json \
+  --runtime-config /etc/media-generation/llama-runtime.json \
+  --runtime-qualification /etc/media-generation/llama-qualification.json \
+  --candidate /etc/media-generation/smolvlm2-candidate.json \
+  --trusted-evidence /etc/media-generation/trusted-evidence.json \
+  --inventory-report /var/lib/media-generation/apex-inventory.json \
+  --admission-policy /etc/media-generation/admission-policy.json \
+  --workload-demands /etc/media-generation/inference-demands.json
+```
+
+Review the returned hashes and copy its `confirmation` value into the same
+command as `--confirm '<confirmation value>'`. That command queues and runs the
+calibration. Repeat with a different idempotency key and the vision request
+file for the vision calibration. That image must contain exactly 8,388,608
+pixels (for example, 4096 by 2048). Calibration evidence records the measured
+pixel count, so a smaller image cannot qualify the configured vision limit.
+The ordinary worker skips calibration jobs.
+Each kind has one calibration slot. Cancellation, process failure, or restart
+consumes that slot; the calibration cannot be repaired or retried. Calibration
+stdout is discarded, no result is published, and only sanitized qualification
+evidence is stored. Prelaunch pressure refusals retain their reason code,
+`resource_pressure` or `pressure_unavailable`. A failed calibration does not
+qualify ordinary requests.
+
+After a successful calibration, the worker can restore the matching dynamic
+response, hardware, and resource evidence from the existing request and
+attempt records after restart. The evidence must still match the current
+candidate, runtime configuration, workload demand, and admission profile.
+The physical qualification record must include the binary and patch hashes,
+model and projector hashes, host and selected Metal device, admission inputs,
+calibration evidence, ordinary success evidence, and stop or recovery outcomes.

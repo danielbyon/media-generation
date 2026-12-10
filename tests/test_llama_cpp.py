@@ -48,6 +48,7 @@ def _configuration(
     executable: Path | None = None,
     max_tokens: int = 512,
     hardware_fingerprint_sha256: str | None = None,
+    metal_device: str | None = None,
 ) -> llama_cpp.LlamaCppConfiguration:
     root.mkdir(parents=True, exist_ok=True)
     executable = executable or root / "mtmd-cli"
@@ -67,6 +68,7 @@ def _configuration(
         ),
         max_tokens=max_tokens,
         hardware_fingerprint_sha256=hardware_fingerprint_sha256,
+        **({"metal_device": metal_device} if metal_device is not None else {}),
     )
 
 
@@ -255,6 +257,9 @@ def test_text_invocation_uses_private_files_offline_schema_and_finite_cap(
         )
         assert "--offline" in argv
         assert "--no-perf" in argv
+        assert "--n-gpu-layers" not in argv
+        assert "--device" not in argv
+        assert "--mmproj-offload" not in argv
         assert argv[argv.index("--predict") + 1] == "384"
         assert "--image" not in argv
         assert prepared.environment == {
@@ -270,6 +275,28 @@ def test_text_invocation_uses_private_files_offline_schema_and_finite_cap(
 
         contract = response_contract(InferenceKind.TEXT)
         assert prepared.schema_sha256 == contract["schema_sha256"]
+
+
+def test_metal_invocation_pins_device_and_offloads_model_and_projector(
+    tmp_path: Path,
+) -> None:
+    config = _configuration(
+        tmp_path,
+        hardware_fingerprint_sha256=_digest("qualified Mac"),
+        metal_device="MTL0",
+    )
+
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(
+            config, _request(), workspace=workspace
+        )
+
+    argv = list(prepared.argv)
+    assert argv[argv.index("--n-gpu-layers") + 1] == "all"
+    assert argv[argv.index("--device") + 1] == "MTL0"
+    assert "--mmproj-offload" in argv
+    assert argv[argv.index("--log-verbosity") + 1] == "3"
+    assert prepared.configuration["runtime"]["metal_device"] == "MTL0"
 
 
 def test_vision_invocation_passes_only_a_local_image_path(tmp_path: Path) -> None:
@@ -366,6 +393,146 @@ def test_qualification_rejects_resource_evidence_for_other_context_or_image_limi
     )
     with pytest.raises(llama_cpp.RuntimeQualificationError):
         bad_pixels.require_for(config, prepared)
+
+
+def test_metal_qualification_binds_build_support_and_selected_device(
+    tmp_path: Path,
+) -> None:
+    config = _configuration(
+        tmp_path,
+        hardware_fingerprint_sha256=_digest("qualified Mac"),
+        metal_device="MTL0",
+    )
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(config, _request(), workspace=workspace)
+    baseline = _qualification(config, prepared)
+    metal_build = replace(baseline.build, metal_enabled=True)
+    matching_hardware = replace(baseline.hardware, metal_device="MTL0")
+    qualified = replace(
+        baseline, build=metal_build, hardware=matching_hardware
+    )
+
+    qualified.require_for(config, prepared)
+
+    wrong_device = replace(
+        qualified, hardware=replace(matching_hardware, metal_device="Metal1")
+    )
+    with pytest.raises(llama_cpp.RuntimeQualificationError, match="Metal"):
+        wrong_device.require_for(config, prepared)
+
+    non_metal_build = replace(
+        qualified, build=replace(metal_build, metal_enabled=False)
+    )
+    with pytest.raises(llama_cpp.RuntimeQualificationError, match="Metal"):
+        non_metal_build.require_for(config, prepared)
+
+
+def test_static_calibration_qualification_allows_only_execution_evidence_to_be_pending(
+    tmp_path: Path,
+) -> None:
+    config = _configuration(
+        tmp_path / "metal-static",
+        hardware_fingerprint_sha256=_digest("local Mac"),
+        metal_device="Apple M5 Max",
+    )
+    build = llama_cpp.RuntimeBuildEvidence(
+        executable_path=config.executable_path,
+        source_version=LLAMA_CPP_SOURCE_VERSION,
+        binary_sha256=hashlib.sha256(config.executable_path.read_bytes()).hexdigest(),
+        build_id="pinned-metal-build",
+        evidence_sha256=_digest("static build"),
+        metal_enabled=True,
+    )
+    qualification = llama_cpp.RuntimeQualification(
+        build=build,
+        response_stream=None,
+        hardware=None,
+        resources=None,
+    )
+
+    qualification.require_static_for(config, InferenceKind.TEXT)
+
+    with pytest.raises(llama_cpp.RuntimeQualificationError):
+        qualification.require_for_admission(config, InferenceKind.TEXT)
+
+
+def test_metal_calibration_diagnostics_require_selected_device_and_full_offload() -> None:
+    diagnostics = b"""\
+llama_model_load: using device MTL0 (Apple M5 Max) (0) - 18000 MiB free
+llm_load_tensors: offloaded 27/27 layers to GPU
+llm_load_tensors: MTL0 model buffer size = 2300.00 MiB
+llama_kv_cache_init: MTL0 KV buffer size = 192.00 MiB
+alloc_compute_meta: MTL0 compute buffer size = 256.00 MiB
+"""
+
+    result = llama_cpp.summarize_metal_calibration_diagnostics(
+        diagnostics,
+        stderr_bytes=len(diagnostics),
+        kind=InferenceKind.VISION,
+        device="MTL0",
+        projector_offload_requested=True,
+    )
+
+    assert result["selected_device"] == "MTL0"
+    assert result["offloaded_layers"] == result["total_layers"] == 27
+    assert result["metal_buffer_bytes"] == round((2300 + 192 + 256) * 1024**2)
+    assert result["projector_offload_requested"] is True
+
+
+@pytest.mark.parametrize(
+    ("stderr", "device", "projector_offload_requested", "message"),
+    [
+        (
+            b"llama_model_load: using device MTL0 (Apple GPU) (0)\n"
+            b"llm_load_tensors: offloaded 20/27 layers to GPU\n"
+            b"llm_load_tensors: MTL0 model buffer size = 50.00 MiB\n",
+            "MTL0",
+            False,
+            "all model layers",
+        ),
+        (
+            b"llama_model_load: using device Metal1 (Apple GPU) (0)\n"
+            b"llm_load_tensors: offloaded 27/27 layers to GPU\n"
+            b"llm_load_tensors: Metal1 model buffer size = 50.00 MiB\n",
+            "MTL0",
+            False,
+            "selected Metal device",
+        ),
+        (
+            b"llama_model_load: using device MTL0 (Apple GPU) (0)\n"
+            b"llm_load_tensors: offloaded 27/27 layers to GPU\n"
+            b"llm_load_tensors: MTL0 model buffer size = 50.00 MiB\n"
+            b"alloc_compute_meta: MTL0 compute buffer size = 2.00 MiB\n",
+            "MTL0",
+            False,
+            "vision request lacks",
+        ),
+    ],
+)
+def test_metal_calibration_diagnostics_reject_incomplete_evidence(
+    stderr: bytes,
+    device: str,
+    projector_offload_requested: bool,
+    message: str,
+) -> None:
+    with pytest.raises(llama_cpp.RuntimeQualificationError, match=message):
+        llama_cpp.summarize_metal_calibration_diagnostics(
+            stderr,
+            stderr_bytes=len(stderr),
+            kind=InferenceKind.VISION,
+            device=device,
+            projector_offload_requested=projector_offload_requested,
+        )
+
+
+def test_metal_calibration_diagnostics_reject_truncated_stderr() -> None:
+    with pytest.raises(llama_cpp.RuntimeQualificationError, match="complete Metal"):
+        llama_cpp.summarize_metal_calibration_diagnostics(
+            b"partial diagnostic",
+            stderr_bytes=100,
+            kind=InferenceKind.TEXT,
+            device="MTL0",
+        )
 
 
 def test_invocation_rejects_remote_or_mismatched_image_inputs(

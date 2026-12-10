@@ -9,8 +9,10 @@ import os
 import re
 import struct
 import subprocess
+import threading
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from functools import lru_cache
+from typing import TYPE_CHECKING, Callable, Literal
 from uuid import UUID
 
 if TYPE_CHECKING:
@@ -46,6 +48,44 @@ _UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 PressureLevel = Literal["normal", "warning", "critical"]
 # XNU exports dispatch level bits through this sysctl.
 _PRESSURE_LEVELS: dict[int, PressureLevel] = {1: "normal", 2: "warning", 4: "critical"}
+_RUSAGE_INFO_V4_UINT64_FIELDS = (
+    "ri_user_time",
+    "ri_system_time",
+    "ri_pkg_idle_wkups",
+    "ri_interrupt_wkups",
+    "ri_pageins",
+    "ri_wired_size",
+    "ri_resident_size",
+    "ri_phys_footprint",
+    "ri_proc_start_abstime",
+    "ri_proc_exit_abstime",
+    "ri_child_user_time",
+    "ri_child_system_time",
+    "ri_child_pkg_idle_wkups",
+    "ri_child_interrupt_wkups",
+    "ri_child_pageins",
+    "ri_child_elapsed_abstime",
+    "ri_diskio_bytesread",
+    "ri_diskio_byteswritten",
+    "ri_cpu_time_qos_default",
+    "ri_cpu_time_qos_maintenance",
+    "ri_cpu_time_qos_background",
+    "ri_cpu_time_qos_utility",
+    "ri_cpu_time_qos_legacy",
+    "ri_cpu_time_qos_user_initiated",
+    "ri_cpu_time_qos_user_interactive",
+    "ri_billed_system_time",
+    "ri_serviced_system_time",
+    "ri_logical_writes",
+    "ri_lifetime_max_phys_footprint",
+    "ri_instructions",
+    "ri_cycles",
+    "ri_billed_energy",
+    "ri_serviced_energy",
+    "ri_interval_max_phys_footprint",
+    "ri_runnable_time",
+)
+_DARWIN_FOOTPRINT_METHOD = "proc_pid_rusage-v4-lifetime-max-phys-footprint"
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +96,130 @@ class PressureSample:
     swap_in_pages: int
     swap_out_pages: int
     swap_free_bytes: int
+
+
+class _RUsageInfoV4(ctypes.Structure):
+    """Full Darwin rusage_info_v4 layout passed to libproc."""
+
+    _fields_ = [
+        ("ri_uuid", ctypes.c_uint8 * 16),
+        *((name, ctypes.c_uint64) for name in _RUSAGE_INFO_V4_UINT64_FIELDS),
+    ]
+
+
+def process_lifetime_max_phys_footprint(pid: int) -> int:
+    """Read a process's lifetime high-water physical footprint from libproc.
+
+    Darwin can query a process while it is still an unreaped child. Callers
+    that need the final value must make this call before ``Popen.poll()`` or
+    another wait operation reaps that child.
+    """
+    _require_darwin_arm64()
+    if isinstance(pid, bool) or not isinstance(pid, int) or not 0 < pid < (1 << 31):
+        raise ValueError("pid must be a positive Darwin process identifier")
+    _, proc_pid_rusage = _proc_pid_rusage_api()
+    usage = _RUsageInfoV4()
+    if proc_pid_rusage(
+        pid,
+        4,  # RUSAGE_INFO_V4 from sys/resource.h.
+        ctypes.cast(ctypes.byref(usage), ctypes.c_void_p),
+    ) != 0:
+        raise OSError(ctypes.get_errno(), "proc_pid_rusage failed")
+    value = usage.ri_lifetime_max_phys_footprint
+    if value > (1 << 64) - 1:
+        raise ValueError("Darwin physical footprint exceeds uint64")
+    return int(value)
+
+
+@lru_cache(maxsize=1)
+def _proc_pid_rusage_api() -> tuple[
+    ctypes.CDLL, Callable[[int, int, ctypes.c_void_p], int]
+]:
+    """Load and type the libproc entry point once for repeated child samples."""
+    library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    proc_pid_rusage = library.proc_pid_rusage
+    proc_pid_rusage.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p)
+    proc_pid_rusage.restype = ctypes.c_int
+    return library, proc_pid_rusage
+
+
+class DarwinProcessFootprint:
+    """Collect lifetime-max footprint samples for one direct child process.
+
+    Only evidence with a successful sample after exit is complete. The final
+    libproc value is a cumulative process high-water mark, so earlier failed
+    samples do not invalidate a successful exit sample.
+    """
+
+    def __init__(self, *, query: Callable[[int], int] | None = None) -> None:
+        if query is not None and not callable(query):
+            raise TypeError("query must be callable")
+        self._query = (
+            process_lifetime_max_phys_footprint if query is None else query
+        )
+        self._lock = threading.Lock()
+        self._pid: int | None = None
+        self._maximum: int | None = None
+        self._sample_count = 0
+        self._exit_sample_attempted = False
+        self._exit_sample_succeeded = False
+
+    def observe(self, pid: int, *, exited: bool) -> bool:
+        """Record one live or pre-reap exit sample, returning query success."""
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            raise ValueError("pid must be a positive process identifier")
+        if not isinstance(exited, bool):
+            raise TypeError("exited must be a bool")
+        with self._lock:
+            self._bind_pid(pid)
+            if exited:
+                if self._exit_sample_attempted:
+                    return False
+                self._exit_sample_attempted = True
+            try:
+                value = self._query(pid)
+            except Exception:
+                return False
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not 0 <= value <= (1 << 64) - 1
+            ):
+                return False
+            self._sample_count += 1
+            self._maximum = value if self._maximum is None else max(self._maximum, value)
+            if exited:
+                self._exit_sample_succeeded = True
+            return True
+
+    def mark_exit_sample_unavailable(self, pid: int) -> None:
+        """Record that the child had to be reaped without a final libproc read."""
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            raise ValueError("pid must be a positive process identifier")
+        with self._lock:
+            self._bind_pid(pid)
+            if not self._exit_sample_attempted:
+                self._exit_sample_attempted = True
+                self._exit_sample_succeeded = False
+
+    def to_dict(self) -> dict[str, object]:
+        """Return the bounded, text-free resource evidence record."""
+        with self._lock:
+            complete = self._exit_sample_succeeded
+            return {
+                "method": _DARWIN_FOOTPRINT_METHOD,
+                "status": "complete" if complete else "unavailable",
+                "lifetime_max_phys_footprint_bytes": self._maximum if complete else None,
+                "sample_count": self._sample_count,
+                "exit_sample_attempted": self._exit_sample_attempted,
+                "exit_sample_succeeded": self._exit_sample_succeeded,
+            }
+
+    def _bind_pid(self, pid: int) -> None:
+        if self._pid is None:
+            self._pid = pid
+        elif self._pid != pid:
+            raise ValueError("Darwin footprint collector is bound to another process")
 
 
 def checked_command_text(result: Observation, *, output_limit: int) -> str:

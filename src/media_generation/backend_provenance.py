@@ -58,6 +58,7 @@ LEGACY_COMFYUI_RESOLVED_RECORD_SCHEMA_VERSION = 3
 METAL_RESOLVED_RECORD_SCHEMA_VERSION = 5
 COMFYUI_PENDING_VERIFICATION_SCHEMA_VERSION = 6
 METAL_OBSERVED_RECORD_SCHEMA_VERSION = 3
+DARWIN_PROCESS_RESOURCE_OBSERVED_RECORD_SCHEMA_VERSION = 4
 METAL_STOP_REASONS = frozenset(
     {"canceled", "authority_lost", "deadline", "resource_pressure", "pressure_unavailable"}
 )
@@ -3069,21 +3070,39 @@ def validate_observed_record(value: object) -> None:
     record = _mapping(value, label="observation record")
     has_metal_diagnostics = "metal_diagnostics" in record
     metal_diagnostics = record.get("metal_diagnostics")
-    record = {key: item for key, item in record.items() if key != "metal_diagnostics"}
+    has_darwin_process_resource = "darwin_process_resource" in record
+    darwin_process_resource = record.get("darwin_process_resource")
+    record = {
+        key: item for key, item in record.items()
+        if key not in {"metal_diagnostics", "darwin_process_resource"}
+    }
     version = record.get("schema_version")
     stop_reason: object | None = None
     if record.get("schema") != OBSERVED_SCHEMA or version not in (
-        RECORD_SCHEMA_VERSION, METAL_OBSERVED_RECORD_SCHEMA_VERSION
+        RECORD_SCHEMA_VERSION,
+        METAL_OBSERVED_RECORD_SCHEMA_VERSION,
+        DARWIN_PROCESS_RESOURCE_OBSERVED_RECORD_SCHEMA_VERSION,
     ):
         raise BackendEvidenceError("observation record has an unsupported schema")
-    if version == METAL_OBSERVED_RECORD_SCHEMA_VERSION:
+    if version in (
+        METAL_OBSERVED_RECORD_SCHEMA_VERSION,
+        DARWIN_PROCESS_RESOURCE_OBSERVED_RECORD_SCHEMA_VERSION,
+    ):
         if type(version) is not int or "stop_reason" not in record:
-            raise BackendEvidenceError("Metal observation requires a v3 schema and stop_reason")
+            raise BackendEvidenceError("versioned observation requires stop_reason")
         reason = record["stop_reason"]
         if reason is not None and (not isinstance(reason, str) or reason not in METAL_STOP_REASONS):
             raise BackendEvidenceError("observed.stop_reason must be a known stop reason or null")
         stop_reason = reason
         record = {key: entry for key, entry in record.items() if key != "stop_reason"}
+    if version == DARWIN_PROCESS_RESOURCE_OBSERVED_RECORD_SCHEMA_VERSION:
+        if not has_darwin_process_resource:
+            raise BackendEvidenceError("Darwin observation requires process resource evidence")
+        _validate_darwin_process_resource_record(darwin_process_resource)
+    elif has_darwin_process_resource:
+        raise BackendEvidenceError(
+            "Darwin process resource evidence requires a version 4 observation"
+        )
     if "process_group_terminated" in record:
         _boolean(record["process_group_terminated"], label="observed.process_group_terminated")
         record = {key: entry for key, entry in record.items() if key != "process_group_terminated"}
@@ -3143,7 +3162,10 @@ def validate_observed_record(value: object) -> None:
     )
     _boolean(record["stream_state_unknown"], label="observed.stream_state_unknown")
     if has_metal_diagnostics:
-        if version != METAL_OBSERVED_RECORD_SCHEMA_VERSION:
+        if version not in (
+            METAL_OBSERVED_RECORD_SCHEMA_VERSION,
+            DARWIN_PROCESS_RESOURCE_OBSERVED_RECORD_SCHEMA_VERSION,
+        ):
             raise BackendEvidenceError(
                 "Metal diagnostics require a Metal observation record"
             )
@@ -3152,6 +3174,54 @@ def validate_observed_record(value: object) -> None:
             record,
             stop_reason=stop_reason,
         )
+
+
+def _validate_darwin_process_resource_record(value: object) -> None:
+    """Validate one direct-child lifetime footprint observation."""
+    resource = _mapping(value, label="observed.darwin_process_resource")
+    _exact_keys(
+        resource,
+        {
+            "method",
+            "status",
+            "lifetime_max_phys_footprint_bytes",
+            "sample_count",
+            "exit_sample_attempted",
+            "exit_sample_succeeded",
+        },
+        label="observed.darwin_process_resource",
+    )
+    if resource["method"] != "proc_pid_rusage-v4-lifetime-max-phys-footprint":
+        raise BackendEvidenceError("Darwin resource method is unsupported")
+    status = resource["status"]
+    if status not in ("complete", "unavailable"):
+        raise BackendEvidenceError("Darwin resource status is unsupported")
+    sample_count = _integer(
+        resource["sample_count"],
+        label="observed.darwin_process_resource.sample_count",
+        minimum=0,
+    )
+    attempted = _boolean(
+        resource["exit_sample_attempted"],
+        label="observed.darwin_process_resource.exit_sample_attempted",
+    )
+    succeeded = _boolean(
+        resource["exit_sample_succeeded"],
+        label="observed.darwin_process_resource.exit_sample_succeeded",
+    )
+    peak = resource["lifetime_max_phys_footprint_bytes"]
+    if status == "complete":
+        peak_bytes = _integer(
+            peak,
+            label="observed.darwin_process_resource.lifetime_max_phys_footprint_bytes",
+            minimum=0,
+        )
+        if peak_bytes > (1 << 64) - 1:
+            raise BackendEvidenceError("Darwin resource footprint exceeds uint64")
+        if not attempted or not succeeded or sample_count < 1:
+            raise BackendEvidenceError("complete Darwin resource evidence lacks an exit sample")
+    elif peak is not None or not attempted or succeeded:
+        raise BackendEvidenceError("unavailable Darwin resource evidence is inconsistent")
 
 
 def observation_proves_reaped_child(value: object) -> bool:

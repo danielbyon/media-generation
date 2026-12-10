@@ -1216,9 +1216,10 @@ def test_reenqueuing_inference_reports_persisted_admission_decision(
     def block_on_retry(
         kind: InferenceKind,
         privacy: PrivacyComplianceResult,
+        **options: object,
     ) -> PendingAdmission:
         nonlocal admission_calls
-        pending = original_admission_for(kind, privacy)
+        pending = original_admission_for(kind, privacy, **options)
         admission_calls += 1
         if admission_calls == 2:
             return replace(pending, decision="blocked", reason="capacity_changed")

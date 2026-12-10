@@ -10,14 +10,20 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 import uuid
 
 from ._candidate_evaluation import LLAMA_CPP_BACKEND_KIND
 from ._candidate_contract import CandidateDeclaration, TrustedEvidence
-from .admission import AdmissionProfile, WorkloadDemand, evaluate_admission
+from .admission import AdmissionProfile, CapacityPool, WorkloadDemand, evaluate_admission
 from .admission_store import AdmissionEvidenceMismatchError, PendingAdmission
 from .candidate import parse_candidate, verify_candidate
-from .errors import IdempotencyConflictError, RecordNotFoundError
+from .darwin import (
+    UNIFIED_POOL_KIND,
+    UNIFIED_POOL_NAME,
+    DarwinProcessFootprint,
+)
+from .errors import BackendPreparationError, IdempotencyConflictError, RecordNotFoundError
 from .images import copy_source, open_regular, validate_image
 from .inference import (
     InferenceKind,
@@ -30,16 +36,20 @@ from .llama_cpp import (
     MAX_CONTEXT_TOKENS,
     MAX_INFERENCE_IMAGE_PIXELS,
     DispatchQualificationReceipt,
+    HardwareCompatibilityEvidence,
     LlamaCppConfiguration,
     LlamaCppOutcome,
     LlamaCppRequest,
     PreparedInvocation,
+    ResourceDemandEvidence,
+    ResponseStreamVerification,
     RuntimeQualification,
     RuntimeQualificationError,
     execute_invocation,
     prepare_invocation,
     private_workspace,
     restore_response_prefix,
+    summarize_metal_calibration_diagnostics,
 )
 from .privacy import (
     LLAMA_CPP_ADAPTER_ID,
@@ -47,12 +57,14 @@ from .privacy import (
     PrivacyComplianceStatus,
     application_privacy_policy,
 )
+from .metal_attempt import MetalAttempt
 from .store import InferenceExecutionClaim, InferenceRequestPeek, SQLiteStore
 from .supervisor import (
     ExecutionEvidenceAuthority,
     LaunchFact,
     ProcessObservation,
     ProcessSupervisor,
+    StopReason,
 )
 
 
@@ -61,6 +73,13 @@ _REQUEST_SCHEMA_VERSION = 1
 _CONTAINMENT_CONTRACT = "process-contained/v1"
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _MAX_DEADLINE_SECONDS = 300.0
+_GIB = 1024**3
+_MAC_TEXT_DEMAND_FLOOR_BYTES = 16 * _GIB
+_MAC_VISION_DEMAND_FLOOR_BYTES = 24 * _GIB
+_PERSISTED_PRELAUNCH_PRESSURE_REASONS = frozenset(
+    {"resource_pressure", "pressure_unavailable"}
+)
+_MAC_MEMORY_RESERVE_FLOOR_BYTES = 8 * _GIB
 
 
 class _PreflightBlocked(Exception):
@@ -69,6 +88,69 @@ class _PreflightBlocked(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+def _mac_unified_memory_pool(profile: AdmissionProfile) -> CapacityPool | None:
+    """Resolve Metal's shared pool to the one capacity record that backs it."""
+    declared = [
+        pool
+        for pool in profile.pools
+        if pool.id == UNIFIED_POOL_NAME or pool.kind == UNIFIED_POOL_KIND
+    ]
+    if declared:
+        if (
+            len(declared) == 1
+            and declared[0].id == UNIFIED_POOL_NAME
+            and declared[0].kind == UNIFIED_POOL_KIND
+        ):
+            return declared[0]
+        return None
+
+    if profile.topology != "unified_shared":
+        return None
+    shared_aliases = [
+        pool_id
+        for pool_id in profile.shared_pool_ids
+        if pool_id.rpartition(":")[2] == UNIFIED_POOL_NAME
+    ]
+    system_pools = [
+        pool
+        for pool in profile.pools
+        if pool.id == "system_ram" and pool.kind == "system_ram"
+    ]
+    if len(shared_aliases) != 1 or len(system_pools) != 1:
+        return None
+    return system_pools[0]
+
+
+def _calibration_marker(document: Mapping[str, object]) -> dict[str, str] | None:
+    """Validate the private, request-bound identity for one calibration job."""
+    if "_calibration" not in document:
+        return None
+    value = document["_calibration"]
+    if not isinstance(value, Mapping) or set(value) != {
+        "version",
+        "kind",
+        "candidate_sha256",
+        "configuration_sha256",
+    }:
+        raise _PreflightBlocked("calibration_marker_invalid")
+    if type(value["version"]) is not int or value["version"] != 1:
+        raise _PreflightBlocked("calibration_marker_invalid")
+    kind = value["kind"]
+    if kind not in {InferenceKind.TEXT.value, InferenceKind.VISION.value}:
+        raise _PreflightBlocked("calibration_marker_invalid")
+    identity = {"kind": str(kind)}
+    for name in ("candidate_sha256", "configuration_sha256"):
+        digest = value[name]
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(character not in "0123456789abcdef" for character in digest)
+        ):
+            raise _PreflightBlocked("calibration_marker_invalid")
+        identity[name] = digest
+    return identity
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +162,7 @@ class _PreparedRequest:
     qualification: RuntimeQualification
     privacy: PrivacyComplianceResult
     admission: PendingAdmission
+    image_pixel_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +211,36 @@ def _request_digest(document: Mapping[str, object]) -> str:
         key: value for key, value in document.items() if key != "deadline_at"
     }
     return hashlib.sha256(_canonical_json(identity).encode("utf-8")).hexdigest()
+
+
+def _request_image_pixel_count(document: Mapping[str, object]) -> int | None:
+    """Return the validated image area recorded in a request document."""
+    image = document.get("image")
+    if image is None:
+        return None
+    if not isinstance(image, Mapping):
+        raise _PreflightBlocked("request_image_invalid")
+    width, height = image.get("width"), image.get("height")
+    if (
+        isinstance(width, bool)
+        or not isinstance(width, int)
+        or width <= 0
+        or isinstance(height, bool)
+        or not isinstance(height, int)
+        or height <= 0
+    ):
+        raise _PreflightBlocked("request_image_invalid")
+    return width * height
+
+
+def _require_calibration_image_bound(
+    kind: InferenceKind, document: Mapping[str, object]
+) -> int | None:
+    """Require vision calibration to exercise the configured image pixel cap."""
+    pixel_count = _request_image_pixel_count(document)
+    if kind is InferenceKind.VISION and pixel_count != MAX_INFERENCE_IMAGE_PIXELS:
+        raise _PreflightBlocked("calibration_image_pixel_limit_not_exercised")
+    return pixel_count
 
 
 def _decode_repair_response(response_bytes: bytes) -> str:
@@ -353,7 +466,11 @@ class InferenceService:
                 )
                 privacy = self._privacy_result(prepared)
                 configuration_json = _canonical_json(prepared.configuration)
-            pending = self._admission_for(request.kind, privacy)
+            pending = self._admission_for(
+                request.kind,
+                privacy,
+                configuration_mapping=prepared.configuration,
+            )
             if pending is None:
                 return {
                     "status": "preflight_blocked",
@@ -398,13 +515,622 @@ class InferenceService:
             "created": queued.created,
         }
 
+    def _calibration_confirmation_phrase(
+        self,
+        request: LlamaCppRequest,
+        deadline_seconds: float = _MAX_DEADLINE_SECONDS,
+    ) -> str:
+        """Return a phrase bound to the exact candidate, config, and workload."""
+        return str(
+            self._calibration_confirmation_details(request, deadline_seconds)[
+                "confirmation"
+            ]
+        )
+
+    def _calibration_confirmation_details(
+        self,
+        request: LlamaCppRequest,
+        deadline_seconds: float,
+    ) -> dict[str, object]:
+        """Prepare private workload identity and its operator confirmation phrase."""
+        if self.configuration is None:
+            raise ValueError("runtime configuration is missing")
+        if not isinstance(request, LlamaCppRequest):
+            raise TypeError("request must be a LlamaCppRequest")
+        if (
+            isinstance(deadline_seconds, bool)
+            or not isinstance(deadline_seconds, (int, float))
+            or not math.isfinite(float(deadline_seconds))
+            or not 0 < float(deadline_seconds) <= _MAX_DEADLINE_SECONDS
+        ):
+            raise ValueError("calibration deadline is invalid")
+        now = _utc_now()
+        deadline_at = _timestamp(now + timedelta(seconds=float(deadline_seconds)))
+        request_value = self._request_document(request, deadline_at, deadline_seconds)
+        with private_workspace(self.output_directory) as workspace:
+            prepared = prepare_invocation(
+                self.configuration,
+                self._execution_request(request, request_value),
+                workspace=workspace,
+            )
+            identity = self._calibration_identity(
+                request.kind, prepared.configuration
+            )
+        workload_sha256 = self._calibration_workload_sha256(
+            request, request_value, float(deadline_seconds)
+        )
+        return {
+            **identity,
+            "workload_sha256": workload_sha256,
+            "confirmation": self._calibration_authorization_phrase(
+                request.kind, identity, workload_sha256
+            ),
+        }
+
+    @staticmethod
+    def _calibration_authorization_phrase(
+        kind: InferenceKind,
+        identity: Mapping[str, str],
+        workload_sha256: str,
+    ) -> str:
+        authorization_sha256 = hashlib.sha256(
+            _canonical_json(
+                {
+                    "version": 1,
+                    "kind": kind.value,
+                    **identity,
+                    "workload_sha256": workload_sha256,
+                }
+            ).encode("utf-8")
+        ).hexdigest()
+        return f"CALIBRATE {kind.value} {authorization_sha256}"
+
+    def _calibration_workload_sha256(
+        self,
+        request: LlamaCppRequest,
+        request_value: Mapping[str, object],
+        deadline_seconds: float,
+    ) -> str:
+        """Hash workload identity without exposing its prompt or local file path."""
+        image_pixel_count = _require_calibration_image_bound(
+            request.kind, request_value
+        )
+        image = request_value.get("image")
+        image_identity: dict[str, object] | None = None
+        if isinstance(image, Mapping):
+            image_identity = {
+                "sha256": image.get("sha256"),
+                "size_bytes": image.get("size_bytes"),
+                "media_type": image.get("media_type"),
+                "image_format": image.get("image_format"),
+                "width": image.get("width"),
+                "height": image.get("height"),
+            }
+        material = {
+            "version": 1,
+            "kind": request.kind.value,
+            "prompt_sha256": hashlib.sha256(
+                request.prompt.encode("utf-8")
+            ).hexdigest(),
+            "image": image_identity,
+            "image_pixel_count": image_pixel_count,
+            "deadline_seconds": deadline_seconds,
+        }
+        return hashlib.sha256(_canonical_json(material).encode("utf-8")).hexdigest()
+
+    def calibration_challenge(
+        self,
+        request: LlamaCppRequest,
+        *,
+        deadline_seconds: float = _MAX_DEADLINE_SECONDS,
+    ) -> dict[str, object]:
+        """Describe a calibration confirmation without queueing or running work."""
+        if self.configuration is None:
+            return {"status": "preflight_blocked", "reason": "runtime_configuration_missing"}
+        if self.configuration.metal_device is None or sys.platform != "darwin":
+            return {"status": "preflight_blocked", "reason": "calibration_requires_metal_mac"}
+        if not isinstance(request, LlamaCppRequest):
+            return {"status": "preflight_blocked", "reason": "request_type_invalid"}
+        if (
+            isinstance(deadline_seconds, bool)
+            or not isinstance(deadline_seconds, (int, float))
+            or not math.isfinite(float(deadline_seconds))
+            or not 0 < float(deadline_seconds) <= _MAX_DEADLINE_SECONDS
+        ):
+            return {"status": "preflight_blocked", "reason": "deadline_invalid"}
+        try:
+            details = self._calibration_confirmation_details(
+                request, deadline_seconds
+            )
+            return {
+                "status": "confirmation_required",
+                "kind": request.kind.value,
+                "candidate_sha256": details["candidate_sha256"],
+                "configuration_sha256": details["configuration_sha256"],
+                "workload_sha256": details["workload_sha256"],
+                "deadline_seconds": float(deadline_seconds),
+                "confirmation": details["confirmation"],
+            }
+        except _PreflightBlocked as error:
+            return {"status": "preflight_blocked", "reason": error.reason}
+        except Exception:
+            return {"status": "preflight_blocked", "reason": "request_validation_failed"}
+
+    def calibrate(
+        self,
+        idempotency_key: str,
+        request: LlamaCppRequest,
+        *,
+        confirmation: str,
+        deadline_seconds: float = _MAX_DEADLINE_SECONDS,
+    ) -> dict[str, object]:
+        """Queue and immediately execute one explicitly authorized calibration."""
+        queued = self._enqueue_calibration(
+            idempotency_key,
+            request,
+            confirmation=confirmation,
+            deadline_seconds=deadline_seconds,
+        )
+        if queued.get("status") != "queued":
+            return queued
+        job_id = queued.get("job_id")
+        if not isinstance(job_id, str) or not job_id:
+            return {"status": "preflight_blocked", "reason": "calibration_job_missing"}
+        execution = self._work_authorized_calibration(job_id)
+        jobs = execution.get("jobs")
+        item_status = (
+            jobs[0].get("status")
+            if isinstance(jobs, list)
+            and jobs
+            and isinstance(jobs[0], Mapping)
+            else None
+        )
+        status = (
+            item_status
+            if item_status in {"calibration_complete", "calibration_failed"}
+            else execution.get("status", "unknown")
+        )
+        return {"job_id": job_id, "status": status, "execution": execution}
+
+    def _enqueue_calibration(
+        self,
+        idempotency_key: str,
+        request: LlamaCppRequest,
+        *,
+        confirmation: str,
+        deadline_seconds: float = _MAX_DEADLINE_SECONDS,
+    ) -> dict[str, object]:
+        """Queue one explicitly confirmed calibration without granting worker privilege."""
+        configuration = self.configuration
+        if configuration is None:
+            return {"status": "preflight_blocked", "reason": "runtime_configuration_missing"}
+        if configuration.metal_device is None or sys.platform != "darwin":
+            return {"status": "preflight_blocked", "reason": "calibration_requires_metal_mac"}
+        if not isinstance(request, LlamaCppRequest):
+            return {"status": "preflight_blocked", "reason": "request_type_invalid"}
+        if (
+            isinstance(deadline_seconds, bool)
+            or not isinstance(deadline_seconds, (int, float))
+            or not math.isfinite(float(deadline_seconds))
+            or not 0 < float(deadline_seconds) <= _MAX_DEADLINE_SECONDS
+        ):
+            return {"status": "preflight_blocked", "reason": "deadline_invalid"}
+        try:
+            now = _utc_now()
+            deadline_at = _timestamp(now + timedelta(seconds=float(deadline_seconds)))
+            request_value = self._request_document(
+                request, deadline_at, float(deadline_seconds)
+            )
+            with private_workspace(self.output_directory) as workspace:
+                prepared = prepare_invocation(
+                    configuration,
+                    self._execution_request(request, request_value),
+                    workspace=workspace,
+                )
+                identity = self._calibration_identity(
+                    request.kind, prepared.configuration
+                )
+                workload_sha256 = self._calibration_workload_sha256(
+                    request, request_value, float(deadline_seconds)
+                )
+                expected_confirmation = self._calibration_authorization_phrase(
+                    request.kind, identity, workload_sha256
+                )
+                if confirmation != expected_confirmation:
+                    return {
+                        "status": "preflight_blocked",
+                        "reason": "calibration_not_authorized",
+                    }
+                qualification = self.runtime_qualifications.get(request.kind)
+                if qualification is None:
+                    raise _PreflightBlocked("runtime_qualification_missing")
+                qualification.require_static_for(configuration, request.kind)
+                self._verified_candidate()
+                privacy = self._privacy_result(prepared)
+                pending = self._admission_for(
+                    request.kind,
+                    privacy,
+                    calibration=True,
+                    configuration_mapping=prepared.configuration,
+                )
+                if pending is None or pending.decision != "queued":
+                    return {
+                        "status": "preflight_blocked",
+                        "reason": (
+                            "admission_evidence_missing"
+                            if pending is None else pending.reason
+                        ),
+                    }
+                request_value["_calibration"] = {
+                    "version": 1,
+                    **identity,
+                }
+                request_json = _canonical_json(request_value)
+                request_digest = _request_digest(request_value)
+                privacy_json = _canonical_json(privacy.to_dict())
+                configuration_json = _canonical_json(prepared.configuration)
+            queued = self._store.create_queued_inference(
+                request_json=request_json,
+                request_digest=request_digest,
+                idempotency_key=idempotency_key,
+                job_id=f"inf_{uuid.uuid4().hex}",
+                adapter_id=prepared.adapter_id,
+                adapter_configuration_json=configuration_json,
+                resolved_working_directory=str(self.output_directory.resolve()),
+                privacy_compliance_json=privacy_json,
+                containment_contract=_CONTAINMENT_CONTRACT,
+                deadline_at=deadline_at,
+                timestamp=_timestamp(now),
+                admission=pending,
+                max_attempts=1,
+            )
+        except IdempotencyConflictError:
+            return {"status": "preflight_blocked", "reason": "idempotency_conflict"}
+        except _PreflightBlocked as error:
+            return {"status": "preflight_blocked", "reason": error.reason}
+        except Exception:
+            return {"status": "preflight_blocked", "reason": "request_validation_failed"}
+        if queued.status == "calibration_consumed":
+            return {
+                "job_id": queued.job_id,
+                "status": "preflight_blocked",
+                "reason": "calibration_already_consumed",
+                "created": False,
+            }
+        return {
+            "job_id": queued.job_id,
+            "status": "queued" if queued.status == "queued" else queued.status,
+            "reason": None,
+            "created": queued.created,
+            "max_attempts": queued.max_attempts,
+        }
+
+    def _calibration_identity(
+        self, kind: InferenceKind, configuration: Mapping[str, object]
+    ) -> dict[str, str]:
+        if self.candidate_declaration_path is None:
+            raise _PreflightBlocked("candidate_missing")
+        candidate_size, candidate_digest = _hash_regular_file(
+            self.candidate_declaration_path
+        )
+        evidence = [
+            {
+                "authority_id": item.authority_id,
+                "document_size_bytes": item.document_size_bytes,
+                "document_sha256": item.document_sha256,
+                "expected": item.expected,
+            }
+            for item in self.candidate_trusted_evidence
+        ]
+        evidence.sort(key=lambda item: str(item["authority_id"]))
+        candidate_sha256 = hashlib.sha256(
+            _canonical_json(
+                {
+                    "declaration_size_bytes": candidate_size,
+                    "declaration_sha256": candidate_digest,
+                    "trusted_evidence": evidence,
+                }
+            ).encode("utf-8")
+        ).hexdigest()
+        configuration_sha256 = hashlib.sha256(
+            _canonical_json(configuration).encode("utf-8")
+        ).hexdigest()
+        return {
+            "kind": kind.value,
+            "candidate_sha256": candidate_sha256,
+            "configuration_sha256": configuration_sha256,
+        }
+
+    def _runtime_qualification_for(
+        self,
+        kind: InferenceKind,
+        configuration_mapping: Mapping[str, object],
+    ) -> RuntimeQualification | None:
+        """Restore execution evidence from the matching immutable calibration attempt."""
+        configured = self.runtime_qualifications.get(kind)
+        if configured is None or configured.response_stream is not None:
+            return configured
+        runtime = self.configuration
+        profile = self.admission_profile
+        demand = self.workload_demands.get(kind)
+        if (
+            runtime is None
+            or runtime.metal_device is None
+            or runtime.hardware_fingerprint_sha256 is None
+            or profile is None
+            or demand is None
+        ):
+            return configured
+        identity = self._calibration_identity(kind, configuration_mapping)
+        try:
+            calibration = self._store.get_completed_inference_calibration(
+                adapter_id=LLAMA_CPP_ADAPTER_ID,
+                identity=identity,
+            )
+        except Exception as error:
+            raise _PreflightBlocked("calibration_evidence_invalid") from error
+        if calibration is None:
+            return configured
+        evidence = calibration.get("validation", {}).get("calibration_evidence")
+        observation = calibration.get("observation")
+        if not isinstance(evidence, Mapping) or not isinstance(observation, Mapping):
+            raise _PreflightBlocked("calibration_evidence_invalid")
+        if calibration.get("configuration") != dict(configuration_mapping):
+            raise _PreflightBlocked("calibration_configuration_mismatch")
+
+        expected_evidence_keys = {
+            "version",
+            "kind",
+            "candidate_sha256",
+            "configuration_sha256",
+            "process_observation_sha256",
+            "stream_evidence_sha256",
+            "hardware_evidence_sha256",
+            "resource_evidence_sha256",
+            "stream",
+            "hardware",
+            "resource",
+            "response_size",
+            "response_sha256",
+            "process_lifetime_max_phys_footprint_bytes",
+            "runtime_metal_buffer_bytes",
+            "measured_peak_bytes",
+            "available_memory_bytes",
+            "memory_pool_total_bytes",
+            "memory_reserve_bytes",
+            "max_tokens",
+            "context_tokens",
+            "max_image_pixels",
+            "measured_image_pixels",
+            "metal",
+        }
+        if set(evidence) != expected_evidence_keys:
+            raise _PreflightBlocked("calibration_evidence_shape_invalid")
+        validation = calibration.get("validation")
+        if (
+            not isinstance(validation, Mapping)
+            or validation.get("category") not in {"valid_output", "refusal"}
+            or validation.get("repair_eligible") is not False
+        ):
+            raise _PreflightBlocked("calibration_response_not_qualified")
+
+        pool = _mac_unified_memory_pool(profile)
+        if pool is None:
+            raise _PreflightBlocked("unified_memory_profile_missing")
+        if pool.available_bytes is None or pool.headroom_bytes is None:
+            raise _PreflightBlocked("unified_memory_profile_incomplete")
+        demand_digest = hashlib.sha256(
+            _canonical_json(demand.to_dict()).encode("utf-8")
+        ).hexdigest()
+        process_resource = observation.get("darwin_process_resource")
+        if not isinstance(process_resource, Mapping):
+            raise _PreflightBlocked("calibration_footprint_missing")
+        process_peak = process_resource.get("lifetime_max_phys_footprint_bytes")
+        if (
+            process_resource.get("status") != "complete"
+            or isinstance(process_peak, bool)
+            or not isinstance(process_peak, int)
+            or process_peak <= 0
+        ):
+            raise _PreflightBlocked("calibration_footprint_invalid")
+
+        metal = evidence.get("metal")
+        if not isinstance(metal, Mapping) or set(metal) != {
+            "version",
+            "selected_device",
+            "offloaded_layers",
+            "total_layers",
+            "metal_buffer_bytes",
+            "model_buffer_count",
+            "kv_buffer_count",
+            "compute_buffer_count",
+            "output_buffer_count",
+            "projector_offload_requested",
+        }:
+            raise _PreflightBlocked("calibration_metal_evidence_invalid")
+        if (
+            type(metal.get("version")) is not int
+            or metal.get("version") != 1
+            or metal.get("selected_device") != runtime.metal_device
+            or type(metal.get("offloaded_layers")) is not int
+            or type(metal.get("total_layers")) is not int
+            or metal.get("offloaded_layers") <= 0
+            or metal.get("offloaded_layers") != metal.get("total_layers")
+            or type(metal.get("metal_buffer_bytes")) is not int
+            or metal.get("metal_buffer_bytes") <= 0
+            or type(metal.get("model_buffer_count")) is not int
+            or metal.get("model_buffer_count") < 1
+            or type(metal.get("kv_buffer_count")) is not int
+            or metal.get("kv_buffer_count") < 0
+            or type(metal.get("compute_buffer_count")) is not int
+            or metal.get("compute_buffer_count") < 0
+            or type(metal.get("output_buffer_count")) is not int
+            or metal.get("output_buffer_count") < 0
+        ):
+            raise _PreflightBlocked("calibration_metal_evidence_invalid")
+        expected_projector_offload = kind is InferenceKind.VISION
+        if (
+            metal.get("projector_offload_requested") is not expected_projector_offload
+            or (expected_projector_offload and metal.get("compute_buffer_count", 0) < 1)
+        ):
+            raise _PreflightBlocked("calibration_projector_evidence_invalid")
+
+        expected_stream = {
+            "candidate_sha256": identity["candidate_sha256"],
+            "configuration_sha256": identity["configuration_sha256"],
+            "kind": kind.value,
+            "category": str(validation["category"]),
+            "response_contract_sha256": response_contract(kind)["schema_sha256"],
+            "stdout_sha256": evidence.get("response_sha256"),
+            "stdout_bytes": evidence.get("response_size"),
+            "stderr_sha256": observation.get("stderr_sha256"),
+            "stdout_contract": "single-json-document",
+            "stderr_contract": "diagnostics-only",
+        }
+        stored_stream = evidence.get("stream")
+        if not isinstance(stored_stream, Mapping) or dict(stored_stream) != expected_stream:
+            raise _PreflightBlocked("calibration_stream_evidence_invalid")
+        expected_hardware = {
+            "candidate_sha256": identity["candidate_sha256"],
+            "configuration_sha256": identity["configuration_sha256"],
+            "hardware_fingerprint_sha256": runtime.hardware_fingerprint_sha256,
+            "device": runtime.metal_device,
+            "offloaded_layers": metal["offloaded_layers"],
+            "total_layers": metal["total_layers"],
+            "projector_offload_requested": expected_projector_offload,
+            "metal_buffer_bytes": metal["metal_buffer_bytes"],
+        }
+        stored_hardware = evidence.get("hardware")
+        if (
+            not isinstance(stored_hardware, Mapping)
+            or dict(stored_hardware) != expected_hardware
+        ):
+            raise _PreflightBlocked("calibration_hardware_evidence_invalid")
+
+        measured_peak = max(process_peak, int(metal["metal_buffer_bytes"]))
+        expected_resource = {
+            "candidate_sha256": identity["candidate_sha256"],
+            "configuration_sha256": identity["configuration_sha256"],
+            "hardware_fingerprint_sha256": runtime.hardware_fingerprint_sha256,
+            "admission_profile_sha256": profile.fingerprint,
+            "workload_demand_sha256": demand_digest,
+            "process_lifetime_max_phys_footprint_bytes": process_peak,
+            "runtime_metal_buffer_bytes": metal["metal_buffer_bytes"],
+            "measured_peak_bytes": measured_peak,
+            "available_memory_bytes": pool.available_bytes,
+            "memory_pool_total_bytes": pool.total_bytes,
+            "memory_reserve_bytes": pool.headroom_bytes,
+            "max_tokens": runtime.max_tokens,
+            "context_tokens": MAX_CONTEXT_TOKENS,
+            "max_image_pixels": (
+                MAX_INFERENCE_IMAGE_PIXELS
+                if kind is InferenceKind.VISION
+                else None
+            ),
+            "measured_image_pixels": (
+                MAX_INFERENCE_IMAGE_PIXELS
+                if kind is InferenceKind.VISION
+                else None
+            ),
+        }
+        stored_resource = evidence.get("resource")
+        if not isinstance(stored_resource, Mapping) or dict(stored_resource) != expected_resource:
+            raise _PreflightBlocked("calibration_resource_evidence_invalid")
+        for name, expected_value in expected_resource.items():
+            if evidence.get(name) != expected_value:
+                raise _PreflightBlocked("calibration_resource_evidence_invalid")
+        if measured_peak > pool.available_bytes:
+            raise _PreflightBlocked("calibration_exceeds_unified_memory")
+
+        def evidence_sha256(value: Mapping[str, object]) -> str:
+            return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
+
+        stream_hash = evidence_sha256(expected_stream)
+        hardware_hash = evidence_sha256(expected_hardware)
+        resource_hash = evidence_sha256(expected_resource)
+        observation_hash = hashlib.sha256(
+            _canonical_json(observation).encode("utf-8")
+        ).hexdigest()
+        if (
+            evidence.get("process_observation_sha256") != observation_hash
+            or evidence.get("stream_evidence_sha256") != stream_hash
+            or evidence.get("hardware_evidence_sha256") != hardware_hash
+            or evidence.get("resource_evidence_sha256") != resource_hash
+        ):
+            raise _PreflightBlocked("calibration_evidence_digest_mismatch")
+
+        return RuntimeQualification(
+            build=configured.build,
+            response_stream=ResponseStreamVerification(
+                executable_sha256=configured.build.binary_sha256,
+                source_version=configured.build.source_version,
+                model_sha256=runtime.model_component.sha256,
+                projector_sha256=runtime.projector_component.sha256,
+                inference_kind=kind,
+                schema_sha256=response_contract(kind)["schema_sha256"],
+                stdout_contract="single-json-document",
+                stderr_contract="diagnostics-only",
+                evidence_sha256=stream_hash,
+            ),
+            hardware=HardwareCompatibilityEvidence(
+                executable_sha256=configured.build.binary_sha256,
+                model_sha256=runtime.model_component.sha256,
+                projector_sha256=runtime.projector_component.sha256,
+                hardware_fingerprint_sha256=runtime.hardware_fingerprint_sha256,
+                assessment="compatible",
+                evidence_sha256=hardware_hash,
+                metal_device=runtime.metal_device,
+            ),
+            resources=ResourceDemandEvidence(
+                executable_sha256=configured.build.binary_sha256,
+                model_sha256=runtime.model_component.sha256,
+                projector_sha256=runtime.projector_component.sha256,
+                hardware_fingerprint_sha256=runtime.hardware_fingerprint_sha256,
+                max_tokens=runtime.max_tokens,
+                context_tokens=MAX_CONTEXT_TOKENS,
+                max_image_pixels=(
+                    MAX_INFERENCE_IMAGE_PIXELS
+                    if kind is InferenceKind.VISION
+                    else None
+                ),
+                measured_peak_bytes=measured_peak,
+                available_memory_bytes=pool.available_bytes,
+                evidence_sha256=resource_hash,
+            ),
+        )
+
     def work(self, limit: int = 1, job_id: str | None = None) -> dict[str, object]:
         """Preflight queued requests, then claim and supervise eligible work."""
+        return self._work(
+            limit=limit,
+            job_id=job_id,
+            authorized_calibration_job_id=None,
+        )
+
+    def _work_authorized_calibration(self, job_id: str) -> dict[str, object]:
+        """Run only the calibration job confirmed by the local operator command."""
+        return self._work(
+            limit=1,
+            job_id=job_id,
+            authorized_calibration_job_id=job_id,
+        )
+
+    def _work(
+        self,
+        *,
+        limit: int,
+        job_id: str | None,
+        authorized_calibration_job_id: str | None,
+    ) -> dict[str, object]:
         if (
             isinstance(limit, bool)
             or not isinstance(limit, int)
             or limit < 1
             or (job_id is not None and (not isinstance(job_id, str) or not job_id))
+            or (
+                authorized_calibration_job_id is not None
+                and authorized_calibration_job_id != job_id
+            )
         ):
             return {"status": "preflight_blocked", "reason": "worker_request_invalid"}
         with self._store.resource_lock() as locked:
@@ -432,6 +1158,28 @@ class InferenceService:
                     if unclaimable.get("status") == "preflight_blocked":
                         blocked.append(unclaimable)
                     continue
+                try:
+                    queued_document = json.loads(peek.request_json)
+                except (json.JSONDecodeError, TypeError):
+                    queued_document = {}
+                is_calibration = (
+                    isinstance(queued_document, dict)
+                    and "_calibration" in queued_document
+                )
+                if is_calibration and authorized_calibration_job_id != candidate_job_id:
+                    if job_id == candidate_job_id:
+                        return {
+                            "job_id": candidate_job_id,
+                            "status": "preflight_blocked",
+                            "reason": "calibration_requires_operator_authorization",
+                        }
+                    continue
+                if not is_calibration and authorized_calibration_job_id == candidate_job_id:
+                    return {
+                        "job_id": candidate_job_id,
+                        "status": "preflight_blocked",
+                        "reason": "calibration_request_invalid",
+                    }
                 result = self._run_job(peek, request_digest)
                 if result.get("status") == "preflight_blocked":
                     blocked.append(result)
@@ -639,7 +1387,12 @@ class InferenceService:
         return policy.evaluate(prepared.adapter_id, prepared.configuration)
 
     def _admission_for(
-        self, kind: InferenceKind, privacy: PrivacyComplianceResult
+        self,
+        kind: InferenceKind,
+        privacy: PrivacyComplianceResult,
+        *,
+        calibration: bool = False,
+        configuration_mapping: Mapping[str, object] | None = None,
     ) -> PendingAdmission | None:
         profile = self.admission_profile
         demand = self.workload_demands.get(kind)
@@ -694,7 +1447,22 @@ class InferenceService:
                 required_bytes=decision.required_bytes,
                 unknown_reasons=("apex_evidence_missing",),
             )
-        qualification = self.runtime_qualifications.get(kind)
+        if configuration.metal_device is not None:
+            reason = self._mac_inference_admission_reason(profile, demand, kind)
+            if reason is not None:
+                return PendingAdmission(
+                    profile=profile,
+                    demand=demand,
+                    decision="blocked",
+                    reason=reason,
+                    required_bytes=decision.required_bytes,
+                    unknown_reasons=(reason,),
+                )
+        qualification = (
+            self.runtime_qualifications.get(kind)
+            if calibration or configuration_mapping is None
+            else self._runtime_qualification_for(kind, configuration_mapping)
+        )
         if qualification is None:
             return PendingAdmission(
                 profile=profile,
@@ -705,7 +1473,10 @@ class InferenceService:
                 unknown_reasons=("runtime_qualification_missing",),
             )
         try:
-            qualification.require_for_admission(configuration, kind)
+            if calibration:
+                qualification.require_static_for(configuration, kind)
+            else:
+                qualification.require_for_admission(configuration, kind)
         except (RuntimeQualificationError, OSError, ValueError, TypeError):
             return PendingAdmission(
                 profile=profile,
@@ -715,8 +1486,9 @@ class InferenceService:
                 required_bytes=decision.required_bytes,
                 unknown_reasons=("runtime_qualification_mismatch",),
             )
-        if (
-            demand.system_ram_bytes + demand.accelerator_memory_bytes
+        if not calibration and (
+            qualification.resources is None
+            or demand.system_ram_bytes + demand.accelerator_memory_bytes
             < qualification.resources.measured_peak_bytes
         ):
             return PendingAdmission(
@@ -745,6 +1517,34 @@ class InferenceService:
             unknown_reasons=decision.unknown_reasons,
         )
 
+    @staticmethod
+    def _mac_inference_admission_reason(
+        profile: AdmissionProfile,
+        demand: WorkloadDemand,
+        kind: InferenceKind,
+    ) -> str | None:
+        """Keep Mac inference on one unified pool with its approved demand floor."""
+        if sys.platform != "darwin":
+            return "calibration_requires_darwin"
+        floor = (
+            _MAC_VISION_DEMAND_FLOOR_BYTES
+            if kind is InferenceKind.VISION
+            else _MAC_TEXT_DEMAND_FLOOR_BYTES
+        )
+        if demand.memory_status != "known" or demand.system_ram_bytes < floor:
+            return "workload_demand_below_provisional_floor"
+        if demand.accelerator_memory_bytes != 0 or demand.accelerator_pool_id is not None:
+            return "unified_memory_demand_must_not_double_count_accelerator"
+        pool = _mac_unified_memory_pool(profile)
+        if pool is None:
+            return "unified_memory_profile_missing"
+        if (
+            pool.headroom_bytes is None
+            or pool.headroom_bytes < _MAC_MEMORY_RESERVE_FLOOR_BYTES
+        ):
+            return "unified_memory_reserve_below_provisional_floor"
+        return None
+
     def _queued_request_references(
         self, job_id: str | None
     ) -> list[tuple[str, str]]:
@@ -768,6 +1568,7 @@ class InferenceService:
     def _run_job(
         self, peek: InferenceRequestPeek, request_digest: str
     ) -> dict[str, object]:
+        calibration = False
         try:
             document = json.loads(
                 peek.request_json,
@@ -781,7 +1582,15 @@ class InferenceService:
             actual_digest = _request_digest(document)
             if actual_digest != request_digest:
                 raise _PreflightBlocked("request_digest_mismatch")
-            request = self._request_from_document(document)
+            marker = _calibration_marker(document)
+            calibration = marker is not None
+            request_document = (
+                {key: value for key, value in document.items() if key != "_calibration"}
+                if calibration else document
+            )
+            request = self._request_from_document(request_document)
+            if calibration and marker is not None and marker["kind"] != request.kind.value:
+                raise _PreflightBlocked("calibration_kind_mismatch")
             if document.get("deadline_at") != peek.deadline_at:
                 raise _PreflightBlocked("request_deadline_mismatch")
             deadline = _parse_timestamp(peek.deadline_at)
@@ -802,14 +1611,17 @@ class InferenceService:
 
         repair: tuple[ResponseCategory, str] | None = None
         first_attempt = 1
-        try:
-            persisted_repair = self._store.get_inference_repair_context(peek.job_id)
-        except Exception:
-            return {
-                "job_id": peek.job_id,
-                "status": "preflight_blocked",
-                "reason": "repair_context_invalid",
-            }
+        if calibration:
+            persisted_repair = None
+        else:
+            try:
+                persisted_repair = self._store.get_inference_repair_context(peek.job_id)
+            except Exception:
+                return {
+                    "job_id": peek.job_id,
+                    "status": "preflight_blocked",
+                    "reason": "repair_context_invalid",
+                }
         if persisted_repair is not None:
             if _utc_now() >= deadline:
                 return {
@@ -853,6 +1665,7 @@ class InferenceService:
                         request,
                         workspace,
                         repair=repair,
+                        calibration=calibration,
                     )
                 except _PreflightBlocked as error:
                     return {
@@ -901,9 +1714,14 @@ class InferenceService:
                         "reason": "shared_resource_unavailable",
                     }
                 final_result = self._invoke_and_finalize(
-                    claim, prepared, deadline, request.kind
+                    claim, prepared, deadline, request.kind,
+                    calibration=calibration,
                 )
-            if attempt_number != 1 or final_result.outcome != "invalid_output":
+            if (
+                calibration
+                or attempt_number != 1
+                or final_result.outcome != "invalid_output"
+            ):
                 break
             repair_context = self._store.get_inference_repair_context(peek.job_id)
             if repair_context is None:
@@ -942,6 +1760,25 @@ class InferenceService:
             if final_result.needs_attention or resource_state != "available"
             else "complete"
         )
+        if calibration:
+            calibration_status = (
+                "attention_required"
+                if status == "attention_required"
+                else "calibration_complete"
+                if final_result.outcome == "calibration_succeeded"
+                else "calibration_failed"
+            )
+            return {
+                "job_id": peek.job_id,
+                "status": calibration_status,
+                "kind": request.kind.value,
+                "outcome": final_result.outcome,
+                "category": final_result.category.value,
+                "attempts": len(provenance.get("attempts", []))
+                if isinstance(provenance.get("attempts"), list)
+                else 0,
+                "resource_state": resource_state,
+            }
         return {
             "job_id": peek.job_id,
             "status": status,
@@ -1008,8 +1845,19 @@ class InferenceService:
         workspace: Path,
         *,
         repair: tuple[ResponseCategory, str] | None,
+        calibration: bool = False,
     ) -> _PreparedRequest:
         kind = request.kind
+        marker = _calibration_marker(document)
+        if calibration != (marker is not None):
+            raise _PreflightBlocked("calibration_authority_mismatch")
+        if calibration and marker is not None and marker["kind"] != kind.value:
+            raise _PreflightBlocked("calibration_kind_mismatch")
+        image_pixel_count = (
+            _require_calibration_image_bound(kind, document)
+            if calibration
+            else _request_image_pixel_count(document)
+        )
         configuration = self.configuration
         if configuration is None:
             raise _PreflightBlocked("runtime_configuration_missing")
@@ -1019,8 +1867,6 @@ class InferenceService:
         qualification = self.runtime_qualifications.get(kind)
         if qualification is None:
             raise _PreflightBlocked("runtime_qualification_missing")
-        if qualification.response_stream.inference_kind is not kind:
-            raise _PreflightBlocked("runtime_qualification_kind_mismatch")
         demand = self.workload_demands.get(kind)
         profile = self.admission_profile
         if profile is None or demand is None:
@@ -1036,6 +1882,10 @@ class InferenceService:
             raise _PreflightBlocked("admission_profile_not_ready")
         if profile.origin != "local_host":
             raise _PreflightBlocked("apex_evidence_missing")
+        if configuration.metal_device is not None:
+            reason = self._mac_inference_admission_reason(profile, demand, kind)
+            if reason is not None:
+                raise _PreflightBlocked(reason)
         configuration_fingerprint = _normal_fingerprint(
             configuration.hardware_fingerprint_sha256
         )
@@ -1049,33 +1899,14 @@ class InferenceService:
         decision = evaluate_admission(profile, demand)
         if decision.status != "queued":
             raise _PreflightBlocked("admission_not_ready")
-        if (
+        if not calibration and (
+            qualification.resources is None
+            or
             demand.system_ram_bytes + demand.accelerator_memory_bytes
             < qualification.resources.measured_peak_bytes
         ):
             raise _PreflightBlocked("workload_demand_below_qualified_peak")
-        if self.candidate_declaration_path is None:
-            raise _PreflightBlocked("candidate_missing")
-        try:
-            declaration = parse_candidate(self.candidate_declaration_path)
-            report = verify_candidate(
-                self.candidate_declaration_path,
-                trusted_evidence=self.candidate_trusted_evidence,
-                selected_backend_kind=LLAMA_CPP_BACKEND_KIND,
-            )
-        except Exception as error:
-            raise _PreflightBlocked("candidate_verification_failed") from error
-        if not isinstance(report, Mapping):
-            raise _PreflightBlocked("candidate_verification_failed")
-        evidence = report.get("evidence")
-        if (
-            report.get("status") != "ready"
-            or not isinstance(evidence, Mapping)
-            or evidence.get("independent_evidence_authority") != "ready"
-        ):
-            raise _PreflightBlocked("candidate_not_ready")
-        if not self._candidate_matches_configuration(declaration):
-            raise _PreflightBlocked("candidate_runtime_binding_mismatch")
+        self._verified_candidate()
         image_path = self._revalidate_image(document, kind, workspace)
         execution_request = self._execution_request(
             request,
@@ -1088,7 +1919,32 @@ class InferenceService:
             invocation = prepare_invocation(
                 configuration, execution_request, workspace=workspace
             )
-            qualification.require_for(configuration, invocation)
+            qualification = (
+                self.runtime_qualifications.get(kind)
+                if calibration
+                else self._runtime_qualification_for(kind, invocation.configuration)
+            )
+            if qualification is None:
+                raise RuntimeQualificationError("runtime qualification is missing")
+            if (
+                not calibration
+                and qualification.response_stream is not None
+                and qualification.response_stream.inference_kind is not kind
+            ):
+                raise RuntimeQualificationError(
+                    "runtime qualification kind does not match the request"
+                )
+            if calibration:
+                expected_identity = self._calibration_identity(
+                    kind, invocation.configuration
+                )
+                if marker != expected_identity:
+                    raise RuntimeQualificationError(
+                        "calibration identity does not match current configuration"
+                    )
+                qualification.require_static_for(configuration, kind)
+            else:
+                qualification.require_for(configuration, invocation)
         except (RuntimeQualificationError, OSError, ValueError, TypeError) as error:
             raise _PreflightBlocked("runtime_qualification_mismatch") from error
         if image_path is not None and invocation.request.image_path != image_path:
@@ -1110,7 +1966,159 @@ class InferenceService:
             qualification=qualification,
             privacy=privacy,
             admission=admission,
+            image_pixel_count=image_pixel_count,
         )
+
+    def _calibration_execution_evidence(
+        self,
+        prepared: _PreparedRequest,
+        outcome: LlamaCppOutcome,
+        kind: InferenceKind,
+    ) -> dict[str, object]:
+        """Build private, response-free qualification facts from one Mac run."""
+        configuration = prepared.invocation.runtime_config
+        observation = outcome.observation
+        if configuration.metal_device is None:
+            raise RuntimeQualificationError("Metal calibration requires a selected device")
+        expected_image_pixels = (
+            MAX_INFERENCE_IMAGE_PIXELS
+            if kind is InferenceKind.VISION
+            else None
+        )
+        if prepared.image_pixel_count != expected_image_pixels:
+            raise RuntimeQualificationError(
+                "calibration did not exercise its declared image pixel bound"
+            )
+        if (
+            observation.exit_code != 0
+            or observation.signal is not None
+            or observation.stop_reason is not None
+            or observation.process_group_terminated is not True
+            or observation.inherited_streams_retained_after_reap
+            or observation.stream_state_unknown
+        ):
+            raise RuntimeQualificationError("calibration process did not settle cleanly")
+        resource_record = observation.darwin_process_resource
+        if not isinstance(resource_record, Mapping) or (
+            resource_record.get("status") != "complete"
+            or type(resource_record.get("lifetime_max_phys_footprint_bytes")) is not int
+        ):
+            raise RuntimeQualificationError("Darwin lifetime footprint is unavailable")
+        process_peak = int(resource_record["lifetime_max_phys_footprint_bytes"])
+        if process_peak <= 0:
+            raise RuntimeQualificationError("Darwin lifetime footprint is empty")
+
+        projector_offload = (
+            kind is InferenceKind.VISION
+            and "--mmproj-offload" in prepared.invocation.argv
+        )
+        metal = summarize_metal_calibration_diagnostics(
+            outcome.stderr_prefix,
+            stderr_bytes=observation.stderr_bytes,
+            kind=kind,
+            device=configuration.metal_device,
+            projector_offload_requested=projector_offload,
+        )
+        profile = prepared.admission.profile
+        demand = prepared.admission.demand
+        pool = _mac_unified_memory_pool(profile)
+        if (
+            pool is None
+            or pool.available_bytes is None
+            or pool.headroom_bytes is None
+            or pool.headroom_bytes < _MAC_MEMORY_RESERVE_FLOOR_BYTES
+        ):
+            raise RuntimeQualificationError("unified-memory reserve evidence is incomplete")
+        reported_buffer_bytes = int(metal["metal_buffer_bytes"])
+        measured_peak = max(process_peak, reported_buffer_bytes)
+        if measured_peak > pool.available_bytes:
+            raise RuntimeQualificationError("calibration exceeds reserved unified memory")
+
+        identity = self._calibration_identity(kind, prepared.invocation.configuration)
+        demand_digest = hashlib.sha256(
+            _canonical_json(demand.to_dict()).encode("utf-8")
+        ).hexdigest()
+        observation_digest = hashlib.sha256(
+            _canonical_json(observation.to_mapping()).encode("utf-8")
+        ).hexdigest()
+        stream_evidence = {
+            "candidate_sha256": identity["candidate_sha256"],
+            "configuration_sha256": identity["configuration_sha256"],
+            "kind": kind.value,
+            "category": outcome.response.category.value,
+            "response_contract_sha256": response_contract(kind)["schema_sha256"],
+            "stdout_sha256": outcome.stdout_sha256,
+            "stdout_bytes": outcome.stdout_bytes,
+            "stderr_sha256": observation.stderr_sha256,
+            "stdout_contract": "single-json-document",
+            "stderr_contract": "diagnostics-only",
+        }
+        hardware_evidence = {
+            "candidate_sha256": identity["candidate_sha256"],
+            "configuration_sha256": identity["configuration_sha256"],
+            "hardware_fingerprint_sha256": configuration.hardware_fingerprint_sha256,
+            "device": configuration.metal_device,
+            "offloaded_layers": metal["offloaded_layers"],
+            "total_layers": metal["total_layers"],
+            "projector_offload_requested": projector_offload,
+            "metal_buffer_bytes": reported_buffer_bytes,
+        }
+        resource_evidence = {
+            "candidate_sha256": identity["candidate_sha256"],
+            "configuration_sha256": identity["configuration_sha256"],
+            "hardware_fingerprint_sha256": configuration.hardware_fingerprint_sha256,
+            "admission_profile_sha256": profile.fingerprint,
+            "workload_demand_sha256": demand_digest,
+            "process_lifetime_max_phys_footprint_bytes": process_peak,
+            "runtime_metal_buffer_bytes": reported_buffer_bytes,
+            "measured_peak_bytes": measured_peak,
+            "available_memory_bytes": pool.available_bytes,
+            "memory_pool_total_bytes": pool.total_bytes,
+            "memory_reserve_bytes": pool.headroom_bytes,
+            "max_tokens": configuration.max_tokens,
+            "context_tokens": MAX_CONTEXT_TOKENS,
+            "max_image_pixels": (
+                MAX_INFERENCE_IMAGE_PIXELS
+                if kind is InferenceKind.VISION
+                else None
+            ),
+            "measured_image_pixels": prepared.image_pixel_count,
+        }
+        return {
+            "version": 1,
+            "kind": kind.value,
+            **identity,
+            "process_observation_sha256": observation_digest,
+            "stream_evidence_sha256": hashlib.sha256(
+                _canonical_json(stream_evidence).encode("utf-8")
+            ).hexdigest(),
+            "hardware_evidence_sha256": hashlib.sha256(
+                _canonical_json(hardware_evidence).encode("utf-8")
+            ).hexdigest(),
+            "resource_evidence_sha256": hashlib.sha256(
+                _canonical_json(resource_evidence).encode("utf-8")
+            ).hexdigest(),
+            "stream": stream_evidence,
+            "hardware": hardware_evidence,
+            "resource": resource_evidence,
+            "response_size": outcome.stdout_bytes,
+            "response_sha256": outcome.stdout_sha256,
+            "process_lifetime_max_phys_footprint_bytes": process_peak,
+            "runtime_metal_buffer_bytes": reported_buffer_bytes,
+            "measured_peak_bytes": measured_peak,
+            "available_memory_bytes": pool.available_bytes,
+            "memory_pool_total_bytes": pool.total_bytes,
+            "memory_reserve_bytes": pool.headroom_bytes,
+            "max_tokens": configuration.max_tokens,
+            "context_tokens": MAX_CONTEXT_TOKENS,
+            "max_image_pixels": (
+                MAX_INFERENCE_IMAGE_PIXELS
+                if kind is InferenceKind.VISION
+                else None
+            ),
+            "measured_image_pixels": prepared.image_pixel_count,
+            "metal": metal,
+        }
 
     def _revalidate_image(
         self, document: Mapping[str, object], kind: InferenceKind, workspace: Path
@@ -1218,12 +2226,39 @@ class InferenceService:
                 return False
         return True
 
+    def _verified_candidate(self) -> CandidateDeclaration:
+        """Return the independently trusted candidate bound to this runtime."""
+        if self.candidate_declaration_path is None:
+            raise _PreflightBlocked("candidate_missing")
+        try:
+            declaration = parse_candidate(self.candidate_declaration_path)
+            report = verify_candidate(
+                self.candidate_declaration_path,
+                trusted_evidence=self.candidate_trusted_evidence,
+                selected_backend_kind=LLAMA_CPP_BACKEND_KIND,
+            )
+        except Exception as error:
+            raise _PreflightBlocked("candidate_verification_failed") from error
+        evidence = report.get("evidence") if isinstance(report, Mapping) else None
+        if (
+            not isinstance(report, Mapping)
+            or report.get("status") != "ready"
+            or not isinstance(evidence, Mapping)
+            or evidence.get("independent_evidence_authority") != "ready"
+        ):
+            raise _PreflightBlocked("candidate_not_ready")
+        if not self._candidate_matches_configuration(declaration):
+            raise _PreflightBlocked("candidate_runtime_binding_mismatch")
+        return declaration
+
     def _invoke_and_finalize(
         self,
         claim: InferenceExecutionClaim,
         prepared: _PreparedRequest,
         deadline: datetime,
         kind: InferenceKind,
+        *,
+        calibration: bool = False,
     ) -> _AttemptResult:
         """Supervise one invocation and return only its persisted outcome."""
         authority = _InferenceExecutionAuthority(self._store, claim)
@@ -1244,28 +2279,117 @@ class InferenceService:
                 return True
             return False
 
-        supervisor = ProcessSupervisor(
-            authority,
-            expected_argv=prepared.invocation.argv,
-            expected_environment=prepared.invocation.environment,
-            stop_requested=stop_requested,
-        )
-        outcome: LlamaCppOutcome | None = None
-        error: Exception | None = None
-        try:
-            outcome = execute_invocation(
-                prepared.invocation,
-                supervisor,
-                qualification=prepared.qualification,
+        def authority_stop() -> StopReason | None:
+            if _utc_now() >= deadline:
+                stop_reason[0] = "timeout"
+                return "deadline"
+            if authority.verify_current():
+                return None
+            try:
+                current = self._store.get_inference_provenance(claim.job_id)
+                if current.get("status") == "canceled":
+                    stop_reason[0] = "cancelled"
+                    return "canceled"
+            except Exception:
+                pass
+            stop_reason[0] = "authority_lost"
+            return "authority_lost"
+
+        metal_attempt: MetalAttempt | None = None
+        if prepared.invocation.runtime_config.metal_device is not None:
+            metal_attempt = MetalAttempt(authority_stop)
+
+            def metal_stop_reason() -> StopReason | None:
+                assert metal_attempt is not None
+                reason = metal_attempt.stop_reason()
+                if reason == "canceled":
+                    stop_reason[0] = "cancelled"
+                elif reason == "deadline":
+                    stop_reason[0] = "timeout"
+                elif reason is not None:
+                    stop_reason[0] = reason
+                return reason
+
+            pool = _mac_unified_memory_pool(prepared.admission.profile)
+            if pool is None:
+                stop_reason[0] = "authority_lost"
+                error: Exception | None = BackendPreparationError(
+                    "admission_mismatch", "Mac unified-memory evidence is unavailable"
+                )
+                supervisor = ProcessSupervisor(
+                    authority,
+                    expected_argv=prepared.invocation.argv,
+                    expected_environment=prepared.invocation.environment,
+                    stop_reason_requested=metal_stop_reason,
+                    on_settled=metal_attempt.close,
+                    darwin_process_footprint=DarwinProcessFootprint(),
+                )
+            else:
+                supervisor = ProcessSupervisor(
+                    authority,
+                    expected_argv=prepared.invocation.argv,
+                    expected_environment=prepared.invocation.environment,
+                    stop_reason_requested=metal_stop_reason,
+                    on_settled=metal_attempt.close,
+                    darwin_process_footprint=DarwinProcessFootprint(),
+                )
+                error = None
+        else:
+            supervisor = ProcessSupervisor(
+                authority,
+                expected_argv=prepared.invocation.argv,
+                expected_environment=prepared.invocation.environment,
+                stop_requested=stop_requested,
             )
+            error = None
+        outcome: LlamaCppOutcome | None = None
+        try:
+            if error is None:
+                if metal_attempt is not None:
+                    metal_attempt.start(expected_memory_bytes=pool.total_bytes)
+                if calibration:
+                    outcome = execute_invocation(
+                        prepared.invocation,
+                        supervisor,
+                        qualification=prepared.qualification,
+                        calibration=True,
+                    )
+                else:
+                    outcome = execute_invocation(
+                        prepared.invocation,
+                        supervisor,
+                        qualification=prepared.qualification,
+                    )
         except Exception as caught:
             error = caught
+            if isinstance(caught, BackendPreparationError):
+                if caught.code == "deadline":
+                    stop_reason[0] = "timeout"
+                elif caught.code == "canceled":
+                    stop_reason[0] = "cancelled"
+                elif caught.code in {
+                    "authority_lost",
+                    "resource_pressure",
+                    "pressure_unavailable",
+                }:
+                    stop_reason[0] = caught.code
+        finally:
+            if metal_attempt is not None:
+                metal_attempt.close()
         if outcome is not None:
             response = outcome.response
+            observed_stop = outcome.observation.stop_reason
+            if stop_reason[0] is None and observed_stop is not None:
+                stop_reason[0] = (
+                    "cancelled" if observed_stop == "canceled" else
+                    "timeout" if observed_stop == "deadline" else observed_stop
+                )
             if stop_reason[0] == "timeout":
                 response = ResponseResult(ResponseCategory.TIMEOUT)
             elif stop_reason[0] == "cancelled":
                 response = ResponseResult(ResponseCategory.CANCELLED)
+            elif stop_reason[0] is not None:
+                response = ResponseResult(ResponseCategory.RUNTIME_FAILURE)
             capture = outcome.capture_record
             response_bytes = capture["response_bytes"]
             response_size = capture["response_size"]
@@ -1297,6 +2421,20 @@ class InferenceService:
             )
 
         inference_outcome = self._outcome_name(response.category)
+        calibration_evidence: dict[str, object] | None = None
+        if calibration and outcome is not None and inference_outcome in {
+            "succeeded",
+            "refused",
+        }:
+            try:
+                calibration_evidence = self._calibration_execution_evidence(
+                    prepared, outcome, kind
+                )
+            except (RuntimeQualificationError, ValueError, TypeError, KeyError):
+                response = ResponseResult(ResponseCategory.RUNTIME_FAILURE)
+                inference_outcome = "runtime_failure"
+        if calibration and inference_outcome in {"succeeded", "refused"}:
+            inference_outcome = "calibration_succeeded"
         result_json = (
             _canonical_json(response.value)
             if inference_outcome in {"succeeded", "refused"}
@@ -1333,7 +2471,18 @@ class InferenceService:
                 "kind": kind.value,
                 "schema_sha256": response_contract(kind)["schema_sha256"],
                 "repair_eligible": response.repair_eligible,
+                "prelaunch_pressure_stop_reason": (
+                    stop_reason[0]
+                    if prelaunch_refusal
+                    and stop_reason[0] in _PERSISTED_PRELAUNCH_PRESSURE_REASONS
+                    else None
+                ),
                 "qualification_receipt": qualification_receipt,
+                **(
+                    {"calibration_evidence": calibration_evidence}
+                    if calibration_evidence is not None
+                    else {}
+                ),
             }
         )
         if inference_outcome in {"succeeded", "refused"}:
@@ -1356,7 +2505,7 @@ class InferenceService:
                 attempt_id=claim.attempt_id,
                 outcome=inference_outcome,
                 completion_reason="unknown",
-                response_bytes=response_bytes,
+                response_bytes=b"" if calibration else response_bytes,
                 response_size=response_size,
                 response_sha256=response_sha256,
                 validation_json=validation_json,
