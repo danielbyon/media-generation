@@ -463,6 +463,7 @@ llm_load_tensors: offloaded 27/27 layers to GPU
 llm_load_tensors: MTL0 model buffer size = 2300.00 MiB
 llama_kv_cache_init: MTL0 KV buffer size = 192.00 MiB
 alloc_compute_meta: MTL0 compute buffer size = 256.00 MiB
+clip_model_load: CLIP using MTL0 backend
 """
 
     result = llama_cpp.summarize_metal_calibration_diagnostics(
@@ -477,6 +478,64 @@ alloc_compute_meta: MTL0 compute buffer size = 256.00 MiB
     assert result["offloaded_layers"] == result["total_layers"] == 27
     assert result["metal_buffer_bytes"] == round((2300 + 192 + 256) * 1024**2)
     assert result["projector_offload_requested"] is True
+    assert result["projector_metal_backend_observed"] is True
+
+
+def test_vision_metal_diagnostics_reject_generic_compute_without_clip_backend() -> None:
+    diagnostics = b"""\
+llama_model_load: using device MTL0 (Apple GPU) (0)
+llm_load_tensors: offloaded 27/27 layers to GPU
+llm_load_tensors: MTL0 model buffer size = 50.00 MiB
+alloc_compute_meta: MTL0 compute buffer size = 2.00 MiB
+"""
+
+    with pytest.raises(
+        llama_cpp.RuntimeQualificationError, match="selected Metal device"
+    ):
+        llama_cpp.summarize_metal_calibration_diagnostics(
+            diagnostics,
+            stderr_bytes=len(diagnostics),
+            kind=InferenceKind.VISION,
+            device="MTL0",
+            projector_offload_requested=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("projector_diagnostic", "message"),
+    [
+        ("clip_model_load: CLIP using CPU backend", "CPU backend"),
+        ("clip_model_load: CLIP using cpu backend", "CPU backend"),
+        (
+            "clip_model_load: CLIP using Metal backend",
+            "selected Metal device",
+        ),
+        (
+            "clip_model_load: the CLIP graph uses unsupported operators by the backend",
+            "unsupported operators",
+        ),
+    ],
+)
+def test_vision_metal_diagnostics_reject_nonselected_backend_or_unsupported_ops(
+    projector_diagnostic: str,
+    message: str,
+) -> None:
+    diagnostics = (
+        "llama_model_load: using device MTL0 (Apple GPU) (0)\n"
+        "llm_load_tensors: offloaded 27/27 layers to GPU\n"
+        "llm_load_tensors: MTL0 model buffer size = 50.00 MiB\n"
+        "alloc_compute_meta: MTL0 compute buffer size = 2.00 MiB\n"
+        f"{projector_diagnostic}\n"
+    ).encode("utf-8")
+
+    with pytest.raises(llama_cpp.RuntimeQualificationError, match=message):
+        llama_cpp.summarize_metal_calibration_diagnostics(
+            diagnostics,
+            stderr_bytes=len(diagnostics),
+            kind=InferenceKind.VISION,
+            device="MTL0",
+            projector_offload_requested=True,
+        )
 
 
 @pytest.mark.parametrize(
@@ -505,7 +564,7 @@ alloc_compute_meta: MTL0 compute buffer size = 256.00 MiB
             b"alloc_compute_meta: MTL0 compute buffer size = 2.00 MiB\n",
             "MTL0",
             False,
-            "vision request lacks",
+            "selected Metal device",
         ),
     ],
 )

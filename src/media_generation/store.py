@@ -206,7 +206,7 @@ def _validate_persisted_comfyui_privacy_configuration(
         )
 _WRITER_EPOCH = 10
 _WRITER_EPOCH_FUNCTION = "media_generation_writer_epoch"
-_CURRENT_SCHEMA_VERSION = 16
+_CURRENT_SCHEMA_VERSION = 17
 _METAL_RESTART_RECOVERY_SCHEMA = "media-generation.metal-restart-recovery"
 _METAL_RESTART_RECOVERY_VERSION = 1
 _METAL_RESTART_RECOVERY_REASON = "verified host restart"
@@ -569,7 +569,7 @@ _INFERENCE_ATTEMPT_RESULTS_DDL = """CREATE TABLE inference_attempt_results (
     attempt_id TEXT PRIMARY KEY,
     job_id TEXT NOT NULL REFERENCES inference_requests(job_id),
     outcome TEXT NOT NULL CHECK (outcome IN (
-        'succeeded','refused','invalid_output','repair_exhausted','response_cap_exceeded',
+        'succeeded','refused','calibration_succeeded','invalid_output','repair_exhausted','response_cap_exceeded',
         'runtime_failure','timeout','canceled')),
     completion_reason TEXT NOT NULL CHECK (completion_reason IN (
         'end_of_sequence','stop_sequence','token_limit','unknown')),
@@ -4345,7 +4345,7 @@ END"""
             if inference["observation_evidence_json"] is None:
                 return False
             observed = json.loads(str(inference["observation_evidence_json"]))
-            _validate_legacy_observation(observed)
+            validate_observed_record(observed)
             return (
                 observed["attempt_id"] == attempt_id
                 and observation_proves_reaped_child(observed)
@@ -4462,7 +4462,7 @@ END"""
             if observation_json is None:
                 return False
             observed = json.loads(str(observation_json))
-            _validate_legacy_observation(observed)
+            validate_observed_record(observed)
             if observed.get("attempt_id") != attempt_id:
                 raise BackendEvidenceError(
                     "inference observation identifies a different attempt"
@@ -4915,7 +4915,7 @@ END"""
         timestamp: str,
     ) -> None:
         """Persist a reaped-child observation on the shared inference attempt."""
-        _validate_legacy_observation(record)
+        validate_observed_record(record)
         if record.get("attempt_id") != attempt_id:
             raise BackendEvidenceError("observation evidence identifies a different attempt")
         with self._connection(transaction=True) as connection:
@@ -6718,7 +6718,7 @@ resource.reason AS resource_reason
             raise BackendEvidenceError("stored calibration evidence is malformed") from error
         if not isinstance(validation, dict) or not isinstance(observation, dict):
             raise BackendEvidenceError("stored calibration evidence must be objects")
-        _validate_legacy_observation(observation)
+        validate_observed_record(observation)
         evidence = validation.get("calibration_evidence")
         if not isinstance(evidence, dict):
             return None

@@ -80,6 +80,18 @@ _PERSISTED_PRELAUNCH_PRESSURE_REASONS = frozenset(
     {"resource_pressure", "pressure_unavailable"}
 )
 _MAC_MEMORY_RESERVE_FLOOR_BYTES = 8 * _GIB
+_CALIBRATION_RESOURCE_TOP_LEVEL_FIELDS = (
+    "process_lifetime_max_phys_footprint_bytes",
+    "runtime_metal_buffer_bytes",
+    "measured_peak_bytes",
+    "available_memory_bytes",
+    "memory_pool_total_bytes",
+    "memory_reserve_bytes",
+    "max_tokens",
+    "context_tokens",
+    "max_image_pixels",
+    "measured_image_pixels",
+)
 
 
 class _PreflightBlocked(Exception):
@@ -892,24 +904,21 @@ class InferenceService:
             "resource",
             "response_size",
             "response_sha256",
-            "process_lifetime_max_phys_footprint_bytes",
-            "runtime_metal_buffer_bytes",
-            "measured_peak_bytes",
-            "available_memory_bytes",
-            "memory_pool_total_bytes",
-            "memory_reserve_bytes",
-            "max_tokens",
-            "context_tokens",
-            "max_image_pixels",
-            "measured_image_pixels",
+            *_CALIBRATION_RESOURCE_TOP_LEVEL_FIELDS,
             "metal",
         }
         if set(evidence) != expected_evidence_keys:
             raise _PreflightBlocked("calibration_evidence_shape_invalid")
+        if (
+            evidence.get("candidate_sha256") != identity["candidate_sha256"]
+            or evidence.get("configuration_sha256")
+            != identity["configuration_sha256"]
+        ):
+            raise _PreflightBlocked("calibration_evidence_identity_invalid")
         validation = calibration.get("validation")
         if (
             not isinstance(validation, Mapping)
-            or validation.get("category") not in {"valid_output", "refusal"}
+            or validation.get("category") != "valid_output"
             or validation.get("repair_eligible") is not False
         ):
             raise _PreflightBlocked("calibration_response_not_qualified")
@@ -946,6 +955,7 @@ class InferenceService:
             "compute_buffer_count",
             "output_buffer_count",
             "projector_offload_requested",
+            "projector_metal_backend_observed",
         }:
             raise _PreflightBlocked("calibration_metal_evidence_invalid")
         if (
@@ -966,11 +976,16 @@ class InferenceService:
             or metal.get("compute_buffer_count") < 0
             or type(metal.get("output_buffer_count")) is not int
             or metal.get("output_buffer_count") < 0
+            or type(metal.get("projector_metal_backend_observed")) is not bool
         ):
             raise _PreflightBlocked("calibration_metal_evidence_invalid")
         expected_projector_offload = kind is InferenceKind.VISION
+        projector_metal_backend_observed = metal[
+            "projector_metal_backend_observed"
+        ]
         if (
             metal.get("projector_offload_requested") is not expected_projector_offload
+            or projector_metal_backend_observed is not expected_projector_offload
             or (expected_projector_offload and metal.get("compute_buffer_count", 0) < 1)
         ):
             raise _PreflightBlocked("calibration_projector_evidence_invalid")
@@ -998,6 +1013,7 @@ class InferenceService:
             "offloaded_layers": metal["offloaded_layers"],
             "total_layers": metal["total_layers"],
             "projector_offload_requested": expected_projector_offload,
+            "projector_metal_backend_observed": projector_metal_backend_observed,
             "metal_buffer_bytes": metal["metal_buffer_bytes"],
         }
         stored_hardware = evidence.get("hardware")
@@ -1036,8 +1052,8 @@ class InferenceService:
         stored_resource = evidence.get("resource")
         if not isinstance(stored_resource, Mapping) or dict(stored_resource) != expected_resource:
             raise _PreflightBlocked("calibration_resource_evidence_invalid")
-        for name, expected_value in expected_resource.items():
-            if evidence.get(name) != expected_value:
+        for name in _CALIBRATION_RESOURCE_TOP_LEVEL_FIELDS:
+            if evidence.get(name) != expected_resource[name]:
                 raise _PreflightBlocked("calibration_resource_evidence_invalid")
         if measured_peak > pool.available_bytes:
             raise _PreflightBlocked("calibration_exceeds_unified_memory")
@@ -1899,13 +1915,6 @@ class InferenceService:
         decision = evaluate_admission(profile, demand)
         if decision.status != "queued":
             raise _PreflightBlocked("admission_not_ready")
-        if not calibration and (
-            qualification.resources is None
-            or
-            demand.system_ram_bytes + demand.accelerator_memory_bytes
-            < qualification.resources.measured_peak_bytes
-        ):
-            raise _PreflightBlocked("workload_demand_below_qualified_peak")
         self._verified_candidate()
         image_path = self._revalidate_image(document, kind, workspace)
         execution_request = self._execution_request(
@@ -1947,6 +1956,12 @@ class InferenceService:
                 qualification.require_for(configuration, invocation)
         except (RuntimeQualificationError, OSError, ValueError, TypeError) as error:
             raise _PreflightBlocked("runtime_qualification_mismatch") from error
+        if not calibration and (
+            qualification.resources is None
+            or demand.system_ram_bytes + demand.accelerator_memory_bytes
+            < qualification.resources.measured_peak_bytes
+        ):
+            raise _PreflightBlocked("workload_demand_below_qualified_peak")
         if image_path is not None and invocation.request.image_path != image_path:
             raise _PreflightBlocked("request_image_identity_mismatch")
         privacy = self._privacy_result(invocation)
@@ -2061,6 +2076,9 @@ class InferenceService:
             "offloaded_layers": metal["offloaded_layers"],
             "total_layers": metal["total_layers"],
             "projector_offload_requested": projector_offload,
+            "projector_metal_backend_observed": metal[
+                "projector_metal_backend_observed"
+            ],
             "metal_buffer_bytes": reported_buffer_bytes,
         }
         resource_evidence = {
@@ -2103,20 +2121,10 @@ class InferenceService:
             "resource": resource_evidence,
             "response_size": outcome.stdout_bytes,
             "response_sha256": outcome.stdout_sha256,
-            "process_lifetime_max_phys_footprint_bytes": process_peak,
-            "runtime_metal_buffer_bytes": reported_buffer_bytes,
-            "measured_peak_bytes": measured_peak,
-            "available_memory_bytes": pool.available_bytes,
-            "memory_pool_total_bytes": pool.total_bytes,
-            "memory_reserve_bytes": pool.headroom_bytes,
-            "max_tokens": configuration.max_tokens,
-            "context_tokens": MAX_CONTEXT_TOKENS,
-            "max_image_pixels": (
-                MAX_INFERENCE_IMAGE_PIXELS
-                if kind is InferenceKind.VISION
-                else None
-            ),
-            "measured_image_pixels": prepared.image_pixel_count,
+            **{
+                name: resource_evidence[name]
+                for name in _CALIBRATION_RESOURCE_TOP_LEVEL_FIELDS
+            },
             "metal": metal,
         }
 

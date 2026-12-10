@@ -911,10 +911,36 @@ def summarize_metal_calibration_diagnostics(
         buffer_counts[category] += 1
     if buffer_counts["model"] == 0 or buffer_bytes == 0:
         raise RuntimeQualificationError("runtime Metal buffer allocation evidence is missing")
-    if kind is InferenceKind.VISION and (
-        buffer_counts["compute"] == 0 or not projector_offload_requested
-    ):
-        raise RuntimeQualificationError("vision request lacks Metal compute-buffer evidence")
+    projector_metal_backend_observed = False
+    if kind is InferenceKind.VISION:
+        if re.search(
+            r"\bthe CLIP graph uses unsupported operators by the backend\b",
+            diagnostics,
+            re.IGNORECASE,
+        ):
+            raise RuntimeQualificationError(
+                "vision projector reports unsupported operators for its Metal backend"
+            )
+        if re.search(r"\bCLIP using CPU backend\b", diagnostics, re.IGNORECASE):
+            raise RuntimeQualificationError(
+                "vision projector selected the CPU backend"
+            )
+        projector_metal_backend_observed = (
+            re.search(
+                rf"\bCLIP using {re.escape(device)} backend\b",
+                diagnostics,
+                re.IGNORECASE,
+            )
+            is not None
+        )
+        if not projector_metal_backend_observed:
+            raise RuntimeQualificationError(
+                "vision qualification requires a CLIP backend on the selected Metal device"
+            )
+        if buffer_counts["compute"] == 0 or not projector_offload_requested:
+            raise RuntimeQualificationError(
+                "vision request lacks Metal compute-buffer evidence"
+            )
 
     return {
         "version": 1,
@@ -927,6 +953,7 @@ def summarize_metal_calibration_diagnostics(
         "compute_buffer_count": buffer_counts["compute"],
         "output_buffer_count": buffer_counts["output"],
         "projector_offload_requested": projector_offload_requested,
+        "projector_metal_backend_observed": projector_metal_backend_observed,
     }
 
 

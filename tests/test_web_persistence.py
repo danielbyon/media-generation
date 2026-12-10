@@ -61,7 +61,7 @@ def test_project_round_trips_through_the_current_schema(tmp_path: Path) -> None:
 
     store.create_project(project)
 
-    assert _CURRENT_SCHEMA_VERSION == 16
+    assert _CURRENT_SCHEMA_VERSION == 17
     assert store.get_project(project.project_id) == project
     assert store.list_projects() == [project]
 
@@ -85,7 +85,7 @@ def test_schema_14_preserves_web_tables_and_reference_operation_identity(
             for row in connection.execute("PRAGMA table_info(artifact_publications)")
         }
 
-    assert version == 16
+    assert version == 17
     assert {"projects", "project_references", "web_owner_credentials", "web_sessions"} <= tables
     assert {"project_id", "reference_import_id", "request_sha256"} <= publication_columns
 
