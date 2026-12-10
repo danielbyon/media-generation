@@ -267,6 +267,9 @@ def test_text_invocation_uses_private_files_offline_schema_and_finite_cap(
             "LLAMA_OFFLINE": "1",
             "LC_ALL": "C",
         }
+        assert prepared.configuration["runtime"] == {
+            "executable_path": str(config.executable_path)
+        }
         assert "LEAKED_PARENT_SETTING" not in prepared.environment
         assert all(value is False for value in prepared.configuration["privacy"].values())
         assert stat.S_IMODE(workspace.stat().st_mode) == 0o700
@@ -277,9 +280,33 @@ def test_text_invocation_uses_private_files_offline_schema_and_finite_cap(
         assert prepared.schema_sha256 == contract["schema_sha256"]
 
 
+def test_private_workspace_cleanup_removes_runtime_cache_content(tmp_path: Path) -> None:
+    workspace_path: Path
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        workspace_path = workspace
+        cache_directory = workspace / ".llama-cache"
+        cache_directory.mkdir(mode=0o700)
+        (cache_directory / "legacy-cache-entry").write_text(
+            "private cache content", encoding="utf-8"
+        )
+
+    assert not workspace_path.exists()
+
+
 def test_metal_invocation_pins_device_and_offloads_model_and_projector(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    for name in (
+        "HOME",
+        "XDG_CACHE_HOME",
+        "HF_HOME",
+        "HUGGINGFACE_HUB_CACHE",
+        "LLAMA_CACHE",
+        "AWS_SECRET_ACCESS_KEY",
+        "HTTPS_PROXY",
+        "LEAKED_PARENT_SETTING",
+    ):
+        monkeypatch.setenv(name, "/ambient/value")
     config = _configuration(
         tmp_path,
         hardware_fingerprint_sha256=_digest("qualified Mac"),
@@ -297,6 +324,49 @@ def test_metal_invocation_pins_device_and_offloads_model_and_projector(
     assert "--mmproj-offload" in argv
     assert argv[argv.index("--log-verbosity") + 1] == "3"
     assert prepared.configuration["runtime"]["metal_device"] == "MTL0"
+    assert prepared.environment == {
+        "PATH": os.defpath,
+        "LLAMA_OFFLINE": "1",
+        "LC_ALL": "C",
+        "LLAMA_CACHE": ".llama-cache",
+    }
+    assert prepared.configuration["runtime"]["cache_directory"] == ".llama-cache"
+    assert all(value is False for value in prepared.configuration["privacy"].values())
+
+
+@pytest.mark.parametrize("cache_value", ["/private/shared-cache", "../shared-cache"])
+def test_llama_cache_privacy_classification_rejects_unowned_locations(
+    cache_value: str,
+) -> None:
+    argv = ("llama-mtmd-cli", "--offline")
+    environment = {
+        "PATH": os.defpath,
+        "LLAMA_OFFLINE": "1",
+        "LC_ALL": "C",
+        "LLAMA_CACHE": cache_value,
+    }
+
+    settings = invocation_privacy_settings(
+        argv, environment, allow_owned_llama_cache=True
+    )
+
+    assert all(value is None for value in settings.values())
+
+
+def test_llama_cache_privacy_classification_accepts_only_owned_relative_path() -> None:
+    argv = ("llama-mtmd-cli", "--offline")
+    environment = {
+        "PATH": os.defpath,
+        "LLAMA_OFFLINE": "1",
+        "LC_ALL": "C",
+        "LLAMA_CACHE": ".llama-cache",
+    }
+
+    settings = invocation_privacy_settings(
+        argv, environment, allow_owned_llama_cache=True
+    )
+
+    assert all(value is False for value in settings.values())
 
 
 def test_vision_invocation_passes_only_a_local_image_path(tmp_path: Path) -> None:
@@ -679,6 +749,47 @@ def test_dispatch_rejects_modified_process_arguments_before_supervision(
         with pytest.raises(llama_cpp.RuntimeQualificationError, match="invocation"):
             llama_cpp.execute_invocation(
                 altered, supervisor, qualification=qualification
+            )
+        assert supervisor.calls == 0
+
+
+def test_dispatch_rejects_cache_path_escaping_private_workspace(
+    tmp_path: Path,
+) -> None:
+    config = _configuration(
+        tmp_path,
+        hardware_fingerprint_sha256=_digest("qualified Mac"),
+        metal_device="MTL0",
+    )
+    outside_cache = tmp_path / "outside-cache"
+    outside_cache.mkdir()
+
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(config, _request(), workspace=workspace)
+        (workspace / ".llama-cache").symlink_to(
+            outside_cache, target_is_directory=True
+        )
+        baseline = _qualification(config, prepared)
+        qualification = replace(
+            baseline,
+            build=replace(baseline.build, metal_enabled=True),
+            hardware=replace(baseline.hardware, metal_device="MTL0"),
+        )
+
+        class _UnusedSupervisor(ProcessSupervisor):
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def run_capturing_streams(self, *args: object, **kwargs: object) -> None:
+                self.calls += 1
+                raise AssertionError("an escaping cache path must be rejected first")
+
+        supervisor = _UnusedSupervisor()
+        with pytest.raises(
+            llama_cpp.RuntimeQualificationError, match="cache path"
+        ):
+            llama_cpp.execute_invocation(
+                prepared, supervisor, qualification=qualification
             )
         assert supervisor.calls == 0
 

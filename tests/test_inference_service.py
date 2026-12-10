@@ -239,6 +239,51 @@ def test_calibration_marker_rejects_invalid_identity(marker: object) -> None:
         inference_service_module._calibration_marker({"_calibration": marker})
 
 
+def test_mac_cache_path_changes_calibration_configuration_identity(
+    tmp_path: Path,
+) -> None:
+    profile, _ = _admission(InferenceKind.TEXT)
+    configuration = replace(
+        _configuration(tmp_path, profile),
+        metal_device="MTL0",
+    )
+    candidate_path = tmp_path / "candidate.json"
+    candidate_path.write_text("{}", encoding="utf-8")
+    service = InferenceService(
+        database_path=tmp_path / "qualification.sqlite3",
+        output_directory=tmp_path / "outputs",
+        configuration=configuration,
+        candidate_declaration_path=candidate_path,
+    )
+
+    with private_workspace(tmp_path) as workspace:
+        prepared = prepare_invocation(
+            configuration,
+            LlamaCppRequest(InferenceKind.TEXT, "Return a short answer."),
+            workspace=workspace,
+        )
+
+    effective_configuration = prepared.configuration
+    assert effective_configuration["runtime"]["cache_directory"] == ".llama-cache"
+    previous_configuration = dict(effective_configuration)
+    previous_runtime = dict(effective_configuration["runtime"])
+    previous_runtime.pop("cache_directory")
+    previous_configuration["runtime"] = previous_runtime
+
+    previous_identity = service._calibration_identity(
+        InferenceKind.TEXT, previous_configuration
+    )
+    current_identity = service._calibration_identity(
+        InferenceKind.TEXT, effective_configuration
+    )
+
+    assert current_identity["candidate_sha256"] == previous_identity["candidate_sha256"]
+    assert (
+        current_identity["configuration_sha256"]
+        != previous_identity["configuration_sha256"]
+    )
+
+
 def test_runtime_qualification_restores_with_the_t02_shared_memory_alias(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

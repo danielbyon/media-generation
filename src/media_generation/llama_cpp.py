@@ -25,6 +25,7 @@ from .inference import (
 )
 from .privacy import (
     LLAMA_CPP_ADAPTER_ID,
+    LLAMA_CPP_CACHE_DIRECTORY,
     LLAMA_CPP_CONFIGURATION_VERSION,
     LLAMA_CPP_SOURCE_VERSION,
     LLAMA_CPP_TOOL_ID,
@@ -279,11 +280,21 @@ class PreparedInvocation:
         response_contracts = {
             kind.value: _contract_mapping(kind) for kind in InferenceKind
         }
-        privacy = invocation_privacy_settings(self.argv, self.environment)
+        allow_owned_llama_cache = self.runtime_config.metal_device is not None
+        privacy = invocation_privacy_settings(
+            self.argv,
+            self.environment,
+            allow_owned_llama_cache=allow_owned_llama_cache,
+        )
         if set(privacy) != _PRIVACY_SETTING_NAMES or any(
             type(value) is not bool for value in privacy.values()
         ):
             raise RuntimeError("invocation privacy settings are not fully classified")
+        runtime = {"executable_path": str(self.runtime_config.executable_path)}
+        if self.runtime_config.metal_device is not None:
+            runtime["metal_device"] = self.runtime_config.metal_device
+        if "LLAMA_CACHE" in self.environment:
+            runtime["cache_directory"] = self.environment["LLAMA_CACHE"]
         return {
             "adapter_id": LLAMA_CPP_ADAPTER_ID,
             "backend_kind": "local-inference",
@@ -295,14 +306,7 @@ class PreparedInvocation:
                 "version": LLAMA_CPP_SOURCE_VERSION,
             },
             "source_commit": LLAMA_CPP_SOURCE_COMMIT,
-            "runtime": {
-                "executable_path": str(self.runtime_config.executable_path),
-                **(
-                    {"metal_device": self.runtime_config.metal_device}
-                    if self.runtime_config.metal_device is not None
-                    else {}
-                ),
-            },
+            "runtime": runtime,
             "components": {
                 "model": {
                     "role": self.runtime_config.model_component.role,
@@ -788,7 +792,9 @@ def prepare_invocation(
         schema_path=schema_path,
         image_path=image_path,
     )
-    environment = _owned_environment()
+    environment = _owned_environment(
+        metal=configuration.metal_device is not None
+    )
     return PreparedInvocation(
         runtime_config=configuration,
         request=request,
@@ -809,7 +815,6 @@ def execute_invocation(
     """Run once after all evidence matches, then validate the captured JSON."""
     if not isinstance(prepared, PreparedInvocation):
         raise TypeError("prepared must be a PreparedInvocation")
-    _validate_prepared_invocation(prepared)
     if not isinstance(qualification, RuntimeQualification):
         raise RuntimeQualificationError(
             "explicit build, stream, hardware, and resource evidence is required"
@@ -827,6 +832,7 @@ def execute_invocation(
         qualification.require_static_for(
             prepared.runtime_config, prepared.request.kind
         )
+    _validate_prepared_invocation(prepared)
     captured = supervisor.run_capturing_streams(
         prepared.argv,
         env=prepared.environment,
@@ -957,14 +963,20 @@ def summarize_metal_calibration_diagnostics(
     }
 
 
-def _owned_environment() -> Mapping[str, str]:
-    return MappingProxyType(
-        {
-            "PATH": os.defpath,
-            "LLAMA_OFFLINE": "1",
-            "LC_ALL": "C",
-        }
-    )
+def _owned_environment(*, metal: bool = False) -> Mapping[str, str]:
+    """Build a minimal child environment for the selected runtime.
+
+    Mac Metal launches resolve their legacy cache inside the private working
+    directory. Other platforms keep the existing environment contract.
+    """
+    environment = {
+        "PATH": os.defpath,
+        "LLAMA_OFFLINE": "1",
+        "LC_ALL": "C",
+    }
+    if metal:
+        environment["LLAMA_CACHE"] = LLAMA_CPP_CACHE_DIRECTORY
+    return MappingProxyType(environment)
 
 
 def _build_argv(
@@ -1067,9 +1079,26 @@ def _validate_prepared_invocation(prepared: PreparedInvocation) -> None:
     )
     if prepared.argv != expected_argv:
         raise RuntimeQualificationError("prepared invocation arguments changed")
-    if dict(prepared.environment) != dict(_owned_environment()):
+    metal = prepared.runtime_config.metal_device is not None
+    if dict(prepared.environment) != dict(_owned_environment(metal=metal)):
         raise RuntimeQualificationError("prepared invocation environment changed")
-    privacy = invocation_privacy_settings(prepared.argv, prepared.environment)
+    if metal:
+        cache_directory = Path(prepared.environment["LLAMA_CACHE"])
+        if cache_directory.is_absolute():
+            raise RuntimeQualificationError(
+                "prepared invocation cache path must be relative"
+            )
+        try:
+            (workspace / cache_directory).resolve(strict=False).relative_to(workspace)
+        except (OSError, RuntimeError, ValueError) as error:
+            raise RuntimeQualificationError(
+                "prepared invocation cache path escapes the private workspace"
+            ) from error
+    privacy = invocation_privacy_settings(
+        prepared.argv,
+        prepared.environment,
+        allow_owned_llama_cache=metal,
+    )
     if set(privacy) != _PRIVACY_SETTING_NAMES or any(
         value is not False for value in privacy.values()
     ):
