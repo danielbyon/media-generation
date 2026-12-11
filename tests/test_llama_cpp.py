@@ -394,6 +394,8 @@ def test_qwen_preprocessing_geometry_tracks_aligned_canvas_and_padding() -> None
 
 
 def test_qwen_adapter_normalizes_pixel_boxes_and_preserves_refusals() -> None:
+    from media_generation import llama_cpp
+
     raw_response = json.dumps(
         {
             "status": "ok",
@@ -402,13 +404,18 @@ def test_qwen_adapter_normalizes_pixel_boxes_and_preserves_refusals() -> None:
             ],
         }
     )
+    geometry = llama_cpp.qwen_processed_image_geometry(4096, 2048)
 
     normalized = llama_cpp._validate_qwen_vision_response(
-        raw_response, processed_image_dimensions=(2520, 1260)
+        raw_response, geometry=geometry
     )
     refusal = llama_cpp._validate_qwen_vision_response(
         '{"status":"refused","reason":"not visible"}',
-        processed_image_dimensions=(2520, 1260),
+        geometry=geometry,
+    )
+    malformed = llama_cpp._validate_qwen_vision_response(
+        "not-json",
+        geometry=geometry,
     )
 
     assert normalized.category is ResponseCategory.VALID_OUTPUT
@@ -420,6 +427,80 @@ def test_qwen_adapter_normalizes_pixel_boxes_and_preserves_refusals() -> None:
     }
     assert refusal.category is ResponseCategory.REFUSAL
     assert refusal.value == {"status": "refused", "reason": "not visible"}
+    assert malformed.category is ResponseCategory.MALFORMED_JSON_UNKNOWN_TERMINATION
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "padding_axis"),
+    [
+        (2560, 1440, "vertical"),
+        (1440, 2560, "horizontal"),
+    ],
+)
+def test_qwen_adapter_removes_centered_padding_before_normalizing_boxes(
+    width: int,
+    height: int,
+    padding_axis: str,
+) -> None:
+    from media_generation import llama_cpp
+
+    geometry = llama_cpp.qwen_processed_image_geometry(width, height)
+    assert (
+        geometry.padding_top > 0
+        if padding_axis == "vertical"
+        else geometry.padding_left > 0
+    )
+    box = [
+        geometry.padding_left + geometry.content_width * 0.1,
+        geometry.padding_top + geometry.content_height * 0.2,
+        geometry.padding_left + geometry.content_width * 0.9,
+        geometry.padding_top + geometry.content_height * 0.8,
+    ]
+    raw_response = json.dumps(
+        {
+            "status": "ok",
+            "observations": [{"label": "box", "normalized_box": box}],
+        }
+    )
+
+    result = llama_cpp._validate_qwen_vision_response(
+        raw_response, geometry=geometry
+    )
+
+    assert result.category is ResponseCategory.VALID_OUTPUT
+    assert result.value is not None
+    assert result.value["observations"][0]["normalized_box"] == pytest.approx(
+        [0.1, 0.2, 0.9, 0.8]
+    )
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "box"),
+    [
+        (2560, 1440, [10, 0, 100, 100]),
+        (1440, 2560, [0, 10, 100, 100]),
+    ],
+)
+def test_qwen_adapter_rejects_boxes_that_enter_padding(
+    width: int,
+    height: int,
+    box: list[int],
+) -> None:
+    from media_generation import llama_cpp
+
+    geometry = llama_cpp.qwen_processed_image_geometry(width, height)
+    raw_response = json.dumps(
+        {
+            "status": "ok",
+            "observations": [{"label": "box", "normalized_box": box}],
+        }
+    )
+
+    result = llama_cpp._validate_qwen_vision_response(
+        raw_response, geometry=geometry
+    )
+
+    assert result.category is ResponseCategory.SEMANTIC_REJECTION
 
 
 @pytest.mark.parametrize(
@@ -433,6 +514,9 @@ def test_qwen_adapter_normalizes_pixel_boxes_and_preserves_refusals() -> None:
     ],
 )
 def test_qwen_adapter_rejects_invalid_processed_image_pixels(box: list[float]) -> None:
+    from media_generation import llama_cpp
+
+    geometry = llama_cpp.qwen_processed_image_geometry(4096, 2048)
     result = llama_cpp._validate_qwen_vision_response(
         json.dumps(
             {
@@ -441,11 +525,78 @@ def test_qwen_adapter_rejects_invalid_processed_image_pixels(box: list[float]) -
             },
             allow_nan=True,
         ),
-        processed_image_dimensions=(2520, 1260),
+        geometry=geometry,
     )
 
     assert result.category is ResponseCategory.SEMANTIC_REJECTION
     assert result.value is not None
+
+
+def test_qwen_adapter_rejects_integer_coordinate_that_overflows_float() -> None:
+    from media_generation import llama_cpp
+
+    geometry = llama_cpp.qwen_processed_image_geometry(4096, 2048)
+    raw_response = json.dumps(
+        {
+            "status": "ok",
+            "observations": [
+                {
+                    "label": "box",
+                    "normalized_box": [10**1000, 0, 126, 126],
+                }
+            ],
+        }
+    )
+
+    result = llama_cpp._validate_qwen_vision_response(
+        raw_response,
+        geometry=geometry,
+    )
+
+    assert result.category is ResponseCategory.SEMANTIC_REJECTION
+    assert result.value is not None
+
+
+def test_qwen_context_bound_covers_template_image_markers_and_output(
+    tmp_path: Path,
+) -> None:
+    from PIL import Image
+
+    from media_generation import llama_cpp
+    from media_generation.llama_cpp import LlamaCppRequest
+
+    image_path = tmp_path / "full-limit.png"
+    Image.new("RGB", (4096, 2048), color="white").save(image_path)
+    config = _configuration(
+        tmp_path / "qwen-context",
+        context_tokens=8192,
+        max_tokens=512,
+        image_min_tokens=1024,
+        image_max_tokens=4096,
+        coordinate_convention="processed-image-pixels",
+    )
+    prompt = "Identify each visible shape and return its box."
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(
+            config,
+            LlamaCppRequest(InferenceKind.VISION, prompt, image_path),
+            workspace=workspace,
+        )
+
+    assert prepared.processed_image_geometry is not None
+    assert llama_cpp._qwen_context_token_upper_bound(prepared) == (
+        len(prompt.encode("utf-8"))
+        + 1024
+        + len("<__media__>".encode("utf-8"))
+        + 2
+        + prepared.processed_image_geometry.merged_image_tokens
+        + 1
+        + config.max_tokens
+    )
+    assert (
+        llama_cpp._qwen_context_token_upper_bound(prepared)
+        <= config.context_tokens
+    )
 
 
 def test_metal_invocation_pins_device_and_offloads_model_and_projector(

@@ -188,7 +188,9 @@ def _service(
         },
     )
     monkeypatch.setattr(
-        InferenceService, "_candidate_matches_configuration", lambda self, _: True
+        InferenceService,
+        "_candidate_matches_configuration",
+        lambda self, *_: True,
     )
     demand = _demand(kind)
     service = InferenceService(

@@ -48,6 +48,7 @@ from .llama_cpp import (
     prepare_invocation,
     private_workspace,
     qwen_processed_image_geometry,
+    _qwen_context_token_upper_bound,
     restore_response_prefix,
     summarize_metal_calibration_diagnostics,
 )
@@ -2176,11 +2177,7 @@ class InferenceService:
         decision = evaluate_admission(profile, demand)
         if decision.status != "queued":
             raise _PreflightBlocked("admission_not_ready")
-        if calibration or (
-            configuration.metal_device is not None
-            and qualification.response_stream is None
-        ):
-            self._verified_candidate(kind)
+        self._verified_candidate(kind)
         image_path = self._revalidate_image(document, kind, workspace)
         execution_request = self._execution_request(
             request,
@@ -2193,6 +2190,12 @@ class InferenceService:
             invocation = prepare_invocation(
                 configuration, execution_request, workspace=workspace
             )
+            context_upper_bound = _qwen_context_token_upper_bound(invocation)
+            if (
+                context_upper_bound is not None
+                and context_upper_bound > configuration.context_tokens
+            ):
+                raise _PreflightBlocked("request_context_exceeded")
             qualification = (
                 self.runtime_qualifications.get(kind)
                 if calibration

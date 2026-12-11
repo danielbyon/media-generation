@@ -592,6 +592,8 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     )
 
     counter_path = tmp_path / "controlled-runtime-count.txt"
+    raw_capture_directory = tmp_path / "raw-responses"
+    raw_capture_directory.mkdir()
     second_reply = (
         calibration_reply
         if calibration_reply in {"valid", "refusal", "invalid"}
@@ -605,6 +607,7 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             "import sys",
             "from pathlib import Path",
             f"counter = Path({str(counter_path)!r})",
+            f"capture_dir = Path({str(raw_capture_directory)!r})",
             "previous = int(counter.read_text()) if counter.exists() else 0",
             "counter.write_text(str(previous + 1))",
             f"modes = {list(response_modes)!r}",
@@ -624,7 +627,10 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             "    response = {'status': 'ok', 'answer': '7 brass keys; 3 maps.',",
             "        'evidence_spans': ['The cedar box contains 7 brass keys.',",
             "        'The blue folder contains 3 maps.']}",
-            "print(json.dumps(response, separators=(',', ':')))",
+            "raw_response = json.dumps(response, separators=(',', ':')).encode('utf-8') + b'\\n'",
+            "capture_dir.joinpath(f'response-{previous + 1}.bin').write_bytes(raw_response)",
+            "sys.stdout.buffer.write(raw_response)",
+            "sys.stdout.buffer.flush()",
             "diagnostics = [",
             "    'llama_model_load: using device MTL0 (Apple GPU) (0)',",
             "    'llm_load_tensors: offloaded 27/27 layers to GPU',",
@@ -958,16 +964,29 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     )
     assert persisted is not None and persisted["job_id"] == final_job_id
     evidence = persisted["validation"]["calibration_evidence"]
+    raw_calibration_response = (
+        raw_capture_directory / f"response-{calibration_attempt_count}.bin"
+    ).read_bytes()
+    assert evidence["response_size"] == len(raw_calibration_response)
+    assert evidence["response_sha256"] == hashlib.sha256(
+        raw_calibration_response
+    ).hexdigest()
     assert evidence["resource"]["hardware_fingerprint_sha256"]
     assert "hardware_fingerprint_sha256" not in evidence
     assert evidence["stream"]["category"] == "valid_output"
     with sqlite3.connect(database_path) as connection:
         result_row = connection.execute(
-            "SELECT response_bytes, result_json FROM inference_attempt_results "
+            "SELECT response_bytes, response_size, response_sha256, result_json "
+            "FROM inference_attempt_results "
             "WHERE job_id=?",
             (final_job_id,),
         ).fetchone()
-    assert result_row == (b"", None)
+    assert result_row == (
+        b"",
+        len(raw_calibration_response),
+        hashlib.sha256(raw_calibration_response).hexdigest(),
+        None,
+    )
 
     restarted = InferenceService(
         database_path=database_path,
@@ -1126,6 +1145,32 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     assert ordinary_result["outcome"] == "succeeded"
     assert ordinary_result["validation"]["category"] == "valid_output"
     assert ordinary_result["value"] == expected_result
+    with sqlite3.connect(database_path) as connection:
+        ordinary_row = connection.execute(
+            "SELECT response_bytes, response_size, response_sha256, result_json "
+            "FROM inference_attempt_results WHERE job_id=?",
+            (ordinary_job_id,),
+        ).fetchone()
+    assert ordinary_row is not None
+    raw_ordinary_response = (
+        raw_capture_directory
+        / f"response-{calibration_attempt_count + 1}.bin"
+    ).read_bytes()
+    assert ordinary_row[:3] == (
+        raw_ordinary_response,
+        len(raw_ordinary_response),
+        hashlib.sha256(raw_ordinary_response).hexdigest(),
+    )
+    assert json.loads(ordinary_row[3]) == expected_result
+    if kind is InferenceKind.VISION:
+        raw_value = json.loads(raw_ordinary_response)
+        assert raw_value != expected_result
+        assert raw_value["observations"][0]["normalized_box"] == [
+            252,
+            126,
+            756,
+            378,
+        ]
     assert persisted_ordinary["execution"]["resource_state"] == "available"
     resource = restarted._store.resource_snapshot()
     assert resource["state"] == "available"
@@ -1857,6 +1902,145 @@ def test_preflight_rejects_missing_candidate_for_deferred_metal_qualification(
             )
 
 
+@pytest.mark.parametrize(
+    ("candidate_state", "expected_reason"),
+    [
+        ("missing", "candidate_missing"),
+        ("untrusted", "candidate_not_ready"),
+        ("incompatible", "candidate_runtime_binding_mismatch"),
+    ],
+)
+def test_fully_qualified_linux_worker_requires_verified_per_kind_candidate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    candidate_state: str,
+    expected_reason: str,
+) -> None:
+    profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
+    configuration = _configuration(tmp_path / "runtime", profile)
+    request = LlamaCppRequest(InferenceKind.TEXT, "A qualified source.")
+    qualification_workspace = tmp_path / "qualification"
+    qualification_workspace.mkdir()
+    with private_workspace(qualification_workspace) as workspace:
+        prepared = prepare_invocation(configuration, request, workspace=workspace)
+        qualification = _qualification(configuration, prepared)
+
+    candidate_path = tmp_path / "candidate.json"
+    candidate_path.write_text("controlled candidate declaration", encoding="utf-8")
+    options: dict[str, object] = {}
+    if candidate_state != "missing":
+        options["candidate_declarations_by_kind"] = {
+            InferenceKind.TEXT: candidate_path
+        }
+        options["candidate_trusted_evidence_by_kind"] = {InferenceKind.TEXT: ()}
+
+        monkeypatch.setattr(
+            inference_service_module, "parse_candidate", lambda _path: object()
+        )
+        verification = (
+            {
+                "status": "ready",
+                "evidence": {"independent_evidence_authority": "not_ready"},
+            }
+            if candidate_state == "untrusted"
+            else {
+                "status": "ready",
+                "evidence": {"independent_evidence_authority": "ready"},
+            }
+        )
+        monkeypatch.setattr(
+            inference_service_module,
+            "verify_candidate",
+            lambda *_args, **_kwargs: verification,
+        )
+
+    service = InferenceService(
+        database_path=tmp_path / "inference.sqlite3",
+        output_directory=tmp_path / "output",
+        configuration=configuration,
+        configurations_by_kind={InferenceKind.TEXT: configuration},
+        runtime_qualification={InferenceKind.TEXT: qualification},
+        admission_profile=profile,
+        workload_demand={InferenceKind.TEXT: demand},
+        **options,
+    )
+    if candidate_state == "incompatible":
+        monkeypatch.setattr(
+            service, "_candidate_matches_configuration", lambda *_args: False
+        )
+    monkeypatch.setattr(
+        inference_service_module,
+        "ProcessSupervisor",
+        lambda *_args, **_kwargs: pytest.fail(
+            "worker dispatched before candidate verification completed"
+        ),
+    )
+
+    queued = service.enqueue(f"candidate-{candidate_state}", request)
+    assert queued["status"] == "queued"
+    result = service.work(job_id=str(queued["job_id"]))
+
+    assert result["status"] == "preflight_blocked"
+    assert result["reason"] == expected_reason
+
+
+def test_qwen_preflight_rejects_an_oversized_bounded_repair(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from media_generation.inference import ResponseCategory
+
+    profile, demand = _admission(
+        InferenceKind.VISION,
+        context_tokens=8192,
+        inventory_mode="local",
+    )
+    configuration = replace(
+        _configuration(tmp_path / "qwen-runtime", profile),
+        context_tokens=8192,
+        max_tokens=512,
+        image_min_tokens=1024,
+        image_max_tokens=4096,
+        coordinate_convention="processed-image-pixels",
+    )
+    image_path = tmp_path / "full-limit.png"
+    Image.new("RGB", (4096, 2048), color="white").save(image_path)
+    request = LlamaCppRequest(
+        InferenceKind.VISION,
+        "Identify each visible shape and return its box.",
+        image_path,
+    )
+    qualification_workspace = tmp_path / "qualification"
+    qualification_workspace.mkdir()
+    with private_workspace(qualification_workspace) as workspace:
+        prepared = prepare_invocation(configuration, request, workspace=workspace)
+        qualification = _qualification(configuration, prepared)
+
+    output_directory = tmp_path / "output"
+    output_directory.mkdir()
+    service = InferenceService(
+        database_path=tmp_path / "inference.sqlite3",
+        output_directory=output_directory,
+        configuration=configuration,
+        runtime_qualification={InferenceKind.VISION: qualification},
+        admission_profile=profile,
+        workload_demand={InferenceKind.VISION: demand},
+    )
+    monkeypatch.setattr(service, "_verified_candidate", lambda _kind: object())
+    document, peek, digest = _preflight_inputs(service, request)
+
+    with private_workspace(output_directory) as workspace:
+        with pytest.raises(_PreflightBlocked, match="request_context_exceeded"):
+            service._preflight(
+                peek,
+                digest,
+                document,
+                request,
+                workspace,
+                repair=(ResponseCategory.SEMANTIC_REJECTION, "x" * 16_384),
+            )
+
+
 def test_preflight_rejects_persisted_demand_with_wrong_context(tmp_path: Path) -> None:
     profile, demand = _admission(
         InferenceKind.TEXT, context_tokens=2048, inventory_mode="local"
@@ -1914,7 +2098,9 @@ def test_preflight_blocks_nonpassing_application_privacy(tmp_path: Path, monkeyp
             "evidence": {"independent_evidence_authority": "ready"},
         },
     )
-    monkeypatch.setattr(service, "_candidate_matches_configuration", lambda _: True)
+    monkeypatch.setattr(
+        service, "_candidate_matches_configuration", lambda *_args: True
+    )
     monkeypatch.setattr(
         service,
         "_privacy_result",

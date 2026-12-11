@@ -142,6 +142,9 @@ class QwenImageGeometry:
         }
 
 
+_QWEN_CHAT_TEMPLATE_TOKEN_BOUND = 1024
+
+
 def _float32(value: float) -> float:
     """Round one intermediate value as the pinned C++ preprocessor does."""
     return struct.unpack("<f", struct.pack("<f", value))[0]
@@ -1480,27 +1483,67 @@ def _validate_captured(
             raise RuntimeQualificationError("Qwen processed image geometry is missing")
         return _validate_qwen_vision_response(
             raw_response,
-            processed_image_dimensions=(geometry.canvas_width, geometry.canvas_height),
+            geometry=geometry,
         )
     return validate_vision_response(raw_response)
+
+
+def _qwen_context_token_upper_bound(
+    prepared: PreparedInvocation,
+) -> int | None:
+    """Bound Qwen prompt, image and generation tokens for preflight admission.
+
+    Qwen's byte-level tokenizer can emit at most one token per UTF-8 prompt
+    byte. The 1,024-token reserve exceeds the pinned GGUF's 1,017-byte chat
+    template. The MTMD CLI disables Jinja, so the reserve is conservative room
+    for chat wrappers rather than a claim that the Jinja source is rendered.
+    The remaining terms count the media marker, vision delimiters, image
+    positions, one extra token, and the configured output allowance.
+    """
+    if prepared.runtime_config.coordinate_convention is None:
+        return None
+    geometry = prepared.processed_image_geometry
+    if not isinstance(geometry, QwenImageGeometry):
+        raise RuntimeQualificationError("Qwen processed image geometry is missing")
+    prompt_bytes = len(prepared.request.prompt.encode("utf-8"))
+    return (
+        prompt_bytes
+        + _QWEN_CHAT_TEMPLATE_TOKEN_BOUND
+        + len("<__media__>".encode("utf-8"))
+        + 2
+        + geometry.merged_image_tokens
+        + 1
+        + prepared.runtime_config.max_tokens
+    )
 
 
 def _validate_qwen_vision_response(
     raw_json: str,
     *,
-    processed_image_dimensions: tuple[int, int],
+    geometry: QwenImageGeometry,
 ) -> ResponseResult:
-    """Convert verified Qwen canvas-pixel boxes before shared semantic validation."""
-    width, height = processed_image_dimensions
+    """Map Qwen canvas boxes into the source image before semantic validation."""
+    if not isinstance(geometry, QwenImageGeometry):
+        raise ValueError("Qwen image geometry is required")
+    dimensions = (
+        geometry.source_width,
+        geometry.source_height,
+        geometry.canvas_width,
+        geometry.canvas_height,
+        geometry.content_width,
+        geometry.content_height,
+        geometry.padding_left,
+        geometry.padding_top,
+    )
     if (
-        isinstance(width, bool)
-        or not isinstance(width, int)
-        or width <= 0
-        or isinstance(height, bool)
-        or not isinstance(height, int)
-        or height <= 0
+        any(type(value) is not int for value in dimensions)
+        or any(value <= 0 for value in dimensions[:6])
+        or geometry.padding_left < 0
+        or geometry.padding_top < 0
+        or geometry.padding_left + geometry.content_width > geometry.canvas_width
+        or geometry.padding_top + geometry.content_height > geometry.canvas_height
     ):
-        raise ValueError("processed image dimensions must be positive integers")
+        raise ValueError("Qwen image geometry is inconsistent")
 
     parsed = validate_vision_response(raw_json)
     if parsed.category not in {
@@ -1524,7 +1567,7 @@ def _validate_qwen_vision_response(
         if any(
             isinstance(coordinate, bool)
             or not isinstance(coordinate, (int, float))
-            or not math.isfinite(float(coordinate))
+            or (isinstance(coordinate, float) and not math.isfinite(coordinate))
             for coordinate in box
         ):
             return ResponseResult(
@@ -1532,19 +1575,25 @@ def _validate_qwen_vision_response(
                 value=parsed.value,
                 detail="bounding box coordinates must be finite numbers",
             )
-        left, top, right, bottom = (float(coordinate) for coordinate in box)
-        if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+        # Compare integers to the image bounds before converting them to floats.
+        left, top, right, bottom = box
+        content_right = geometry.padding_left + geometry.content_width
+        content_bottom = geometry.padding_top + geometry.content_height
+        if not (
+            geometry.padding_left <= left < right <= content_right
+            and geometry.padding_top <= top < bottom <= content_bottom
+        ):
             return ResponseResult(
                 ResponseCategory.SEMANTIC_REJECTION,
                 value=parsed.value,
-                detail="bounding box is outside the processed image or degenerate",
+                detail="bounding box is outside image content or degenerate",
             )
         normalized = dict(observation)
         normalized["normalized_box"] = [
-            left / width,
-            top / height,
-            right / width,
-            bottom / height,
+            (float(left) - geometry.padding_left) / geometry.content_width,
+            (float(top) - geometry.padding_top) / geometry.content_height,
+            (float(right) - geometry.padding_left) / geometry.content_width,
+            (float(bottom) - geometry.padding_top) / geometry.content_height,
         ]
         normalized_observations.append(normalized)
 
