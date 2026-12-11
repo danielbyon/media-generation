@@ -1219,6 +1219,8 @@ _INVOCATION_VALUE_FLAGS = _PROMPT_FLAGS | frozenset(
         "--model",
         "--mmproj",
         "--ctx-size",
+        "--image-min-tokens",
+        "--image-max-tokens",
         "--device",
         "--image",
         "--json-schema-file",

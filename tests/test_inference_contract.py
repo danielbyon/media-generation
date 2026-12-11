@@ -55,6 +55,29 @@ def test_vision_prompt_requires_local_image_context_and_normalized_boxes() -> No
     assert "normalized" in rendered.lower()
 
 
+def test_qwen_prompt_uses_processed_image_coordinates_including_repair_context() -> None:
+    rendered = render_prompt(
+        InferenceKind.VISION,
+        "Describe the objects.",
+        coordinate_convention="processed-image-pixels",
+        processed_image_dimensions=(2520, 1260),
+    )
+    repaired = render_prompt(
+        InferenceKind.VISION,
+        "Describe the objects.",
+        repair_category=ResponseCategory.SCHEMA_REJECTION,
+        prior_response='{"status":"invalid"}',
+        coordinate_convention="processed-image-pixels",
+        processed_image_dimensions=(2520, 1260),
+    )
+
+    assert "2520 by 1260" in rendered
+    assert "processed-image pixel coordinates" in rendered
+    assert "normalized image coordinates" not in rendered
+    assert "2520 by 1260" in repaired
+    assert "processed-image pixel coordinates" in repaired
+
+
 def test_repair_prompt_is_bounded_to_contract_category_and_previous_response() -> None:
     rendered = render_prompt(
         InferenceKind.TEXT,
@@ -111,6 +134,43 @@ def test_vision_success_accepts_normalized_observations() -> None:
 
     assert result.category is ResponseCategory.VALID_OUTPUT
     assert result.value == response
+
+
+def test_shared_vision_validator_keeps_its_normalized_box_contract() -> None:
+    response = {
+        "status": "ok",
+        "observations": [
+            {"label": "box", "normalized_box": [252, 126, 756, 378]}
+        ],
+    }
+
+    result = validate_vision_response(_encode(response))
+
+    assert result.category is ResponseCategory.SEMANTIC_REJECTION
+    assert result.value == response
+
+
+@pytest.mark.parametrize(
+    "box",
+    [
+        [-1, 0, 100, 100],
+        [0, 0, 2521, 1260],
+        [252, 126, 0, 0],
+        [0, 0, 0, 126],
+        [0, 0, float("nan"), 126],
+    ],
+)
+def test_shared_vision_validator_does_not_infer_qwen_coordinate_conventions(
+    box: list[float],
+) -> None:
+    result = validate_vision_response(
+        _encode(
+            {"status": "ok", "observations": [{"label": "box", "normalized_box": box}]}
+        )
+    )
+
+    assert result.category is ResponseCategory.SEMANTIC_REJECTION
+    assert result.value is not None
 
 
 def test_vision_success_allows_no_observations() -> None:

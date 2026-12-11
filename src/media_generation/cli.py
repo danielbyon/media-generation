@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import getpass
 import hashlib
 import ipaddress
@@ -412,6 +413,11 @@ def build_parser() -> argparse.ArgumentParser:
     inference_enqueue.add_argument("--request-file", required=True, type=Path)
     inference_enqueue.add_argument("--deadline-seconds", type=float, default=300.0)
     inference_enqueue.add_argument("--runtime-config", required=True, type=Path)
+    inference_enqueue.add_argument(
+        "--vision-runtime-config",
+        type=Path,
+        help="optional runtime configuration selected for vision requests",
+    )
     inference_enqueue.add_argument("--runtime-qualification", required=True, type=Path)
     inference_enqueue.add_argument(
         "--candidate",
@@ -422,6 +428,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--trusted-evidence",
         type=Path,
         help="trusted candidate evidence used to match calibration evidence",
+    )
+    inference_enqueue.add_argument(
+        "--vision-candidate",
+        type=Path,
+        help="vision candidate declaration used to match calibration evidence",
+    )
+    inference_enqueue.add_argument(
+        "--vision-trusted-evidence",
+        type=Path,
+        help="trusted evidence for the vision candidate declaration",
     )
     inference_enqueue.add_argument("--inventory-report", required=True, type=Path)
     inference_enqueue.add_argument("--admission-policy", required=True, type=Path)
@@ -436,9 +452,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     inference_worker.add_argument("--limit", type=int, default=1)
     inference_worker.add_argument("--runtime-config", required=True, type=Path)
+    inference_worker.add_argument(
+        "--vision-runtime-config",
+        type=Path,
+        help="optional runtime configuration selected for vision requests",
+    )
     inference_worker.add_argument("--runtime-qualification", required=True, type=Path)
     inference_worker.add_argument("--candidate", required=True, type=Path)
     inference_worker.add_argument("--trusted-evidence", required=True, type=Path)
+    inference_worker.add_argument("--vision-candidate", type=Path)
+    inference_worker.add_argument("--vision-trusted-evidence", type=Path)
     inference_worker.add_argument("--inventory-report", required=True, type=Path)
     inference_worker.add_argument("--admission-policy", required=True, type=Path)
     inference_worker.add_argument("--workload-demands", required=True, type=Path)
@@ -457,10 +480,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     inference_calibrate.add_argument("--runtime-config", required=True, type=Path)
     inference_calibrate.add_argument(
+        "--vision-runtime-config",
+        type=Path,
+        help="optional runtime configuration selected for vision requests",
+    )
+    inference_calibrate.add_argument(
         "--runtime-qualification", required=True, type=Path
     )
     inference_calibrate.add_argument("--candidate", required=True, type=Path)
     inference_calibrate.add_argument("--trusted-evidence", required=True, type=Path)
+    inference_calibrate.add_argument("--vision-candidate", type=Path)
+    inference_calibrate.add_argument("--vision-trusted-evidence", type=Path)
     inference_calibrate.add_argument("--inventory-report", required=True, type=Path)
     inference_calibrate.add_argument("--admission-policy", required=True, type=Path)
     inference_calibrate.add_argument("--workload-demands", required=True, type=Path)
@@ -1104,13 +1134,22 @@ def _run_inference(options: argparse.Namespace) -> int:
     command = options.inference_command
     candidate_path = getattr(options, "candidate", None)
     trusted_evidence_path = getattr(options, "trusted_evidence", None)
-    if command == "enqueue" and (candidate_path is None) != (
-        trusted_evidence_path is None
-    ):
+    vision_candidate_path = getattr(options, "vision_candidate", None)
+    vision_trusted_evidence_path = getattr(options, "vision_trusted_evidence", None)
+    if command == "enqueue" and (candidate_path is None) != (trusted_evidence_path is None):
         _write_json(
             {
                 "status": "preflight_blocked",
                 "reason": "candidate_evidence_inputs_incomplete",
+            },
+            sys.stdout,
+        )
+        return 1
+    if (vision_candidate_path is None) != (vision_trusted_evidence_path is None):
+        _write_json(
+            {
+                "status": "preflight_blocked",
+                "reason": "vision_candidate_evidence_inputs_incomplete",
             },
             sys.stdout,
         )
@@ -1121,16 +1160,83 @@ def _run_inference(options: argparse.Namespace) -> int:
         profile = load_admission_profile(
             options.inventory_report, options.admission_policy
         )
+        configuration = _load_llama_cpp_configuration(options.runtime_config)
+        runtime_qualifications = _load_runtime_qualifications(
+            options.runtime_qualification
+        )
         service_arguments = {
-            "configuration": _load_llama_cpp_configuration(options.runtime_config),
-            "runtime_qualification": _load_runtime_qualifications(
-                options.runtime_qualification
-            ),
+            "configuration": configuration,
+            "runtime_qualification": runtime_qualifications,
             "admission_profile": profile,
             "workload_demand": _load_inference_workload_demands(
                 options.workload_demands
             ),
         }
+
+        vision_runtime_path = getattr(options, "vision_runtime_config", None)
+        vision_configuration = None
+        if vision_runtime_path is not None:
+            vision_configuration = _load_llama_cpp_configuration(
+                vision_runtime_path
+            )
+            service_arguments["configurations_by_kind"] = {
+                InferenceKind.VISION: vision_configuration
+            }
+
+        request = (
+            _parse_inference_request_file(options.request_file)
+            if command in {"enqueue", "calibrate"}
+            else None
+        )
+        if command == "worker":
+            # The service selects configuration for each queued request during preflight.
+            selected_kind = None
+            selected_configuration = None
+        elif request is not None:
+            selected_kind = request.kind
+            selected_configuration = (
+                vision_configuration
+                if request.kind is InferenceKind.VISION
+                and vision_configuration is not None
+                else configuration
+            )
+        else:
+            selected_kind = None
+            selected_configuration = None
+        selected_qualification = (
+            runtime_qualifications.get(selected_kind)
+            if selected_kind is not None
+            and isinstance(runtime_qualifications, Mapping)
+            else None
+        )
+        selected_candidate = (
+            vision_candidate_path
+            if selected_kind is InferenceKind.VISION
+            and vision_configuration is not None
+            else candidate_path
+        )
+        requires_candidate = command == "calibrate" or (
+            selected_configuration is not None
+            and getattr(selected_configuration, "metal_device", None) is not None
+            and selected_qualification is not None
+            and getattr(selected_qualification, "response_stream", None) is None
+        )
+        if (
+            requires_candidate
+            and selected_candidate is None
+            and selected_kind is not None
+            and selected_kind is InferenceKind.VISION
+            and vision_configuration is not None
+        ):
+            reason = (
+                "vision_candidate_evidence_inputs_incomplete"
+            )
+            _write_json(
+                {"status": "preflight_blocked", "reason": reason},
+                sys.stdout,
+            )
+            return 1
+
         if command == "enqueue" and candidate_path is not None:
             try:
                 candidate_trusted_evidence = parse_trusted_evidence(
@@ -1150,11 +1256,45 @@ def _run_inference(options: argparse.Namespace) -> int:
                 candidate_trusted_evidence=candidate_trusted_evidence,
             )
         elif command in {"worker", "calibrate"}:
+            try:
+                candidate_trusted_evidence = parse_trusted_evidence(
+                    trusted_evidence_path
+                )
+            except (CandidateValidationError, OSError, UnicodeError, ValueError, TypeError):
+                _write_json(
+                    {
+                        "status": "preflight_blocked",
+                        "reason": "candidate_trusted_evidence_invalid",
+                    },
+                    sys.stdout,
+                )
+                return 1
             service_arguments.update(
                 candidate_declaration_path=candidate_path,
-                candidate_trusted_evidence=parse_trusted_evidence(
-                    trusted_evidence_path
-                ),
+                candidate_trusted_evidence=candidate_trusted_evidence,
+            )
+
+        if vision_candidate_path is not None:
+            try:
+                vision_trusted_evidence = parse_trusted_evidence(
+                    vision_trusted_evidence_path
+                )
+            except (CandidateValidationError, OSError, UnicodeError, ValueError, TypeError):
+                _write_json(
+                    {
+                        "status": "preflight_blocked",
+                        "reason": "vision_candidate_trusted_evidence_invalid",
+                    },
+                    sys.stdout,
+                )
+                return 1
+            service_arguments.update(
+                candidate_declarations_by_kind={
+                    InferenceKind.VISION: vision_candidate_path
+                },
+                candidate_trusted_evidence_by_kind={
+                    InferenceKind.VISION: vision_trusted_evidence
+                },
             )
     service = InferenceService(
         database_path=options.db,
@@ -1163,7 +1303,6 @@ def _run_inference(options: argparse.Namespace) -> int:
     )
 
     if command == "enqueue":
-        request = _parse_inference_request_file(options.request_file)
         response = service.enqueue(
             options.idempotency_key,
             request,
@@ -1172,7 +1311,6 @@ def _run_inference(options: argparse.Namespace) -> int:
     elif command == "worker":
         response = service.work(limit=options.limit)
     elif command == "calibrate":
-        request = _parse_inference_request_file(options.request_file)
         if options.confirm is None:
             response = service.calibration_challenge(
                 request,
@@ -1477,7 +1615,15 @@ def _load_llama_cpp_configuration(source: Path) -> LlamaCppConfiguration:
     """Load the exact local runtime and component paths from one JSON file."""
     payload = _load_inference_json_object(source, "runtime configuration")
     required = {"executable_path", "model_component", "projector_component"}
-    optional = {"max_tokens", "hardware_fingerprint_sha256", "metal_device"}
+    optional = {
+        "max_tokens",
+        "hardware_fingerprint_sha256",
+        "metal_device",
+        "context_tokens",
+        "image_min_tokens",
+        "image_max_tokens",
+        "coordinate_convention",
+    }
     if not required <= set(payload) or set(payload) - required - optional:
         raise InputValidationError("runtime configuration has an invalid shape")
     base = source.expanduser().resolve().parent

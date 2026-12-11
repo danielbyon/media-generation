@@ -45,6 +45,7 @@ from test_image_ingest import _png
 
 
 def _configuration(tmp_path: Path, profile) -> LlamaCppConfiguration:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     executable = tmp_path / "mtmd-cli"
     model = tmp_path / "model.gguf"
     projector = tmp_path / "projector.gguf"
@@ -408,6 +409,7 @@ def _run_inference_enqueue_cli(
     admission_profile,
     workload_demand,
     idempotency_key: str,
+    vision_configuration: LlamaCppConfiguration | None = None,
     candidate_path: Path | None = None,
     trusted_evidence_path: Path | None = None,
     trusted_evidence=(),
@@ -421,7 +423,11 @@ def _run_inference_enqueue_cli(
     monkeypatch.setattr(
         inference_cli_module,
         "_load_llama_cpp_configuration",
-        lambda _path: configuration,
+        lambda path: (
+            vision_configuration
+            if path.name == "vision-runtime.json" and vision_configuration is not None
+            else configuration
+        ),
     )
     monkeypatch.setattr(
         inference_cli_module,
@@ -460,10 +466,18 @@ def _run_inference_enqueue_cli(
         "--admission-policy", str(database_path.parent / "policy.json"),
         "--workload-demands", str(database_path.parent / "demands.json"),
     ]
+    if request.kind is InferenceKind.VISION and vision_configuration is not None:
+        arguments.extend(
+            ["--vision-runtime-config", str(database_path.parent / "vision-runtime.json")]
+        )
     if candidate_path is not None:
         assert trusted_evidence_path is not None
-        arguments.extend(["--candidate", str(candidate_path)])
-        arguments.extend(["--trusted-evidence", str(trusted_evidence_path)])
+        if request.kind is InferenceKind.VISION and vision_configuration is not None:
+            arguments.extend(["--vision-candidate", str(candidate_path)])
+            arguments.extend(["--vision-trusted-evidence", str(trusted_evidence_path)])
+        else:
+            arguments.extend(["--candidate", str(candidate_path)])
+            arguments.extend(["--trusted-evidence", str(trusted_evidence_path)])
 
     exit_code = inference_cli_module.main(arguments)
     output = capsys.readouterr().out
@@ -488,7 +502,7 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     from media_generation.darwin import DarwinProcessFootprint
     from media_generation.supervisor import ProcessSupervisor
 
-    demand_bytes = (16 if kind is InferenceKind.TEXT else 24) * GIB
+    demand_bytes = (16 if kind is InferenceKind.TEXT else 64) * GIB
     profile, _ = _admission(kind, inventory_mode="local")
     profile = replace(
         profile,
@@ -512,7 +526,8 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
         system_ram_bytes=demand_bytes,
         accelerator_memory_bytes=0,
     )
-    demand_payload["context"] = {"status": "known", "tokens": 4096}
+    context_tokens = 4096 if kind is InferenceKind.TEXT else 8192
+    demand_payload["context"] = {"status": "known", "tokens": context_tokens}
     demand = parse_workload_demand(demand_payload)
 
     image_path = None
@@ -556,9 +571,24 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
         }
     )
     configuration = replace(
-        _configuration(tmp_path, profile),
+        _configuration(tmp_path / f"{kind.value}-runtime", profile),
         metal_device="MTL0",
         max_tokens=512,
+        context_tokens=context_tokens,
+        **(
+            {
+                "image_min_tokens": 1024,
+                "image_max_tokens": 4096,
+                "coordinate_convention": "processed-image-pixels",
+            }
+            if kind is InferenceKind.VISION
+            else {}
+        ),
+    )
+    default_configuration = (
+        _configuration(tmp_path / "text-fallback-runtime", profile)
+        if kind is InferenceKind.VISION
+        else configuration
     )
 
     counter_path = tmp_path / "controlled-runtime-count.txt"
@@ -586,9 +616,9 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             "    response = {'status': 'refused', 'reason': 'Controlled refusal.'}",
             "elif vision:",
             "    response = {'status': 'ok', 'observations': [",
-            "        {'label': 'red rectangle', 'normalized_box': [0.1, 0.1, 0.3, 0.3]},",
-            "        {'label': 'blue circle', 'normalized_box': [0.4, 0.4, 0.6, 0.6]},",
-            "        {'label': 'green triangle', 'normalized_box': [0.7, 0.7, 0.9, 0.9]},",
+            "        {'label': 'red rectangle', 'normalized_box': [252, 126, 756, 378]},",
+            "        {'label': 'blue circle', 'normalized_box': [1008, 504, 1512, 756]},",
+            "        {'label': 'green triangle', 'normalized_box': [1764, 882, 2268, 1134]},",
             "    ]}",
             "else:",
             "    response = {'status': 'ok', 'answer': '7 brass keys; 3 maps.',",
@@ -604,6 +634,9 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             "]",
             "if vision:",
             "    diagnostics.append('clip_model_load: CLIP using MTL0 backend')",
+            "    diagnostics.append('clip_model_load: patch_size: 14 n_merge: 2')",
+            "    diagnostics.append('mtmd_helper_eval_image: image_tokens->nx = 90, image_tokens->ny = 45')",
+            "    diagnostics.append('clip_model_load: flash attention is disabled')",
             "print('\\n'.join(diagnostics), file=sys.stderr)",
         ]
     ) + "\n"
@@ -701,9 +734,11 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     service = InferenceService(
         database_path=database_path,
         output_directory=output_directory,
-        configuration=configuration,
+        configuration=default_configuration,
+        configurations_by_kind={kind: configuration},
         runtime_qualification={kind: static_qualification},
-        candidate_declaration_path=candidate,
+        candidate_declarations_by_kind={kind: candidate},
+        candidate_trusted_evidence_by_kind={kind: ()},
         admission_profile=profile,
         workload_demand={kind: demand},
     )
@@ -798,11 +833,15 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
         )
         assert newer_calibration["status"] == (
             "calibration_failed"
-            if calibration_reply == "invalid"
+            if calibration_reply in {"invalid", "refusal"}
             else "calibration_complete"
         ), newer_calibration.get("execution")
         newer_job_id = str(newer_calibration["job_id"])
         newer_provenance = service.provenance(newer_job_id)
+        if calibration_reply == "refusal":
+            refusal_result = newer_provenance["attempts"][0]["result"]
+            assert refusal_result["validation"]["category"] == "refusal"
+            assert newer_provenance["execution"]["resource_state"] == "available"
         newer_validation = newer_provenance["attempts"][0]["result"]["validation"]
         expected_newer_category = {
             "valid": "valid_output",
@@ -810,6 +849,8 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             "invalid": "schema_rejection",
         }[calibration_reply]
         assert newer_validation["category"] == expected_newer_category
+        if calibration_reply in {"refusal", "invalid"}:
+            assert newer_validation["qualification_receipt"] is None
 
         selected = service._store.get_completed_inference_calibration(
             adapter_id=inference_service_module.LLAMA_CPP_ADAPTER_ID,
@@ -819,11 +860,8 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             assert selected is not None and selected["job_id"] == newer_job_id
             assert selected["validation"]["category"] == "valid_output"
         elif calibration_reply == "refusal":
-            assert selected is not None and selected["job_id"] == newer_job_id
-            with pytest.raises(
-                _PreflightBlocked, match="calibration_response_not_qualified"
-            ):
-                service._runtime_qualification_for(kind, selected["configuration"])
+            assert "calibration_evidence" not in newer_validation
+            assert selected is None
         else:
             assert newer_validation["category"] == "schema_rejection"
             assert "calibration_evidence" not in newer_validation
@@ -833,25 +871,19 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             blocked_service = InferenceService(
                 database_path=database_path,
                 output_directory=output_directory,
-                configuration=configuration,
+                configuration=default_configuration,
+                configurations_by_kind={kind: configuration},
                 runtime_qualification={kind: static_qualification},
-                candidate_declaration_path=candidate,
+                candidate_declarations_by_kind={kind: candidate},
+                candidate_trusted_evidence_by_kind={kind: ()},
                 admission_profile=profile,
                 workload_demand={kind: demand},
             )
-            if calibration_reply == "refusal":
-                with pytest.raises(
-                    _PreflightBlocked, match="calibration_response_not_qualified"
-                ):
-                    blocked_service._runtime_qualification_for(
-                        kind, first_persisted["configuration"]
-                    )
-            else:
-                unqualified = blocked_service._runtime_qualification_for(
-                    kind, first_persisted["configuration"]
-                )
-                assert unqualified is not None
-                assert unqualified.response_stream is None
+            unqualified = blocked_service._runtime_qualification_for(
+                kind, first_persisted["configuration"]
+            )
+            assert unqualified is not None
+            assert unqualified.response_stream is None
             blocked = blocked_service.enqueue(
                 f"{kind.value}-ordinary-before-requalification",
                 request,
@@ -861,6 +893,8 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             assert counter_path.read_text(encoding="utf-8") == (
                 "2" if calibration_reply != "pending" else "1"
             )
+            if calibration_reply == "refusal":
+                return
 
     if calibration_reply == "valid":
         final_key = newer_key
@@ -938,9 +972,11 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     restarted = InferenceService(
         database_path=database_path,
         output_directory=output_directory,
-        configuration=configuration,
+        configuration=default_configuration,
+        configurations_by_kind={kind: configuration},
         runtime_qualification={kind: static_qualification},
-        candidate_declaration_path=candidate,
+        candidate_declarations_by_kind={kind: candidate},
+        candidate_trusted_evidence_by_kind={kind: ()},
         admission_profile=profile,
         workload_demand={kind: demand},
     )
@@ -974,7 +1010,10 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
         database_path=database_path,
         output_directory=output_directory,
         request=request,
-        configuration=configuration,
+        configuration=default_configuration,
+        vision_configuration=(
+            configuration if kind is InferenceKind.VISION else None
+        ),
         qualification=static_qualification,
         admission_profile=profile,
         workload_demand=demand,
@@ -983,7 +1022,11 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     assert missing_code == 1
     assert missing_candidate == {
         "status": "preflight_blocked",
-        "reason": "candidate_missing",
+        "reason": (
+            "vision_candidate_evidence_inputs_incomplete"
+            if kind is InferenceKind.VISION
+            else "candidate_missing"
+        ),
     }
     assert str(tmp_path) not in missing_output
 
@@ -998,7 +1041,10 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             database_path=database_path,
             output_directory=output_directory,
             request=request,
-            configuration=configuration,
+            configuration=default_configuration,
+            vision_configuration=(
+                configuration if kind is InferenceKind.VISION else None
+            ),
             qualification=static_qualification,
             admission_profile=profile,
             workload_demand=demand,
@@ -1022,7 +1068,10 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             database_path=database_path,
             output_directory=output_directory,
             request=request,
-            configuration=configuration,
+            configuration=default_configuration,
+            vision_configuration=(
+                configuration if kind is InferenceKind.VISION else None
+            ),
             qualification=static_qualification,
             admission_profile=profile,
             workload_demand=demand,
@@ -1046,7 +1095,10 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             database_path=database_path,
             output_directory=output_directory,
             request=request,
-            configuration=configuration,
+            configuration=default_configuration,
+            vision_configuration=(
+                configuration if kind is InferenceKind.VISION else None
+            ),
             qualification=static_qualification,
             admission_profile=profile,
             workload_demand=demand,
@@ -1123,10 +1175,14 @@ def test_candidate_release_tag_matches_exact_runtime_by_binary_identity(
         root_index={},
     )
 
-    assert service._candidate_matches_configuration(declaration)
+    assert service._candidate_matches_configuration(
+        declaration, InferenceKind.TEXT
+    )
 
     declaration.engine.executable.sha256 = "0" * 64
-    assert not service._candidate_matches_configuration(declaration)
+    assert not service._candidate_matches_configuration(
+        declaration, InferenceKind.TEXT
+    )
 
 
 def test_management_operations_do_not_require_a_runtime_configuration(
@@ -1749,15 +1805,41 @@ def test_preflight_requires_qualification_for_the_request_kind(tmp_path: Path) -
             )
 
 
-def test_preflight_rejects_missing_candidate_before_claim(tmp_path: Path) -> None:
+def test_preflight_rejects_missing_candidate_for_deferred_metal_qualification(
+    tmp_path: Path,
+) -> None:
     profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
-    configuration = _configuration(tmp_path, profile)
+    profile = replace(
+        profile,
+        topology="unified_shared",
+        pools=(
+            CapacityPool(
+                id="system_ram",
+                kind="system_ram",
+                total_bytes=128 * GIB,
+                headroom_bytes=8 * GIB,
+                available_bytes=120 * GIB,
+            ),
+        ),
+        shared_pool_ids=("metal:apple:unified_memory",),
+    )
+    profile_digest_material = profile.to_dict()
+    profile_digest_material.pop("fingerprint")
+    profile = replace(profile, fingerprint=digest_value(profile_digest_material))
+    configuration = replace(
+        _configuration(tmp_path, profile), metal_device="MTL0"
+    )
     output_directory = tmp_path / "output"
     output_directory.mkdir()
     request = LlamaCppRequest(InferenceKind.TEXT, "A qualified source.")
     with private_workspace(output_directory) as workspace:
         prepared = prepare_invocation(configuration, request, workspace=workspace)
-        qualification = _qualification(configuration, prepared)
+        qualification = replace(
+            _qualification(configuration, prepared),
+            response_stream=None,
+            hardware=None,
+            resources=None,
+        )
     service = InferenceService(
         database_path=tmp_path / "inference.sqlite3",
         output_directory=output_directory,
@@ -2041,6 +2123,7 @@ def test_calibration_evidence_binds_the_measured_image_pixel_count(
             runtime_config=configuration,
             configuration={"runtime": "pinned"},
             argv=("--mmproj-offload",),
+            processed_image_geometry=None,
         ),
         admission=SimpleNamespace(
             profile=SimpleNamespace(
@@ -2097,3 +2180,23 @@ def test_calibration_evidence_binds_the_measured_image_pixel_count(
 
     assert evidence["measured_image_pixels"] == 8_388_608
     assert evidence["resource"]["measured_image_pixels"] == 8_388_608
+
+
+def test_per_kind_candidate_rejects_missing_trusted_evidence_binding(
+    tmp_path: Path,
+) -> None:
+    profile, _demand = _admission(InferenceKind.VISION)
+    configuration = _configuration(tmp_path / "runtime", profile)
+    service = InferenceService(
+        database_path=tmp_path / "qualification.sqlite3",
+        output_directory=tmp_path / "output",
+        configuration=configuration,
+        configurations_by_kind={InferenceKind.VISION: configuration},
+        candidate_declaration_path=tmp_path / "text-candidate.json",
+        candidate_declarations_by_kind={
+            InferenceKind.VISION: tmp_path / "vision-candidate.json"
+        },
+    )
+
+    with pytest.raises(_PreflightBlocked, match="candidate_inputs_incomplete"):
+        service._candidate_inputs_for(InferenceKind.VISION)

@@ -47,6 +47,10 @@ def _configuration(
     *,
     executable: Path | None = None,
     max_tokens: int = 512,
+    context_tokens: int | None = None,
+    image_min_tokens: int | None = None,
+    image_max_tokens: int | None = None,
+    coordinate_convention: str | None = None,
     hardware_fingerprint_sha256: str | None = None,
     metal_device: str | None = None,
 ) -> llama_cpp.LlamaCppConfiguration:
@@ -68,6 +72,26 @@ def _configuration(
         ),
         max_tokens=max_tokens,
         hardware_fingerprint_sha256=hardware_fingerprint_sha256,
+        **(
+            {"context_tokens": context_tokens}
+            if context_tokens is not None
+            else {}
+        ),
+        **(
+            {"image_min_tokens": image_min_tokens}
+            if image_min_tokens is not None
+            else {}
+        ),
+        **(
+            {"image_max_tokens": image_max_tokens}
+            if image_max_tokens is not None
+            else {}
+        ),
+        **(
+            {"coordinate_convention": coordinate_convention}
+            if coordinate_convention is not None
+            else {}
+        ),
         **({"metal_device": metal_device} if metal_device is not None else {}),
     )
 
@@ -261,6 +285,9 @@ def test_text_invocation_uses_private_files_offline_schema_and_finite_cap(
         assert "--device" not in argv
         assert "--mmproj-offload" not in argv
         assert argv[argv.index("--predict") + 1] == "384"
+        assert argv[argv.index("--ctx-size") + 1] == "4096"
+        assert "--image-min-tokens" not in argv
+        assert "--image-max-tokens" not in argv
         assert "--image" not in argv
         assert prepared.environment == {
             "PATH": os.defpath,
@@ -270,6 +297,9 @@ def test_text_invocation_uses_private_files_offline_schema_and_finite_cap(
         assert prepared.configuration["runtime"] == {
             "executable_path": str(config.executable_path)
         }
+        assert prepared.configuration["context_tokens"] == 4096
+        assert prepared.configuration["image_limits"] == {"max_pixels": None}
+        assert "vision_coordinate_convention" not in prepared.configuration
         assert "LEAKED_PARENT_SETTING" not in prepared.environment
         assert all(value is False for value in prepared.configuration["privacy"].values())
         assert stat.S_IMODE(workspace.stat().st_mode) == 0o700
@@ -291,6 +321,131 @@ def test_private_workspace_cleanup_removes_runtime_cache_content(tmp_path: Path)
         )
 
     assert not workspace_path.exists()
+
+
+def test_qwen_configuration_binds_vision_context_tokens_and_coordinate_mode(
+    tmp_path: Path,
+) -> None:
+    from PIL import Image
+
+    image_path = tmp_path / "full-limit.png"
+    Image.new("RGB", (4096, 2048), color="white").save(image_path)
+    config = _configuration(
+        tmp_path / "qwen-runtime",
+        context_tokens=8192,
+        image_min_tokens=1024,
+        image_max_tokens=4096,
+        coordinate_convention="processed-image-pixels",
+    )
+
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(
+            config,
+            _request(InferenceKind.VISION, image_path=image_path),
+            workspace=workspace,
+        )
+
+    argv = list(prepared.argv)
+    assert argv[argv.index("--ctx-size") + 1] == "8192"
+    assert argv[argv.index("--image-min-tokens") + 1] == "1024"
+    assert argv[argv.index("--image-max-tokens") + 1] == "4096"
+    assert argv[argv.index("--predict") + 1] == "512"
+    assert prepared.processed_image_geometry is not None
+    assert (
+        prepared.processed_image_geometry.canvas_width,
+        prepared.processed_image_geometry.canvas_height,
+        prepared.processed_image_geometry.grid_width,
+        prepared.processed_image_geometry.grid_height,
+    ) == (2520, 1260, 90, 45)
+    assert prepared.configuration["context_tokens"] == 8192
+    assert prepared.configuration["image_limits"] == {
+        "max_pixels": 8_388_608,
+        "min_tokens": 1024,
+        "max_tokens": 4096,
+    }
+    assert prepared.configuration["vision_coordinate_convention"] == (
+        "processed-image-pixels"
+    )
+    assert set(prepared.configuration["privacy"]) == {
+        control.value for control in PrivacyControl
+    }
+    assert all(value is False for value in prepared.configuration["privacy"].values())
+
+
+def test_qwen_preprocessing_geometry_tracks_aligned_canvas_and_padding() -> None:
+    full_fixture = llama_cpp.qwen_processed_image_geometry(4096, 2048)
+    square = llama_cpp.qwen_processed_image_geometry(2048, 2048)
+    off_ratio = llama_cpp.qwen_processed_image_geometry(2560, 1440)
+
+    assert (full_fixture.canvas_width, full_fixture.canvas_height) == (2520, 1260)
+    assert (full_fixture.content_width, full_fixture.content_height) == (2520, 1260)
+    assert (full_fixture.padding_left, full_fixture.padding_top) == (0, 0)
+    assert (full_fixture.grid_width, full_fixture.grid_height) == (90, 45)
+    assert full_fixture.merged_image_tokens == 4050
+
+    for geometry in (square, off_ratio):
+        assert geometry.canvas_width % 28 == 0
+        assert geometry.canvas_height % 28 == 0
+        assert geometry.merged_image_tokens == geometry.grid_width * geometry.grid_height
+        assert geometry.content_width <= geometry.canvas_width
+        assert geometry.content_height <= geometry.canvas_height
+
+    assert off_ratio.padding_top > 0
+
+
+def test_qwen_adapter_normalizes_pixel_boxes_and_preserves_refusals() -> None:
+    raw_response = json.dumps(
+        {
+            "status": "ok",
+            "observations": [
+                {"label": "box", "normalized_box": [252, 126, 756, 378]}
+            ],
+        }
+    )
+
+    normalized = llama_cpp._validate_qwen_vision_response(
+        raw_response, processed_image_dimensions=(2520, 1260)
+    )
+    refusal = llama_cpp._validate_qwen_vision_response(
+        '{"status":"refused","reason":"not visible"}',
+        processed_image_dimensions=(2520, 1260),
+    )
+
+    assert normalized.category is ResponseCategory.VALID_OUTPUT
+    assert normalized.value == {
+        "status": "ok",
+        "observations": [
+            {"label": "box", "normalized_box": [0.1, 0.1, 0.3, 0.3]}
+        ],
+    }
+    assert refusal.category is ResponseCategory.REFUSAL
+    assert refusal.value == {"status": "refused", "reason": "not visible"}
+
+
+@pytest.mark.parametrize(
+    "box",
+    [
+        [-1, 0, 100, 100],
+        [0, 0, 2521, 1260],
+        [252, 126, 0, 0],
+        [0, 0, 0, 126],
+        [0, 0, float("nan"), 126],
+    ],
+)
+def test_qwen_adapter_rejects_invalid_processed_image_pixels(box: list[float]) -> None:
+    result = llama_cpp._validate_qwen_vision_response(
+        json.dumps(
+            {
+                "status": "ok",
+                "observations": [{"label": "box", "normalized_box": box}],
+            },
+            allow_nan=True,
+        ),
+        processed_image_dimensions=(2520, 1260),
+    )
+
+    assert result.category is ResponseCategory.SEMANTIC_REJECTION
+    assert result.value is not None
 
 
 def test_metal_invocation_pins_device_and_offloads_model_and_projector(

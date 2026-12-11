@@ -33,7 +33,6 @@ from .inference import (
     response_contract,
 )
 from .llama_cpp import (
-    MAX_CONTEXT_TOKENS,
     MAX_INFERENCE_IMAGE_PIXELS,
     DispatchQualificationReceipt,
     HardwareCompatibilityEvidence,
@@ -48,6 +47,7 @@ from .llama_cpp import (
     execute_invocation,
     prepare_invocation,
     private_workspace,
+    qwen_processed_image_geometry,
     restore_response_prefix,
     summarize_metal_calibration_diagnostics,
 )
@@ -324,6 +324,57 @@ def _normalize_demands(
     return result
 
 
+def _normalize_configurations(
+    value: Mapping[InferenceKind | str, LlamaCppConfiguration] | None,
+) -> dict[InferenceKind, LlamaCppConfiguration]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise TypeError("configurations_by_kind must be a kind mapping")
+    result: dict[InferenceKind, LlamaCppConfiguration] = {}
+    for raw_kind, configuration in value.items():
+        kind = _kind_key(raw_kind)
+        if not isinstance(configuration, LlamaCppConfiguration):
+            raise TypeError("each per-kind configuration must be a LlamaCppConfiguration")
+        result[kind] = configuration
+    return result
+
+
+def _normalize_candidate_paths(
+    value: Mapping[InferenceKind | str, Path] | None,
+) -> dict[InferenceKind, Path]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise TypeError("candidate_declarations_by_kind must be a kind mapping")
+    result: dict[InferenceKind, Path] = {}
+    for raw_kind, path in value.items():
+        if not isinstance(path, (Path, str)):
+            raise TypeError("each per-kind candidate declaration must be a path")
+        result[_kind_key(raw_kind)] = Path(path).expanduser()
+    return result
+
+
+def _normalize_trusted_evidence_by_kind(
+    value: Mapping[InferenceKind | str, Iterable[TrustedEvidence]] | None,
+) -> dict[InferenceKind, tuple[TrustedEvidence, ...]]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise TypeError("candidate_trusted_evidence_by_kind must be a kind mapping")
+    result: dict[InferenceKind, tuple[TrustedEvidence, ...]] = {}
+    for raw_kind, items in value.items():
+        kind = _kind_key(raw_kind)
+        try:
+            evidence = tuple(items)
+        except TypeError as error:
+            raise TypeError("per-kind trusted evidence must be iterable") from error
+        if any(not isinstance(item, TrustedEvidence) for item in evidence):
+            raise TypeError("per-kind evidence must contain TrustedEvidence records")
+        result[kind] = evidence
+    return result
+
+
 def _normal_fingerprint(value: object) -> str | None:
     if not isinstance(value, str):
         return None
@@ -402,11 +453,21 @@ class InferenceService:
         database_path: Path,
         output_directory: Path,
         configuration: LlamaCppConfiguration | None = None,
+        configurations_by_kind: Mapping[
+            InferenceKind | str, LlamaCppConfiguration
+        ]
+        | None = None,
         runtime_qualification: RuntimeQualification
         | Mapping[InferenceKind | str, RuntimeQualification]
         | None = None,
         candidate_declaration_path: Path | None = None,
         candidate_trusted_evidence: Iterable[TrustedEvidence] = (),
+        candidate_declarations_by_kind: Mapping[InferenceKind | str, Path]
+        | None = None,
+        candidate_trusted_evidence_by_kind: Mapping[
+            InferenceKind | str, Iterable[TrustedEvidence]
+        ]
+        | None = None,
         admission_profile: AdmissionProfile | None = None,
         workload_demand: WorkloadDemand
         | Mapping[InferenceKind | str, WorkloadDemand]
@@ -425,6 +486,9 @@ class InferenceService:
         self.output_directory = Path(output_directory).expanduser()
         self.output_directory.mkdir(parents=True, exist_ok=True)
         self.configuration = configuration
+        self.configurations_by_kind = _normalize_configurations(
+            configurations_by_kind
+        )
         self.runtime_qualifications = _normalize_qualifications(runtime_qualification)
         self.candidate_declaration_path = (
             None
@@ -437,9 +501,43 @@ class InferenceService:
             for item in self.candidate_trusted_evidence
         ):
             raise TypeError("candidate_trusted_evidence must contain TrustedEvidence records")
+        self.candidate_declaration_paths_by_kind = _normalize_candidate_paths(
+            candidate_declarations_by_kind
+        )
+        self.candidate_trusted_evidence_by_kind = (
+            _normalize_trusted_evidence_by_kind(candidate_trusted_evidence_by_kind)
+        )
         self.admission_profile = admission_profile
         self.workload_demands = _normalize_demands(workload_demand)
         self._store = SQLiteStore(self.database_path)
+
+    def _configuration_for(
+        self, kind: InferenceKind
+    ) -> LlamaCppConfiguration | None:
+        """Return the runtime selected for one inference kind."""
+        return self.configurations_by_kind.get(kind, self.configuration)
+
+    def _candidate_inputs_for(
+        self, kind: InferenceKind
+    ) -> tuple[Path | None, tuple[TrustedEvidence, ...]]:
+        """Select candidate evidence without borrowing another kind's binding."""
+        has_kind_specific_inputs = (
+            kind in self.configurations_by_kind
+            or kind in self.candidate_declaration_paths_by_kind
+            or kind in self.candidate_trusted_evidence_by_kind
+        )
+        if has_kind_specific_inputs:
+            candidate_path = self.candidate_declaration_paths_by_kind.get(kind)
+            if (
+                candidate_path is not None
+                and kind not in self.candidate_trusted_evidence_by_kind
+            ):
+                raise _PreflightBlocked("candidate_inputs_incomplete")
+            return (
+                candidate_path,
+                self.candidate_trusted_evidence_by_kind.get(kind, ()),
+            )
+        return self.candidate_declaration_path, self.candidate_trusted_evidence
 
     def enqueue(
         self,
@@ -448,7 +546,12 @@ class InferenceService:
         deadline_seconds: float = 300.0,
     ) -> dict[str, object]:
         """Persist a request with an absolute deadline and stable retry identity."""
-        if self.configuration is None:
+        configuration = (
+            self._configuration_for(request.kind)
+            if isinstance(request, LlamaCppRequest)
+            else self.configuration
+        )
+        if configuration is None:
             return {
                 "status": "preflight_blocked",
                 "reason": "runtime_configuration_missing",
@@ -472,7 +575,7 @@ class InferenceService:
             request_digest = _request_digest(request_value)
             with private_workspace(self.output_directory) as workspace:
                 prepared = prepare_invocation(
-                    self.configuration,
+                    configuration,
                     self._execution_request(request, request_value),
                     workspace=workspace,
                 )
@@ -549,7 +652,8 @@ class InferenceService:
         deadline_seconds: float,
     ) -> dict[str, object]:
         """Prepare one submission's private identity and confirmation phrase."""
-        if self.configuration is None:
+        configuration = self._configuration_for(request.kind)
+        if configuration is None:
             raise ValueError("runtime configuration is missing")
         if not isinstance(request, LlamaCppRequest):
             raise TypeError("request must be a LlamaCppRequest")
@@ -565,7 +669,7 @@ class InferenceService:
         request_value = self._request_document(request, deadline_at, deadline_seconds)
         with private_workspace(self.output_directory) as workspace:
             prepared = prepare_invocation(
-                self.configuration,
+                configuration,
                 self._execution_request(request, request_value),
                 workspace=workspace,
             )
@@ -650,9 +754,14 @@ class InferenceService:
         deadline_seconds: float = _MAX_DEADLINE_SECONDS,
     ) -> dict[str, object]:
         """Describe a calibration confirmation without queueing or running work."""
-        if self.configuration is None:
+        configuration = (
+            self._configuration_for(request.kind)
+            if isinstance(request, LlamaCppRequest)
+            else self.configuration
+        )
+        if configuration is None:
             return {"status": "preflight_blocked", "reason": "runtime_configuration_missing"}
-        if self.configuration.metal_device is None or sys.platform != "darwin":
+        if configuration.metal_device is None or sys.platform != "darwin":
             return {"status": "preflight_blocked", "reason": "calibration_requires_metal_mac"}
         if not isinstance(request, LlamaCppRequest):
             return {"status": "preflight_blocked", "reason": "request_type_invalid"}
@@ -726,7 +835,11 @@ class InferenceService:
         deadline_seconds: float = _MAX_DEADLINE_SECONDS,
     ) -> dict[str, object]:
         """Queue one explicitly confirmed calibration without granting worker privilege."""
-        configuration = self.configuration
+        configuration = (
+            self._configuration_for(request.kind)
+            if isinstance(request, LlamaCppRequest)
+            else self.configuration
+        )
         if configuration is None:
             return {"status": "preflight_blocked", "reason": "runtime_configuration_missing"}
         if configuration.metal_device is None or sys.platform != "darwin":
@@ -770,7 +883,7 @@ class InferenceService:
                 if qualification is None:
                     raise _PreflightBlocked("runtime_qualification_missing")
                 qualification.require_static_for(configuration, request.kind)
-                self._verified_candidate()
+                self._verified_candidate(request.kind)
                 privacy = self._privacy_result(prepared)
                 pending = self._admission_for(
                     request.kind,
@@ -826,12 +939,11 @@ class InferenceService:
     def _calibration_identity(
         self, kind: InferenceKind, configuration: Mapping[str, object]
     ) -> dict[str, str]:
-        if self.candidate_declaration_path is None:
+        candidate_path, trusted_evidence = self._candidate_inputs_for(kind)
+        if candidate_path is None:
             raise _PreflightBlocked("candidate_missing")
         try:
-            candidate_size, candidate_digest = _hash_regular_file(
-                self.candidate_declaration_path
-            )
+            candidate_size, candidate_digest = _hash_regular_file(candidate_path)
         except Exception as error:
             raise _PreflightBlocked("candidate_verification_failed") from error
         evidence = [
@@ -841,7 +953,7 @@ class InferenceService:
                 "document_sha256": item.document_sha256,
                 "expected": item.expected,
             }
-            for item in self.candidate_trusted_evidence
+            for item in trusted_evidence
         ]
         evidence.sort(key=lambda item: str(item["authority_id"]))
         candidate_sha256 = hashlib.sha256(
@@ -871,7 +983,7 @@ class InferenceService:
         configured = self.runtime_qualifications.get(kind)
         if configured is None or configured.response_stream is not None:
             return configured
-        runtime = self.configuration
+        runtime = self._configuration_for(kind)
         profile = self.admission_profile
         demand = self.workload_demands.get(kind)
         if (
@@ -953,7 +1065,7 @@ class InferenceService:
             raise _PreflightBlocked("calibration_footprint_invalid")
 
         metal = evidence.get("metal")
-        if not isinstance(metal, Mapping) or set(metal) != {
+        expected_metal_keys = {
             "version",
             "selected_device",
             "offloaded_layers",
@@ -965,8 +1077,14 @@ class InferenceService:
             "output_buffer_count",
             "projector_offload_requested",
             "projector_metal_backend_observed",
-        }:
+        }
+        if runtime.coordinate_convention is not None:
+            expected_metal_keys.add("projector_execution")
+        if not isinstance(metal, Mapping) or set(metal) != expected_metal_keys:
             raise _PreflightBlocked("calibration_metal_evidence_invalid")
+        stored_resource = evidence.get("resource")
+        if not isinstance(stored_resource, Mapping):
+            raise _PreflightBlocked("calibration_resource_evidence_invalid")
         if (
             type(metal.get("version")) is not int
             or metal.get("version") != 1
@@ -999,6 +1117,71 @@ class InferenceService:
         ):
             raise _PreflightBlocked("calibration_projector_evidence_invalid")
 
+        qwen_geometry = None
+        expected_projector_execution: dict[str, object] | None = None
+        if runtime.coordinate_convention is not None:
+            image_min_tokens = runtime.image_min_tokens
+            image_max_tokens = runtime.image_max_tokens
+            processed_canvas = stored_resource.get("processed_canvas")
+            if (
+                kind is not InferenceKind.VISION
+                or image_min_tokens is None
+                or image_max_tokens is None
+                or not isinstance(processed_canvas, Mapping)
+            ):
+                raise _PreflightBlocked("calibration_projector_evidence_invalid")
+            source_width = processed_canvas.get("source_width")
+            source_height = processed_canvas.get("source_height")
+            if (
+                isinstance(source_width, bool)
+                or not isinstance(source_width, int)
+                or source_width <= 0
+                or isinstance(source_height, bool)
+                or not isinstance(source_height, int)
+                or source_height <= 0
+            ):
+                raise _PreflightBlocked("calibration_projector_evidence_invalid")
+            try:
+                qwen_geometry = qwen_processed_image_geometry(
+                    source_width,
+                    source_height,
+                    image_min_tokens=image_min_tokens,
+                    image_max_tokens=image_max_tokens,
+                )
+            except ValueError as error:
+                raise _PreflightBlocked(
+                    "calibration_projector_evidence_invalid"
+                ) from error
+            if (
+                dict(processed_canvas) != qwen_geometry.to_mapping()
+                or source_width * source_height != MAX_INFERENCE_IMAGE_PIXELS
+            ):
+                raise _PreflightBlocked("calibration_projector_evidence_invalid")
+            projector_execution = metal.get("projector_execution")
+            expected_projector_execution = {
+                "backend": runtime.metal_device,
+                "patch_size": 14,
+                "spatial_merge_size": 2,
+                "grid_width": qwen_geometry.grid_width,
+                "grid_height": qwen_geometry.grid_height,
+                "merged_image_tokens": qwen_geometry.merged_image_tokens,
+                "flash_attention": (
+                    projector_execution.get("flash_attention")
+                    if isinstance(projector_execution, Mapping)
+                    else None
+                ),
+                "unsupported_operators_observed": False,
+                "completed_with_valid_response": True,
+            }
+            if (
+                not isinstance(projector_execution, Mapping)
+                or set(projector_execution) != set(expected_projector_execution)
+                or expected_projector_execution["flash_attention"]
+                not in {"enabled", "disabled"}
+                or dict(projector_execution) != expected_projector_execution
+            ):
+                raise _PreflightBlocked("calibration_projector_evidence_invalid")
+
         expected_stream = {
             "candidate_sha256": identity["candidate_sha256"],
             "configuration_sha256": identity["configuration_sha256"],
@@ -1025,6 +1208,10 @@ class InferenceService:
             "projector_metal_backend_observed": projector_metal_backend_observed,
             "metal_buffer_bytes": metal["metal_buffer_bytes"],
         }
+        if expected_projector_execution is not None:
+            expected_hardware["projector_execution"] = (
+                expected_projector_execution
+            )
         stored_hardware = evidence.get("hardware")
         if (
             not isinstance(stored_hardware, Mapping)
@@ -1046,7 +1233,7 @@ class InferenceService:
             "memory_pool_total_bytes": pool.total_bytes,
             "memory_reserve_bytes": pool.headroom_bytes,
             "max_tokens": runtime.max_tokens,
-            "context_tokens": MAX_CONTEXT_TOKENS,
+            "context_tokens": runtime.context_tokens,
             "max_image_pixels": (
                 MAX_INFERENCE_IMAGE_PIXELS
                 if kind is InferenceKind.VISION
@@ -1058,8 +1245,16 @@ class InferenceService:
                 else None
             ),
         }
-        stored_resource = evidence.get("resource")
-        if not isinstance(stored_resource, Mapping) or dict(stored_resource) != expected_resource:
+        if qwen_geometry is not None:
+            expected_resource.update(
+                {
+                    "image_min_tokens": runtime.image_min_tokens,
+                    "image_max_tokens": runtime.image_max_tokens,
+                    "coordinate_convention": runtime.coordinate_convention,
+                    "processed_canvas": qwen_geometry.to_mapping(),
+                }
+            )
+        if dict(stored_resource) != expected_resource:
             raise _PreflightBlocked("calibration_resource_evidence_invalid")
         for name in _CALIBRATION_RESOURCE_TOP_LEVEL_FIELDS:
             if evidence.get(name) != expected_resource[name]:
@@ -1112,7 +1307,7 @@ class InferenceService:
                 projector_sha256=runtime.projector_component.sha256,
                 hardware_fingerprint_sha256=runtime.hardware_fingerprint_sha256,
                 max_tokens=runtime.max_tokens,
-                context_tokens=MAX_CONTEXT_TOKENS,
+                context_tokens=runtime.context_tokens,
                 max_image_pixels=(
                     MAX_INFERENCE_IMAGE_PIXELS
                     if kind is InferenceKind.VISION
@@ -1121,6 +1316,9 @@ class InferenceService:
                 measured_peak_bytes=measured_peak,
                 available_memory_bytes=pool.available_bytes,
                 evidence_sha256=resource_hash,
+                image_min_tokens=runtime.image_min_tokens,
+                image_max_tokens=runtime.image_max_tokens,
+                coordinate_convention=runtime.coordinate_convention,
             ),
         )
 
@@ -1337,7 +1535,6 @@ class InferenceService:
     ) -> dict[str, object]:
         if not request.prompt.strip():
             raise ValueError("prompt is empty")
-        render_prompt(request.kind, request.prompt)
         image: dict[str, object] | None = None
         if request.kind is InferenceKind.VISION:
             if request.image_path is None:
@@ -1358,6 +1555,7 @@ class InferenceService:
             }
         elif request.image_path is not None:
             raise ValueError("text request contains an image")
+        self._render_request_prompt(request.kind, request.prompt, image)
         return {
             "schema": _REQUEST_SCHEMA,
             "schema_version": _REQUEST_SCHEMA_VERSION,
@@ -1391,9 +1589,10 @@ class InferenceService:
         image_path = image_path_override
         if image_path is None and isinstance(image, Mapping):
             image_path = Path(str(image["identity"]))
-        prompt = render_prompt(
+        prompt = self._render_request_prompt(
             request.kind,
             request.prompt,
+            image,
             repair_category=repair_category,
             prior_response=prior_response,
         )
@@ -1405,6 +1604,57 @@ class InferenceService:
             prompt,
             image_path,
             source_text=source_text,
+        )
+
+    def _render_request_prompt(
+        self,
+        kind: InferenceKind,
+        prompt: str,
+        image: Mapping[str, object] | None,
+        *,
+        repair_category: ResponseCategory | None = None,
+        prior_response: str | None = None,
+    ) -> str:
+        """Render one prompt using the selected model's coordinate frame."""
+        configuration = self._configuration_for(kind)
+        if (
+            kind is not InferenceKind.VISION
+            or configuration is None
+            or configuration.coordinate_convention is None
+        ):
+            return render_prompt(
+                kind,
+                prompt,
+                repair_category=repair_category,
+                prior_response=prior_response,
+            )
+        if image is None:
+            raise ValueError("Qwen vision request has no validated image metadata")
+        width, height = image.get("width"), image.get("height")
+        if (
+            isinstance(width, bool)
+            or not isinstance(width, int)
+            or width <= 0
+            or isinstance(height, bool)
+            or not isinstance(height, int)
+            or height <= 0
+            or configuration.image_min_tokens is None
+            or configuration.image_max_tokens is None
+        ):
+            raise ValueError("Qwen vision image metadata or token bounds are invalid")
+        geometry = qwen_processed_image_geometry(
+            width,
+            height,
+            image_min_tokens=configuration.image_min_tokens,
+            image_max_tokens=configuration.image_max_tokens,
+        )
+        return render_prompt(
+            kind,
+            prompt,
+            repair_category=repair_category,
+            prior_response=prior_response,
+            coordinate_convention=configuration.coordinate_convention,
+            processed_image_dimensions=(geometry.canvas_width, geometry.canvas_height),
         )
 
     def _privacy_result(self, prepared: PreparedInvocation) -> PrivacyComplianceResult:
@@ -1423,7 +1673,7 @@ class InferenceService:
         demand = self.workload_demands.get(kind)
         if profile is None or demand is None:
             return None
-        configuration = self.configuration
+        configuration = self._configuration_for(kind)
         if configuration is None:
             return PendingAdmission(
                 profile=profile,
@@ -1453,7 +1703,7 @@ class InferenceService:
         decision = evaluate_admission(profile, demand)
         if (
             demand.context.status != "known"
-            or demand.context.value != MAX_CONTEXT_TOKENS
+            or demand.context.value != configuration.context_tokens
         ):
             return PendingAdmission(
                 profile=profile,
@@ -1786,11 +2036,13 @@ class InferenceService:
             else "complete"
         )
         if calibration:
+            # A refusal ends calibration without establishing runtime qualification.
             calibration_status = (
                 "attention_required"
                 if status == "attention_required"
                 else "calibration_complete"
                 if final_result.outcome == "calibration_succeeded"
+                and final_result.category is ResponseCategory.VALID_OUTPUT
                 else "calibration_failed"
             )
             return {
@@ -1883,7 +2135,7 @@ class InferenceService:
             if calibration
             else _request_image_pixel_count(document)
         )
-        configuration = self.configuration
+        configuration = self._configuration_for(kind)
         if configuration is None:
             raise _PreflightBlocked("runtime_configuration_missing")
         contract = response_contract(kind)
@@ -1900,7 +2152,7 @@ class InferenceService:
             raise _PreflightBlocked("workload_demand_kind_mismatch")
         if (
             demand.context.status != "known"
-            or demand.context.value != MAX_CONTEXT_TOKENS
+            or demand.context.value != configuration.context_tokens
         ):
             raise _PreflightBlocked("workload_context_mismatch")
         if profile.status != "ready":
@@ -1924,7 +2176,11 @@ class InferenceService:
         decision = evaluate_admission(profile, demand)
         if decision.status != "queued":
             raise _PreflightBlocked("admission_not_ready")
-        self._verified_candidate()
+        if calibration or (
+            configuration.metal_device is not None
+            and qualification.response_stream is None
+        ):
+            self._verified_candidate(kind)
         image_path = self._revalidate_image(document, kind, workspace)
         execution_request = self._execution_request(
             request,
@@ -2022,6 +2278,10 @@ class InferenceService:
             or observation.stream_state_unknown
         ):
             raise RuntimeQualificationError("calibration process did not settle cleanly")
+        if outcome.response.category is not ResponseCategory.VALID_OUTPUT:
+            raise RuntimeQualificationError(
+                "calibration response did not satisfy the structured contract"
+            )
         resource_record = observation.darwin_process_resource
         if not isinstance(resource_record, Mapping) or (
             resource_record.get("status") != "complete"
@@ -2036,13 +2296,31 @@ class InferenceService:
             kind is InferenceKind.VISION
             and "--mmproj-offload" in prepared.invocation.argv
         )
+        geometry = prepared.invocation.processed_image_geometry
+        if configuration.coordinate_convention is not None and (
+            kind is not InferenceKind.VISION or geometry is None
+        ):
+            raise RuntimeQualificationError("Qwen calibration image geometry is missing")
         metal = summarize_metal_calibration_diagnostics(
             outcome.stderr_prefix,
             stderr_bytes=observation.stderr_bytes,
             kind=kind,
             device=configuration.metal_device,
             projector_offload_requested=projector_offload,
+            expected_projector_grid=(
+                (geometry.grid_width, geometry.grid_height)
+                if configuration.coordinate_convention is not None
+                and geometry is not None
+                else None
+            ),
         )
+        projector_execution = metal.get("projector_execution")
+        if configuration.coordinate_convention is not None:
+            if not isinstance(projector_execution, dict):
+                raise RuntimeQualificationError(
+                    "Qwen projector execution evidence is incomplete"
+                )
+            projector_execution["completed_with_valid_response"] = True
         profile = prepared.admission.profile
         demand = prepared.admission.demand
         pool = _mac_unified_memory_pool(profile)
@@ -2090,6 +2368,8 @@ class InferenceService:
             ],
             "metal_buffer_bytes": reported_buffer_bytes,
         }
+        if configuration.coordinate_convention is not None:
+            hardware_evidence["projector_execution"] = projector_execution
         resource_evidence = {
             "candidate_sha256": identity["candidate_sha256"],
             "configuration_sha256": identity["configuration_sha256"],
@@ -2103,7 +2383,7 @@ class InferenceService:
             "memory_pool_total_bytes": pool.total_bytes,
             "memory_reserve_bytes": pool.headroom_bytes,
             "max_tokens": configuration.max_tokens,
-            "context_tokens": MAX_CONTEXT_TOKENS,
+            "context_tokens": configuration.context_tokens,
             "max_image_pixels": (
                 MAX_INFERENCE_IMAGE_PIXELS
                 if kind is InferenceKind.VISION
@@ -2111,6 +2391,21 @@ class InferenceService:
             ),
             "measured_image_pixels": prepared.image_pixel_count,
         }
+        if configuration.coordinate_convention is not None:
+            if (
+                geometry is None
+                or configuration.image_min_tokens is None
+                or configuration.image_max_tokens is None
+            ):
+                raise RuntimeQualificationError("Qwen resource bounds are incomplete")
+            resource_evidence.update(
+                {
+                    "image_min_tokens": configuration.image_min_tokens,
+                    "image_max_tokens": configuration.image_max_tokens,
+                    "coordinate_convention": configuration.coordinate_convention,
+                    "processed_canvas": geometry.to_mapping(),
+                }
+            )
         return {
             "version": 1,
             "kind": kind.value,
@@ -2194,9 +2489,9 @@ class InferenceService:
         return snapshot_path
 
     def _candidate_matches_configuration(
-        self, declaration: CandidateDeclaration
+        self, declaration: CandidateDeclaration, kind: InferenceKind
     ) -> bool:
-        configuration = self.configuration
+        configuration = self._configuration_for(kind)
         if configuration is None:
             return False
         engine = declaration.engine
@@ -2243,15 +2538,16 @@ class InferenceService:
                 return False
         return True
 
-    def _verified_candidate(self) -> CandidateDeclaration:
+    def _verified_candidate(self, kind: InferenceKind) -> CandidateDeclaration:
         """Return the independently trusted candidate bound to this runtime."""
-        if self.candidate_declaration_path is None:
+        candidate_path, trusted_evidence = self._candidate_inputs_for(kind)
+        if candidate_path is None:
             raise _PreflightBlocked("candidate_missing")
         try:
-            declaration = parse_candidate(self.candidate_declaration_path)
+            declaration = parse_candidate(candidate_path)
             report = verify_candidate(
-                self.candidate_declaration_path,
-                trusted_evidence=self.candidate_trusted_evidence,
+                candidate_path,
+                trusted_evidence=trusted_evidence,
                 selected_backend_kind=LLAMA_CPP_BACKEND_KIND,
             )
         except Exception as error:
@@ -2264,7 +2560,7 @@ class InferenceService:
             or evidence.get("independent_evidence_authority") != "ready"
         ):
             raise _PreflightBlocked("candidate_not_ready")
-        if not self._candidate_matches_configuration(declaration):
+        if not self._candidate_matches_configuration(declaration, kind):
             raise _PreflightBlocked("candidate_runtime_binding_mismatch")
         return declaration
 
@@ -2439,10 +2735,8 @@ class InferenceService:
 
         inference_outcome = self._outcome_name(response.category)
         calibration_evidence: dict[str, object] | None = None
-        if calibration and outcome is not None and inference_outcome in {
-            "succeeded",
-            "refused",
-        }:
+        # Calibration evidence is built only from a validated successful response.
+        if calibration and outcome is not None and inference_outcome == "succeeded":
             try:
                 calibration_evidence = self._calibration_execution_evidence(
                     prepared, outcome, kind

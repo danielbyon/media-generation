@@ -26,7 +26,10 @@ from media_generation.privacy import LLAMA_CPP_SOURCE_VERSION
                 "--output-dir", "/tmp/private-stage",
                 "--idempotency-key", "vision-request-1", "--request-file", "request.json",
                 "--runtime-config", "runtime.json",
+                "--vision-runtime-config", "vision-runtime.json",
                 "--runtime-qualification", "qualification.json",
+                "--vision-candidate", "vision-candidate.json",
+                "--vision-trusted-evidence", "vision-trusted.json",
                 "--inventory-report", "inventory.json",
                 "--admission-policy", "policy.json",
                 "--workload-demands", "demands.json",
@@ -37,9 +40,12 @@ from media_generation.privacy import LLAMA_CPP_SOURCE_VERSION
             [
                 "--output-dir", "/tmp/private-stage",
                 "--runtime-config", "runtime.json",
+                "--vision-runtime-config", "vision-runtime.json",
                 "--runtime-qualification", "qualification.json",
                 "--candidate", "candidate.json",
                 "--trusted-evidence", "trusted.json",
+                "--vision-candidate", "vision-candidate.json",
+                "--vision-trusted-evidence", "vision-trusted.json",
                 "--inventory-report", "inventory.json",
                 "--admission-policy", "policy.json",
                 "--workload-demands", "demands.json",
@@ -51,9 +57,12 @@ from media_generation.privacy import LLAMA_CPP_SOURCE_VERSION
                 "--output-dir", "/tmp/private-stage",
                 "--idempotency-key", "calibration-1", "--request-file", "request.json",
                 "--runtime-config", "runtime.json",
+                "--vision-runtime-config", "vision-runtime.json",
                 "--runtime-qualification", "qualification.json",
                 "--candidate", "candidate.json",
                 "--trusted-evidence", "trusted.json",
+                "--vision-candidate", "vision-candidate.json",
+                "--vision-trusted-evidence", "vision-trusted.json",
                 "--inventory-report", "inventory.json",
                 "--admission-policy", "policy.json",
                 "--workload-demands", "demands.json",
@@ -71,6 +80,94 @@ def test_parser_exposes_inference_lifecycle_commands(action, arguments):
 
     assert options.command == "inference"
     assert options.inference_command == action
+
+
+def test_worker_preflight_does_not_assume_every_queued_request_is_vision(
+    tmp_path, monkeypatch, capsys
+):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import media_generation.cli as cli_module
+    from media_generation.cli import main
+
+    calls = {}
+    text_configuration = SimpleNamespace(metal_device="MTL0")
+    vision_configuration = SimpleNamespace(metal_device="MTL0")
+    qualifications = {
+        InferenceKind.TEXT: SimpleNamespace(response_stream=None),
+        InferenceKind.VISION: SimpleNamespace(response_stream=None),
+    }
+
+    class FakeInferenceService:
+        def __init__(self, *, database_path, output_directory, **options):
+            calls["service"] = (database_path, output_directory, options)
+
+        def work(self, *, limit):
+            calls["work_limit"] = limit
+            return {"status": "complete", "preflight_blocked": []}
+
+    service_module = ModuleType("media_generation.inference_service")
+    service_module.InferenceService = FakeInferenceService
+    monkeypatch.setitem(sys.modules, service_module.__name__, service_module)
+    monkeypatch.setattr(
+        cli_module,
+        "_load_llama_cpp_configuration",
+        lambda path: (
+            vision_configuration
+            if cli_module.Path(path).name == "vision-runtime.json"
+            else text_configuration
+        ),
+    )
+    monkeypatch.setattr(cli_module, "load_admission_profile", lambda *_: object())
+    monkeypatch.setattr(
+        cli_module, "_load_runtime_qualifications", lambda _: qualifications
+    )
+    monkeypatch.setattr(
+        cli_module, "_load_inference_workload_demands", lambda _: {}
+    )
+    monkeypatch.setattr(cli_module, "parse_trusted_evidence", lambda _: ())
+
+    output_directory = tmp_path / "private-stage"
+    exit_code = main(
+        [
+            "inference",
+            "worker",
+            "--db",
+            str(tmp_path / "jobs.sqlite"),
+            "--output-dir",
+            str(output_directory),
+            "--runtime-config",
+            "text-runtime.json",
+            "--vision-runtime-config",
+            "vision-runtime.json",
+            "--runtime-qualification",
+            "qualification.json",
+            "--candidate",
+            "text-candidate.json",
+            "--trusted-evidence",
+            "text-evidence.json",
+            "--inventory-report",
+            "inventory.json",
+            "--admission-policy",
+            "policy.json",
+            "--workload-demands",
+            "demands.json",
+        ]
+    )
+
+    output = capsys.readouterr().out
+    assert exit_code == 0
+    assert calls["work_limit"] == 1
+    options = calls["service"][2]
+    assert options["configuration"] is text_configuration
+    assert options["configurations_by_kind"][InferenceKind.VISION] is (
+        vision_configuration
+    )
+    assert options["candidate_declaration_path"] == cli_module.Path(
+        "text-candidate.json"
+    )
+    assert "vision_candidate_evidence_inputs_incomplete" not in output
 
 
 def test_enqueue_requires_output_dir_to_bind_worker_staging_path():
@@ -270,6 +367,53 @@ def test_runtime_configuration_resolves_component_paths_from_its_file(tmp_path):
     assert configuration.projector_component.path == projector
     assert configuration.max_tokens == 256
     assert configuration.metal_device == "Metal0"
+
+
+def test_runtime_configuration_loads_vision_bounds_and_coordinate_convention(
+    tmp_path,
+):
+    import hashlib
+    import json
+
+    executable = tmp_path / "llama-cli"
+    model = tmp_path / "qwen.gguf"
+    projector = tmp_path / "qwen-mmproj.gguf"
+    executable.write_bytes(b"runtime")
+    model.write_bytes(b"model")
+    projector.write_bytes(b"projector")
+    digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+    configuration_file = tmp_path / "vision-runtime.json"
+    configuration_file.write_text(
+        json.dumps(
+            {
+                "executable_path": executable.name,
+                "model_component": {
+                    "role": "checkpoint",
+                    "path": model.name,
+                    "sha256": digest(model),
+                },
+                "projector_component": {
+                    "role": "projector",
+                    "path": projector.name,
+                    "sha256": digest(projector),
+                },
+                "max_tokens": 512,
+                "context_tokens": 8192,
+                "image_min_tokens": 1024,
+                "image_max_tokens": 4096,
+                "coordinate_convention": "processed-image-pixels",
+                "metal_device": "MTL0",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    configuration = _load_llama_cpp_configuration(configuration_file)
+
+    assert configuration.context_tokens == 8192
+    assert configuration.image_min_tokens == 1024
+    assert configuration.image_max_tokens == 4096
+    assert configuration.coordinate_convention == "processed-image-pixels"
 
 
 def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
