@@ -471,7 +471,9 @@ def _run_inference_enqueue_cli(
 
 
 @pytest.mark.parametrize("kind", [InferenceKind.TEXT, InferenceKind.VISION])
-@pytest.mark.parametrize("calibration_reply", ["valid", "refusal", "invalid"])
+@pytest.mark.parametrize(
+    "calibration_reply", ["valid", "refusal", "invalid", "pending"]
+)
 def test_calibration_transition_persists_restores_and_executes_with_shared_memory_alias(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -480,6 +482,7 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     calibration_reply: str,
 ) -> None:
     """Exercise calibration and ordinary dispatch through durable SQLite state."""
+    import sqlite3
     import sys
 
     from media_generation.darwin import DarwinProcessFootprint
@@ -559,6 +562,12 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     )
 
     counter_path = tmp_path / "controlled-runtime-count.txt"
+    second_reply = (
+        calibration_reply
+        if calibration_reply in {"valid", "refusal", "invalid"}
+        else "valid"
+    )
+    response_modes = ("valid", second_reply, "valid")
     runtime_script = "\n".join(
         [
             f"#!{sys.executable}",
@@ -568,7 +577,8 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             f"counter = Path({str(counter_path)!r})",
             "previous = int(counter.read_text()) if counter.exists() else 0",
             "counter.write_text(str(previous + 1))",
-            f"mode = {calibration_reply!r} if previous == 0 else 'valid'",
+            f"modes = {list(response_modes)!r}",
+            "mode = modes[previous] if previous < len(modes) else 'valid'",
             "vision = '--image' in sys.argv",
             "if mode == 'invalid':",
             "    response = {'status': 'unexpected'}",
@@ -709,61 +719,221 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     }
     assert not counter_path.exists()
 
-    challenge = service.calibration_challenge(request, deadline_seconds=45)
-    assert challenge["status"] == "confirmation_required"
-    calibration = service.calibrate(
-        f"{kind.value}-calibration",
+    first_key = f"{kind.value}-calibration-first"
+    first_challenge = service.calibration_challenge(
+        request, idempotency_key=first_key, deadline_seconds=45
+    )
+    assert first_challenge["status"] == "confirmation_required"
+    first_calibration = service.calibrate(
+        first_key,
         request,
-        confirmation=str(challenge["confirmation"]),
+        confirmation=str(first_challenge["confirmation"]),
         deadline_seconds=45,
     )
-    assert calibration["status"] == (
-        "calibration_failed" if calibration_reply == "invalid" else "calibration_complete"
-    ), calibration["execution"]
-    calibration_job_id = str(calibration["job_id"])
-    calibration_provenance = service.provenance(calibration_job_id)
-    calibration_validation = calibration_provenance["attempts"][0]["result"]["validation"]
-
-    if calibration_reply == "invalid":
-        assert calibration_validation["category"] == "schema_rejection"
-        assert "calibration_evidence" not in calibration_validation
-        restarted = InferenceService(
-            database_path=database_path,
-            output_directory=output_directory,
-            configuration=configuration,
-            runtime_qualification={kind: static_qualification},
-            candidate_declaration_path=candidate,
-            admission_profile=profile,
-            workload_demand={kind: demand},
-        )
-        assert restarted.runtime_qualifications[kind].resources is None
-        blocked = restarted.enqueue(
-            f"{kind.value}-ordinary-after-failed-calibration", request
-        )
-        assert blocked["status"] != "queued"
-        assert restarted.provenance(str(blocked["job_id"]))["attempts"] == []
-        assert counter_path.read_text(encoding="utf-8") == "1"
-        return
-
-    assert calibration_validation["category"] == (
-        "refusal" if calibration_reply == "refusal" else "valid_output"
+    assert first_calibration["status"] == "calibration_complete"
+    first_job_id = str(first_calibration["job_id"])
+    first_provenance = service.provenance(first_job_id)
+    assert first_provenance["attempts"][0]["result"]["validation"]["category"] == (
+        "valid_output"
     )
+
     identity = service._calibration_identity(kind, prepared.configuration)
+    first_persisted = service._store.get_completed_inference_calibration(
+        adapter_id=inference_service_module.LLAMA_CPP_ADAPTER_ID,
+        identity=identity,
+    )
+    assert first_persisted is not None
+    assert first_persisted["job_id"] == first_job_id
+
+    newer_key = f"{kind.value}-calibration-newer"
+    wrong_key_confirmation = service.calibrate(
+        newer_key,
+        request,
+        confirmation=str(first_challenge["confirmation"]),
+        deadline_seconds=45,
+    )
+    assert wrong_key_confirmation == {
+        "status": "preflight_blocked",
+        "reason": "calibration_not_authorized",
+    }
+    assert counter_path.read_text(encoding="utf-8") == "1"
+
+    newer_challenge = service.calibration_challenge(
+        request, idempotency_key=newer_key, deadline_seconds=45
+    )
+    assert newer_challenge["workload_sha256"] == first_challenge["workload_sha256"]
+    assert newer_challenge["confirmation"] != first_challenge["confirmation"]
+    if calibration_reply == "pending":
+        newer_calibration = service._enqueue_calibration(
+            newer_key,
+            request,
+            confirmation=str(newer_challenge["confirmation"]),
+            deadline_seconds=45,
+        )
+        assert newer_calibration["status"] == "queued"
+        assert newer_calibration["max_attempts"] == 1
+        newer_job_id = str(newer_calibration["job_id"])
+        assert service.provenance(newer_job_id)["attempts"] == []
+        assert counter_path.read_text(encoding="utf-8") == "1"
+        assert service._store.get_completed_inference_calibration(
+            adapter_id=inference_service_module.LLAMA_CPP_ADAPTER_ID,
+            identity=identity,
+        ) is None
+        pending_qualification = service._runtime_qualification_for(
+            kind, first_persisted["configuration"]
+        )
+        assert pending_qualification is not None
+        assert pending_qualification.response_stream is None
+        assert service.cancel(newer_job_id)["status"] == "acknowledged"
+        assert service._store.get_completed_inference_calibration(
+            adapter_id=inference_service_module.LLAMA_CPP_ADAPTER_ID,
+            identity=identity,
+        ) is None
+    else:
+        newer_calibration = service.calibrate(
+            newer_key,
+            request,
+            confirmation=str(newer_challenge["confirmation"]),
+            deadline_seconds=45,
+        )
+        assert newer_calibration["status"] == (
+            "calibration_failed"
+            if calibration_reply == "invalid"
+            else "calibration_complete"
+        ), newer_calibration.get("execution")
+        newer_job_id = str(newer_calibration["job_id"])
+        newer_provenance = service.provenance(newer_job_id)
+        newer_validation = newer_provenance["attempts"][0]["result"]["validation"]
+        expected_newer_category = {
+            "valid": "valid_output",
+            "refusal": "refusal",
+            "invalid": "schema_rejection",
+        }[calibration_reply]
+        assert newer_validation["category"] == expected_newer_category
+
+        selected = service._store.get_completed_inference_calibration(
+            adapter_id=inference_service_module.LLAMA_CPP_ADAPTER_ID,
+            identity=identity,
+        )
+        if calibration_reply == "valid":
+            assert selected is not None and selected["job_id"] == newer_job_id
+            assert selected["validation"]["category"] == "valid_output"
+        elif calibration_reply == "refusal":
+            assert selected is not None and selected["job_id"] == newer_job_id
+            with pytest.raises(
+                _PreflightBlocked, match="calibration_response_not_qualified"
+            ):
+                service._runtime_qualification_for(kind, selected["configuration"])
+        else:
+            assert newer_validation["category"] == "schema_rejection"
+            assert "calibration_evidence" not in newer_validation
+            assert selected is None
+
+        if calibration_reply != "valid":
+            blocked_service = InferenceService(
+                database_path=database_path,
+                output_directory=output_directory,
+                configuration=configuration,
+                runtime_qualification={kind: static_qualification},
+                candidate_declaration_path=candidate,
+                admission_profile=profile,
+                workload_demand={kind: demand},
+            )
+            if calibration_reply == "refusal":
+                with pytest.raises(
+                    _PreflightBlocked, match="calibration_response_not_qualified"
+                ):
+                    blocked_service._runtime_qualification_for(
+                        kind, first_persisted["configuration"]
+                    )
+            else:
+                unqualified = blocked_service._runtime_qualification_for(
+                    kind, first_persisted["configuration"]
+                )
+                assert unqualified is not None
+                assert unqualified.response_stream is None
+            blocked = blocked_service.enqueue(
+                f"{kind.value}-ordinary-before-requalification",
+                request,
+                deadline_seconds=45,
+            )
+            assert blocked["status"] != "queued"
+            assert counter_path.read_text(encoding="utf-8") == (
+                "2" if calibration_reply != "pending" else "1"
+            )
+
+    if calibration_reply == "valid":
+        final_key = newer_key
+        final_challenge = newer_challenge
+        final_job_id = newer_job_id
+        calibration_attempt_count = 2
+    else:
+        final_key = f"{kind.value}-calibration-after-{calibration_reply}"
+        final_challenge = service.calibration_challenge(
+            request, idempotency_key=final_key, deadline_seconds=45
+        )
+        assert final_challenge["status"] == "confirmation_required"
+        recovery = service.calibrate(
+            final_key,
+            request,
+            confirmation=str(final_challenge["confirmation"]),
+            deadline_seconds=45,
+        )
+        assert recovery["status"] == "calibration_complete"
+        final_job_id = str(recovery["job_id"])
+        recovery_validation = service.provenance(final_job_id)["attempts"][0][
+            "result"
+        ]["validation"]
+        assert recovery_validation["category"] == "valid_output"
+        calibration_attempt_count = 2 if calibration_reply == "pending" else 3
+
+    assert counter_path.read_text(encoding="utf-8") == str(calibration_attempt_count)
+    replayed = service.calibrate(
+        final_key,
+        request,
+        confirmation=str(final_challenge["confirmation"]),
+        deadline_seconds=45,
+    )
+    assert replayed["job_id"] == final_job_id
+    assert replayed["status"] == "succeeded"
+    assert replayed["created"] is False
+    assert counter_path.read_text(encoding="utf-8") == str(calibration_attempt_count)
+    assert len(service.provenance(final_job_id)["attempts"]) == 1
+
+    conflicting_request = LlamaCppRequest(
+        kind, request.prompt + " Keep each requested item separate.", image_path
+    )
+    conflicting_challenge = service.calibration_challenge(
+        conflicting_request, idempotency_key=final_key, deadline_seconds=45
+    )
+    conflict = service.calibrate(
+        final_key,
+        conflicting_request,
+        confirmation=str(conflicting_challenge["confirmation"]),
+        deadline_seconds=45,
+    )
+    assert conflict == {
+        "status": "preflight_blocked",
+        "reason": "idempotency_conflict",
+    }
+    assert counter_path.read_text(encoding="utf-8") == str(calibration_attempt_count)
+
     persisted = service._store.get_completed_inference_calibration(
         adapter_id=inference_service_module.LLAMA_CPP_ADAPTER_ID,
         identity=identity,
     )
-    assert persisted is not None
+    assert persisted is not None and persisted["job_id"] == final_job_id
     evidence = persisted["validation"]["calibration_evidence"]
     assert evidence["resource"]["hardware_fingerprint_sha256"]
     assert "hardware_fingerprint_sha256" not in evidence
-    assert evidence["stream"]["category"] == calibration_validation["category"]
-    if calibration_reply == "refusal":
-        # F06/Q08 evidence records the refusal; Q06/Q07 still require a
-        # schema-valid structured answer before runtime qualification restores.
-        assert calibration_provenance["attempts"][0]["result"]["outcome"] == (
-            "calibration_succeeded"
-        )
+    assert evidence["stream"]["category"] == "valid_output"
+    with sqlite3.connect(database_path) as connection:
+        result_row = connection.execute(
+            "SELECT response_bytes, result_json FROM inference_attempt_results "
+            "WHERE job_id=?",
+            (final_job_id,),
+        ).fetchone()
+    assert result_row == (b"", None)
 
     restarted = InferenceService(
         database_path=database_path,
@@ -774,17 +944,6 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
         admission_profile=profile,
         workload_demand={kind: demand},
     )
-    if calibration_reply == "refusal":
-        with pytest.raises(
-            _PreflightBlocked, match="calibration_response_not_qualified"
-        ):
-            restarted._runtime_qualification_for(kind, persisted["configuration"])
-        blocked = restarted.enqueue(
-            f"{kind.value}-ordinary-after-refusal", request, deadline_seconds=45
-        )
-        assert blocked["status"] != "queued"
-        assert counter_path.read_text(encoding="utf-8") == "1"
-        return
 
     corrupted_evidence = dict(persisted["validation"]["calibration_evidence"])
     corrupted_evidence["candidate_sha256"] = "f" * 64
@@ -853,7 +1012,7 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     assert incompatible_candidate["reason"] == "runtime_qualification_mismatch"
     assert parsed_evidence == [trusted_evidence_path]
     assert str(tmp_path) not in incompatible_output
-    assert counter_path.read_text(encoding="utf-8") == "1"
+    assert counter_path.read_text(encoding="utf-8") == str(calibration_attempt_count)
 
     missing_candidate_path = tmp_path / "missing-candidate.json"
     missing_file_code, missing_file_candidate, _, missing_file_output = (
@@ -878,7 +1037,7 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
         "reason": "candidate_verification_failed",
     }
     assert str(tmp_path) not in missing_file_output
-    assert counter_path.read_text(encoding="utf-8") == "1"
+    assert counter_path.read_text(encoding="utf-8") == str(calibration_attempt_count)
 
     ordinary_exit_code, ordinary, parsed_evidence, ordinary_output = (
         _run_inference_enqueue_cli(
@@ -920,7 +1079,7 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     assert resource["state"] == "available"
     assert resource["job_id"] is None
     assert resource["attempt_id"] is None
-    assert counter_path.read_text(encoding="utf-8") == "2"
+    assert counter_path.read_text(encoding="utf-8") == str(calibration_attempt_count + 1)
 
 
 def test_candidate_release_tag_matches_exact_runtime_by_binary_identity(
@@ -1049,13 +1208,19 @@ def test_calibration_challenge_binds_request_and_deadline_without_disclosure(
 
     prompt = "private calibration workload"
     request = LlamaCppRequest(InferenceKind.TEXT, prompt)
-    original = service.calibration_challenge(request, deadline_seconds=45)
+    original = service.calibration_challenge(
+        request, idempotency_key="calibration-one", deadline_seconds=45
+    )
     changed_prompt = service.calibration_challenge(
         LlamaCppRequest(InferenceKind.TEXT, prompt + " changed"),
+        idempotency_key="calibration-one",
         deadline_seconds=45,
     )
     changed_deadline = service.calibration_challenge(
-        request, deadline_seconds=46
+        request, idempotency_key="calibration-one", deadline_seconds=46
+    )
+    changed_idempotency_key = service.calibration_challenge(
+        request, idempotency_key="calibration-two", deadline_seconds=45
     )
 
     assert original["status"] == "confirmation_required"
@@ -1063,6 +1228,8 @@ def test_calibration_challenge_binds_request_and_deadline_without_disclosure(
     assert original["confirmation"] != changed_prompt["confirmation"]
     assert original["workload_sha256"] != changed_deadline["workload_sha256"]
     assert original["confirmation"] != changed_deadline["confirmation"]
+    assert original["workload_sha256"] == changed_idempotency_key["workload_sha256"]
+    assert original["confirmation"] != changed_idempotency_key["confirmation"]
     serialized = json.dumps(original, sort_keys=True)
     assert prompt not in serialized
     assert str(candidate) not in serialized
@@ -1106,7 +1273,7 @@ def test_calibration_rejects_confirmation_for_a_different_workload_before_queue(
         ).fetchone()[0] == 0
 
 
-def test_calibration_slot_survives_cancellation_and_service_restart(
+def test_new_calibration_request_can_follow_cancellation_and_restart(
     tmp_path: Path,
 ) -> None:
     from media_generation.inference_service import _canonical_json, _request_digest
@@ -1185,9 +1352,10 @@ def test_calibration_slot_survives_cancellation_and_service_restart(
         restarted, "calibration-two", "new calibration prompt"
     )
 
-    assert not second.created
-    assert second.status == "calibration_consumed"
-    assert second.job_id == first.job_id
+    assert second.created
+    assert second.status == "queued"
+    assert second.job_id != first.job_id
+    assert second.max_attempts == 1
 
 
 def test_ordinary_worker_cannot_claim_a_calibration_request(
@@ -1703,7 +1871,11 @@ def test_vision_calibration_requires_the_full_pixel_limit(
         InferenceKind.VISION, "Describe the visible object.", small_image
     )
 
-    challenge = service.calibration_challenge(small_request, deadline_seconds=45)
+    challenge = service.calibration_challenge(
+        small_request,
+        idempotency_key="small-vision-calibration",
+        deadline_seconds=45,
+    )
     queued = service.calibrate(
         "small-vision-calibration",
         small_request,
@@ -1733,7 +1905,9 @@ def test_vision_calibration_requires_the_full_pixel_limit(
     )
 
     full_challenge = service.calibration_challenge(
-        full_request, deadline_seconds=45
+        full_request,
+        idempotency_key="full-vision-calibration",
+        deadline_seconds=45,
     )
 
     assert full_challenge["status"] == "confirmation_required"

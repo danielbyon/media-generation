@@ -199,11 +199,11 @@ and response text do not belong in public provenance.
 
 Calibration runs real model inference. The owner must authorize the physical
 qualification campaign before using the confirmation command. Prepare one
-text request file and one vision request file with the exact workload for each
-calibration. The challenge step validates the request and prints a confirmation
-phrase plus hashes for the candidate, configuration, and workload. It does not
-queue a job or start the runtime. The output omits prompt text and local image
-paths.
+text request file and one vision request file with the approved workloads.
+The challenge validates the request and prints a confirmation phrase with
+hashes for the candidate, effective configuration and workload. The phrase
+also binds the submission's idempotency key. The challenge does not queue a job
+or start the runtime, and its output omits prompt text and local image paths.
 
 Run the challenge for text with the same runtime and admission files used by
 the worker:
@@ -223,24 +223,32 @@ media-generation inference calibrate \
   --workload-demands /etc/media-generation/inference-demands.json
 ```
 
-Review the returned hashes and copy its `confirmation` value into the same
-command as `--confirm '<confirmation value>'`. That command queues and runs the
-calibration. Repeat with a different idempotency key and the vision request
-file for the vision calibration. That image must contain exactly 8,388,608
-pixels (for example, 4096 by 2048). Calibration evidence records the measured
-pixel count, so a smaller image cannot qualify the configured vision limit.
-The ordinary worker skips calibration jobs.
-Each kind has one calibration slot. Cancellation, process failure, or restart
-consumes that slot; the calibration cannot be repaired or retried. Calibration
-stdout is discarded, no result is published, and only sanitized qualification
-evidence is stored. Prelaunch pressure refusals retain their reason code,
-`resource_pressure` or `pressure_unavailable`. A failed calibration does not
-qualify ordinary requests.
+Review the returned hashes and copy `confirmation` into the same command as
+`--confirm '<confirmation value>'`. That command queues and runs one calibration
+attempt. Replaying the same submission with its original idempotency key reuses
+its record; a different request under that key is rejected. A separate
+calibration needs a new key and its own challenge. A canceled, failed or refused
+calibration remains in the database and does not block a later confirmed
+request. The ordinary worker skips calibration jobs.
 
-After a successful calibration, the worker can restore the matching dynamic
-response, hardware, and resource evidence from the existing request and
-attempt records after restart. The evidence must still match the current
-candidate, runtime configuration, workload demand, and admission profile.
-The physical qualification record must include the binary and patch hashes,
-model and projector hashes, host and selected Metal device, admission inputs,
-calibration evidence, ordinary success evidence, and stop or recovery outcomes.
+The newest calibration request matching the runtime qualification identity
+controls restoration. A newer pending, canceled, failed, refused or corrupt
+request prevents fallback to an older successful receipt. A later successful
+calibration can restore qualification, and previous requests and outcomes stay
+available as history. Calibration stdout is discarded, no result is published,
+and only sanitized qualification evidence is stored. Prelaunch pressure
+refusals retain their reason code, `resource_pressure` or
+`pressure_unavailable`. An unsuccessful calibration does not qualify ordinary
+requests.
+
+For vision, the calibration image must contain exactly 8,388,608 pixels (for
+example, 4096 by 2048). Calibration evidence records the measured pixel count,
+so a smaller image cannot qualify the configured vision limit.
+
+After a successful calibration, the worker restores matching dynamic response,
+hardware and resource evidence from the existing request and attempt records.
+The evidence must still match the current candidate, runtime configuration,
+workload demand and admission profile. The physical qualification record must
+include binary and patch hashes, model and projector hashes, host and selected
+Metal device, admission inputs, calibration evidence, ordinary success evidence,
+and stop or recovery outcomes.

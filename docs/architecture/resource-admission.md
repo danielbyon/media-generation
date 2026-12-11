@@ -250,8 +250,10 @@ the measured peak and fit the conservative capacity profile.
 When the qualification file defers execution evidence to a calibration
 receipt, pass `--candidate` and `--trusted-evidence` together to `inference
 enqueue`. The service uses the same candidate and trusted-evidence inputs as
-calibration to restore the matching receipt. Fully qualified runtime records
-can be enqueued without those options.
+calibration to restore the matching receipt. For a given identity, the newest
+calibration request controls restoration. Older receipts remain historical and
+cannot qualify work while a newer request is pending or unqualified. Fully
+qualified runtime records can be enqueued without those options.
 
 The profile's `apex_qualification` stays `unverified`; runtime evidence does
 not rewrite inventory status. The service rejects `synthetic_replay` profiles.

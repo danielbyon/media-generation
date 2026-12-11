@@ -857,8 +857,10 @@ def test_calibrate_command_uses_challenge_or_exact_confirmation_without_printing
         def __init__(self, *, database_path, output_directory, **options):
             calls["init"] = (database_path, output_directory, options)
 
-        def calibration_challenge(self, request, *, deadline_seconds):
-            calls["challenge"] = (request, deadline_seconds)
+        def calibration_challenge(
+            self, request, *, idempotency_key, deadline_seconds
+        ):
+            calls["challenge"] = (idempotency_key, request, deadline_seconds)
             return {
                 "status": "confirmation_required",
                 "confirmation": "CALIBRATE text abc123",
@@ -921,8 +923,9 @@ def test_calibrate_command_uses_challenge_or_exact_confirmation_without_printing
         assert "confirmation_required" in output
         assert prompt not in output
         assert json.loads(output)["confirmation"] == "CALIBRATE text abc123"
-        assert calls["challenge"][0].prompt == prompt
-        assert calls["challenge"][1] == 45
+        assert calls["challenge"][0] == "calibration-1"
+        assert calls["challenge"][1].prompt == prompt
+        assert calls["challenge"][2] == 45
         assert "calibrate" not in calls
     else:
         assert exit_code == 0

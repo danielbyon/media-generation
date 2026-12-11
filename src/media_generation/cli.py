@@ -1175,7 +1175,9 @@ def _run_inference(options: argparse.Namespace) -> int:
         request = _parse_inference_request_file(options.request_file)
         if options.confirm is None:
             response = service.calibration_challenge(
-                request, deadline_seconds=options.deadline_seconds
+                request,
+                idempotency_key=options.idempotency_key,
+                deadline_seconds=options.deadline_seconds,
             )
         else:
             response = service.calibrate(

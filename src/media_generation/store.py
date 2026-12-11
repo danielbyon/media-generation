@@ -1440,7 +1440,7 @@ class InferenceRepairContext:
 
 
 def _inference_calibration_identity(value: object) -> dict[str, str] | None:
-    """Validate the private marker that reserves one local calibration slot."""
+    """Validate the private marker that binds calibration evidence to a runtime."""
     if not isinstance(value, dict) or set(value) != {
         "version",
         "kind",
@@ -2541,10 +2541,8 @@ END"""
         if not isinstance(request_value, dict) or not isinstance(configuration_value, dict):
             raise ValueError("inference request and adapter configuration must be objects")
         has_calibration_marker = "_calibration" in request_value
-        calibration_identity = (
+        if has_calibration_marker:
             _inference_calibration_identity(request_value["_calibration"])
-            if has_calibration_marker else None
-        )
         if (
             isinstance(max_attempts, bool)
             or not isinstance(max_attempts, int)
@@ -2626,30 +2624,6 @@ END"""
                     str(existing["execution_status"]),
                     int(existing["execution_max_attempts"]),
                 )
-
-            if calibration_identity is not None:
-                existing_calibrations = connection.execute(
-                    """SELECT requests.job_id, requests.request_json
-                       FROM inference_requests AS requests
-                       WHERE requests.adapter_id = ?""",
-                    (adapter_id,),
-                ).fetchall()
-                for row in existing_calibrations:
-                    stored_request = json.loads(str(row["request_json"]))
-                    if not isinstance(stored_request, dict):
-                        raise ValueError("stored inference request is malformed")
-                    if "_calibration" not in stored_request:
-                        continue
-                    stored_identity = _inference_calibration_identity(
-                        stored_request["_calibration"]
-                    )
-                    if stored_identity is not None and stored_identity["kind"] == calibration_identity["kind"]:
-                        return QueuedInference(
-                            False,
-                            str(row["job_id"]),
-                            "calibration_consumed",
-                            1,
-                        )
 
             connection.execute(
                 """INSERT INTO execution_jobs
@@ -6643,7 +6617,7 @@ resource.reason AS resource_reason
         adapter_id: str,
         identity: dict[str, str],
     ) -> dict[str, object] | None:
-        """Return response-free evidence for the one matching completed calibration."""
+        """Return evidence from the newest request matching this runtime identity."""
         if not isinstance(adapter_id, str) or not adapter_id:
             raise ValueError("adapter_id must be a non-empty string")
         if not isinstance(identity, dict) or set(identity) != {
@@ -6652,12 +6626,13 @@ resource.reason AS resource_reason
             "configuration_sha256",
         }:
             raise ValueError("calibration identity is malformed")
-        matches: list[sqlite3.Row] = []
+        selected_job_id: str | None = None
+        selected_rows: list[sqlite3.Row] = []
         with self._connection() as connection:
             rows = connection.execute(
                 """SELECT requests.request_json,
                           requests.adapter_configuration_json,
-                          jobs.job_id, jobs.status, jobs.max_attempts,
+                          jobs.job_id, jobs.created_at, jobs.status, jobs.max_attempts,
                           jobs.retry_eligible,
                           attempts.attempt_id, attempts.attempt_number,
                           attempts.status AS attempt_status,
@@ -6669,33 +6644,51 @@ resource.reason AS resource_reason
                           results.repair_eligible
                    FROM inference_requests AS requests
                    JOIN execution_jobs AS jobs ON jobs.job_id = requests.job_id
-                   JOIN execution_attempts AS attempts ON attempts.job_id = jobs.job_id
+                   LEFT JOIN execution_attempts AS attempts
+                     ON attempts.job_id = jobs.job_id
                    LEFT JOIN inference_attempt_results AS results
                      ON results.job_id = jobs.job_id
                     AND results.attempt_id = attempts.attempt_id
                    WHERE requests.adapter_id = ?
                      AND jobs.workload_kind = 'inference'
-                   ORDER BY jobs.created_at, jobs.job_id,
-                            attempts.attempt_number""",
+                   ORDER BY jobs.created_at DESC, jobs.job_id DESC,
+                            attempts.attempt_number DESC""",
                 (adapter_id,),
             ).fetchall()
         for row in rows:
+            row_job_id = str(row["job_id"])
+            if selected_job_id is not None and row_job_id != selected_job_id:
+                break
             try:
                 request = json.loads(str(row["request_json"]))
-                marker = (
-                    _inference_calibration_identity(request.get("_calibration"))
-                    if isinstance(request, dict) and "_calibration" in request
-                    else None
+            except (TypeError, ValueError, json.JSONDecodeError) as error:
+                raise BackendEvidenceError(
+                    "stored inference request identity is malformed"
+                ) from error
+            if not isinstance(request, dict):
+                raise BackendEvidenceError(
+                    "stored inference request identity is malformed"
                 )
-            except (TypeError, ValueError, json.JSONDecodeError):
+            if "_calibration" not in request:
                 continue
-            if marker == identity:
-                matches.append(row)
-        if not matches:
+            try:
+                marker = _inference_calibration_identity(request["_calibration"])
+            except (TypeError, ValueError) as error:
+                raise BackendEvidenceError(
+                    "stored calibration identity is malformed"
+                ) from error
+            if marker != identity:
+                continue
+            if selected_job_id is None:
+                selected_job_id = row_job_id
+            selected_rows.append(row)
+        if not selected_rows:
             return None
-        if len(matches) != 1:
-            raise BackendEvidenceError("calibration identity matches multiple stored requests")
-        row = matches[0]
+        if len(selected_rows) != 1:
+            raise BackendEvidenceError("calibration request contains multiple attempts")
+        row = selected_rows[0]
+        if row["attempt_id"] is None:
+            return None
         if (
             str(row["status"]) != "succeeded"
             or int(row["max_attempts"]) != 1

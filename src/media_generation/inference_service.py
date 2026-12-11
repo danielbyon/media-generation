@@ -532,21 +532,23 @@ class InferenceService:
     def _calibration_confirmation_phrase(
         self,
         request: LlamaCppRequest,
+        idempotency_key: str,
         deadline_seconds: float = _MAX_DEADLINE_SECONDS,
     ) -> str:
-        """Return a phrase bound to the exact candidate, config, and workload."""
+        """Return a phrase bound to one candidate, workload, and submission key."""
         return str(
-            self._calibration_confirmation_details(request, deadline_seconds)[
-                "confirmation"
-            ]
+            self._calibration_confirmation_details(
+                request, idempotency_key, deadline_seconds
+            )["confirmation"]
         )
 
     def _calibration_confirmation_details(
         self,
         request: LlamaCppRequest,
+        idempotency_key: str,
         deadline_seconds: float,
     ) -> dict[str, object]:
-        """Prepare private workload identity and its operator confirmation phrase."""
+        """Prepare one submission's private identity and confirmation phrase."""
         if self.configuration is None:
             raise ValueError("runtime configuration is missing")
         if not isinstance(request, LlamaCppRequest):
@@ -577,7 +579,7 @@ class InferenceService:
             **identity,
             "workload_sha256": workload_sha256,
             "confirmation": self._calibration_authorization_phrase(
-                request.kind, identity, workload_sha256
+                request.kind, identity, workload_sha256, idempotency_key
             ),
         }
 
@@ -586,14 +588,22 @@ class InferenceService:
         kind: InferenceKind,
         identity: Mapping[str, str],
         workload_sha256: str,
+        idempotency_key: str,
     ) -> str:
+        try:
+            key_size = len(idempotency_key.encode("utf-8"))
+        except (AttributeError, UnicodeEncodeError):
+            key_size = 0
+        if not isinstance(idempotency_key, str) or not 1 <= key_size <= 255:
+            raise ValueError("idempotency key must contain 1-255 UTF-8 bytes")
         authorization_sha256 = hashlib.sha256(
             _canonical_json(
                 {
-                    "version": 1,
+                    "version": 2,
                     "kind": kind.value,
                     **identity,
                     "workload_sha256": workload_sha256,
+                    "idempotency_key": idempotency_key,
                 }
             ).encode("utf-8")
         ).hexdigest()
@@ -636,6 +646,7 @@ class InferenceService:
         self,
         request: LlamaCppRequest,
         *,
+        idempotency_key: str,
         deadline_seconds: float = _MAX_DEADLINE_SECONDS,
     ) -> dict[str, object]:
         """Describe a calibration confirmation without queueing or running work."""
@@ -654,7 +665,7 @@ class InferenceService:
             return {"status": "preflight_blocked", "reason": "deadline_invalid"}
         try:
             details = self._calibration_confirmation_details(
-                request, deadline_seconds
+                request, idempotency_key, deadline_seconds
             )
             return {
                 "status": "confirmation_required",
@@ -748,7 +759,7 @@ class InferenceService:
                     request, request_value, float(deadline_seconds)
                 )
                 expected_confirmation = self._calibration_authorization_phrase(
-                    request.kind, identity, workload_sha256
+                    request.kind, identity, workload_sha256, idempotency_key
                 )
                 if confirmation != expected_confirmation:
                     return {
@@ -804,13 +815,6 @@ class InferenceService:
             return {"status": "preflight_blocked", "reason": error.reason}
         except Exception:
             return {"status": "preflight_blocked", "reason": "request_validation_failed"}
-        if queued.status == "calibration_consumed":
-            return {
-                "job_id": queued.job_id,
-                "status": "preflight_blocked",
-                "reason": "calibration_already_consumed",
-                "created": False,
-            }
         return {
             "job_id": queued.job_id,
             "status": "queued" if queued.status == "queued" else queued.status,
@@ -863,7 +867,7 @@ class InferenceService:
         kind: InferenceKind,
         configuration_mapping: Mapping[str, object],
     ) -> RuntimeQualification | None:
-        """Restore execution evidence from the matching immutable calibration attempt."""
+        """Restore qualification from the newest matching calibration request."""
         configured = self.runtime_qualifications.get(kind)
         if configured is None or configured.response_stream is not None:
             return configured
