@@ -855,6 +855,85 @@ clip_model_load: CLIP using MTL0 backend
     assert result["metal_buffer_bytes"] == round((2300 + 192 + 256) * 1024**2)
     assert result["projector_offload_requested"] is True
     assert result["projector_metal_backend_observed"] is True
+    assert "projector_execution" not in result
+
+
+_QWEN_INFO_DIAGNOSTICS = b"""\
+llama_model_load: using device MTL0 (Apple M5 Max) (0) - 18000 MiB free
+llm_load_tensors: offloaded 27/27 layers to GPU
+llm_load_tensors: MTL0 model buffer size = 2300.00 MiB
+llama_kv_cache_init: MTL0 KV buffer size = 192.00 MiB
+alloc_compute_meta: MTL0 compute buffer size = 256.00 MiB
+clip_model_load: CLIP using MTL0 backend
+clip_model_load: patch_size: 14
+clip_model_load: n_merge: 2
+clip_model_load: flash attention is disabled
+mtmd_helper_eval_chunk_single: encoding image slice...
+mtmd_helper_eval_chunk_single: image slice encoded in 41 ms
+mtmd_helper_decode_image_chunk: decoding image batch 1/2, n_tokens_batch = 2048
+mtmd_helper_decode_image_chunk: image decoded (batch 1/2) in 82 ms
+mtmd_helper_decode_image_chunk: decoding image batch 2/2, n_tokens_batch = 2002
+mtmd_helper_decode_image_chunk: image decoded (batch 2/2) in 79 ms
+"""
+
+
+def test_qwen_metal_diagnostics_accept_completed_info_image_batches() -> None:
+    result = llama_cpp.summarize_metal_calibration_diagnostics(
+        _QWEN_INFO_DIAGNOSTICS,
+        stderr_bytes=len(_QWEN_INFO_DIAGNOSTICS),
+        kind=InferenceKind.VISION,
+        device="MTL0",
+        projector_offload_requested=True,
+        expected_projector_grid=(90, 45),
+    )
+
+    assert result["projector_metal_backend_observed"] is True
+    assert result["projector_execution"] == {
+        "backend": "MTL0",
+        "patch_size": 14,
+        "spatial_merge_size": 2,
+        "derived_grid_width": 90,
+        "derived_grid_height": 45,
+        "grid_source": "processed_canvas_and_projector_metadata",
+        "expected_merged_image_tokens": 4050,
+        "observed_image_tokens": 4050,
+        "completed_image_batches": 2,
+        "flash_attention": "disabled",
+        "unsupported_operators_observed": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("diagnostics", "expected_grid"),
+    [
+        (
+            _QWEN_INFO_DIAGNOSTICS.replace(
+                b"image decoded (batch 2/2) in 79 ms\n", b""
+            ),
+            (90, 45),
+        ),
+        (
+            _QWEN_INFO_DIAGNOSTICS.replace(
+                b"n_tokens_batch = 2002", b"n_tokens_batch = 2001"
+            ),
+            (90, 45),
+        ),
+        (_QWEN_INFO_DIAGNOSTICS, (90, 44)),
+    ],
+)
+def test_qwen_metal_diagnostics_reject_incomplete_or_inconsistent_image_batches(
+    diagnostics: bytes,
+    expected_grid: tuple[int, int],
+) -> None:
+    with pytest.raises(llama_cpp.RuntimeQualificationError):
+        llama_cpp.summarize_metal_calibration_diagnostics(
+            diagnostics,
+            stderr_bytes=len(diagnostics),
+            kind=InferenceKind.VISION,
+            device="MTL0",
+            projector_offload_requested=True,
+            expected_projector_grid=expected_grid,
+        )
 
 
 def test_vision_metal_diagnostics_reject_generic_compute_without_clip_backend() -> None:
@@ -889,6 +968,11 @@ alloc_compute_meta: MTL0 compute buffer size = 2.00 MiB
         (
             "clip_model_load: the CLIP graph uses unsupported operators by the backend",
             "unsupported operators",
+        ),
+        (
+            "clip_model_load: flash attention is not supported by the current backend; "
+            "falling back to CPU (performance will be degraded)",
+            "CPU fallback",
         ),
     ],
 )

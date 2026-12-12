@@ -48,6 +48,24 @@ _QWEN_SPATIAL_MERGE_SIZE = 2
 _QWEN_IMAGE_ALIGNMENT = _QWEN_PATCH_SIZE * _QWEN_SPATIAL_MERGE_SIZE
 _QWEN_MAX_IMAGE_TOKENS = 4096
 _MAX_CALIBRATION_STDERR_BYTES = 64 * 1024
+_CALIBRATION_FAILURE_STAGES = frozenset(
+    {
+        "calibration_execution",
+        "diagnostic_stream",
+        "metal_device",
+        "model_offload",
+        "metal_buffers",
+        "projector_operators",
+        "projector_backend",
+        "projector_offload",
+        "projector_metadata",
+        "projector_image_execution",
+        "process_observation",
+        "response_contract",
+        "resource_measurement",
+        "memory_reserve",
+    }
+)
 _DEFAULT_GENERATION_TOKENS = 512
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
@@ -70,7 +88,18 @@ if LLAMA_CPP_SOURCE_VERSION != _EXPECTED_SOURCE_VERSION:
 
 
 class RuntimeQualificationError(RuntimeError):
-    """Reject dispatch when qualification records are absent or mismatched."""
+    """Reject qualification and retain a safe stage for calibration failures."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        evidence_stage: str = "calibration_execution",
+    ) -> None:
+        if evidence_stage not in _CALIBRATION_FAILURE_STAGES:
+            raise ValueError("evidence_stage is not a supported calibration stage")
+        super().__init__(message)
+        self.evidence_stage = evidence_stage
 
 
 def _digest(value: object, field_name: str) -> str:
@@ -1122,7 +1151,11 @@ def summarize_metal_calibration_diagnostics(
     projector_offload_requested: bool = False,
     expected_projector_grid: tuple[int, int] | None = None,
 ) -> dict[str, object]:
-    """Extract bounded Metal allocation and offload facts without retaining logs."""
+    """Summarize bounded Metal and image-token evidence without retaining logs.
+
+    Qwen grid dimensions come from the verified processed canvas and projector
+    metadata. The observed image-token count comes from completed runtime batches.
+    """
     if not isinstance(stderr_prefix, bytes):
         raise TypeError("stderr_prefix must be bytes")
     if (
@@ -1130,7 +1163,10 @@ def summarize_metal_calibration_diagnostics(
         or not isinstance(stderr_bytes, int)
         or stderr_bytes != len(stderr_prefix)
     ):
-        raise RuntimeQualificationError("complete Metal diagnostics are required")
+        raise RuntimeQualificationError(
+            "complete Metal diagnostics are required",
+            evidence_stage="diagnostic_stream",
+        )
     if not isinstance(kind, InferenceKind):
         raise TypeError("kind must be an InferenceKind")
     if type(projector_offload_requested) is not bool:
@@ -1150,13 +1186,19 @@ def summarize_metal_calibration_diagnostics(
     try:
         diagnostics = stderr_prefix.decode("utf-8", errors="strict")
     except UnicodeDecodeError as error:
-        raise RuntimeQualificationError("Metal diagnostics are not valid UTF-8") from error
+        raise RuntimeQualificationError(
+            "Metal diagnostics are not valid UTF-8",
+            evidence_stage="diagnostic_stream",
+        ) from error
 
     selected_device = re.compile(
         rf"\busing device\s+{re.escape(device)}\s+\([^\r\n]*\)"
     )
     if selected_device.search(diagnostics) is None:
-        raise RuntimeQualificationError("runtime did not report the selected Metal device")
+        raise RuntimeQualificationError(
+            "runtime did not report the selected Metal device",
+            evidence_stage="metal_device",
+        )
 
     offload_records = [
         (int(offloaded), int(total))
@@ -1166,10 +1208,16 @@ def summarize_metal_calibration_diagnostics(
         )
     ]
     if not offload_records:
-        raise RuntimeQualificationError("runtime did not report complete GPU layer offload")
+        raise RuntimeQualificationError(
+            "runtime did not report complete GPU layer offload",
+            evidence_stage="model_offload",
+        )
     offloaded_layers, total_layers = max(offload_records, key=lambda pair: pair[1])
     if offloaded_layers <= 0 or total_layers <= 0 or offloaded_layers != total_layers:
-        raise RuntimeQualificationError("runtime did not offload all model layers to Metal")
+        raise RuntimeQualificationError(
+            "runtime did not offload all model layers to Metal",
+            evidence_stage="model_offload",
+        )
 
     buffer_pattern = re.compile(
         rf"\b{re.escape(device)}(?:_[A-Za-z0-9]+)?\s+"
@@ -1184,7 +1232,10 @@ def summarize_metal_calibration_diagnostics(
         buffer_bytes += size_bytes
         buffer_counts[category] += 1
     if buffer_counts["model"] == 0 or buffer_bytes == 0:
-        raise RuntimeQualificationError("runtime Metal buffer allocation evidence is missing")
+        raise RuntimeQualificationError(
+            "runtime Metal buffer allocation evidence is missing",
+            evidence_stage="metal_buffers",
+        )
     projector_metal_backend_observed = False
     if kind is InferenceKind.VISION:
         if re.search(
@@ -1193,11 +1244,23 @@ def summarize_metal_calibration_diagnostics(
             re.IGNORECASE,
         ):
             raise RuntimeQualificationError(
-                "vision projector reports unsupported operators for its Metal backend"
+                "vision projector reports unsupported operators for its Metal backend",
+                evidence_stage="projector_operators",
             )
         if re.search(r"\bCLIP using CPU backend\b", diagnostics, re.IGNORECASE):
             raise RuntimeQualificationError(
-                "vision projector selected the CPU backend"
+                "vision projector selected the CPU backend",
+                evidence_stage="projector_backend",
+            )
+        if re.search(
+            r"\bflash attention is not supported by the current backend; "
+            r"falling back to CPU\b",
+            diagnostics,
+            re.IGNORECASE,
+        ):
+            raise RuntimeQualificationError(
+                "vision projector reports a CPU fallback",
+                evidence_stage="projector_backend",
             )
         projector_metal_backend_observed = (
             re.search(
@@ -1209,11 +1272,13 @@ def summarize_metal_calibration_diagnostics(
         )
         if not projector_metal_backend_observed:
             raise RuntimeQualificationError(
-                "vision qualification requires a CLIP backend on the selected Metal device"
+                "vision qualification requires a CLIP backend on the selected Metal device",
+                evidence_stage="projector_backend",
             )
         if buffer_counts["compute"] == 0 or not projector_offload_requested:
             raise RuntimeQualificationError(
-                "vision request lacks Metal compute-buffer evidence"
+                "vision request lacks Metal compute-buffer evidence",
+                evidence_stage="projector_offload",
             )
 
     result: dict[str, object] = {
@@ -1238,14 +1303,6 @@ def summarize_metal_calibration_diagnostics(
             int(value)
             for value in re.findall(r"\bn_merge:\s*(\d+)\b", diagnostics)
         }
-        grid_widths = [
-            int(value)
-            for value in re.findall(r"\bimage_tokens->nx\s*=\s*(\d+)\b", diagnostics)
-        ]
-        grid_heights = [
-            int(value)
-            for value in re.findall(r"\bimage_tokens->ny\s*=\s*(\d+)\b", diagnostics)
-        ]
         flash_attention = {
             value.lower()
             for value in re.findall(
@@ -1255,27 +1312,70 @@ def summarize_metal_calibration_diagnostics(
             )
         }
         expected_width, expected_height = expected_projector_grid
+        encoding_started = len(
+            re.findall(r"\bencoding image slice\.\.\.", diagnostics)
+        )
+        encoding_completed = len(re.findall(
+            r"\bimage slice encoded in\s+\d+\s+ms\b", diagnostics
+        ))
+        image_batches = [
+            (int(index), int(total), int(token_count))
+            for index, total, token_count in re.findall(
+                r"\bdecoding image batch\s+(\d+)/(\d+),\s*"
+                r"n_tokens_batch\s*=\s*(\d+)\b",
+                diagnostics,
+            )
+        ]
+        completed_batches = [
+            (int(index), int(total))
+            for index, total in re.findall(
+                r"\bimage decoded\s+\(batch\s+(\d+)/(\d+)\)\s+in\s+\d+\s+ms\b",
+                diagnostics,
+            )
+        ]
+        expected_image_tokens = expected_width * expected_height
+        observed_image_tokens = sum(batch[2] for batch in image_batches)
+        batch_total = image_batches[0][1] if image_batches else 0
         if (
             patch_sizes != {_QWEN_PATCH_SIZE}
             or merge_sizes != {_QWEN_SPATIAL_MERGE_SIZE}
-            or grid_widths != [expected_width]
-            or grid_heights != [expected_height]
             or len(flash_attention) != 1
         ):
             raise RuntimeQualificationError(
-                "runtime projector geometry does not match the Qwen configuration"
+                "runtime projector metadata does not match the Qwen configuration",
+                evidence_stage="projector_metadata",
+            )
+        if (
+            encoding_started != 1
+            or encoding_completed != 1
+            or len(image_batches) != batch_total
+            or batch_total <= 0
+            or [batch[0] for batch in image_batches]
+            != list(range(1, batch_total + 1))
+            or any(batch[1] != batch_total or batch[2] <= 0 for batch in image_batches)
+            or completed_batches
+            != [(batch[0], batch[1]) for batch in image_batches]
+            or observed_image_tokens != expected_image_tokens
+        ):
+            raise RuntimeQualificationError(
+                "runtime image-token batches do not match the Qwen configuration",
+                evidence_stage="projector_image_execution",
             )
         if not projector_metal_backend_observed:
             raise RuntimeQualificationError(
-                "Qwen projector Metal execution evidence is missing"
+                "Qwen projector Metal execution evidence is missing",
+                evidence_stage="projector_backend",
             )
         result["projector_execution"] = {
             "backend": device,
             "patch_size": _QWEN_PATCH_SIZE,
             "spatial_merge_size": _QWEN_SPATIAL_MERGE_SIZE,
-            "grid_width": expected_width,
-            "grid_height": expected_height,
-            "merged_image_tokens": expected_width * expected_height,
+            "derived_grid_width": expected_width,
+            "derived_grid_height": expected_height,
+            "grid_source": "processed_canvas_and_projector_metadata",
+            "expected_merged_image_tokens": expected_image_tokens,
+            "observed_image_tokens": observed_image_tokens,
+            "completed_image_batches": len(image_batches),
             "flash_attention": next(iter(flash_attention)),
             "unsupported_operators_observed": False,
         }

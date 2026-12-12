@@ -1159,24 +1159,38 @@ class InferenceService:
             ):
                 raise _PreflightBlocked("calibration_projector_evidence_invalid")
             projector_execution = metal.get("projector_execution")
+            if not isinstance(projector_execution, Mapping):
+                raise _PreflightBlocked("calibration_projector_evidence_invalid")
+            observed_image_tokens = projector_execution.get("observed_image_tokens")
+            completed_image_batches = projector_execution.get(
+                "completed_image_batches"
+            )
+            if (
+                type(observed_image_tokens) is not int
+                or observed_image_tokens != qwen_geometry.merged_image_tokens
+                or type(completed_image_batches) is not int
+                or completed_image_batches <= 0
+                or completed_image_batches > observed_image_tokens
+            ):
+                raise _PreflightBlocked("calibration_projector_evidence_invalid")
             expected_projector_execution = {
                 "backend": runtime.metal_device,
                 "patch_size": 14,
                 "spatial_merge_size": 2,
-                "grid_width": qwen_geometry.grid_width,
-                "grid_height": qwen_geometry.grid_height,
-                "merged_image_tokens": qwen_geometry.merged_image_tokens,
+                "derived_grid_width": qwen_geometry.grid_width,
+                "derived_grid_height": qwen_geometry.grid_height,
+                "grid_source": "processed_canvas_and_projector_metadata",
+                "expected_merged_image_tokens": qwen_geometry.merged_image_tokens,
+                "observed_image_tokens": observed_image_tokens,
+                "completed_image_batches": completed_image_batches,
                 "flash_attention": (
                     projector_execution.get("flash_attention")
-                    if isinstance(projector_execution, Mapping)
-                    else None
                 ),
                 "unsupported_operators_observed": False,
                 "completed_with_valid_response": True,
             }
             if (
-                not isinstance(projector_execution, Mapping)
-                or set(projector_execution) != set(expected_projector_execution)
+                set(projector_execution) != set(expected_projector_execution)
                 or expected_projector_execution["flash_attention"]
                 not in {"enabled", "disabled"}
                 or dict(projector_execution) != expected_projector_execution
@@ -2262,7 +2276,10 @@ class InferenceService:
         configuration = prepared.invocation.runtime_config
         observation = outcome.observation
         if configuration.metal_device is None:
-            raise RuntimeQualificationError("Metal calibration requires a selected device")
+            raise RuntimeQualificationError(
+                "Metal calibration requires a selected device",
+                evidence_stage="metal_device",
+            )
         expected_image_pixels = (
             MAX_INFERENCE_IMAGE_PIXELS
             if kind is InferenceKind.VISION
@@ -2270,7 +2287,8 @@ class InferenceService:
         )
         if prepared.image_pixel_count != expected_image_pixels:
             raise RuntimeQualificationError(
-                "calibration did not exercise its declared image pixel bound"
+                "calibration did not exercise its declared image pixel bound",
+                evidence_stage="projector_image_execution",
             )
         if (
             observation.exit_code != 0
@@ -2280,20 +2298,30 @@ class InferenceService:
             or observation.inherited_streams_retained_after_reap
             or observation.stream_state_unknown
         ):
-            raise RuntimeQualificationError("calibration process did not settle cleanly")
+            raise RuntimeQualificationError(
+                "calibration process did not settle cleanly",
+                evidence_stage="process_observation",
+            )
         if outcome.response.category is not ResponseCategory.VALID_OUTPUT:
             raise RuntimeQualificationError(
-                "calibration response did not satisfy the structured contract"
+                "calibration response did not satisfy the structured contract",
+                evidence_stage="response_contract",
             )
         resource_record = observation.darwin_process_resource
         if not isinstance(resource_record, Mapping) or (
             resource_record.get("status") != "complete"
             or type(resource_record.get("lifetime_max_phys_footprint_bytes")) is not int
         ):
-            raise RuntimeQualificationError("Darwin lifetime footprint is unavailable")
+            raise RuntimeQualificationError(
+                "Darwin lifetime footprint is unavailable",
+                evidence_stage="resource_measurement",
+            )
         process_peak = int(resource_record["lifetime_max_phys_footprint_bytes"])
         if process_peak <= 0:
-            raise RuntimeQualificationError("Darwin lifetime footprint is empty")
+            raise RuntimeQualificationError(
+                "Darwin lifetime footprint is empty",
+                evidence_stage="resource_measurement",
+            )
 
         projector_offload = (
             kind is InferenceKind.VISION
@@ -2303,7 +2331,10 @@ class InferenceService:
         if configuration.coordinate_convention is not None and (
             kind is not InferenceKind.VISION or geometry is None
         ):
-            raise RuntimeQualificationError("Qwen calibration image geometry is missing")
+            raise RuntimeQualificationError(
+                "Qwen calibration image geometry is missing",
+                evidence_stage="projector_metadata",
+            )
         metal = summarize_metal_calibration_diagnostics(
             outcome.stderr_prefix,
             stderr_bytes=observation.stderr_bytes,
@@ -2321,7 +2352,8 @@ class InferenceService:
         if configuration.coordinate_convention is not None:
             if not isinstance(projector_execution, dict):
                 raise RuntimeQualificationError(
-                    "Qwen projector execution evidence is incomplete"
+                    "Qwen projector execution evidence is incomplete",
+                    evidence_stage="projector_image_execution",
                 )
             projector_execution["completed_with_valid_response"] = True
         profile = prepared.admission.profile
@@ -2333,11 +2365,17 @@ class InferenceService:
             or pool.headroom_bytes is None
             or pool.headroom_bytes < _MAC_MEMORY_RESERVE_FLOOR_BYTES
         ):
-            raise RuntimeQualificationError("unified-memory reserve evidence is incomplete")
+            raise RuntimeQualificationError(
+                "unified-memory reserve evidence is incomplete",
+                evidence_stage="memory_reserve",
+            )
         reported_buffer_bytes = int(metal["metal_buffer_bytes"])
         measured_peak = max(process_peak, reported_buffer_bytes)
         if measured_peak > pool.available_bytes:
-            raise RuntimeQualificationError("calibration exceeds reserved unified memory")
+            raise RuntimeQualificationError(
+                "calibration exceeds reserved unified memory",
+                evidence_stage="memory_reserve",
+            )
 
         identity = self._calibration_identity(kind, prepared.invocation.configuration)
         demand_digest = hashlib.sha256(
@@ -2400,7 +2438,10 @@ class InferenceService:
                 or configuration.image_min_tokens is None
                 or configuration.image_max_tokens is None
             ):
-                raise RuntimeQualificationError("Qwen resource bounds are incomplete")
+                raise RuntimeQualificationError(
+                    "Qwen resource bounds are incomplete",
+                    evidence_stage="projector_metadata",
+                )
             resource_evidence.update(
                 {
                     "image_min_tokens": configuration.image_min_tokens,
@@ -2738,13 +2779,26 @@ class InferenceService:
 
         inference_outcome = self._outcome_name(response.category)
         calibration_evidence: dict[str, object] | None = None
+        calibration_evidence_failure_stage: str | None = None
+        calibration_response_category_before_evidence: str | None = None
         # Calibration evidence is built only from a validated successful response.
         if calibration and outcome is not None and inference_outcome == "succeeded":
             try:
                 calibration_evidence = self._calibration_execution_evidence(
                     prepared, outcome, kind
                 )
-            except (RuntimeQualificationError, ValueError, TypeError, KeyError):
+            except (
+                RuntimeQualificationError,
+                ValueError,
+                TypeError,
+                KeyError,
+            ) as evidence_error:
+                calibration_response_category_before_evidence = response.category.value
+                calibration_evidence_failure_stage = (
+                    evidence_error.evidence_stage
+                    if isinstance(evidence_error, RuntimeQualificationError)
+                    else "calibration_execution"
+                )
                 response = ResponseResult(ResponseCategory.RUNTIME_FAILURE)
                 inference_outcome = "runtime_failure"
         if calibration and inference_outcome in {"succeeded", "refused"}:
@@ -2792,6 +2846,18 @@ class InferenceService:
                     else None
                 ),
                 "qualification_receipt": qualification_receipt,
+                **(
+                    {
+                        "calibration_evidence_failure_stage": (
+                            calibration_evidence_failure_stage
+                        ),
+                        "calibration_response_category_before_evidence": (
+                            calibration_response_category_before_evidence
+                        ),
+                    }
+                    if calibration_evidence_failure_stage is not None
+                    else {}
+                ),
                 **(
                     {"calibration_evidence": calibration_evidence}
                     if calibration_evidence is not None

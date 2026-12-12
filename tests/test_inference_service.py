@@ -484,18 +484,30 @@ def _run_inference_enqueue_cli(
     return exit_code, json.loads(output), parsed_evidence_paths, output
 
 
-@pytest.mark.parametrize("kind", [InferenceKind.TEXT, InferenceKind.VISION])
 @pytest.mark.parametrize(
-    "calibration_reply", ["valid", "refusal", "invalid", "pending"]
+    ("kind", "qwen_vision"),
+    [
+        (InferenceKind.TEXT, False),
+        (InferenceKind.VISION, True),
+        (InferenceKind.VISION, False),
+    ],
+)
+@pytest.mark.parametrize(
+    "calibration_reply",
+    ["valid", "refusal", "invalid", "pending", "evidence_failure"],
 )
 def test_calibration_transition_persists_restores_and_executes_with_shared_memory_alias(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys,
     kind: InferenceKind,
+    qwen_vision: bool,
     calibration_reply: str,
 ) -> None:
     """Exercise calibration and ordinary dispatch through durable SQLite state."""
+    if calibration_reply == "evidence_failure" and not qwen_vision:
+        pytest.skip("the injected failure is specific to Qwen image-token evidence")
+
     import sqlite3
     import sys
 
@@ -581,7 +593,7 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
                 "image_max_tokens": 4096,
                 "coordinate_convention": "processed-image-pixels",
             }
-            if kind is InferenceKind.VISION
+            if kind is InferenceKind.VISION and qwen_vision
             else {}
         ),
     )
@@ -608,6 +620,8 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             "from pathlib import Path",
             f"counter = Path({str(counter_path)!r})",
             f"capture_dir = Path({str(raw_capture_directory)!r})",
+            f"evidence_failure = {calibration_reply == 'evidence_failure'!r}",
+            f"qwen_vision = {qwen_vision!r}",
             "previous = int(counter.read_text()) if counter.exists() else 0",
             "counter.write_text(str(previous + 1))",
             f"modes = {list(response_modes)!r}",
@@ -617,11 +631,17 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             "    response = {'status': 'unexpected'}",
             "elif mode == 'refusal':",
             "    response = {'status': 'refused', 'reason': 'Controlled refusal.'}",
-            "elif vision:",
+            "elif vision and qwen_vision:",
             "    response = {'status': 'ok', 'observations': [",
             "        {'label': 'red rectangle', 'normalized_box': [252, 126, 756, 378]},",
             "        {'label': 'blue circle', 'normalized_box': [1008, 504, 1512, 756]},",
             "        {'label': 'green triangle', 'normalized_box': [1764, 882, 2268, 1134]},",
+            "    ]}",
+            "elif vision:",
+            "    response = {'status': 'ok', 'observations': [",
+            "        {'label': 'red rectangle', 'normalized_box': [0.1, 0.1, 0.3, 0.3]},",
+            "        {'label': 'blue circle', 'normalized_box': [0.4, 0.4, 0.6, 0.6]},",
+            "        {'label': 'green triangle', 'normalized_box': [0.7, 0.7, 0.9, 0.9]},",
             "    ]}",
             "else:",
             "    response = {'status': 'ok', 'answer': '7 brass keys; 3 maps.',",
@@ -639,10 +659,27 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             "    'alloc_compute_meta: MTL0 compute buffer size = 2.00 MiB',",
             "]",
             "if vision:",
-            "    diagnostics.append('clip_model_load: CLIP using MTL0 backend')",
-            "    diagnostics.append('clip_model_load: patch_size: 14 n_merge: 2')",
-            "    diagnostics.append('mtmd_helper_eval_image: image_tokens->nx = 90, image_tokens->ny = 45')",
-            "    diagnostics.append('clip_model_load: flash attention is disabled')",
+            "    diagnostics.extend([",
+            "        'clip_model_load: CLIP using MTL0 backend',",
+            "        'clip_model_load: patch_size: 14',",
+            "        'clip_model_load: n_merge: 2',",
+            "        'clip_model_load: flash attention is disabled',",
+            "        'mtmd_helper_eval_chunk_single: encoding image slice...',",
+            "        'mtmd_helper_eval_chunk_single: image slice encoded in 41 ms',",
+            "    ])",
+            "    if evidence_failure and previous == 1:",
+            "        diagnostics.extend([",
+            "            'mtmd_helper_decode_image_chunk: decoding image batch 1/2, n_tokens_batch = 2048',",
+            "            'mtmd_helper_decode_image_chunk: image decoded (batch 1/2) in 82 ms',",
+            "            'mtmd_helper_decode_image_chunk: decoding image batch 2/2, n_tokens_batch = 2002',",
+            "        ])",
+            "    else:",
+            "        diagnostics.extend([",
+            "            'mtmd_helper_decode_image_chunk: decoding image batch 1/2, n_tokens_batch = 2048',",
+            "            'mtmd_helper_decode_image_chunk: image decoded (batch 1/2) in 82 ms',",
+            "            'mtmd_helper_decode_image_chunk: decoding image batch 2/2, n_tokens_batch = 2002',",
+            "            'mtmd_helper_decode_image_chunk: image decoded (batch 2/2) in 79 ms',",
+            "        ])",
             "print('\\n'.join(diagnostics), file=sys.stderr)",
         ]
     ) + "\n"
@@ -839,7 +876,7 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
         )
         assert newer_calibration["status"] == (
             "calibration_failed"
-            if calibration_reply in {"invalid", "refusal"}
+            if calibration_reply in {"invalid", "refusal", "evidence_failure"}
             else "calibration_complete"
         ), newer_calibration.get("execution")
         newer_job_id = str(newer_calibration["job_id"])
@@ -853,9 +890,10 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             "valid": "valid_output",
             "refusal": "refusal",
             "invalid": "schema_rejection",
+            "evidence_failure": "runtime_failure",
         }[calibration_reply]
         assert newer_validation["category"] == expected_newer_category
-        if calibration_reply in {"refusal", "invalid"}:
+        if calibration_reply in {"refusal", "invalid", "evidence_failure"}:
             assert newer_validation["qualification_receipt"] is None
 
         selected = service._store.get_completed_inference_calibration(
@@ -867,6 +905,18 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             assert selected["validation"]["category"] == "valid_output"
         elif calibration_reply == "refusal":
             assert "calibration_evidence" not in newer_validation
+            assert selected is None
+        elif calibration_reply == "evidence_failure":
+            assert "calibration_evidence" not in newer_validation
+            assert newer_validation["calibration_evidence_failure_stage"] == (
+                "projector_image_execution"
+            )
+            assert newer_validation[
+                "calibration_response_category_before_evidence"
+            ] == "valid_output"
+            assert newer_provenance["attempts"][0]["result"]["outcome"] == (
+                "runtime_failure"
+            )
             assert selected is None
         else:
             assert newer_validation["category"] == "schema_rejection"
@@ -974,6 +1024,23 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     assert evidence["resource"]["hardware_fingerprint_sha256"]
     assert "hardware_fingerprint_sha256" not in evidence
     assert evidence["stream"]["category"] == "valid_output"
+    if kind is InferenceKind.VISION and qwen_vision:
+        assert evidence["hardware"]["projector_execution"] == {
+            "backend": "MTL0",
+            "patch_size": 14,
+            "spatial_merge_size": 2,
+            "derived_grid_width": 90,
+            "derived_grid_height": 45,
+            "grid_source": "processed_canvas_and_projector_metadata",
+            "expected_merged_image_tokens": 4050,
+            "observed_image_tokens": 4050,
+            "completed_image_batches": 2,
+            "flash_attention": "disabled",
+            "unsupported_operators_observed": False,
+            "completed_with_valid_response": True,
+        }
+    elif kind is InferenceKind.VISION:
+        assert "projector_execution" not in evidence["hardware"]
     with sqlite3.connect(database_path) as connection:
         result_row = connection.execute(
             "SELECT response_bytes, response_size, response_sha256, result_json "
@@ -1162,7 +1229,7 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
         hashlib.sha256(raw_ordinary_response).hexdigest(),
     )
     assert json.loads(ordinary_row[3]) == expected_result
-    if kind is InferenceKind.VISION:
+    if kind is InferenceKind.VISION and qwen_vision:
         raw_value = json.loads(raw_ordinary_response)
         assert raw_value != expected_result
         assert raw_value["observations"][0]["normalized_box"] == [
@@ -1171,6 +1238,8 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             756,
             378,
         ]
+    elif kind is InferenceKind.VISION:
+        assert json.loads(raw_ordinary_response) == expected_result
     assert persisted_ordinary["execution"]["resource_state"] == "available"
     resource = restarted._store.resource_snapshot()
     assert resource["state"] == "available"
