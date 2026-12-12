@@ -27,7 +27,7 @@ _TRANSITION_SOURCES: dict[str, tuple[str, ...]] = {
     "not_required": ("reserved", "released"),
     "canceled": ("queued", "not_required", "blocked", "denied"),
     "queued": ("reserved", "released"),
-    "released": ("reserved",),
+    "released": ("queued", "reserved"),
     "quarantined": ("reserved",),
 }
 

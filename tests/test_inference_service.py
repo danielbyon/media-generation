@@ -13,12 +13,16 @@ from types import SimpleNamespace
 from PIL import Image
 import pytest
 
+import media_generation.cli as inference_cli_module
 import media_generation.inference_service as inference_service_module
 from media_generation.admission import (
+    CapacityPool,
     build_admission_profile,
+    digest_value,
     parse_admission_policy,
     parse_workload_demand,
 )
+from media_generation.errors import BackendPreparationError
 from media_generation.inference import InferenceKind
 from media_generation.llama_cpp import (
     LlamaCppComponent,
@@ -41,6 +45,7 @@ from test_image_ingest import _png
 
 
 def _configuration(tmp_path: Path, profile) -> LlamaCppConfiguration:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     executable = tmp_path / "mtmd-cli"
     model = tmp_path / "model.gguf"
     projector = tmp_path / "projector.gguf"
@@ -92,6 +97,293 @@ def _admission(
     return profile, demand
 
 
+@pytest.mark.parametrize(
+    ("kind", "demand_bytes"),
+    [
+        (InferenceKind.TEXT, 16 * GIB),
+        (InferenceKind.VISION, 24 * GIB),
+    ],
+)
+def test_mac_admission_uses_the_t02_shared_memory_alias(
+    monkeypatch: pytest.MonkeyPatch,
+    kind: InferenceKind,
+    demand_bytes: int,
+) -> None:
+    monkeypatch.setattr(inference_service_module.sys, "platform", "darwin")
+    profile = SimpleNamespace(
+        topology="unified_shared",
+        shared_pool_ids=("metal:apple:unified_memory",),
+        pools=[
+            SimpleNamespace(
+                id="system_ram",
+                kind="system_ram",
+                total_bytes=128 * GIB,
+                headroom_bytes=8 * GIB,
+                available_bytes=120 * GIB,
+            )
+        ],
+    )
+    demand = SimpleNamespace(
+        memory_status="known",
+        system_ram_bytes=demand_bytes,
+        accelerator_memory_bytes=0,
+        accelerator_pool_id=None,
+    )
+
+    assert InferenceService._mac_inference_admission_reason(
+        profile, demand, kind
+    ) is None
+
+
+def test_mac_unified_memory_pool_accepts_an_explicit_unified_pool() -> None:
+    pool = SimpleNamespace(
+        id=inference_service_module.UNIFIED_POOL_NAME,
+        kind=inference_service_module.UNIFIED_POOL_KIND,
+    )
+    profile = SimpleNamespace(pools=(pool,))
+
+    assert inference_service_module._mac_unified_memory_pool(profile) is pool
+
+
+def test_mac_unified_memory_pool_rejects_ambiguous_explicit_pools() -> None:
+    pool = SimpleNamespace(
+        id=inference_service_module.UNIFIED_POOL_NAME,
+        kind=inference_service_module.UNIFIED_POOL_KIND,
+    )
+    profile = SimpleNamespace(pools=(pool, pool))
+
+    assert inference_service_module._mac_unified_memory_pool(profile) is None
+
+
+@pytest.mark.parametrize(
+    ("topology", "shared_pool_ids"),
+    [
+        ("discrete", ("metal:apple:unified_memory",)),
+        (
+            "unified_shared",
+            (
+                "metal:apple:unified_memory",
+                "other:apple:unified_memory",
+            ),
+        ),
+    ],
+)
+def test_mac_unified_memory_pool_rejects_unusable_aliases(
+    topology: str,
+    shared_pool_ids: tuple[str, ...],
+) -> None:
+    profile = SimpleNamespace(
+        topology=topology,
+        shared_pool_ids=shared_pool_ids,
+        pools=(SimpleNamespace(id="system_ram", kind="system_ram"),),
+    )
+
+    assert inference_service_module._mac_unified_memory_pool(profile) is None
+
+
+@pytest.mark.parametrize("kind", (InferenceKind.TEXT, InferenceKind.VISION))
+def test_calibration_marker_returns_the_bound_identity(
+    kind: InferenceKind,
+) -> None:
+    candidate_sha256 = "a" * 64
+    configuration_sha256 = "b" * 64
+    document = {
+        "_calibration": {
+            "version": 1,
+            "kind": kind.value,
+            "candidate_sha256": candidate_sha256,
+            "configuration_sha256": configuration_sha256,
+        }
+    }
+
+    assert inference_service_module._calibration_marker(document) == {
+        "kind": kind.value,
+        "candidate_sha256": candidate_sha256,
+        "configuration_sha256": configuration_sha256,
+    }
+    assert inference_service_module._calibration_marker({"prompt": "private"}) is None
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        None,
+        {"version": 1},
+        {
+            "version": True,
+            "kind": "text",
+            "candidate_sha256": "a" * 64,
+            "configuration_sha256": "b" * 64,
+        },
+        {
+            "version": 1,
+            "kind": "scoring",
+            "candidate_sha256": "a" * 64,
+            "configuration_sha256": "b" * 64,
+        },
+        {
+            "version": 1,
+            "kind": "text",
+            "candidate_sha256": "g" * 64,
+            "configuration_sha256": "b" * 64,
+        },
+        {
+            "version": 1,
+            "kind": "text",
+            "candidate_sha256": "a" * 64,
+            "configuration_sha256": "b" * 63,
+        },
+    ],
+    ids=("not-a-mapping", "invalid-shape", "boolean-version", "unknown-kind", "bad-hex", "short-digest"),
+)
+def test_calibration_marker_rejects_invalid_identity(marker: object) -> None:
+    with pytest.raises(_PreflightBlocked, match="calibration_marker_invalid"):
+        inference_service_module._calibration_marker({"_calibration": marker})
+
+
+def test_mac_cache_path_changes_calibration_configuration_identity(
+    tmp_path: Path,
+) -> None:
+    profile, _ = _admission(InferenceKind.TEXT)
+    configuration = replace(
+        _configuration(tmp_path, profile),
+        metal_device="MTL0",
+    )
+    candidate_path = tmp_path / "candidate.json"
+    candidate_path.write_text("{}", encoding="utf-8")
+    service = InferenceService(
+        database_path=tmp_path / "qualification.sqlite3",
+        output_directory=tmp_path / "outputs",
+        configuration=configuration,
+        candidate_declaration_path=candidate_path,
+    )
+
+    with private_workspace(tmp_path) as workspace:
+        prepared = prepare_invocation(
+            configuration,
+            LlamaCppRequest(InferenceKind.TEXT, "Return a short answer."),
+            workspace=workspace,
+        )
+
+    effective_configuration = prepared.configuration
+    assert effective_configuration["runtime"]["cache_directory"] == ".llama-cache"
+    previous_configuration = dict(effective_configuration)
+    previous_runtime = dict(effective_configuration["runtime"])
+    previous_runtime.pop("cache_directory")
+    previous_configuration["runtime"] = previous_runtime
+
+    previous_identity = service._calibration_identity(
+        InferenceKind.TEXT, previous_configuration
+    )
+    current_identity = service._calibration_identity(
+        InferenceKind.TEXT, effective_configuration
+    )
+
+    assert current_identity["candidate_sha256"] == previous_identity["candidate_sha256"]
+    assert (
+        current_identity["configuration_sha256"]
+        != previous_identity["configuration_sha256"]
+    )
+
+
+def test_runtime_qualification_restores_with_the_t02_shared_memory_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile, demand = _admission(InferenceKind.TEXT)
+    profile = replace(
+        profile,
+        topology="unified_shared",
+        pools=(
+            CapacityPool(
+                id="system_ram",
+                kind="system_ram",
+                total_bytes=128 * GIB,
+                headroom_bytes=8 * GIB,
+                available_bytes=120 * GIB,
+            ),
+        ),
+        shared_pool_ids=("metal:apple:unified_memory",),
+    )
+    configuration = replace(
+        _configuration(tmp_path, profile), metal_device="MTL0"
+    )
+    workspace = tmp_path / "runtime-qualification-workspace"
+    workspace.mkdir(mode=0o700)
+    request = LlamaCppRequest(InferenceKind.TEXT, "A deterministic qualification fixture.")
+    with private_workspace(workspace) as invocation_workspace:
+        prepared = prepare_invocation(
+            configuration, request, workspace=invocation_workspace
+        )
+        qualification = _qualification(configuration, prepared)
+    deferred_qualification = replace(
+        qualification,
+        response_stream=None,
+        hardware=None,
+        resources=None,
+    )
+    candidate = tmp_path / "candidate.json"
+    candidate.write_text("synthetic candidate declaration", encoding="utf-8")
+    service = InferenceService(
+        database_path=tmp_path / "runtime-qualification.sqlite3",
+        output_directory=tmp_path / "runtime-qualification-output",
+        configuration=configuration,
+        runtime_qualification={InferenceKind.TEXT: deferred_qualification},
+        candidate_declaration_path=candidate,
+        admission_profile=profile,
+        workload_demand={InferenceKind.TEXT: demand},
+    )
+    configuration_mapping = {"runtime": "pinned"}
+    identity = service._calibration_identity(
+        InferenceKind.TEXT, configuration_mapping
+    )
+    evidence = {
+        "version": None,
+        "kind": None,
+        "candidate_sha256": identity["candidate_sha256"],
+        "configuration_sha256": identity["configuration_sha256"],
+        "process_observation_sha256": None,
+        "stream_evidence_sha256": None,
+        "hardware_evidence_sha256": None,
+        "resource_evidence_sha256": None,
+        "stream": None,
+        "hardware": None,
+        "resource": None,
+        "response_size": None,
+        "response_sha256": None,
+        "process_lifetime_max_phys_footprint_bytes": None,
+        "runtime_metal_buffer_bytes": None,
+        "measured_peak_bytes": None,
+        "available_memory_bytes": None,
+        "memory_pool_total_bytes": None,
+        "memory_reserve_bytes": None,
+        "max_tokens": None,
+        "context_tokens": None,
+        "max_image_pixels": None,
+        "measured_image_pixels": None,
+        "metal": None,
+    }
+    calibration = {
+        "configuration": configuration_mapping,
+        "observation": {},
+        "validation": {
+            "category": "valid_output",
+            "repair_eligible": False,
+            "calibration_evidence": evidence,
+        },
+    }
+    monkeypatch.setattr(
+        service._store,
+        "get_completed_inference_calibration",
+        lambda **_kwargs: calibration,
+    )
+
+    with pytest.raises(_PreflightBlocked, match="calibration_footprint_missing"):
+        service._runtime_qualification_for(
+            InferenceKind.TEXT, configuration_mapping
+        )
+
+
 def _runtime_qualification(tmp_path: Path, kind: InferenceKind, profile):
     configuration = _configuration(tmp_path, profile)
     workspace = tmp_path / f"{kind.value}-qualification-workspace"
@@ -103,6 +395,857 @@ def _runtime_qualification(tmp_path: Path, kind: InferenceKind, profile):
         )
         qualification = _qualification(configuration, prepared)
     return configuration, qualification
+
+
+def _run_inference_enqueue_cli(
+    *,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+    database_path: Path,
+    output_directory: Path,
+    request: LlamaCppRequest,
+    configuration: LlamaCppConfiguration,
+    qualification,
+    admission_profile,
+    workload_demand,
+    idempotency_key: str,
+    vision_configuration: LlamaCppConfiguration | None = None,
+    candidate_path: Path | None = None,
+    trusted_evidence_path: Path | None = None,
+    trusted_evidence=(),
+):
+    request_file = database_path.parent / f"{idempotency_key}-request.json"
+    request_document = {"kind": request.kind.value, "prompt": request.prompt}
+    if request.image_path is not None:
+        request_document["image_path"] = str(request.image_path)
+    request_file.write_text(json.dumps(request_document), encoding="utf-8")
+
+    monkeypatch.setattr(
+        inference_cli_module,
+        "_load_llama_cpp_configuration",
+        lambda path: (
+            vision_configuration
+            if path.name == "vision-runtime.json" and vision_configuration is not None
+            else configuration
+        ),
+    )
+    monkeypatch.setattr(
+        inference_cli_module,
+        "_load_runtime_qualifications",
+        lambda _path: {request.kind: qualification},
+    )
+    monkeypatch.setattr(
+        inference_cli_module,
+        "load_admission_profile",
+        lambda *_paths: admission_profile,
+    )
+    monkeypatch.setattr(
+        inference_cli_module,
+        "_load_inference_workload_demands",
+        lambda _path: {request.kind: workload_demand},
+    )
+    parsed_evidence_paths: list[Path] = []
+
+    def parse_test_trusted_evidence(path: Path):
+        parsed_evidence_paths.append(path)
+        return tuple(trusted_evidence)
+
+    monkeypatch.setattr(
+        inference_cli_module, "parse_trusted_evidence", parse_test_trusted_evidence
+    )
+
+    arguments = [
+        "inference", "enqueue",
+        "--db", str(database_path),
+        "--output-dir", str(output_directory),
+        "--idempotency-key", idempotency_key,
+        "--request-file", str(request_file),
+        "--runtime-config", str(database_path.parent / "runtime.json"),
+        "--runtime-qualification", str(database_path.parent / "qualification.json"),
+        "--inventory-report", str(database_path.parent / "inventory.json"),
+        "--admission-policy", str(database_path.parent / "policy.json"),
+        "--workload-demands", str(database_path.parent / "demands.json"),
+    ]
+    if request.kind is InferenceKind.VISION and vision_configuration is not None:
+        arguments.extend(
+            ["--vision-runtime-config", str(database_path.parent / "vision-runtime.json")]
+        )
+    if candidate_path is not None:
+        assert trusted_evidence_path is not None
+        if request.kind is InferenceKind.VISION and vision_configuration is not None:
+            arguments.extend(["--vision-candidate", str(candidate_path)])
+            arguments.extend(["--vision-trusted-evidence", str(trusted_evidence_path)])
+        else:
+            arguments.extend(["--candidate", str(candidate_path)])
+            arguments.extend(["--trusted-evidence", str(trusted_evidence_path)])
+
+    exit_code = inference_cli_module.main(arguments)
+    output = capsys.readouterr().out
+    return exit_code, json.loads(output), parsed_evidence_paths, output
+
+
+@pytest.mark.parametrize(
+    ("kind", "qwen_vision"),
+    [
+        (InferenceKind.TEXT, False),
+        (InferenceKind.VISION, True),
+        (InferenceKind.VISION, False),
+    ],
+)
+@pytest.mark.parametrize(
+    "calibration_reply",
+    ["valid", "refusal", "invalid", "pending", "evidence_failure"],
+)
+def test_calibration_transition_persists_restores_and_executes_with_shared_memory_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+    kind: InferenceKind,
+    qwen_vision: bool,
+    calibration_reply: str,
+) -> None:
+    """Exercise calibration and ordinary dispatch through durable SQLite state."""
+    if calibration_reply == "evidence_failure" and not qwen_vision:
+        pytest.skip("the injected failure is specific to Qwen image-token evidence")
+
+    import sqlite3
+    import sys
+
+    from media_generation.darwin import DarwinProcessFootprint
+    from media_generation.supervisor import ProcessSupervisor
+
+    demand_bytes = (16 if kind is InferenceKind.TEXT else 64) * GIB
+    profile, _ = _admission(kind, inventory_mode="local")
+    profile = replace(
+        profile,
+        topology="unified_shared",
+        pools=(
+            CapacityPool(
+                id="system_ram",
+                kind="system_ram",
+                total_bytes=128 * GIB,
+                headroom_bytes=8 * GIB,
+                available_bytes=120 * GIB,
+            ),
+        ),
+        shared_pool_ids=("metal:apple:unified_memory",),
+    )
+    profile_digest_material = profile.to_dict()
+    profile_digest_material.pop("fingerprint")
+    profile = replace(profile, fingerprint=digest_value(profile_digest_material))
+    demand_payload = workload_demand(
+        kind=kind.value,
+        system_ram_bytes=demand_bytes,
+        accelerator_memory_bytes=0,
+    )
+    context_tokens = 8192 if qwen_vision else 4096
+    demand_payload["context"] = {"status": "known", "tokens": context_tokens}
+    demand = parse_workload_demand(demand_payload)
+
+    image_path = None
+    if kind is InferenceKind.VISION:
+        image_path = tmp_path / "calibration-image.png"
+        Image.new("RGB", (4096, 2048), color="white").save(image_path)
+        prompt = "Identify the red rectangle, blue circle, and green triangle."
+    else:
+        prompt = (
+            "The cedar box contains 7 brass keys. The blue folder contains 3 maps. "
+            "Return the count for each item and include evidence_spans copied exactly "
+            "from these sentences."
+        )
+    request = LlamaCppRequest(kind, prompt, image_path)
+    expected_result = (
+        {
+            "status": "ok",
+            "observations": [
+                {
+                    "label": "red rectangle",
+                    "normalized_box": [0.1, 0.1, 0.3, 0.3],
+                },
+                {
+                    "label": "blue circle",
+                    "normalized_box": [0.4, 0.4, 0.6, 0.6],
+                },
+                {
+                    "label": "green triangle",
+                    "normalized_box": [0.7, 0.7, 0.9, 0.9],
+                },
+            ],
+        }
+        if kind is InferenceKind.VISION
+        else {
+            "status": "ok",
+            "answer": "7 brass keys; 3 maps.",
+            "evidence_spans": [
+                "The cedar box contains 7 brass keys.",
+                "The blue folder contains 3 maps.",
+            ],
+        }
+    )
+    configuration = replace(
+        _configuration(tmp_path / f"{kind.value}-runtime", profile),
+        metal_device="MTL0",
+        max_tokens=512,
+        context_tokens=context_tokens,
+        **(
+            {
+                "image_min_tokens": 1024,
+                "image_max_tokens": 4096,
+                "coordinate_convention": "processed-image-pixels",
+            }
+            if kind is InferenceKind.VISION and qwen_vision
+            else {}
+        ),
+    )
+    default_configuration = (
+        _configuration(tmp_path / "text-fallback-runtime", profile)
+        if kind is InferenceKind.VISION
+        else configuration
+    )
+
+    counter_path = tmp_path / "controlled-runtime-count.txt"
+    raw_capture_directory = tmp_path / "raw-responses"
+    raw_capture_directory.mkdir()
+    second_reply = (
+        calibration_reply
+        if calibration_reply in {"valid", "refusal", "invalid"}
+        else "valid"
+    )
+    response_modes = ("valid", second_reply, "valid")
+    runtime_script = "\n".join(
+        [
+            f"#!{sys.executable}",
+            "import json",
+            "import sys",
+            "from pathlib import Path",
+            f"counter = Path({str(counter_path)!r})",
+            f"capture_dir = Path({str(raw_capture_directory)!r})",
+            f"evidence_failure = {calibration_reply == 'evidence_failure'!r}",
+            f"qwen_vision = {qwen_vision!r}",
+            "previous = int(counter.read_text()) if counter.exists() else 0",
+            "counter.write_text(str(previous + 1))",
+            f"modes = {list(response_modes)!r}",
+            "mode = modes[previous] if previous < len(modes) else 'valid'",
+            "vision = '--image' in sys.argv",
+            "if mode == 'invalid':",
+            "    response = {'status': 'unexpected'}",
+            "elif mode == 'refusal':",
+            "    response = {'status': 'refused', 'reason': 'Controlled refusal.'}",
+            "elif vision and qwen_vision:",
+            "    response = {'status': 'ok', 'observations': [",
+            "        {'label': 'red rectangle', 'normalized_box': [252, 126, 756, 378]},",
+            "        {'label': 'blue circle', 'normalized_box': [1008, 504, 1512, 756]},",
+            "        {'label': 'green triangle', 'normalized_box': [1764, 882, 2268, 1134]},",
+            "    ]}",
+            "elif vision:",
+            "    response = {'status': 'ok', 'observations': [",
+            "        {'label': 'red rectangle', 'normalized_box': [0.1, 0.1, 0.3, 0.3]},",
+            "        {'label': 'blue circle', 'normalized_box': [0.4, 0.4, 0.6, 0.6]},",
+            "        {'label': 'green triangle', 'normalized_box': [0.7, 0.7, 0.9, 0.9]},",
+            "    ]}",
+            "else:",
+            "    response = {'status': 'ok', 'answer': '7 brass keys; 3 maps.',",
+            "        'evidence_spans': ['The cedar box contains 7 brass keys.',",
+            "        'The blue folder contains 3 maps.']}",
+            "raw_response = json.dumps(response, separators=(',', ':')).encode('utf-8') + b'\\n'",
+            "capture_dir.joinpath(f'response-{previous + 1}.bin').write_bytes(raw_response)",
+            "sys.stdout.buffer.write(raw_response)",
+            "sys.stdout.buffer.flush()",
+            "diagnostics = [",
+            "    'llama_model_load: using device MTL0 (Apple GPU) (0)',",
+            "    'llm_load_tensors: offloaded 27/27 layers to GPU',",
+            "    'llm_load_tensors: MTL0 model buffer size = 50.00 MiB',",
+            "    'llama_kv_cache_init: MTL0 KV buffer size = 4.00 MiB',",
+            "    'alloc_compute_meta: MTL0 compute buffer size = 2.00 MiB',",
+            "]",
+            "if vision:",
+            "    diagnostics.extend([",
+            "        'clip_model_load: CLIP using MTL0 backend',",
+            "        'clip_model_load: patch_size: 14',",
+            "        'clip_model_load: n_merge: 2',",
+            "        'clip_model_load: flash attention is disabled',",
+            "        'mtmd_helper_eval_chunk_single: encoding image slice...',",
+            "        'mtmd_helper_eval_chunk_single: image slice encoded in 41 ms',",
+            "    ])",
+            "    if evidence_failure and previous == 1:",
+            "        diagnostics.extend([",
+            "            'mtmd_helper_decode_image_chunk: decoding image batch 1/2, n_tokens_batch = 2048',",
+            "            'mtmd_helper_decode_image_chunk: image decoded (batch 1/2) in 82 ms',",
+            "            'mtmd_helper_decode_image_chunk: decoding image batch 2/2, n_tokens_batch = 2002',",
+            "        ])",
+            "    else:",
+            "        diagnostics.extend([",
+            "            'mtmd_helper_decode_image_chunk: decoding image batch 1/2, n_tokens_batch = 2048',",
+            "            'mtmd_helper_decode_image_chunk: image decoded (batch 1/2) in 82 ms',",
+            "            'mtmd_helper_decode_image_chunk: decoding image batch 2/2, n_tokens_batch = 2002',",
+            "            'mtmd_helper_decode_image_chunk: image decoded (batch 2/2) in 79 ms',",
+            "        ])",
+            "print('\\n'.join(diagnostics), file=sys.stderr)",
+        ]
+    ) + "\n"
+    configuration.executable_path.write_text(runtime_script, encoding="utf-8")
+    configuration.executable_path.chmod(0o700)
+
+    def declared_file(path: Path):
+        return SimpleNamespace(
+            resolved_path=lambda _roots, value=path: value,
+            size_bytes=path.stat().st_size,
+            sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        )
+
+    declaration = SimpleNamespace(
+        engine=SimpleNamespace(
+            id="llama.cpp",
+            version="b9000",
+            executable=declared_file(configuration.executable_path),
+        ),
+        components=[
+            SimpleNamespace(
+                role=(
+                    "projector"
+                    if component.role == "vision_encoder"
+                    else component.role
+                ),
+                artifact=declared_file(component.path),
+            )
+            for component in (
+                configuration.model_component,
+                configuration.projector_component,
+            )
+        ],
+        root_index={},
+    )
+    candidate = tmp_path / "candidate.json"
+    candidate.write_text("controlled candidate declaration", encoding="utf-8")
+    trusted_evidence_path = tmp_path / "trusted-evidence.json"
+    trusted_evidence_path.write_text("controlled trusted evidence", encoding="utf-8")
+    monkeypatch.setattr(
+        inference_service_module,
+        "sys",
+        SimpleNamespace(platform="darwin"),
+    )
+    monkeypatch.setattr(inference_service_module, "parse_candidate", lambda _path: declaration)
+    monkeypatch.setattr(
+        inference_service_module,
+        "verify_candidate",
+        lambda *_args, **_kwargs: {
+            "status": "ready",
+            "evidence": {"independent_evidence_authority": "ready"},
+        },
+    )
+    monkeypatch.setattr(
+        inference_service_module,
+        "DarwinProcessFootprint",
+        lambda: DarwinProcessFootprint(query=lambda _pid: GIB),
+    )
+    monkeypatch.setattr(ProcessSupervisor, "_wait_group_empty", lambda _self, _pid: True)
+
+    class ControlledMetalAttempt:
+        def __init__(self, authority_stop) -> None:
+            self._authority_stop = authority_stop
+
+        def start(self, *, expected_memory_bytes: int) -> None:
+            assert expected_memory_bytes == 128 * GIB
+            assert self._authority_stop() is None
+
+        def stop_reason(self):
+            return self._authority_stop()
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        inference_service_module, "MetalAttempt", ControlledMetalAttempt
+    )
+
+    with private_workspace(tmp_path) as workspace:
+        prepared = prepare_invocation(configuration, request, workspace=workspace)
+        full_qualification = _qualification(configuration, prepared)
+    full_qualification = replace(
+        full_qualification,
+        build=replace(full_qualification.build, metal_enabled=True),
+    )
+    static_qualification = replace(
+        full_qualification,
+        response_stream=None,
+        hardware=None,
+        resources=None,
+    )
+
+    database_path = tmp_path / "calibration-transition.sqlite3"
+    output_directory = tmp_path / "calibration-output"
+    service = InferenceService(
+        database_path=database_path,
+        output_directory=output_directory,
+        configuration=default_configuration,
+        configurations_by_kind={kind: configuration},
+        runtime_qualification={kind: static_qualification},
+        candidate_declarations_by_kind={kind: candidate},
+        candidate_trusted_evidence_by_kind={kind: ()},
+        admission_profile=profile,
+        workload_demand={kind: demand},
+    )
+    refused_authorization = service.calibrate(
+        f"{kind.value}-unauthorized",
+        request,
+        confirmation="not the challenge confirmation",
+        deadline_seconds=45,
+    )
+    assert refused_authorization == {
+        "status": "preflight_blocked",
+        "reason": "calibration_not_authorized",
+    }
+    assert not counter_path.exists()
+
+    first_key = f"{kind.value}-calibration-first"
+    first_challenge = service.calibration_challenge(
+        request, idempotency_key=first_key, deadline_seconds=45
+    )
+    assert first_challenge["status"] == "confirmation_required"
+    first_calibration = service.calibrate(
+        first_key,
+        request,
+        confirmation=str(first_challenge["confirmation"]),
+        deadline_seconds=45,
+    )
+    assert first_calibration["status"] == "calibration_complete"
+    first_job_id = str(first_calibration["job_id"])
+    first_provenance = service.provenance(first_job_id)
+    assert first_provenance["attempts"][0]["result"]["validation"]["category"] == (
+        "valid_output"
+    )
+
+    identity = service._calibration_identity(kind, prepared.configuration)
+    first_persisted = service._store.get_completed_inference_calibration(
+        adapter_id=inference_service_module.LLAMA_CPP_ADAPTER_ID,
+        identity=identity,
+    )
+    assert first_persisted is not None
+    assert first_persisted["job_id"] == first_job_id
+
+    newer_key = f"{kind.value}-calibration-newer"
+    wrong_key_confirmation = service.calibrate(
+        newer_key,
+        request,
+        confirmation=str(first_challenge["confirmation"]),
+        deadline_seconds=45,
+    )
+    assert wrong_key_confirmation == {
+        "status": "preflight_blocked",
+        "reason": "calibration_not_authorized",
+    }
+    assert counter_path.read_text(encoding="utf-8") == "1"
+
+    newer_challenge = service.calibration_challenge(
+        request, idempotency_key=newer_key, deadline_seconds=45
+    )
+    assert newer_challenge["workload_sha256"] == first_challenge["workload_sha256"]
+    assert newer_challenge["confirmation"] != first_challenge["confirmation"]
+    if calibration_reply == "pending":
+        newer_calibration = service._enqueue_calibration(
+            newer_key,
+            request,
+            confirmation=str(newer_challenge["confirmation"]),
+            deadline_seconds=45,
+        )
+        assert newer_calibration["status"] == "queued"
+        assert newer_calibration["max_attempts"] == 1
+        newer_job_id = str(newer_calibration["job_id"])
+        assert service.provenance(newer_job_id)["attempts"] == []
+        assert counter_path.read_text(encoding="utf-8") == "1"
+        assert service._store.get_completed_inference_calibration(
+            adapter_id=inference_service_module.LLAMA_CPP_ADAPTER_ID,
+            identity=identity,
+        ) is None
+        pending_qualification = service._runtime_qualification_for(
+            kind, first_persisted["configuration"]
+        )
+        assert pending_qualification is not None
+        assert pending_qualification.response_stream is None
+        assert service.cancel(newer_job_id)["status"] == "acknowledged"
+        assert service._store.get_completed_inference_calibration(
+            adapter_id=inference_service_module.LLAMA_CPP_ADAPTER_ID,
+            identity=identity,
+        ) is None
+    else:
+        newer_calibration = service.calibrate(
+            newer_key,
+            request,
+            confirmation=str(newer_challenge["confirmation"]),
+            deadline_seconds=45,
+        )
+        assert newer_calibration["status"] == (
+            "calibration_failed"
+            if calibration_reply in {"invalid", "refusal", "evidence_failure"}
+            else "calibration_complete"
+        ), newer_calibration.get("execution")
+        newer_job_id = str(newer_calibration["job_id"])
+        newer_provenance = service.provenance(newer_job_id)
+        if calibration_reply == "refusal":
+            refusal_result = newer_provenance["attempts"][0]["result"]
+            assert refusal_result["validation"]["category"] == "refusal"
+            assert newer_provenance["execution"]["resource_state"] == "available"
+        newer_validation = newer_provenance["attempts"][0]["result"]["validation"]
+        expected_newer_category = {
+            "valid": "valid_output",
+            "refusal": "refusal",
+            "invalid": "schema_rejection",
+            "evidence_failure": "runtime_failure",
+        }[calibration_reply]
+        assert newer_validation["category"] == expected_newer_category
+        if calibration_reply in {"refusal", "invalid", "evidence_failure"}:
+            assert newer_validation["qualification_receipt"] is None
+
+        selected = service._store.get_completed_inference_calibration(
+            adapter_id=inference_service_module.LLAMA_CPP_ADAPTER_ID,
+            identity=identity,
+        )
+        if calibration_reply == "valid":
+            assert selected is not None and selected["job_id"] == newer_job_id
+            assert selected["validation"]["category"] == "valid_output"
+        elif calibration_reply == "refusal":
+            assert "calibration_evidence" not in newer_validation
+            assert selected is None
+        elif calibration_reply == "evidence_failure":
+            assert "calibration_evidence" not in newer_validation
+            assert newer_validation["calibration_evidence_failure_stage"] == (
+                "projector_image_execution"
+            )
+            assert newer_validation[
+                "calibration_response_category_before_evidence"
+            ] == "valid_output"
+            assert newer_provenance["attempts"][0]["result"]["outcome"] == (
+                "runtime_failure"
+            )
+            assert selected is None
+        else:
+            assert newer_validation["category"] == "schema_rejection"
+            assert "calibration_evidence" not in newer_validation
+            assert selected is None
+
+        if calibration_reply != "valid":
+            blocked_service = InferenceService(
+                database_path=database_path,
+                output_directory=output_directory,
+                configuration=default_configuration,
+                configurations_by_kind={kind: configuration},
+                runtime_qualification={kind: static_qualification},
+                candidate_declarations_by_kind={kind: candidate},
+                candidate_trusted_evidence_by_kind={kind: ()},
+                admission_profile=profile,
+                workload_demand={kind: demand},
+            )
+            unqualified = blocked_service._runtime_qualification_for(
+                kind, first_persisted["configuration"]
+            )
+            assert unqualified is not None
+            assert unqualified.response_stream is None
+            blocked = blocked_service.enqueue(
+                f"{kind.value}-ordinary-before-requalification",
+                request,
+                deadline_seconds=45,
+            )
+            assert blocked["status"] != "queued"
+            assert counter_path.read_text(encoding="utf-8") == (
+                "2" if calibration_reply != "pending" else "1"
+            )
+            if calibration_reply == "refusal":
+                return
+
+    if calibration_reply == "valid":
+        final_key = newer_key
+        final_challenge = newer_challenge
+        final_job_id = newer_job_id
+        calibration_attempt_count = 2
+    else:
+        final_key = f"{kind.value}-calibration-after-{calibration_reply}"
+        final_challenge = service.calibration_challenge(
+            request, idempotency_key=final_key, deadline_seconds=45
+        )
+        assert final_challenge["status"] == "confirmation_required"
+        recovery = service.calibrate(
+            final_key,
+            request,
+            confirmation=str(final_challenge["confirmation"]),
+            deadline_seconds=45,
+        )
+        assert recovery["status"] == "calibration_complete"
+        final_job_id = str(recovery["job_id"])
+        recovery_validation = service.provenance(final_job_id)["attempts"][0][
+            "result"
+        ]["validation"]
+        assert recovery_validation["category"] == "valid_output"
+        calibration_attempt_count = 2 if calibration_reply == "pending" else 3
+
+    assert counter_path.read_text(encoding="utf-8") == str(calibration_attempt_count)
+    replayed = service.calibrate(
+        final_key,
+        request,
+        confirmation=str(final_challenge["confirmation"]),
+        deadline_seconds=45,
+    )
+    assert replayed["job_id"] == final_job_id
+    assert replayed["status"] == "succeeded"
+    assert replayed["created"] is False
+    assert counter_path.read_text(encoding="utf-8") == str(calibration_attempt_count)
+    assert len(service.provenance(final_job_id)["attempts"]) == 1
+
+    conflicting_request = LlamaCppRequest(
+        kind, request.prompt + " Keep each requested item separate.", image_path
+    )
+    conflicting_challenge = service.calibration_challenge(
+        conflicting_request, idempotency_key=final_key, deadline_seconds=45
+    )
+    conflict = service.calibrate(
+        final_key,
+        conflicting_request,
+        confirmation=str(conflicting_challenge["confirmation"]),
+        deadline_seconds=45,
+    )
+    assert conflict == {
+        "status": "preflight_blocked",
+        "reason": "idempotency_conflict",
+    }
+    assert counter_path.read_text(encoding="utf-8") == str(calibration_attempt_count)
+
+    persisted = service._store.get_completed_inference_calibration(
+        adapter_id=inference_service_module.LLAMA_CPP_ADAPTER_ID,
+        identity=identity,
+    )
+    assert persisted is not None and persisted["job_id"] == final_job_id
+    evidence = persisted["validation"]["calibration_evidence"]
+    raw_calibration_response = (
+        raw_capture_directory / f"response-{calibration_attempt_count}.bin"
+    ).read_bytes()
+    assert evidence["response_size"] == len(raw_calibration_response)
+    assert evidence["response_sha256"] == hashlib.sha256(
+        raw_calibration_response
+    ).hexdigest()
+    assert evidence["resource"]["hardware_fingerprint_sha256"]
+    assert "hardware_fingerprint_sha256" not in evidence
+    assert evidence["stream"]["category"] == "valid_output"
+    if kind is InferenceKind.VISION and qwen_vision:
+        assert evidence["hardware"]["projector_execution"] == {
+            "backend": "MTL0",
+            "patch_size": 14,
+            "spatial_merge_size": 2,
+            "derived_grid_width": 90,
+            "derived_grid_height": 45,
+            "grid_source": "processed_canvas_and_projector_metadata",
+            "expected_merged_image_tokens": 4050,
+            "observed_image_tokens": 4050,
+            "completed_image_batches": 2,
+            "flash_attention": "disabled",
+            "unsupported_operators_observed": False,
+            "completed_with_valid_response": True,
+        }
+    elif kind is InferenceKind.VISION:
+        assert "projector_execution" not in evidence["hardware"]
+    with sqlite3.connect(database_path) as connection:
+        result_row = connection.execute(
+            "SELECT response_bytes, response_size, response_sha256, result_json "
+            "FROM inference_attempt_results "
+            "WHERE job_id=?",
+            (final_job_id,),
+        ).fetchone()
+    assert result_row == (
+        b"",
+        len(raw_calibration_response),
+        hashlib.sha256(raw_calibration_response).hexdigest(),
+        None,
+    )
+
+    restarted = InferenceService(
+        database_path=database_path,
+        output_directory=output_directory,
+        configuration=default_configuration,
+        configurations_by_kind={kind: configuration},
+        runtime_qualification={kind: static_qualification},
+        candidate_declarations_by_kind={kind: candidate},
+        candidate_trusted_evidence_by_kind={kind: ()},
+        admission_profile=profile,
+        workload_demand={kind: demand},
+    )
+
+    corrupted_evidence = dict(persisted["validation"]["calibration_evidence"])
+    corrupted_evidence["candidate_sha256"] = "f" * 64
+    corrupted_validation = dict(persisted["validation"])
+    corrupted_validation["calibration_evidence"] = corrupted_evidence
+    corrupted_calibration = dict(persisted)
+    corrupted_calibration["validation"] = corrupted_validation
+    with monkeypatch.context() as evidence_override:
+        evidence_override.setattr(
+            restarted._store,
+            "get_completed_inference_calibration",
+            lambda **_kwargs: corrupted_calibration,
+        )
+        with pytest.raises(
+            _PreflightBlocked, match="calibration_evidence_identity_invalid"
+        ):
+            restarted._runtime_qualification_for(kind, persisted["configuration"])
+
+    restored = restarted._runtime_qualification_for(kind, persisted["configuration"])
+    assert restored is not None
+    assert restored.response_stream is not None
+    assert restored.hardware is not None
+    assert restored.resources is not None
+
+    missing_code, missing_candidate, _, missing_output = _run_inference_enqueue_cli(
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+        database_path=database_path,
+        output_directory=output_directory,
+        request=request,
+        configuration=default_configuration,
+        vision_configuration=(
+            configuration if kind is InferenceKind.VISION else None
+        ),
+        qualification=static_qualification,
+        admission_profile=profile,
+        workload_demand=demand,
+        idempotency_key=f"{kind.value}-ordinary-missing-candidate",
+    )
+    assert missing_code == 1
+    assert missing_candidate == {
+        "status": "preflight_blocked",
+        "reason": (
+            "vision_candidate_evidence_inputs_incomplete"
+            if kind is InferenceKind.VISION
+            else "candidate_missing"
+        ),
+    }
+    assert str(tmp_path) not in missing_output
+
+    incompatible_candidate_path = tmp_path / "incompatible-candidate.json"
+    incompatible_candidate_path.write_text(
+        "different controlled candidate declaration", encoding="utf-8"
+    )
+    incompatible_code, incompatible_candidate, parsed_evidence, incompatible_output = (
+        _run_inference_enqueue_cli(
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+            database_path=database_path,
+            output_directory=output_directory,
+            request=request,
+            configuration=default_configuration,
+            vision_configuration=(
+                configuration if kind is InferenceKind.VISION else None
+            ),
+            qualification=static_qualification,
+            admission_profile=profile,
+            workload_demand=demand,
+            idempotency_key=f"{kind.value}-ordinary-incompatible-candidate",
+            candidate_path=incompatible_candidate_path,
+            trusted_evidence_path=trusted_evidence_path,
+        )
+    )
+    assert incompatible_code == 1
+    assert incompatible_candidate["status"] == "blocked"
+    assert incompatible_candidate["reason"] == "runtime_qualification_mismatch"
+    assert parsed_evidence == [trusted_evidence_path]
+    assert str(tmp_path) not in incompatible_output
+    assert counter_path.read_text(encoding="utf-8") == str(calibration_attempt_count)
+
+    missing_candidate_path = tmp_path / "missing-candidate.json"
+    missing_file_code, missing_file_candidate, _, missing_file_output = (
+        _run_inference_enqueue_cli(
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+            database_path=database_path,
+            output_directory=output_directory,
+            request=request,
+            configuration=default_configuration,
+            vision_configuration=(
+                configuration if kind is InferenceKind.VISION else None
+            ),
+            qualification=static_qualification,
+            admission_profile=profile,
+            workload_demand=demand,
+            idempotency_key=f"{kind.value}-ordinary-missing-candidate-file",
+            candidate_path=missing_candidate_path,
+            trusted_evidence_path=trusted_evidence_path,
+        )
+    )
+    assert missing_file_code == 1
+    assert missing_file_candidate == {
+        "status": "preflight_blocked",
+        "reason": "candidate_verification_failed",
+    }
+    assert str(tmp_path) not in missing_file_output
+    assert counter_path.read_text(encoding="utf-8") == str(calibration_attempt_count)
+
+    ordinary_exit_code, ordinary, parsed_evidence, ordinary_output = (
+        _run_inference_enqueue_cli(
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+            database_path=database_path,
+            output_directory=output_directory,
+            request=request,
+            configuration=default_configuration,
+            vision_configuration=(
+                configuration if kind is InferenceKind.VISION else None
+            ),
+            qualification=static_qualification,
+            admission_profile=profile,
+            workload_demand=demand,
+            idempotency_key=f"{kind.value}-ordinary",
+            candidate_path=candidate,
+            trusted_evidence_path=trusted_evidence_path,
+        )
+    )
+    assert ordinary_exit_code == 0
+    assert ordinary["status"] == "queued"
+    assert parsed_evidence == [trusted_evidence_path]
+    assert request.prompt not in ordinary_output
+    assert str(tmp_path) not in ordinary_output
+    ordinary_job_id = str(ordinary["job_id"])
+    execution = restarted.work(job_id=ordinary_job_id)
+    assert execution["status"] == "complete"
+    assert execution["jobs"][0]["status"] == "complete"
+    persisted_ordinary = restarted._store.get_inference_provenance(ordinary_job_id)
+    assert persisted_ordinary["status"] == "succeeded"
+    ordinary_attempt = persisted_ordinary["attempt"]
+    assert ordinary_attempt is not None
+    assert ordinary_attempt["status"] == "succeeded"
+    ordinary_result = ordinary_attempt["result"]
+    assert ordinary_result is not None
+    assert ordinary_result["outcome"] == "succeeded"
+    assert ordinary_result["validation"]["category"] == "valid_output"
+    assert ordinary_result["value"] == expected_result
+    with sqlite3.connect(database_path) as connection:
+        ordinary_row = connection.execute(
+            "SELECT response_bytes, response_size, response_sha256, result_json "
+            "FROM inference_attempt_results WHERE job_id=?",
+            (ordinary_job_id,),
+        ).fetchone()
+    assert ordinary_row is not None
+    raw_ordinary_response = (
+        raw_capture_directory
+        / f"response-{calibration_attempt_count + 1}.bin"
+    ).read_bytes()
+    assert ordinary_row[:3] == (
+        raw_ordinary_response,
+        len(raw_ordinary_response),
+        hashlib.sha256(raw_ordinary_response).hexdigest(),
+    )
+    assert json.loads(ordinary_row[3]) == expected_result
+    if kind is InferenceKind.VISION and qwen_vision:
+        raw_value = json.loads(raw_ordinary_response)
+        assert raw_value != expected_result
+        assert raw_value["observations"][0]["normalized_box"] == [
+            252,
+            126,
+            756,
+            378,
+        ]
+    elif kind is InferenceKind.VISION:
+        assert json.loads(raw_ordinary_response) == expected_result
+    assert persisted_ordinary["execution"]["resource_state"] == "available"
+    resource = restarted._store.resource_snapshot()
+    assert resource["state"] == "available"
+    assert resource["job_id"] is None
+    assert resource["attempt_id"] is None
+    assert counter_path.read_text(encoding="utf-8") == str(calibration_attempt_count + 1)
 
 
 def test_candidate_release_tag_matches_exact_runtime_by_binary_identity(
@@ -146,10 +1289,14 @@ def test_candidate_release_tag_matches_exact_runtime_by_binary_identity(
         root_index={},
     )
 
-    assert service._candidate_matches_configuration(declaration)
+    assert service._candidate_matches_configuration(
+        declaration, InferenceKind.TEXT
+    )
 
     declaration.engine.executable.sha256 = "0" * 64
-    assert not service._candidate_matches_configuration(declaration)
+    assert not service._candidate_matches_configuration(
+        declaration, InferenceKind.TEXT
+    )
 
 
 def test_management_operations_do_not_require_a_runtime_configuration(
@@ -212,6 +1359,229 @@ def test_enqueue_rejects_deadline_above_reviewed_ceiling(tmp_path: Path) -> None
     assert result == {"status": "preflight_blocked", "reason": "deadline_invalid"}
 
 
+def test_calibration_challenge_binds_request_and_deadline_without_disclosure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    profile, _ = _admission(InferenceKind.TEXT)
+    configuration = replace(_configuration(tmp_path, profile), metal_device="MTL0")
+    candidate = tmp_path / "candidate.json"
+    candidate.write_text("private candidate declaration", encoding="utf-8")
+    service = InferenceService(
+        database_path=tmp_path / "calibration-challenge.sqlite3",
+        output_directory=tmp_path / "calibration-output",
+        configuration=configuration,
+        candidate_declaration_path=candidate,
+    )
+    monkeypatch.setattr(inference_service_module.sys, "platform", "darwin")
+
+    prompt = "private calibration workload"
+    request = LlamaCppRequest(InferenceKind.TEXT, prompt)
+    original = service.calibration_challenge(
+        request, idempotency_key="calibration-one", deadline_seconds=45
+    )
+    changed_prompt = service.calibration_challenge(
+        LlamaCppRequest(InferenceKind.TEXT, prompt + " changed"),
+        idempotency_key="calibration-one",
+        deadline_seconds=45,
+    )
+    changed_deadline = service.calibration_challenge(
+        request, idempotency_key="calibration-one", deadline_seconds=46
+    )
+    changed_idempotency_key = service.calibration_challenge(
+        request, idempotency_key="calibration-two", deadline_seconds=45
+    )
+
+    assert original["status"] == "confirmation_required"
+    assert original["workload_sha256"] != changed_prompt["workload_sha256"]
+    assert original["confirmation"] != changed_prompt["confirmation"]
+    assert original["workload_sha256"] != changed_deadline["workload_sha256"]
+    assert original["confirmation"] != changed_deadline["confirmation"]
+    assert original["workload_sha256"] == changed_idempotency_key["workload_sha256"]
+    assert original["confirmation"] != changed_idempotency_key["confirmation"]
+    serialized = json.dumps(original, sort_keys=True)
+    assert prompt not in serialized
+    assert str(candidate) not in serialized
+    with sqlite3.connect(service.database_path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM inference_requests"
+        ).fetchone()[0] == 0
+
+
+def test_calibration_rejects_confirmation_for_a_different_workload_before_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    profile, _ = _admission(InferenceKind.TEXT)
+    configuration = replace(_configuration(tmp_path, profile), metal_device="MTL0")
+    candidate = tmp_path / "candidate.json"
+    candidate.write_text("private candidate declaration", encoding="utf-8")
+    service = InferenceService(
+        database_path=tmp_path / "calibration-confirmation.sqlite3",
+        output_directory=tmp_path / "calibration-confirmation-output",
+        configuration=configuration,
+        candidate_declaration_path=candidate,
+    )
+    monkeypatch.setattr(inference_service_module.sys, "platform", "darwin")
+
+    result = service._enqueue_calibration(
+        "calibration-1",
+        LlamaCppRequest(InferenceKind.TEXT, "changed workload"),
+        confirmation="CALIBRATE text stale-confirmation",
+        deadline_seconds=45,
+    )
+
+    assert result == {
+        "status": "preflight_blocked",
+        "reason": "calibration_not_authorized",
+    }
+    with sqlite3.connect(service.database_path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM inference_requests"
+        ).fetchone()[0] == 0
+
+
+def test_new_calibration_request_can_follow_cancellation_and_restart(
+    tmp_path: Path,
+) -> None:
+    from media_generation.inference_service import _canonical_json, _request_digest
+    from media_generation.privacy import LLAMA_CPP_ADAPTER_ID
+
+    profile, demand = _admission(
+        InferenceKind.TEXT, inventory_mode="local"
+    )
+    configuration, qualification = _runtime_qualification(
+        tmp_path, InferenceKind.TEXT, profile
+    )
+    database_path = tmp_path / "calibration-slot.sqlite3"
+    output_directory = tmp_path / "calibration-slot-output"
+    service = InferenceService(
+        database_path=database_path,
+        output_directory=output_directory,
+        configuration=configuration,
+        runtime_qualification={InferenceKind.TEXT: qualification},
+        admission_profile=profile,
+        workload_demand={InferenceKind.TEXT: demand},
+    )
+
+    def persist_calibration(
+        owner: InferenceService, idempotency_key: str, prompt: str
+    ):
+        request = LlamaCppRequest(InferenceKind.TEXT, prompt)
+        deadline_at = _timestamp(_utc_now() + timedelta(seconds=45))
+        request_value = owner._request_document(request, deadline_at, 45)
+        request_value["_calibration"] = {
+            "version": 1,
+            "kind": InferenceKind.TEXT.value,
+            "candidate_sha256": "a" * 64,
+            "configuration_sha256": "b" * 64,
+        }
+        with private_workspace(output_directory) as workspace:
+            prepared = prepare_invocation(configuration, request, workspace=workspace)
+            privacy = owner._privacy_result(prepared)
+            admission = owner._admission_for(
+                InferenceKind.TEXT,
+                privacy,
+                calibration=True,
+                configuration_mapping=prepared.configuration,
+            )
+        assert admission is not None and admission.decision == "queued"
+        return owner._store.create_queued_inference(
+            request_json=_canonical_json(request_value),
+            request_digest=_request_digest(request_value),
+            idempotency_key=idempotency_key,
+            job_id=f"cal-{idempotency_key}",
+            adapter_id=LLAMA_CPP_ADAPTER_ID,
+            adapter_configuration_json=_canonical_json(prepared.configuration),
+            resolved_working_directory=str(output_directory.resolve()),
+            privacy_compliance_json=_canonical_json(privacy.to_dict()),
+            containment_contract="process-contained/v1",
+            deadline_at=deadline_at,
+            timestamp=_timestamp(_utc_now()),
+            admission=admission,
+            max_attempts=1,
+        )
+
+    first = persist_calibration(
+        service, "calibration-one", "initial calibration"
+    )
+    assert first.created and first.status == "queued" and first.max_attempts == 1
+    assert service.cancel(first.job_id)["status"] == "acknowledged"
+
+    restarted = InferenceService(
+        database_path=database_path,
+        output_directory=output_directory,
+        configuration=configuration,
+        runtime_qualification={InferenceKind.TEXT: qualification},
+        admission_profile=profile,
+        workload_demand={InferenceKind.TEXT: demand},
+    )
+    second = persist_calibration(
+        restarted, "calibration-two", "new calibration prompt"
+    )
+
+    assert second.created
+    assert second.status == "queued"
+    assert second.job_id != first.job_id
+    assert second.max_attempts == 1
+
+
+def test_ordinary_worker_cannot_claim_a_calibration_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = InferenceService(
+        database_path=tmp_path / "calibration-worker.sqlite3",
+        output_directory=tmp_path / "calibration-worker-output",
+    )
+    request_json = json.dumps(
+        {
+            "schema": "media-generation.inference-request",
+            "schema_version": 1,
+            "kind": "text",
+            "prompt": "private calibration prompt",
+            "image": None,
+            "response_contract": {},
+            "deadline_at": "2099-01-01T00:00:00Z",
+            "deadline_seconds": 300.0,
+            "_calibration": {
+                "version": 1,
+                "kind": "text",
+                "candidate_sha256": "a" * 64,
+                "configuration_sha256": "b" * 64,
+            },
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    peek = InferenceRequestPeek(
+        job_id="calibration-job",
+        request_json=request_json,
+        deadline_at="2099-01-01T00:00:00Z",
+    )
+    monkeypatch.setattr(
+        service,
+        "_queued_request_references",
+        lambda _job_id=None: [("calibration-job", "c" * 64)],
+    )
+    monkeypatch.setattr(
+        service._store, "peek_next_inference_request", lambda **_options: peek
+    )
+    monkeypatch.setattr(
+        service,
+        "_run_job",
+        lambda *_args: pytest.fail("ordinary worker attempted calibration"),
+    )
+
+    assert service.work() == {"status": "idle", "jobs": []}
+    assert service.work(job_id="calibration-job") == {
+        "job_id": "calibration-job",
+        "status": "preflight_blocked",
+        "reason": "calibration_requires_operator_authorization",
+    }
+
+
 def test_enqueue_blocks_demand_with_context_different_from_runtime(
     tmp_path: Path,
 ) -> None:
@@ -264,6 +1634,8 @@ def test_missing_apex_evidence_blocks_before_claim(tmp_path: Path) -> None:
 
 def test_admission_accepts_matching_runtime_evidence_without_profile_override(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
 ) -> None:
     profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
     configuration, qualification = _runtime_qualification(
@@ -278,12 +1650,26 @@ def test_admission_accepts_matching_runtime_evidence_without_profile_override(
         workload_demand={InferenceKind.TEXT: demand},
     )
 
-    queued = service.enqueue(
-        "matching-runtime-evidence",
-        LlamaCppRequest(InferenceKind.TEXT, "A deterministic source."),
-    )
+    request = LlamaCppRequest(InferenceKind.TEXT, "A deterministic source.")
+    queued = service.enqueue("matching-runtime-evidence", request)
 
     assert queued["status"] == "queued"
+    assert configuration.metal_device is None
+    cli_exit_code, cli_queued, parsed_evidence, _ = _run_inference_enqueue_cli(
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+        database_path=tmp_path / "matching-cli-evidence.sqlite3",
+        output_directory=tmp_path / "matching-cli-evidence-output",
+        request=request,
+        configuration=configuration,
+        qualification=qualification,
+        admission_profile=profile,
+        workload_demand=demand,
+        idempotency_key="matching-runtime-evidence-cli",
+    )
+    assert cli_exit_code == 0
+    assert cli_queued["status"] == "queued"
+    assert parsed_evidence == []
     assert profile.apex_qualification == "unverified"
     assert profile.apex_evidence is False
 
@@ -533,15 +1919,42 @@ def test_preflight_requires_qualification_for_the_request_kind(tmp_path: Path) -
             )
 
 
-def test_preflight_rejects_missing_candidate_before_claim(tmp_path: Path) -> None:
+def test_preflight_rejects_missing_candidate_for_deferred_metal_qualification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(inference_service_module.sys, "platform", "darwin")
     profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
-    configuration = _configuration(tmp_path, profile)
+    profile = replace(
+        profile,
+        topology="unified_shared",
+        pools=(
+            CapacityPool(
+                id="system_ram",
+                kind="system_ram",
+                total_bytes=128 * GIB,
+                headroom_bytes=8 * GIB,
+                available_bytes=120 * GIB,
+            ),
+        ),
+        shared_pool_ids=("metal:apple:unified_memory",),
+    )
+    profile_digest_material = profile.to_dict()
+    profile_digest_material.pop("fingerprint")
+    profile = replace(profile, fingerprint=digest_value(profile_digest_material))
+    configuration = replace(
+        _configuration(tmp_path, profile), metal_device="MTL0"
+    )
     output_directory = tmp_path / "output"
     output_directory.mkdir()
     request = LlamaCppRequest(InferenceKind.TEXT, "A qualified source.")
     with private_workspace(output_directory) as workspace:
         prepared = prepare_invocation(configuration, request, workspace=workspace)
-        qualification = _qualification(configuration, prepared)
+        qualification = replace(
+            _qualification(configuration, prepared),
+            response_stream=None,
+            hardware=None,
+            resources=None,
+        )
     service = InferenceService(
         database_path=tmp_path / "inference.sqlite3",
         output_directory=output_directory,
@@ -556,6 +1969,145 @@ def test_preflight_rejects_missing_candidate_before_claim(tmp_path: Path) -> Non
         with pytest.raises(_PreflightBlocked, match="candidate_missing"):
             service._preflight(
                 peek, digest, document, request, workspace, repair=None
+            )
+
+
+@pytest.mark.parametrize(
+    ("candidate_state", "expected_reason"),
+    [
+        ("missing", "candidate_missing"),
+        ("untrusted", "candidate_not_ready"),
+        ("incompatible", "candidate_runtime_binding_mismatch"),
+    ],
+)
+def test_fully_qualified_linux_worker_requires_verified_per_kind_candidate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    candidate_state: str,
+    expected_reason: str,
+) -> None:
+    profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
+    configuration = _configuration(tmp_path / "runtime", profile)
+    request = LlamaCppRequest(InferenceKind.TEXT, "A qualified source.")
+    qualification_workspace = tmp_path / "qualification"
+    qualification_workspace.mkdir()
+    with private_workspace(qualification_workspace) as workspace:
+        prepared = prepare_invocation(configuration, request, workspace=workspace)
+        qualification = _qualification(configuration, prepared)
+
+    candidate_path = tmp_path / "candidate.json"
+    candidate_path.write_text("controlled candidate declaration", encoding="utf-8")
+    options: dict[str, object] = {}
+    if candidate_state != "missing":
+        options["candidate_declarations_by_kind"] = {
+            InferenceKind.TEXT: candidate_path
+        }
+        options["candidate_trusted_evidence_by_kind"] = {InferenceKind.TEXT: ()}
+
+        monkeypatch.setattr(
+            inference_service_module, "parse_candidate", lambda _path: object()
+        )
+        verification = (
+            {
+                "status": "ready",
+                "evidence": {"independent_evidence_authority": "not_ready"},
+            }
+            if candidate_state == "untrusted"
+            else {
+                "status": "ready",
+                "evidence": {"independent_evidence_authority": "ready"},
+            }
+        )
+        monkeypatch.setattr(
+            inference_service_module,
+            "verify_candidate",
+            lambda *_args, **_kwargs: verification,
+        )
+
+    service = InferenceService(
+        database_path=tmp_path / "inference.sqlite3",
+        output_directory=tmp_path / "output",
+        configuration=configuration,
+        configurations_by_kind={InferenceKind.TEXT: configuration},
+        runtime_qualification={InferenceKind.TEXT: qualification},
+        admission_profile=profile,
+        workload_demand={InferenceKind.TEXT: demand},
+        **options,
+    )
+    if candidate_state == "incompatible":
+        monkeypatch.setattr(
+            service, "_candidate_matches_configuration", lambda *_args: False
+        )
+    monkeypatch.setattr(
+        inference_service_module,
+        "ProcessSupervisor",
+        lambda *_args, **_kwargs: pytest.fail(
+            "worker dispatched before candidate verification completed"
+        ),
+    )
+
+    queued = service.enqueue(f"candidate-{candidate_state}", request)
+    assert queued["status"] == "queued"
+    result = service.work(job_id=str(queued["job_id"]))
+
+    assert result["status"] == "preflight_blocked"
+    assert result["reason"] == expected_reason
+
+
+def test_qwen_preflight_rejects_an_oversized_bounded_repair(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from media_generation.inference import ResponseCategory
+
+    profile, demand = _admission(
+        InferenceKind.VISION,
+        context_tokens=8192,
+        inventory_mode="local",
+    )
+    configuration = replace(
+        _configuration(tmp_path / "qwen-runtime", profile),
+        context_tokens=8192,
+        max_tokens=512,
+        image_min_tokens=1024,
+        image_max_tokens=4096,
+        coordinate_convention="processed-image-pixels",
+    )
+    image_path = tmp_path / "full-limit.png"
+    Image.new("RGB", (4096, 2048), color="white").save(image_path)
+    request = LlamaCppRequest(
+        InferenceKind.VISION,
+        "Identify each visible shape and return its box.",
+        image_path,
+    )
+    qualification_workspace = tmp_path / "qualification"
+    qualification_workspace.mkdir()
+    with private_workspace(qualification_workspace) as workspace:
+        prepared = prepare_invocation(configuration, request, workspace=workspace)
+        qualification = _qualification(configuration, prepared)
+
+    output_directory = tmp_path / "output"
+    output_directory.mkdir()
+    service = InferenceService(
+        database_path=tmp_path / "inference.sqlite3",
+        output_directory=output_directory,
+        configuration=configuration,
+        runtime_qualification={InferenceKind.VISION: qualification},
+        admission_profile=profile,
+        workload_demand={InferenceKind.VISION: demand},
+    )
+    monkeypatch.setattr(service, "_verified_candidate", lambda _kind: object())
+    document, peek, digest = _preflight_inputs(service, request)
+
+    with private_workspace(output_directory) as workspace:
+        with pytest.raises(_PreflightBlocked, match="request_context_exceeded"):
+            service._preflight(
+                peek,
+                digest,
+                document,
+                request,
+                workspace,
+                repair=(ResponseCategory.SEMANTIC_REJECTION, "x" * 16_384),
             )
 
 
@@ -616,7 +2168,9 @@ def test_preflight_blocks_nonpassing_application_privacy(tmp_path: Path, monkeyp
             "evidence": {"independent_evidence_authority": "ready"},
         },
     )
-    monkeypatch.setattr(service, "_candidate_matches_configuration", lambda _: True)
+    monkeypatch.setattr(
+        service, "_candidate_matches_configuration", lambda *_args: True
+    )
     monkeypatch.setattr(
         service,
         "_privacy_result",
@@ -629,3 +2183,276 @@ def test_preflight_blocks_nonpassing_application_privacy(tmp_path: Path, monkeyp
             service._preflight(
                 peek, digest, document, request, workspace, repair=None
             )
+
+
+def test_vision_calibration_requires_the_full_pixel_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    profile, _ = _admission(InferenceKind.VISION)
+    configuration = replace(_configuration(tmp_path, profile), metal_device="MTL0")
+    candidate = tmp_path / "candidate.json"
+    candidate.write_text("private candidate declaration", encoding="utf-8")
+    service = InferenceService(
+        database_path=tmp_path / "vision-calibration.sqlite3",
+        output_directory=tmp_path / "vision-calibration-output",
+        configuration=configuration,
+        candidate_declaration_path=candidate,
+    )
+    monkeypatch.setattr(inference_service_module.sys, "platform", "darwin")
+
+    small_image = tmp_path / "small-image.png"
+    with Image.new("RGB", (3, 2), "blue") as image:
+        image.save(small_image, format="PNG")
+    small_request = LlamaCppRequest(
+        InferenceKind.VISION, "Describe the visible object.", small_image
+    )
+
+    challenge = service.calibration_challenge(
+        small_request,
+        idempotency_key="small-vision-calibration",
+        deadline_seconds=45,
+    )
+    queued = service.calibrate(
+        "small-vision-calibration",
+        small_request,
+        confirmation="CALIBRATE vision stale-confirmation",
+        deadline_seconds=45,
+    )
+
+    expected_block = {
+        "status": "preflight_blocked",
+        "reason": "calibration_image_pixel_limit_not_exercised",
+    }
+    assert challenge == expected_block
+    assert queued == expected_block
+    with sqlite3.connect(service.database_path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM inference_requests"
+        ).fetchone()[0] == 0
+
+    width, height = 4096, 2048
+    scanline = b"\x00" + bytes(width * 3)
+    full_image = tmp_path / "full-pixel-limit.png"
+    full_image.write_bytes(
+        _png(width, height, zlib.compress(scanline * height))
+    )
+    full_request = LlamaCppRequest(
+        InferenceKind.VISION, "Describe the visible object.", full_image
+    )
+
+    full_challenge = service.calibration_challenge(
+        full_request,
+        idempotency_key="full-vision-calibration",
+        deadline_seconds=45,
+    )
+
+    assert full_challenge["status"] == "confirmation_required"
+    assert full_challenge["workload_sha256"] != challenge.get("workload_sha256")
+
+
+def test_prelaunch_pressure_reason_is_persisted_in_attempt_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, object] = {}
+
+    class PressureAttempt:
+        def __init__(self, authority_stop) -> None:
+            pass
+
+        def start(self, *, expected_memory_bytes: int) -> None:
+            captured["expected_memory_bytes"] = expected_memory_bytes
+            raise BackendPreparationError("resource_pressure", "pressure gate")
+
+        def close(self) -> None:
+            pass
+
+    class UnstartedSupervisor:
+        def __init__(self, *args, **kwargs) -> None:
+            self.process_started = False
+
+    class FinalizationStore:
+        def finalize_inference_attempt(self, **values) -> bool:
+            captured["validation"] = json.loads(values["validation_json"])
+            captured["outcome"] = values["outcome"]
+            return True
+
+        def get_inference_provenance(self, job_id: str) -> dict[str, object]:
+            return {
+                "attempts": [
+                    {
+                        "attempt_id": "attempt-pressure",
+                        "result": {
+                            "outcome": captured["outcome"],
+                            "validation": captured["validation"],
+                        },
+                    }
+                ],
+                "execution": {"resource_state": "available"},
+            }
+
+    monkeypatch.setattr(
+        inference_service_module, "_InferenceExecutionAuthority", lambda *_: object()
+    )
+    monkeypatch.setattr(inference_service_module, "MetalAttempt", PressureAttempt)
+    monkeypatch.setattr(
+        inference_service_module, "ProcessSupervisor", UnstartedSupervisor
+    )
+    monkeypatch.setattr(
+        inference_service_module, "DarwinProcessFootprint", lambda: object()
+    )
+
+    service = InferenceService(
+        database_path=tmp_path / "pressure-stop.sqlite3",
+        output_directory=tmp_path / "pressure-stop-output",
+    )
+    service._store = FinalizationStore()
+    claim = SimpleNamespace(
+        job_id="job-pressure",
+        attempt_id="attempt-pressure",
+        owner_id="owner-pressure",
+        claim_epoch=1,
+        fence_epoch=1,
+    )
+    prepared = SimpleNamespace(
+        invocation=SimpleNamespace(
+            runtime_config=SimpleNamespace(metal_device="MTL0"),
+            argv=("llama-mtmd-cli",),
+            environment={},
+        ),
+        admission=SimpleNamespace(
+            profile=SimpleNamespace(
+                pools=[
+                    SimpleNamespace(
+                        kind="system_ram",
+                        id="system_ram",
+                        total_bytes=64 * GIB,
+                    )
+                ],
+                topology="unified_shared",
+                shared_pool_ids=("metal:apple:unified_memory",),
+            )
+        ),
+    )
+
+    result = service._invoke_and_finalize(
+        claim,
+        prepared,
+        _utc_now() + timedelta(minutes=1),
+        InferenceKind.TEXT,
+    )
+
+    assert result.outcome == "runtime_failure"
+    assert captured["validation"]["prelaunch_pressure_stop_reason"] == (
+        "resource_pressure"
+    )
+    assert captured["expected_memory_bytes"] == 64 * 1024**3
+
+
+def test_calibration_evidence_binds_the_measured_image_pixel_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from media_generation.inference import ResponseCategory, ResponseResult
+    from media_generation.llama_cpp import RuntimeQualificationError
+
+    profile, _ = _admission(InferenceKind.VISION)
+    configuration = replace(_configuration(tmp_path, profile), metal_device="MTL0")
+    candidate = tmp_path / "candidate.json"
+    candidate.write_text("private candidate declaration", encoding="utf-8")
+    service = InferenceService(
+        database_path=tmp_path / "calibration-evidence.sqlite3",
+        output_directory=tmp_path / "calibration-evidence-output",
+        configuration=configuration,
+        candidate_declaration_path=candidate,
+    )
+    pool = SimpleNamespace(
+        kind="system_ram",
+        id="system_ram",
+        total_bytes=16 * GIB,
+        available_bytes=8 * GIB,
+        headroom_bytes=8 * GIB,
+    )
+    prepared = SimpleNamespace(
+        image_pixel_count=6,
+        invocation=SimpleNamespace(
+            runtime_config=configuration,
+            configuration={"runtime": "pinned"},
+            argv=("--mmproj-offload",),
+            processed_image_geometry=None,
+        ),
+        admission=SimpleNamespace(
+            profile=SimpleNamespace(
+                pools=[pool],
+                topology="unified_shared",
+                shared_pool_ids=("metal:apple:unified_memory",),
+                fingerprint="f" * 64,
+            ),
+            demand=SimpleNamespace(to_dict=lambda: {"kind": "vision"}),
+        ),
+    )
+    observation = SimpleNamespace(
+        exit_code=0,
+        signal=None,
+        stop_reason=None,
+        process_group_terminated=True,
+        inherited_streams_retained_after_reap=False,
+        stream_state_unknown=False,
+        darwin_process_resource={
+            "status": "complete",
+            "lifetime_max_phys_footprint_bytes": 512,
+        },
+        stderr_bytes=0,
+        stderr_sha256="0" * 64,
+        to_mapping=lambda: {"status": "settled"},
+    )
+    outcome = SimpleNamespace(
+        observation=observation,
+        response=ResponseResult(ResponseCategory.VALID_OUTPUT, value={}),
+        stderr_prefix=b"",
+        stdout_bytes=32,
+        stdout_sha256="1" * 64,
+    )
+    monkeypatch.setattr(
+        inference_service_module,
+        "summarize_metal_calibration_diagnostics",
+        lambda *args, **kwargs: {
+            "metal_buffer_bytes": 256,
+            "offloaded_layers": 1,
+            "total_layers": 1,
+            "projector_metal_backend_observed": True,
+        },
+    )
+
+    with pytest.raises(RuntimeQualificationError, match="image pixel bound"):
+        service._calibration_execution_evidence(
+            prepared, outcome, InferenceKind.VISION
+        )
+
+    prepared.image_pixel_count = 8_388_608
+    evidence = service._calibration_execution_evidence(
+        prepared, outcome, InferenceKind.VISION
+    )
+
+    assert evidence["measured_image_pixels"] == 8_388_608
+    assert evidence["resource"]["measured_image_pixels"] == 8_388_608
+
+
+def test_per_kind_candidate_rejects_missing_trusted_evidence_binding(
+    tmp_path: Path,
+) -> None:
+    profile, _demand = _admission(InferenceKind.VISION)
+    configuration = _configuration(tmp_path / "runtime", profile)
+    service = InferenceService(
+        database_path=tmp_path / "qualification.sqlite3",
+        output_directory=tmp_path / "output",
+        configuration=configuration,
+        configurations_by_kind={InferenceKind.VISION: configuration},
+        candidate_declaration_path=tmp_path / "text-candidate.json",
+        candidate_declarations_by_kind={
+            InferenceKind.VISION: tmp_path / "vision-candidate.json"
+        },
+    )
+
+    with pytest.raises(_PreflightBlocked, match="candidate_inputs_incomplete"):
+        service._candidate_inputs_for(InferenceKind.VISION)

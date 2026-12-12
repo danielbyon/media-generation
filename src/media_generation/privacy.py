@@ -1081,6 +1081,7 @@ LOCAL_INFERENCE_ENGINE_VERSION = "master-975-95b3090-2-gb13a482"
 NATIVE_IMAGE_ADAPTER_ID = "stable-diffusion-cpp-local-v1"
 LLAMA_CPP_ADAPTER_ID = "llama-cpp-mtmd-local-v1"
 LLAMA_CPP_TOOL_ID = "llama.cpp"
+LLAMA_CPP_CACHE_DIRECTORY = ".llama-cache"
 LLAMA_CPP_SOURCE_VERSION = (
     "1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e+single-turn-v1"
 )
@@ -1218,8 +1219,12 @@ _INVOCATION_VALUE_FLAGS = _PROMPT_FLAGS | frozenset(
         "--model",
         "--mmproj",
         "--ctx-size",
+        "--image-min-tokens",
+        "--image-max-tokens",
+        "--device",
         "--image",
         "--json-schema-file",
+        "--n-gpu-layers",
         "-n",
         "--predict",
         "--n-predict",
@@ -1233,6 +1238,7 @@ _SAFE_INVOCATION_FLAGS = frozenset(
         "-m",
         "--model",
         "--mmproj",
+        "--device",
         "--image",
         "-f",
         "--file",
@@ -1242,6 +1248,8 @@ _SAFE_INVOCATION_FLAGS = frozenset(
         "--n-predict",
         "--offline",
         "--no-perf",
+        "--mmproj-offload",
+        "--n-gpu-layers",
         "-lv",
         "--verbosity",
         "--log-verbosity",
@@ -1310,6 +1318,7 @@ def invocation_privacy_settings(
     environment: Mapping[str, str],
     *,
     metal: bool = False,
+    allow_owned_llama_cache: bool = False,
 ) -> dict[str, bool | None]:
     """Derive local-only controls from the exact child invocation.
 
@@ -1328,6 +1337,8 @@ def invocation_privacy_settings(
     The result therefore describes invocation settings only; it is not proof
     that the engine makes no network request.
     """
+    if type(allow_owned_llama_cache) is not bool:
+        raise TypeError("allow_owned_llama_cache must be a bool")
     settings: dict[str, bool | None] = {
         control.value: False for control in PrivacyControl
     }
@@ -1397,6 +1408,12 @@ def invocation_privacy_settings(
             unknown = True
         if normalized.endswith("_proxy"):
             settings[PrivacyControl.REMOTE_ENDPOINT_OR_PROXY.value] = True
+        elif name == "LLAMA_CACHE":
+            if (
+                not allow_owned_llama_cache
+                or value != LLAMA_CPP_CACHE_DIRECTORY
+            ):
+                unknown = True
         elif name not in safe_names:
             if _matches_remote_token(name):
                 _apply_control_tokens(settings, name)

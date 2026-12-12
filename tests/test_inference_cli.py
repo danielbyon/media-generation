@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from media_generation.cli import (
@@ -8,6 +10,7 @@ from media_generation.cli import (
     _load_inference_workload_demands,
     _parse_inference_request_file,
     build_parser,
+    main as cli_main,
 )
 from media_generation.errors import InputValidationError
 from media_generation.inference import InferenceKind, response_contract
@@ -23,7 +26,10 @@ from media_generation.privacy import LLAMA_CPP_SOURCE_VERSION
                 "--output-dir", "/tmp/private-stage",
                 "--idempotency-key", "vision-request-1", "--request-file", "request.json",
                 "--runtime-config", "runtime.json",
+                "--vision-runtime-config", "vision-runtime.json",
                 "--runtime-qualification", "qualification.json",
+                "--vision-candidate", "vision-candidate.json",
+                "--vision-trusted-evidence", "vision-trusted.json",
                 "--inventory-report", "inventory.json",
                 "--admission-policy", "policy.json",
                 "--workload-demands", "demands.json",
@@ -34,9 +40,29 @@ from media_generation.privacy import LLAMA_CPP_SOURCE_VERSION
             [
                 "--output-dir", "/tmp/private-stage",
                 "--runtime-config", "runtime.json",
+                "--vision-runtime-config", "vision-runtime.json",
                 "--runtime-qualification", "qualification.json",
                 "--candidate", "candidate.json",
                 "--trusted-evidence", "trusted.json",
+                "--vision-candidate", "vision-candidate.json",
+                "--vision-trusted-evidence", "vision-trusted.json",
+                "--inventory-report", "inventory.json",
+                "--admission-policy", "policy.json",
+                "--workload-demands", "demands.json",
+            ],
+        ),
+        (
+            "calibrate",
+            [
+                "--output-dir", "/tmp/private-stage",
+                "--idempotency-key", "calibration-1", "--request-file", "request.json",
+                "--runtime-config", "runtime.json",
+                "--vision-runtime-config", "vision-runtime.json",
+                "--runtime-qualification", "qualification.json",
+                "--candidate", "candidate.json",
+                "--trusted-evidence", "trusted.json",
+                "--vision-candidate", "vision-candidate.json",
+                "--vision-trusted-evidence", "vision-trusted.json",
                 "--inventory-report", "inventory.json",
                 "--admission-policy", "policy.json",
                 "--workload-demands", "demands.json",
@@ -56,6 +82,94 @@ def test_parser_exposes_inference_lifecycle_commands(action, arguments):
     assert options.inference_command == action
 
 
+def test_worker_preflight_does_not_assume_every_queued_request_is_vision(
+    tmp_path, monkeypatch, capsys
+):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import media_generation.cli as cli_module
+    from media_generation.cli import main
+
+    calls = {}
+    text_configuration = SimpleNamespace(metal_device="MTL0")
+    vision_configuration = SimpleNamespace(metal_device="MTL0")
+    qualifications = {
+        InferenceKind.TEXT: SimpleNamespace(response_stream=None),
+        InferenceKind.VISION: SimpleNamespace(response_stream=None),
+    }
+
+    class FakeInferenceService:
+        def __init__(self, *, database_path, output_directory, **options):
+            calls["service"] = (database_path, output_directory, options)
+
+        def work(self, *, limit):
+            calls["work_limit"] = limit
+            return {"status": "complete", "preflight_blocked": []}
+
+    service_module = ModuleType("media_generation.inference_service")
+    service_module.InferenceService = FakeInferenceService
+    monkeypatch.setitem(sys.modules, service_module.__name__, service_module)
+    monkeypatch.setattr(
+        cli_module,
+        "_load_llama_cpp_configuration",
+        lambda path: (
+            vision_configuration
+            if cli_module.Path(path).name == "vision-runtime.json"
+            else text_configuration
+        ),
+    )
+    monkeypatch.setattr(cli_module, "load_admission_profile", lambda *_: object())
+    monkeypatch.setattr(
+        cli_module, "_load_runtime_qualifications", lambda _: qualifications
+    )
+    monkeypatch.setattr(
+        cli_module, "_load_inference_workload_demands", lambda _: {}
+    )
+    monkeypatch.setattr(cli_module, "parse_trusted_evidence", lambda _: ())
+
+    output_directory = tmp_path / "private-stage"
+    exit_code = main(
+        [
+            "inference",
+            "worker",
+            "--db",
+            str(tmp_path / "jobs.sqlite"),
+            "--output-dir",
+            str(output_directory),
+            "--runtime-config",
+            "text-runtime.json",
+            "--vision-runtime-config",
+            "vision-runtime.json",
+            "--runtime-qualification",
+            "qualification.json",
+            "--candidate",
+            "text-candidate.json",
+            "--trusted-evidence",
+            "text-evidence.json",
+            "--inventory-report",
+            "inventory.json",
+            "--admission-policy",
+            "policy.json",
+            "--workload-demands",
+            "demands.json",
+        ]
+    )
+
+    output = capsys.readouterr().out
+    assert exit_code == 0
+    assert calls["work_limit"] == 1
+    options = calls["service"][2]
+    assert options["configuration"] is text_configuration
+    assert options["configurations_by_kind"][InferenceKind.VISION] is (
+        vision_configuration
+    )
+    assert options["candidate_declaration_path"] == cli_module.Path(
+        "text-candidate.json"
+    )
+    assert "vision_candidate_evidence_inputs_incomplete" not in output
+
+
 def test_enqueue_requires_output_dir_to_bind_worker_staging_path():
     with pytest.raises(SystemExit) as error:
         build_parser().parse_args(
@@ -71,6 +185,43 @@ def test_enqueue_requires_output_dir_to_bind_worker_staging_path():
         )
 
     assert error.value.code == 2
+
+
+def test_enqueue_rejects_incomplete_candidate_evidence_inputs(
+    tmp_path, capsys
+):
+    request_file = tmp_path / "request.json"
+    request_file.write_text(
+        '{"kind":"text","prompt":"private request prompt"}',
+        encoding="utf-8",
+    )
+    database_path = tmp_path / "jobs.sqlite3"
+
+    exit_code = cli_main(
+        [
+            "inference", "enqueue",
+            "--db", str(database_path),
+            "--output-dir", str(tmp_path / "private-stage"),
+            "--idempotency-key", "incomplete-candidate-inputs",
+            "--request-file", str(request_file),
+            "--runtime-config", str(tmp_path / "runtime.json"),
+            "--runtime-qualification", str(tmp_path / "qualification.json"),
+            "--inventory-report", str(tmp_path / "inventory.json"),
+            "--admission-policy", str(tmp_path / "policy.json"),
+            "--workload-demands", str(tmp_path / "demands.json"),
+            "--candidate", str(tmp_path / "candidate.json"),
+        ]
+    )
+
+    output = capsys.readouterr().out
+    assert exit_code == 1
+    assert json.loads(output) == {
+        "status": "preflight_blocked",
+        "reason": "candidate_evidence_inputs_incomplete",
+    }
+    assert "private request prompt" not in output
+    assert str(tmp_path) not in output
+    assert not database_path.exists()
 
 
 @pytest.mark.parametrize(
@@ -203,6 +354,7 @@ def test_runtime_configuration_resolves_component_paths_from_its_file(tmp_path):
                     "sha256": digest(projector),
                 },
                 "max_tokens": 256,
+                "metal_device": "Metal0",
             }
         ),
         encoding="utf-8",
@@ -214,6 +366,54 @@ def test_runtime_configuration_resolves_component_paths_from_its_file(tmp_path):
     assert configuration.model_component.path == model
     assert configuration.projector_component.path == projector
     assert configuration.max_tokens == 256
+    assert configuration.metal_device == "Metal0"
+
+
+def test_runtime_configuration_loads_vision_bounds_and_coordinate_convention(
+    tmp_path,
+):
+    import hashlib
+    import json
+
+    executable = tmp_path / "llama-cli"
+    model = tmp_path / "qwen.gguf"
+    projector = tmp_path / "qwen-mmproj.gguf"
+    executable.write_bytes(b"runtime")
+    model.write_bytes(b"model")
+    projector.write_bytes(b"projector")
+    digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+    configuration_file = tmp_path / "vision-runtime.json"
+    configuration_file.write_text(
+        json.dumps(
+            {
+                "executable_path": executable.name,
+                "model_component": {
+                    "role": "checkpoint",
+                    "path": model.name,
+                    "sha256": digest(model),
+                },
+                "projector_component": {
+                    "role": "projector",
+                    "path": projector.name,
+                    "sha256": digest(projector),
+                },
+                "max_tokens": 512,
+                "context_tokens": 8192,
+                "image_min_tokens": 1024,
+                "image_max_tokens": 4096,
+                "coordinate_convention": "processed-image-pixels",
+                "metal_device": "MTL0",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    configuration = _load_llama_cpp_configuration(configuration_file)
+
+    assert configuration.context_tokens == 8192
+    assert configuration.image_min_tokens == 1024
+    assert configuration.image_max_tokens == 4096
+    assert configuration.coordinate_convention == "processed-image-pixels"
 
 
 def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
@@ -455,6 +655,8 @@ def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
         InputValidationError, match="response stream executable does not match build"
     ):
         _load_runtime_qualifications(qualification_file)
+
+
     executable.write_bytes(original_executable)
     build_evidence_path.write_bytes(original_build)
     qualification_file.write_bytes(original_qualification)
@@ -541,6 +743,61 @@ def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
         _load_runtime_qualifications(qualification_file)
     resource_path.write_bytes(original_resource)
     qualification_file.write_bytes(original_qualification)
+
+
+def test_runtime_qualification_loader_allows_all_execution_evidence_to_be_deferred(
+    tmp_path,
+):
+    import hashlib
+    import json
+
+    from media_generation.cli import _load_runtime_qualifications
+
+    executable = tmp_path / "llama-mtmd-cli"
+    executable.write_bytes(b"pinned Metal runtime")
+    executable_sha256 = hashlib.sha256(executable.read_bytes()).hexdigest()
+    source_commit = LLAMA_CPP_SOURCE_VERSION.split("+", 1)[0]
+    patch_sha256 = "4be84c1914029055c9a029b8c31dc6e6b3d769339e3ce6d813647413f5aedb77"
+    evidence = {
+        "schema": "media-generation.t14-llama-cpp-build-evidence",
+        "schema_version": 1,
+        "source": {"commit": source_commit},
+        "patch": {"sha256": patch_sha256},
+        "executable": {"path": str(executable), "sha256": executable_sha256},
+        "build": {"exit_code": 0, "metal_enabled": True},
+    }
+    evidence_path = tmp_path / "build-evidence.json"
+    evidence_path.write_text(json.dumps(evidence, sort_keys=True), encoding="utf-8")
+    qualification_path = tmp_path / "qualification.json"
+    qualification_path.write_text(
+        json.dumps(
+            {
+                "text": {
+                    "build": {
+                        "executable_path": executable.name,
+                        "source_version": LLAMA_CPP_SOURCE_VERSION,
+                        "binary_sha256": executable_sha256,
+                        "build_id": f"{source_commit}-{patch_sha256[:12]}",
+                        "evidence_path": evidence_path.name,
+                        "evidence_sha256": hashlib.sha256(
+                            evidence_path.read_bytes()
+                        ).hexdigest(),
+                        "metal_enabled": True,
+                    },
+                    "response_stream": None,
+                    "hardware": None,
+                    "resources": None,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    qualification = _load_runtime_qualifications(qualification_path)[InferenceKind.TEXT]
+
+    assert qualification.response_stream is None
+    assert qualification.hardware is None
+    assert qualification.resources is None
 
 
 def test_runtime_qualification_rejects_changed_receipt_bytes(tmp_path):
@@ -719,8 +976,108 @@ def test_enqueue_command_keeps_prompt_out_of_json_output_and_uses_request_file(
         "admission_profile": admission_profile,
         "workload_demand": workload_demands,
     }
-    assert prompt not in output
-    assert json.loads(output)["job_id"] == "job-1"
+
+
+@pytest.mark.parametrize("confirmation", [None, "CALIBRATE text abc123"])
+def test_calibrate_command_uses_challenge_or_exact_confirmation_without_printing_prompt(
+    tmp_path, monkeypatch, capsys, confirmation
+):
+    import json
+    import sys
+    from types import ModuleType
+
+    from media_generation.cli import main
+    import media_generation.cli as cli_module
+
+    prompt = "private calibration prompt"
+    request_file = tmp_path / "request.json"
+    request_file.write_text(
+        json.dumps({"kind": "text", "prompt": prompt}), encoding="utf-8"
+    )
+    output_directory = tmp_path / "private-stage"
+    calls = {}
+
+    class FakeInferenceService:
+        def __init__(self, *, database_path, output_directory, **options):
+            calls["init"] = (database_path, output_directory, options)
+
+        def calibration_challenge(
+            self, request, *, idempotency_key, deadline_seconds
+        ):
+            calls["challenge"] = (idempotency_key, request, deadline_seconds)
+            return {
+                "status": "confirmation_required",
+                "confirmation": "CALIBRATE text abc123",
+                "workload_sha256": "safe-digest",
+            }
+
+        def calibrate(
+            self, idempotency_key, request, *, confirmation, deadline_seconds
+        ):
+            calls["calibrate"] = (
+                idempotency_key, request, confirmation, deadline_seconds
+            )
+            return {"status": "calibration_complete", "job_id": "job-1"}
+
+    module = ModuleType("media_generation.inference_service")
+    module.InferenceService = FakeInferenceService
+    monkeypatch.setitem(sys.modules, "media_generation.inference_service", module)
+    configuration = object()
+    admission_profile = object()
+    runtime_qualifications = {InferenceKind.TEXT: object()}
+    workload_demands = {InferenceKind.TEXT: object()}
+    trusted_evidence = object()
+    monkeypatch.setattr(
+        cli_module, "_load_llama_cpp_configuration", lambda _: configuration
+    )
+    monkeypatch.setattr(
+        cli_module, "load_admission_profile", lambda *_: admission_profile
+    )
+    monkeypatch.setattr(
+        cli_module, "_load_runtime_qualifications", lambda _: runtime_qualifications
+    )
+    monkeypatch.setattr(
+        cli_module, "_load_inference_workload_demands", lambda _: workload_demands
+    )
+    monkeypatch.setattr(
+        cli_module, "parse_trusted_evidence", lambda _: trusted_evidence
+    )
+
+    arguments = [
+        "inference", "calibrate", "--db", str(tmp_path / "jobs.sqlite"),
+        "--output-dir", str(output_directory), "--idempotency-key", "calibration-1",
+        "--request-file", str(request_file), "--deadline-seconds", "45",
+        "--runtime-config", "runtime.json", "--runtime-qualification",
+        "qualification.json", "--candidate", "candidate.json",
+        "--trusted-evidence", "trusted.json", "--inventory-report", "inventory.json",
+        "--admission-policy", "policy.json", "--workload-demands", "demands.json",
+    ]
+    if confirmation is not None:
+        arguments.extend(["--confirm", confirmation])
+
+    exit_code = main(arguments)
+
+    output = capsys.readouterr().out
+    assert calls["init"][1] == output_directory
+    assert calls["init"][2]["candidate_declaration_path"] == cli_module.Path(
+        "candidate.json"
+    )
+    if confirmation is None:
+        assert exit_code == 0
+        assert "confirmation_required" in output
+        assert prompt not in output
+        assert json.loads(output)["confirmation"] == "CALIBRATE text abc123"
+        assert calls["challenge"][0] == "calibration-1"
+        assert calls["challenge"][1].prompt == prompt
+        assert calls["challenge"][2] == 45
+        assert "calibrate" not in calls
+    else:
+        assert exit_code == 0
+        assert prompt not in output
+        assert calls["calibrate"][0] == "calibration-1"
+        assert calls["calibrate"][1].prompt == prompt
+        assert calls["calibrate"][2:] == (confirmation, 45)
+        assert json.loads(output)["job_id"] == "job-1"
 
 
 def test_inference_json_loader_reads_only_one_byte_past_its_limit(

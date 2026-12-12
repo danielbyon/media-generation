@@ -47,7 +47,12 @@ def _configuration(
     *,
     executable: Path | None = None,
     max_tokens: int = 512,
+    context_tokens: int | None = None,
+    image_min_tokens: int | None = None,
+    image_max_tokens: int | None = None,
+    coordinate_convention: str | None = None,
     hardware_fingerprint_sha256: str | None = None,
+    metal_device: str | None = None,
 ) -> llama_cpp.LlamaCppConfiguration:
     root.mkdir(parents=True, exist_ok=True)
     executable = executable or root / "mtmd-cli"
@@ -67,6 +72,27 @@ def _configuration(
         ),
         max_tokens=max_tokens,
         hardware_fingerprint_sha256=hardware_fingerprint_sha256,
+        **(
+            {"context_tokens": context_tokens}
+            if context_tokens is not None
+            else {}
+        ),
+        **(
+            {"image_min_tokens": image_min_tokens}
+            if image_min_tokens is not None
+            else {}
+        ),
+        **(
+            {"image_max_tokens": image_max_tokens}
+            if image_max_tokens is not None
+            else {}
+        ),
+        **(
+            {"coordinate_convention": coordinate_convention}
+            if coordinate_convention is not None
+            else {}
+        ),
+        **({"metal_device": metal_device} if metal_device is not None else {}),
     )
 
 
@@ -255,13 +281,25 @@ def test_text_invocation_uses_private_files_offline_schema_and_finite_cap(
         )
         assert "--offline" in argv
         assert "--no-perf" in argv
+        assert "--n-gpu-layers" not in argv
+        assert "--device" not in argv
+        assert "--mmproj-offload" not in argv
         assert argv[argv.index("--predict") + 1] == "384"
+        assert argv[argv.index("--ctx-size") + 1] == "4096"
+        assert "--image-min-tokens" not in argv
+        assert "--image-max-tokens" not in argv
         assert "--image" not in argv
         assert prepared.environment == {
             "PATH": os.defpath,
             "LLAMA_OFFLINE": "1",
             "LC_ALL": "C",
         }
+        assert prepared.configuration["runtime"] == {
+            "executable_path": str(config.executable_path)
+        }
+        assert prepared.configuration["context_tokens"] == 4096
+        assert prepared.configuration["image_limits"] == {"max_pixels": None}
+        assert "vision_coordinate_convention" not in prepared.configuration
         assert "LEAKED_PARENT_SETTING" not in prepared.environment
         assert all(value is False for value in prepared.configuration["privacy"].values())
         assert stat.S_IMODE(workspace.stat().st_mode) == 0o700
@@ -270,6 +308,371 @@ def test_text_invocation_uses_private_files_offline_schema_and_finite_cap(
 
         contract = response_contract(InferenceKind.TEXT)
         assert prepared.schema_sha256 == contract["schema_sha256"]
+
+
+def test_private_workspace_cleanup_removes_runtime_cache_content(tmp_path: Path) -> None:
+    workspace_path: Path
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        workspace_path = workspace
+        cache_directory = workspace / ".llama-cache"
+        cache_directory.mkdir(mode=0o700)
+        (cache_directory / "legacy-cache-entry").write_text(
+            "private cache content", encoding="utf-8"
+        )
+
+    assert not workspace_path.exists()
+
+
+def test_qwen_configuration_binds_vision_context_tokens_and_coordinate_mode(
+    tmp_path: Path,
+) -> None:
+    from PIL import Image
+
+    image_path = tmp_path / "full-limit.png"
+    Image.new("RGB", (4096, 2048), color="white").save(image_path)
+    config = _configuration(
+        tmp_path / "qwen-runtime",
+        context_tokens=8192,
+        image_min_tokens=1024,
+        image_max_tokens=4096,
+        coordinate_convention="processed-image-pixels",
+    )
+
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(
+            config,
+            _request(InferenceKind.VISION, image_path=image_path),
+            workspace=workspace,
+        )
+
+    argv = list(prepared.argv)
+    assert argv[argv.index("--ctx-size") + 1] == "8192"
+    assert argv[argv.index("--image-min-tokens") + 1] == "1024"
+    assert argv[argv.index("--image-max-tokens") + 1] == "4096"
+    assert argv[argv.index("--predict") + 1] == "512"
+    assert prepared.processed_image_geometry is not None
+    assert (
+        prepared.processed_image_geometry.canvas_width,
+        prepared.processed_image_geometry.canvas_height,
+        prepared.processed_image_geometry.grid_width,
+        prepared.processed_image_geometry.grid_height,
+    ) == (2520, 1260, 90, 45)
+    assert prepared.configuration["context_tokens"] == 8192
+    assert prepared.configuration["image_limits"] == {
+        "max_pixels": 8_388_608,
+        "min_tokens": 1024,
+        "max_tokens": 4096,
+    }
+    assert prepared.configuration["vision_coordinate_convention"] == (
+        "processed-image-pixels"
+    )
+    assert set(prepared.configuration["privacy"]) == {
+        control.value for control in PrivacyControl
+    }
+    assert all(value is False for value in prepared.configuration["privacy"].values())
+
+
+def test_qwen_preprocessing_geometry_tracks_aligned_canvas_and_padding() -> None:
+    full_fixture = llama_cpp.qwen_processed_image_geometry(4096, 2048)
+    square = llama_cpp.qwen_processed_image_geometry(2048, 2048)
+    off_ratio = llama_cpp.qwen_processed_image_geometry(2560, 1440)
+
+    assert (full_fixture.canvas_width, full_fixture.canvas_height) == (2520, 1260)
+    assert (full_fixture.content_width, full_fixture.content_height) == (2520, 1260)
+    assert (full_fixture.padding_left, full_fixture.padding_top) == (0, 0)
+    assert (full_fixture.grid_width, full_fixture.grid_height) == (90, 45)
+    assert full_fixture.merged_image_tokens == 4050
+
+    for geometry in (square, off_ratio):
+        assert geometry.canvas_width % 28 == 0
+        assert geometry.canvas_height % 28 == 0
+        assert geometry.merged_image_tokens == geometry.grid_width * geometry.grid_height
+        assert geometry.content_width <= geometry.canvas_width
+        assert geometry.content_height <= geometry.canvas_height
+
+    assert off_ratio.padding_top > 0
+
+
+def test_qwen_adapter_normalizes_pixel_boxes_and_preserves_refusals() -> None:
+    from media_generation import llama_cpp
+
+    raw_response = json.dumps(
+        {
+            "status": "ok",
+            "observations": [
+                {"label": "box", "normalized_box": [252, 126, 756, 378]}
+            ],
+        }
+    )
+    geometry = llama_cpp.qwen_processed_image_geometry(4096, 2048)
+
+    normalized = llama_cpp._validate_qwen_vision_response(
+        raw_response, geometry=geometry
+    )
+    refusal = llama_cpp._validate_qwen_vision_response(
+        '{"status":"refused","reason":"not visible"}',
+        geometry=geometry,
+    )
+    malformed = llama_cpp._validate_qwen_vision_response(
+        "not-json",
+        geometry=geometry,
+    )
+
+    assert normalized.category is ResponseCategory.VALID_OUTPUT
+    assert normalized.value == {
+        "status": "ok",
+        "observations": [
+            {"label": "box", "normalized_box": [0.1, 0.1, 0.3, 0.3]}
+        ],
+    }
+    assert refusal.category is ResponseCategory.REFUSAL
+    assert refusal.value == {"status": "refused", "reason": "not visible"}
+    assert malformed.category is ResponseCategory.MALFORMED_JSON_UNKNOWN_TERMINATION
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "padding_axis"),
+    [
+        (2560, 1440, "vertical"),
+        (1440, 2560, "horizontal"),
+    ],
+)
+def test_qwen_adapter_removes_centered_padding_before_normalizing_boxes(
+    width: int,
+    height: int,
+    padding_axis: str,
+) -> None:
+    from media_generation import llama_cpp
+
+    geometry = llama_cpp.qwen_processed_image_geometry(width, height)
+    assert (
+        geometry.padding_top > 0
+        if padding_axis == "vertical"
+        else geometry.padding_left > 0
+    )
+    box = [
+        geometry.padding_left + geometry.content_width * 0.1,
+        geometry.padding_top + geometry.content_height * 0.2,
+        geometry.padding_left + geometry.content_width * 0.9,
+        geometry.padding_top + geometry.content_height * 0.8,
+    ]
+    raw_response = json.dumps(
+        {
+            "status": "ok",
+            "observations": [{"label": "box", "normalized_box": box}],
+        }
+    )
+
+    result = llama_cpp._validate_qwen_vision_response(
+        raw_response, geometry=geometry
+    )
+
+    assert result.category is ResponseCategory.VALID_OUTPUT
+    assert result.value is not None
+    assert result.value["observations"][0]["normalized_box"] == pytest.approx(
+        [0.1, 0.2, 0.9, 0.8]
+    )
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "box"),
+    [
+        (2560, 1440, [10, 0, 100, 100]),
+        (1440, 2560, [0, 10, 100, 100]),
+    ],
+)
+def test_qwen_adapter_rejects_boxes_that_enter_padding(
+    width: int,
+    height: int,
+    box: list[int],
+) -> None:
+    from media_generation import llama_cpp
+
+    geometry = llama_cpp.qwen_processed_image_geometry(width, height)
+    raw_response = json.dumps(
+        {
+            "status": "ok",
+            "observations": [{"label": "box", "normalized_box": box}],
+        }
+    )
+
+    result = llama_cpp._validate_qwen_vision_response(
+        raw_response, geometry=geometry
+    )
+
+    assert result.category is ResponseCategory.SEMANTIC_REJECTION
+
+
+@pytest.mark.parametrize(
+    "box",
+    [
+        [-1, 0, 100, 100],
+        [0, 0, 2521, 1260],
+        [252, 126, 0, 0],
+        [0, 0, 0, 126],
+        [0, 0, float("nan"), 126],
+    ],
+)
+def test_qwen_adapter_rejects_invalid_processed_image_pixels(box: list[float]) -> None:
+    from media_generation import llama_cpp
+
+    geometry = llama_cpp.qwen_processed_image_geometry(4096, 2048)
+    result = llama_cpp._validate_qwen_vision_response(
+        json.dumps(
+            {
+                "status": "ok",
+                "observations": [{"label": "box", "normalized_box": box}],
+            },
+            allow_nan=True,
+        ),
+        geometry=geometry,
+    )
+
+    assert result.category is ResponseCategory.SEMANTIC_REJECTION
+    assert result.value is not None
+
+
+def test_qwen_adapter_rejects_integer_coordinate_that_overflows_float() -> None:
+    from media_generation import llama_cpp
+
+    geometry = llama_cpp.qwen_processed_image_geometry(4096, 2048)
+    raw_response = json.dumps(
+        {
+            "status": "ok",
+            "observations": [
+                {
+                    "label": "box",
+                    "normalized_box": [10**1000, 0, 126, 126],
+                }
+            ],
+        }
+    )
+
+    result = llama_cpp._validate_qwen_vision_response(
+        raw_response,
+        geometry=geometry,
+    )
+
+    assert result.category is ResponseCategory.SEMANTIC_REJECTION
+    assert result.value is not None
+
+
+def test_qwen_context_bound_covers_template_image_markers_and_output(
+    tmp_path: Path,
+) -> None:
+    from PIL import Image
+
+    from media_generation import llama_cpp
+    from media_generation.llama_cpp import LlamaCppRequest
+
+    image_path = tmp_path / "full-limit.png"
+    Image.new("RGB", (4096, 2048), color="white").save(image_path)
+    config = _configuration(
+        tmp_path / "qwen-context",
+        context_tokens=8192,
+        max_tokens=512,
+        image_min_tokens=1024,
+        image_max_tokens=4096,
+        coordinate_convention="processed-image-pixels",
+    )
+    prompt = "Identify each visible shape and return its box."
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(
+            config,
+            LlamaCppRequest(InferenceKind.VISION, prompt, image_path),
+            workspace=workspace,
+        )
+
+    assert prepared.processed_image_geometry is not None
+    assert llama_cpp._qwen_context_token_upper_bound(prepared) == (
+        len(prompt.encode("utf-8"))
+        + 1024
+        + len("<__media__>".encode("utf-8"))
+        + 2
+        + prepared.processed_image_geometry.merged_image_tokens
+        + 1
+        + config.max_tokens
+    )
+    assert (
+        llama_cpp._qwen_context_token_upper_bound(prepared)
+        <= config.context_tokens
+    )
+
+
+def test_metal_invocation_pins_device_and_offloads_model_and_projector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in (
+        "HOME",
+        "XDG_CACHE_HOME",
+        "HF_HOME",
+        "HUGGINGFACE_HUB_CACHE",
+        "LLAMA_CACHE",
+        "AWS_SECRET_ACCESS_KEY",
+        "HTTPS_PROXY",
+        "LEAKED_PARENT_SETTING",
+    ):
+        monkeypatch.setenv(name, "/ambient/value")
+    config = _configuration(
+        tmp_path,
+        hardware_fingerprint_sha256=_digest("qualified Mac"),
+        metal_device="MTL0",
+    )
+
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(
+            config, _request(), workspace=workspace
+        )
+
+    argv = list(prepared.argv)
+    assert argv[argv.index("--n-gpu-layers") + 1] == "all"
+    assert argv[argv.index("--device") + 1] == "MTL0"
+    assert "--mmproj-offload" in argv
+    assert argv[argv.index("--log-verbosity") + 1] == "3"
+    assert prepared.configuration["runtime"]["metal_device"] == "MTL0"
+    assert prepared.environment == {
+        "PATH": os.defpath,
+        "LLAMA_OFFLINE": "1",
+        "LC_ALL": "C",
+        "LLAMA_CACHE": ".llama-cache",
+    }
+    assert prepared.configuration["runtime"]["cache_directory"] == ".llama-cache"
+    assert all(value is False for value in prepared.configuration["privacy"].values())
+
+
+@pytest.mark.parametrize("cache_value", ["/private/shared-cache", "../shared-cache"])
+def test_llama_cache_privacy_classification_rejects_unowned_locations(
+    cache_value: str,
+) -> None:
+    argv = ("llama-mtmd-cli", "--offline")
+    environment = {
+        "PATH": os.defpath,
+        "LLAMA_OFFLINE": "1",
+        "LC_ALL": "C",
+        "LLAMA_CACHE": cache_value,
+    }
+
+    settings = invocation_privacy_settings(
+        argv, environment, allow_owned_llama_cache=True
+    )
+
+    assert all(value is None for value in settings.values())
+
+
+def test_llama_cache_privacy_classification_accepts_only_owned_relative_path() -> None:
+    argv = ("llama-mtmd-cli", "--offline")
+    environment = {
+        "PATH": os.defpath,
+        "LLAMA_OFFLINE": "1",
+        "LC_ALL": "C",
+        "LLAMA_CACHE": ".llama-cache",
+    }
+
+    settings = invocation_privacy_settings(
+        argv, environment, allow_owned_llama_cache=True
+    )
+
+    assert all(value is False for value in settings.values())
 
 
 def test_vision_invocation_passes_only_a_local_image_path(tmp_path: Path) -> None:
@@ -311,6 +714,37 @@ def test_configuration_rejects_unbounded_or_invalid_token_limits(
 ) -> None:
     with pytest.raises(ValueError, match="max_tokens"):
         _configuration(tmp_path, max_tokens=max_tokens)
+
+
+@pytest.mark.parametrize(
+    ("context_tokens", "image_min_tokens", "image_max_tokens", "message"),
+    [
+        (4097, None, None, "context_tokens"),
+        (8193, 1024, 4096, "context_tokens"),
+        (4096, 1023, 4096, "image_min_tokens"),
+        (8192, 1024, 4097, "image_max_tokens"),
+        (8192, 4097, 4096, "image_min_tokens"),
+        (8192, 2048, 1024, "image_min_tokens cannot exceed image_max_tokens"),
+    ],
+)
+def test_configuration_rejects_context_and_qwen_image_bounds_outside_policy(
+    tmp_path: Path,
+    context_tokens: int,
+    image_min_tokens: int | None,
+    image_max_tokens: int | None,
+    message: str,
+) -> None:
+    is_qwen = image_min_tokens is not None or image_max_tokens is not None
+    with pytest.raises(ValueError, match=message):
+        _configuration(
+            tmp_path,
+            context_tokens=context_tokens,
+            image_min_tokens=image_min_tokens,
+            image_max_tokens=image_max_tokens,
+            coordinate_convention=(
+                "processed-image-pixels" if is_qwen else None
+            ),
+        )
 
 
 def test_runtime_configuration_binds_context_and_image_bounds(tmp_path: Path) -> None:
@@ -366,6 +800,289 @@ def test_qualification_rejects_resource_evidence_for_other_context_or_image_limi
     )
     with pytest.raises(llama_cpp.RuntimeQualificationError):
         bad_pixels.require_for(config, prepared)
+
+
+def test_metal_qualification_binds_build_support_and_selected_device(
+    tmp_path: Path,
+) -> None:
+    config = _configuration(
+        tmp_path,
+        hardware_fingerprint_sha256=_digest("qualified Mac"),
+        metal_device="MTL0",
+    )
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(config, _request(), workspace=workspace)
+    baseline = _qualification(config, prepared)
+    metal_build = replace(baseline.build, metal_enabled=True)
+    matching_hardware = replace(baseline.hardware, metal_device="MTL0")
+    qualified = replace(
+        baseline, build=metal_build, hardware=matching_hardware
+    )
+
+    qualified.require_for(config, prepared)
+
+    wrong_device = replace(
+        qualified, hardware=replace(matching_hardware, metal_device="Metal1")
+    )
+    with pytest.raises(llama_cpp.RuntimeQualificationError, match="Metal"):
+        wrong_device.require_for(config, prepared)
+
+    non_metal_build = replace(
+        qualified, build=replace(metal_build, metal_enabled=False)
+    )
+    with pytest.raises(llama_cpp.RuntimeQualificationError, match="Metal"):
+        non_metal_build.require_for(config, prepared)
+
+
+def test_static_calibration_qualification_allows_only_execution_evidence_to_be_pending(
+    tmp_path: Path,
+) -> None:
+    config = _configuration(
+        tmp_path / "metal-static",
+        hardware_fingerprint_sha256=_digest("local Mac"),
+        metal_device="Apple M5 Max",
+    )
+    build = llama_cpp.RuntimeBuildEvidence(
+        executable_path=config.executable_path,
+        source_version=LLAMA_CPP_SOURCE_VERSION,
+        binary_sha256=hashlib.sha256(config.executable_path.read_bytes()).hexdigest(),
+        build_id="pinned-metal-build",
+        evidence_sha256=_digest("static build"),
+        metal_enabled=True,
+    )
+    qualification = llama_cpp.RuntimeQualification(
+        build=build,
+        response_stream=None,
+        hardware=None,
+        resources=None,
+    )
+
+    qualification.require_static_for(config, InferenceKind.TEXT)
+
+    with pytest.raises(llama_cpp.RuntimeQualificationError):
+        qualification.require_for_admission(config, InferenceKind.TEXT)
+
+
+def test_metal_calibration_diagnostics_require_selected_device_and_full_offload() -> None:
+    diagnostics = b"""\
+llama_model_load: using device MTL0 (Apple M5 Max) (0) - 18000 MiB free
+llm_load_tensors: offloaded 27/27 layers to GPU
+llm_load_tensors: MTL0 model buffer size = 2300.00 MiB
+llama_kv_cache_init: MTL0 KV buffer size = 192.00 MiB
+alloc_compute_meta: MTL0 compute buffer size = 256.00 MiB
+clip_model_load: CLIP using MTL0 backend
+"""
+
+    result = llama_cpp.summarize_metal_calibration_diagnostics(
+        diagnostics,
+        stderr_bytes=len(diagnostics),
+        kind=InferenceKind.VISION,
+        device="MTL0",
+        projector_offload_requested=True,
+    )
+
+    assert result["selected_device"] == "MTL0"
+    assert result["offloaded_layers"] == result["total_layers"] == 27
+    assert result["metal_buffer_bytes"] == round((2300 + 192 + 256) * 1024**2)
+    assert result["projector_offload_requested"] is True
+    assert result["projector_metal_backend_observed"] is True
+    assert "projector_execution" not in result
+
+
+_QWEN_INFO_DIAGNOSTICS = b"""\
+llama_model_load: using device MTL0 (Apple M5 Max) (0) - 18000 MiB free
+llm_load_tensors: offloaded 27/27 layers to GPU
+llm_load_tensors: MTL0 model buffer size = 2300.00 MiB
+llama_kv_cache_init: MTL0 KV buffer size = 192.00 MiB
+alloc_compute_meta: MTL0 compute buffer size = 256.00 MiB
+clip_model_load: CLIP using MTL0 backend
+clip_model_load: patch_size: 14
+clip_model_load: n_merge: 2
+clip_model_load: flash attention is disabled
+mtmd_helper_eval_chunk_single: encoding image slice...
+mtmd_helper_eval_chunk_single: image slice encoded in 41 ms
+mtmd_helper_decode_image_chunk: decoding image batch 1/2, n_tokens_batch = 2048
+mtmd_helper_decode_image_chunk: image decoded (batch 1/2) in 82 ms
+mtmd_helper_decode_image_chunk: decoding image batch 2/2, n_tokens_batch = 2002
+mtmd_helper_decode_image_chunk: image decoded (batch 2/2) in 79 ms
+"""
+
+
+def test_qwen_metal_diagnostics_accept_completed_info_image_batches() -> None:
+    result = llama_cpp.summarize_metal_calibration_diagnostics(
+        _QWEN_INFO_DIAGNOSTICS,
+        stderr_bytes=len(_QWEN_INFO_DIAGNOSTICS),
+        kind=InferenceKind.VISION,
+        device="MTL0",
+        projector_offload_requested=True,
+        expected_projector_grid=(90, 45),
+    )
+
+    assert result["projector_metal_backend_observed"] is True
+    assert result["projector_execution"] == {
+        "backend": "MTL0",
+        "patch_size": 14,
+        "spatial_merge_size": 2,
+        "derived_grid_width": 90,
+        "derived_grid_height": 45,
+        "grid_source": "processed_canvas_and_projector_metadata",
+        "expected_merged_image_tokens": 4050,
+        "observed_image_tokens": 4050,
+        "completed_image_batches": 2,
+        "flash_attention": "disabled",
+        "unsupported_operators_observed": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("diagnostics", "expected_grid"),
+    [
+        (
+            _QWEN_INFO_DIAGNOSTICS.replace(
+                b"image decoded (batch 2/2) in 79 ms\n", b""
+            ),
+            (90, 45),
+        ),
+        (
+            _QWEN_INFO_DIAGNOSTICS.replace(
+                b"n_tokens_batch = 2002", b"n_tokens_batch = 2001"
+            ),
+            (90, 45),
+        ),
+        (_QWEN_INFO_DIAGNOSTICS, (90, 44)),
+    ],
+)
+def test_qwen_metal_diagnostics_reject_incomplete_or_inconsistent_image_batches(
+    diagnostics: bytes,
+    expected_grid: tuple[int, int],
+) -> None:
+    with pytest.raises(llama_cpp.RuntimeQualificationError):
+        llama_cpp.summarize_metal_calibration_diagnostics(
+            diagnostics,
+            stderr_bytes=len(diagnostics),
+            kind=InferenceKind.VISION,
+            device="MTL0",
+            projector_offload_requested=True,
+            expected_projector_grid=expected_grid,
+        )
+
+
+def test_vision_metal_diagnostics_reject_generic_compute_without_clip_backend() -> None:
+    diagnostics = b"""\
+llama_model_load: using device MTL0 (Apple GPU) (0)
+llm_load_tensors: offloaded 27/27 layers to GPU
+llm_load_tensors: MTL0 model buffer size = 50.00 MiB
+alloc_compute_meta: MTL0 compute buffer size = 2.00 MiB
+"""
+
+    with pytest.raises(
+        llama_cpp.RuntimeQualificationError, match="selected Metal device"
+    ):
+        llama_cpp.summarize_metal_calibration_diagnostics(
+            diagnostics,
+            stderr_bytes=len(diagnostics),
+            kind=InferenceKind.VISION,
+            device="MTL0",
+            projector_offload_requested=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("projector_diagnostic", "message"),
+    [
+        ("clip_model_load: CLIP using CPU backend", "CPU backend"),
+        ("clip_model_load: CLIP using cpu backend", "CPU backend"),
+        (
+            "clip_model_load: CLIP using Metal backend",
+            "selected Metal device",
+        ),
+        (
+            "clip_model_load: the CLIP graph uses unsupported operators by the backend",
+            "unsupported operators",
+        ),
+        (
+            "clip_model_load: flash attention is not supported by the current backend; "
+            "falling back to CPU (performance will be degraded)",
+            "CPU fallback",
+        ),
+    ],
+)
+def test_vision_metal_diagnostics_reject_nonselected_backend_or_unsupported_ops(
+    projector_diagnostic: str,
+    message: str,
+) -> None:
+    diagnostics = (
+        "llama_model_load: using device MTL0 (Apple GPU) (0)\n"
+        "llm_load_tensors: offloaded 27/27 layers to GPU\n"
+        "llm_load_tensors: MTL0 model buffer size = 50.00 MiB\n"
+        "alloc_compute_meta: MTL0 compute buffer size = 2.00 MiB\n"
+        f"{projector_diagnostic}\n"
+    ).encode("utf-8")
+
+    with pytest.raises(llama_cpp.RuntimeQualificationError, match=message):
+        llama_cpp.summarize_metal_calibration_diagnostics(
+            diagnostics,
+            stderr_bytes=len(diagnostics),
+            kind=InferenceKind.VISION,
+            device="MTL0",
+            projector_offload_requested=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("stderr", "device", "projector_offload_requested", "message"),
+    [
+        (
+            b"llama_model_load: using device MTL0 (Apple GPU) (0)\n"
+            b"llm_load_tensors: offloaded 20/27 layers to GPU\n"
+            b"llm_load_tensors: MTL0 model buffer size = 50.00 MiB\n",
+            "MTL0",
+            False,
+            "all model layers",
+        ),
+        (
+            b"llama_model_load: using device Metal1 (Apple GPU) (0)\n"
+            b"llm_load_tensors: offloaded 27/27 layers to GPU\n"
+            b"llm_load_tensors: Metal1 model buffer size = 50.00 MiB\n",
+            "MTL0",
+            False,
+            "selected Metal device",
+        ),
+        (
+            b"llama_model_load: using device MTL0 (Apple GPU) (0)\n"
+            b"llm_load_tensors: offloaded 27/27 layers to GPU\n"
+            b"llm_load_tensors: MTL0 model buffer size = 50.00 MiB\n"
+            b"alloc_compute_meta: MTL0 compute buffer size = 2.00 MiB\n",
+            "MTL0",
+            False,
+            "selected Metal device",
+        ),
+    ],
+)
+def test_metal_calibration_diagnostics_reject_incomplete_evidence(
+    stderr: bytes,
+    device: str,
+    projector_offload_requested: bool,
+    message: str,
+) -> None:
+    with pytest.raises(llama_cpp.RuntimeQualificationError, match=message):
+        llama_cpp.summarize_metal_calibration_diagnostics(
+            stderr,
+            stderr_bytes=len(stderr),
+            kind=InferenceKind.VISION,
+            device=device,
+            projector_offload_requested=projector_offload_requested,
+        )
+
+
+def test_metal_calibration_diagnostics_reject_truncated_stderr() -> None:
+    with pytest.raises(llama_cpp.RuntimeQualificationError, match="complete Metal"):
+        llama_cpp.summarize_metal_calibration_diagnostics(
+            b"partial diagnostic",
+            stderr_bytes=100,
+            kind=InferenceKind.TEXT,
+            device="MTL0",
+        )
 
 
 def test_invocation_rejects_remote_or_mismatched_image_inputs(
@@ -453,6 +1170,47 @@ def test_dispatch_rejects_modified_process_arguments_before_supervision(
         with pytest.raises(llama_cpp.RuntimeQualificationError, match="invocation"):
             llama_cpp.execute_invocation(
                 altered, supervisor, qualification=qualification
+            )
+        assert supervisor.calls == 0
+
+
+def test_dispatch_rejects_cache_path_escaping_private_workspace(
+    tmp_path: Path,
+) -> None:
+    config = _configuration(
+        tmp_path,
+        hardware_fingerprint_sha256=_digest("qualified Mac"),
+        metal_device="MTL0",
+    )
+    outside_cache = tmp_path / "outside-cache"
+    outside_cache.mkdir()
+
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(config, _request(), workspace=workspace)
+        (workspace / ".llama-cache").symlink_to(
+            outside_cache, target_is_directory=True
+        )
+        baseline = _qualification(config, prepared)
+        qualification = replace(
+            baseline,
+            build=replace(baseline.build, metal_enabled=True),
+            hardware=replace(baseline.hardware, metal_device="MTL0"),
+        )
+
+        class _UnusedSupervisor(ProcessSupervisor):
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def run_capturing_streams(self, *args: object, **kwargs: object) -> None:
+                self.calls += 1
+                raise AssertionError("an escaping cache path must be rejected first")
+
+        supervisor = _UnusedSupervisor()
+        with pytest.raises(
+            llama_cpp.RuntimeQualificationError, match="cache path"
+        ):
+            llama_cpp.execute_invocation(
+                prepared, supervisor, qualification=qualification
             )
         assert supervisor.calls == 0
 

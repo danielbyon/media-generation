@@ -90,13 +90,13 @@ def test_current_schema_preserves_write_once_recovery_evidence(tmp_path: Path) -
     path = tmp_path / "studio.sqlite3"
     SQLiteStore(path)
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (16,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (17,)
         columns = {row[1] for row in connection.execute("PRAGMA table_info(execution_attempts)")}
         assert "recovery_evidence_json" in columns
         connection.execute("PRAGMA user_version = 13")
     before = path.read_bytes()
     for read_only in (True, False):
-        with pytest.raises(RuntimeError, match="expected 16"):
+        with pytest.raises(RuntimeError, match="expected 17"):
             SQLiteStore(path, read_only=read_only)
         assert path.read_bytes() == before
 

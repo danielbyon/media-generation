@@ -206,7 +206,7 @@ def _validate_persisted_comfyui_privacy_configuration(
         )
 _WRITER_EPOCH = 10
 _WRITER_EPOCH_FUNCTION = "media_generation_writer_epoch"
-_CURRENT_SCHEMA_VERSION = 16
+_CURRENT_SCHEMA_VERSION = 17
 _METAL_RESTART_RECOVERY_SCHEMA = "media-generation.metal-restart-recovery"
 _METAL_RESTART_RECOVERY_VERSION = 1
 _METAL_RESTART_RECOVERY_REASON = "verified host restart"
@@ -569,7 +569,7 @@ _INFERENCE_ATTEMPT_RESULTS_DDL = """CREATE TABLE inference_attempt_results (
     attempt_id TEXT PRIMARY KEY,
     job_id TEXT NOT NULL REFERENCES inference_requests(job_id),
     outcome TEXT NOT NULL CHECK (outcome IN (
-        'succeeded','refused','invalid_output','repair_exhausted','response_cap_exceeded',
+        'succeeded','refused','calibration_succeeded','invalid_output','repair_exhausted','response_cap_exceeded',
         'runtime_failure','timeout','canceled')),
     completion_reason TEXT NOT NULL CHECK (completion_reason IN (
         'end_of_sequence','stop_sequence','token_limit','unknown')),
@@ -1437,6 +1437,32 @@ class InferenceRepairContext:
 
     category: str
     response_bytes: bytes
+
+
+def _inference_calibration_identity(value: object) -> dict[str, str] | None:
+    """Validate the private marker that binds calibration evidence to a runtime."""
+    if not isinstance(value, dict) or set(value) != {
+        "version",
+        "kind",
+        "candidate_sha256",
+        "configuration_sha256",
+    }:
+        raise ValueError("inference calibration marker is malformed")
+    if type(value["version"]) is not int or value["version"] != 1:
+        raise ValueError("inference calibration marker version is unsupported")
+    if value["kind"] not in {"text", "vision"}:
+        raise ValueError("inference calibration kind is unsupported")
+    identity: dict[str, str] = {"kind": str(value["kind"])}
+    for name in ("candidate_sha256", "configuration_sha256"):
+        digest = value[name]
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(character not in "0123456789abcdef" for character in digest)
+        ):
+            raise ValueError("inference calibration identity must use SHA-256 digests")
+        identity[name] = digest
+    return identity
 
 
 class SQLiteStore:
@@ -2495,6 +2521,7 @@ END"""
         deadline_at: str,
         timestamp: str,
         admission: PendingAdmission,
+        max_attempts: int = 2,
     ) -> QueuedInference:
         """Persist one immutable inference request and its shared execution root."""
         if (
@@ -2513,6 +2540,15 @@ END"""
         configuration_value = json.loads(adapter_configuration_json)
         if not isinstance(request_value, dict) or not isinstance(configuration_value, dict):
             raise ValueError("inference request and adapter configuration must be objects")
+        has_calibration_marker = "_calibration" in request_value
+        if has_calibration_marker:
+            _inference_calibration_identity(request_value["_calibration"])
+        if (
+            isinstance(max_attempts, bool)
+            or not isinstance(max_attempts, int)
+            or max_attempts != (1 if has_calibration_marker else 2)
+        ):
+            raise ValueError("inference attempt budget does not match request kind")
         requested_privacy = json.loads(privacy_compliance_json)
         if (
             not is_privacy_compliance_record(requested_privacy)
@@ -2594,9 +2630,10 @@ END"""
                    (job_id,workload_kind,status,max_attempts,containment_contract,
                     privacy_compliance_json,fence_epoch,current_attempt_id,
                     retry_eligible,failure_message,created_at,updated_at)
-                   VALUES (?,'inference','queued',2,?,?,0,NULL,0,NULL,?,?)""",
+                   VALUES (?,'inference','queued',?, ?,?,0,NULL,0,NULL,?,?)""",
                 (
                     job_id,
+                    max_attempts,
                     containment_contract,
                     privacy_compliance_json,
                     timestamp,
@@ -2626,7 +2663,7 @@ END"""
                 admission=admission,
                 timestamp=timestamp,
             )
-            return QueuedInference(True, job_id, "queued", 2)
+            return QueuedInference(True, job_id, "queued", max_attempts)
 
     @staticmethod
     def _resolve_references(
@@ -4282,7 +4319,7 @@ END"""
             if inference["observation_evidence_json"] is None:
                 return False
             observed = json.loads(str(inference["observation_evidence_json"]))
-            _validate_legacy_observation(observed)
+            validate_observed_record(observed)
             return (
                 observed["attempt_id"] == attempt_id
                 and observation_proves_reaped_child(observed)
@@ -4399,7 +4436,7 @@ END"""
             if observation_json is None:
                 return False
             observed = json.loads(str(observation_json))
-            _validate_legacy_observation(observed)
+            validate_observed_record(observed)
             if observed.get("attempt_id") != attempt_id:
                 raise BackendEvidenceError(
                     "inference observation identifies a different attempt"
@@ -4852,7 +4889,7 @@ END"""
         timestamp: str,
     ) -> None:
         """Persist a reaped-child observation on the shared inference attempt."""
-        _validate_legacy_observation(record)
+        validate_observed_record(record)
         if record.get("attempt_id") != attempt_id:
             raise BackendEvidenceError("observation evidence identifies a different attempt")
         with self._connection(transaction=True) as connection:
@@ -5179,6 +5216,7 @@ END"""
         allowed_outcomes = {
             "succeeded",
             "refused",
+            "calibration_succeeded",
             "invalid_output",
             "repair_exhausted",
             "response_cap_exceeded",
@@ -5229,6 +5267,11 @@ END"""
         }
         if outcome in expected_categories and category != expected_categories[outcome]:
             raise ValueError("inference outcome and validation category disagree")
+        if outcome == "calibration_succeeded" and category not in {
+            "valid_output",
+            "refusal",
+        }:
+            raise ValueError("calibration success requires a validated response")
         if outcome == "invalid_output" and category not in (
             _REPAIRABLE_INFERENCE_CATEGORIES | {"malformed_json_unknown_termination"}
         ):
@@ -5244,6 +5287,9 @@ END"""
             expected_status = "ok" if outcome == "succeeded" else "refused"
             if result_value.get("status") != expected_status:
                 raise ValueError("inference result status does not match its outcome")
+        elif outcome == "calibration_succeeded":
+            if result_json is not None:
+                raise ValueError("calibration outcomes cannot publish a result")
         elif result_json is not None:
             raise ValueError("non-success outcomes cannot publish a result")
 
@@ -5291,11 +5337,27 @@ END"""
             if attempt is None or attempt["status"] != "running":
                 return False
             request = connection.execute(
-                "SELECT deadline_at FROM inference_requests WHERE job_id = ?",
+                "SELECT deadline_at, request_json FROM inference_requests WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
             if request is None:
                 raise RuntimeError("inference execution has no immutable request")
+            request_document = json.loads(str(request["request_json"]))
+            calibration_identity = (
+                _inference_calibration_identity(request_document["_calibration"])
+                if isinstance(request_document, dict)
+                and "_calibration" in request_document
+                else None
+            )
+            if calibration_identity is not None and (
+                int(execution["max_attempts"]) != 1
+                or response_bytes
+                or result_json is not None
+                or outcome in {"succeeded", "refused"}
+            ):
+                raise ValueError("calibration attempts cannot retry or persist response text")
+            if outcome == "calibration_succeeded" and calibration_identity is None:
+                raise ValueError("ordinary inference cannot use the calibration outcome")
 
             direct_child_proven = self._attempt_termination_evidence(
                 connection, job_id, attempt_id
@@ -5328,7 +5390,7 @@ END"""
                 direct_child_termination_proven=direct_child_proven,
                 prelaunch_refusal=prelaunch_refusal,
             )
-            if outcome in {"succeeded", "refused"} and not resource_release_proven:
+            if outcome in {"succeeded", "refused", "calibration_succeeded"} and not resource_release_proven:
                 validation["validated_response_category"] = category
                 validation["category"] = "runtime_failure"
                 validation_json = _json(validation)
@@ -5369,7 +5431,7 @@ END"""
                 and timestamp < str(request["deadline_at"])
                 and resource_release_proven
             )
-            if outcome == "succeeded" or outcome == "refused":
+            if outcome in {"succeeded", "refused", "calibration_succeeded"}:
                 failure_class = None
                 attempt_status = "succeeded"
             elif outcome == "canceled":
@@ -5399,7 +5461,7 @@ END"""
                 else "queued"
                 if repair
                 else "succeeded"
-                if outcome in {"succeeded", "refused"}
+                if outcome in {"succeeded", "refused", "calibration_succeeded"}
                 else "failed"
             )
             if outcome == "succeeded":
@@ -5480,7 +5542,7 @@ END"""
                 raise RuntimeError("inference resource ownership changed before finalization")
             failure_message = (
                 None
-                if outcome in {"succeeded", "refused"}
+                if outcome in {"succeeded", "refused", "calibration_succeeded"}
                 else "repair attempt queued after invalid structured output"
                 if repair
                 else reason or f"inference outcome: {outcome}"
@@ -6548,6 +6610,153 @@ resource.reason AS resource_reason
         ):
             raise RuntimeError("stored inference repair response failed integrity checks")
         return InferenceRepairContext(category, response_bytes)
+
+    def get_completed_inference_calibration(
+        self,
+        *,
+        adapter_id: str,
+        identity: dict[str, str],
+    ) -> dict[str, object] | None:
+        """Return evidence from the newest request matching this runtime identity."""
+        if not isinstance(adapter_id, str) or not adapter_id:
+            raise ValueError("adapter_id must be a non-empty string")
+        if not isinstance(identity, dict) or set(identity) != {
+            "kind",
+            "candidate_sha256",
+            "configuration_sha256",
+        }:
+            raise ValueError("calibration identity is malformed")
+        selected_job_id: str | None = None
+        selected_rows: list[sqlite3.Row] = []
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT requests.request_json,
+                          requests.adapter_configuration_json,
+                          jobs.job_id, jobs.created_at, jobs.status, jobs.max_attempts,
+                          jobs.retry_eligible,
+                          attempts.attempt_id, attempts.attempt_number,
+                          attempts.status AS attempt_status,
+                          attempts.termination_proven,
+                          attempts.observation_evidence_json,
+                          results.outcome, results.response_bytes,
+                          results.response_size, results.response_sha256,
+                          results.validation_json, results.result_json,
+                          results.repair_eligible
+                   FROM inference_requests AS requests
+                   JOIN execution_jobs AS jobs ON jobs.job_id = requests.job_id
+                   LEFT JOIN execution_attempts AS attempts
+                     ON attempts.job_id = jobs.job_id
+                   LEFT JOIN inference_attempt_results AS results
+                     ON results.job_id = jobs.job_id
+                    AND results.attempt_id = attempts.attempt_id
+                   WHERE requests.adapter_id = ?
+                     AND jobs.workload_kind = 'inference'
+                   ORDER BY jobs.created_at DESC, jobs.job_id DESC,
+                            attempts.attempt_number DESC""",
+                (adapter_id,),
+            ).fetchall()
+        for row in rows:
+            row_job_id = str(row["job_id"])
+            if selected_job_id is not None and row_job_id != selected_job_id:
+                break
+            try:
+                request = json.loads(str(row["request_json"]))
+            except (TypeError, ValueError, json.JSONDecodeError) as error:
+                raise BackendEvidenceError(
+                    "stored inference request identity is malformed"
+                ) from error
+            if not isinstance(request, dict):
+                raise BackendEvidenceError(
+                    "stored inference request identity is malformed"
+                )
+            if "_calibration" not in request:
+                continue
+            try:
+                marker = _inference_calibration_identity(request["_calibration"])
+            except (TypeError, ValueError) as error:
+                raise BackendEvidenceError(
+                    "stored calibration identity is malformed"
+                ) from error
+            if marker != identity:
+                continue
+            if selected_job_id is None:
+                selected_job_id = row_job_id
+            selected_rows.append(row)
+        if not selected_rows:
+            return None
+        if len(selected_rows) != 1:
+            raise BackendEvidenceError("calibration request contains multiple attempts")
+        row = selected_rows[0]
+        if row["attempt_id"] is None:
+            return None
+        if (
+            str(row["status"]) != "succeeded"
+            or int(row["max_attempts"]) != 1
+            or bool(row["retry_eligible"])
+            or int(row["attempt_number"]) != 1
+            or str(row["attempt_status"]) != "succeeded"
+            or not bool(row["termination_proven"])
+            or row["outcome"] != "calibration_succeeded"
+            or row["result_json"] is not None
+            or bool(row["repair_eligible"])
+            or bytes(row["response_bytes"] or b"")
+        ):
+            return None
+        try:
+            validation = json.loads(str(row["validation_json"]))
+            observation = json.loads(str(row["observation_evidence_json"]))
+            configuration_json = str(row["adapter_configuration_json"])
+            configuration = json.loads(configuration_json)
+        except (TypeError, ValueError, json.JSONDecodeError) as error:
+            raise BackendEvidenceError("stored calibration evidence is malformed") from error
+        if not isinstance(validation, dict) or not isinstance(observation, dict):
+            raise BackendEvidenceError("stored calibration evidence must be objects")
+        validate_observed_record(observation)
+        evidence = validation.get("calibration_evidence")
+        if not isinstance(evidence, dict):
+            return None
+        if (
+            evidence.get("version") != 1
+            or evidence.get("kind") != identity["kind"]
+            or evidence.get("candidate_sha256") != identity["candidate_sha256"]
+            or evidence.get("configuration_sha256")
+            != identity["configuration_sha256"]
+            or hashlib.sha256(configuration_json.encode("utf-8")).hexdigest()
+            != identity["configuration_sha256"]
+            or evidence.get("process_observation_sha256")
+            != hashlib.sha256(backend_canonical_json(observation).encode("utf-8")).hexdigest()
+            or observation.get("attempt_id") != str(row["attempt_id"])
+            or observation.get("exit_code") != 0
+            or observation.get("signal") is not None
+            or observation.get("stop_reason") is not None
+            or observation.get("process_group_terminated") is not True
+            or observation.get("inherited_streams_retained_after_reap") is not False
+            or observation.get("stream_state_unknown") is not False
+        ):
+            raise BackendEvidenceError("stored calibration evidence does not match its attempt")
+        resource = observation.get("darwin_process_resource")
+        if not isinstance(resource, dict) or resource.get("status") != "complete":
+            return None
+        response_size = row["response_size"]
+        response_sha256 = row["response_sha256"]
+        if (
+            isinstance(response_size, bool)
+            or not isinstance(response_size, int)
+            or response_size <= 0
+            or not isinstance(response_sha256, str)
+            or len(response_sha256) != 64
+            or any(character not in "0123456789abcdef" for character in response_sha256)
+            or evidence.get("response_size") != response_size
+            or evidence.get("response_sha256") != response_sha256
+        ):
+            raise BackendEvidenceError("stored calibration response digest is inconsistent")
+        return {
+            "job_id": str(row["job_id"]),
+            "attempt_id": str(row["attempt_id"]),
+            "validation": validation,
+            "observation": observation,
+            "configuration": configuration,
+        }
 
     def get_public_inference_provenance(self, job_id: str) -> dict[str, object]:
         """Return inference provenance without prompts, responses, or local paths."""

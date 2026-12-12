@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import stat
+import struct
 import tempfile
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -23,8 +25,10 @@ from .inference import (
     validate_text_response,
     validate_vision_response,
 )
+from .images import validate_image
 from .privacy import (
     LLAMA_CPP_ADAPTER_ID,
+    LLAMA_CPP_CACHE_DIRECTORY,
     LLAMA_CPP_CONFIGURATION_VERSION,
     LLAMA_CPP_SOURCE_VERSION,
     LLAMA_CPP_TOOL_ID,
@@ -38,7 +42,32 @@ _PROMPT_VERSION = "llama.cpp-mtmd-prompt/v1"
 _SCHEMA_VERSION = "json-schema-draft-2020-12/v1"
 _MAX_GENERATION_TOKENS = 512
 MAX_CONTEXT_TOKENS = 4096
+_QWEN_MAX_CONTEXT_TOKENS = 8192
 MAX_INFERENCE_IMAGE_PIXELS = 8_388_608
+_QWEN_PATCH_SIZE = 14
+_QWEN_SPATIAL_MERGE_SIZE = 2
+_QWEN_IMAGE_ALIGNMENT = _QWEN_PATCH_SIZE * _QWEN_SPATIAL_MERGE_SIZE
+_QWEN_MIN_IMAGE_TOKENS = 1024
+_QWEN_MAX_IMAGE_TOKENS = 4096
+_MAX_CALIBRATION_STDERR_BYTES = 64 * 1024
+_CALIBRATION_FAILURE_STAGES = frozenset(
+    {
+        "calibration_execution",
+        "diagnostic_stream",
+        "metal_device",
+        "model_offload",
+        "metal_buffers",
+        "projector_operators",
+        "projector_backend",
+        "projector_offload",
+        "projector_metadata",
+        "projector_image_execution",
+        "process_observation",
+        "response_contract",
+        "resource_measurement",
+        "memory_reserve",
+    }
+)
 _DEFAULT_GENERATION_TOKENS = 512
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
@@ -61,7 +90,18 @@ if LLAMA_CPP_SOURCE_VERSION != _EXPECTED_SOURCE_VERSION:
 
 
 class RuntimeQualificationError(RuntimeError):
-    """Reject dispatch when qualification records are absent or mismatched."""
+    """Reject qualification and retain a safe stage for calibration failures."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        evidence_stage: str = "calibration_execution",
+    ) -> None:
+        if evidence_stage not in _CALIBRATION_FAILURE_STAGES:
+            raise ValueError("evidence_stage is not a supported calibration stage")
+        super().__init__(message)
+        self.evidence_stage = evidence_stage
 
 
 def _digest(value: object, field_name: str) -> str:
@@ -98,6 +138,138 @@ def _write_private_file(path: Path, contents: str) -> None:
     descriptor = os.open(path, flags, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as output:
         output.write(contents)
+
+
+@dataclass(frozen=True, slots=True)
+class QwenImageGeometry:
+    """Describe the processed canvas and merged image-token grid."""
+
+    source_width: int
+    source_height: int
+    canvas_width: int
+    canvas_height: int
+    content_width: int
+    content_height: int
+    padding_left: int
+    padding_top: int
+    grid_width: int
+    grid_height: int
+    merged_image_tokens: int
+
+    def to_mapping(self) -> dict[str, int]:
+        """Return the dimensions and token grid in a stable evidence shape."""
+        return {
+            "source_width": self.source_width,
+            "source_height": self.source_height,
+            "canvas_width": self.canvas_width,
+            "canvas_height": self.canvas_height,
+            "content_width": self.content_width,
+            "content_height": self.content_height,
+            "padding_left": self.padding_left,
+            "padding_top": self.padding_top,
+            "grid_width": self.grid_width,
+            "grid_height": self.grid_height,
+            "merged_image_tokens": self.merged_image_tokens,
+        }
+
+
+_QWEN_CHAT_TEMPLATE_TOKEN_BOUND = 1024
+
+
+def _float32(value: float) -> float:
+    """Round one intermediate value as the pinned C++ preprocessor does."""
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def qwen_processed_image_geometry(
+    width: int,
+    height: int,
+    *,
+    image_min_tokens: int = 1024,
+    image_max_tokens: int = _QWEN_MAX_IMAGE_TOKENS,
+) -> QwenImageGeometry:
+    """Mirror the pinned Qwen smart-resize, alignment, and centered padding."""
+    for name, value in (("width", width), ("height", height)):
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    if width * height > MAX_INFERENCE_IMAGE_PIXELS:
+        raise ValueError("image dimensions exceed the configured pixel limit")
+    for name, value in (
+        ("image_min_tokens", image_min_tokens),
+        ("image_max_tokens", image_max_tokens),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    if image_min_tokens > image_max_tokens or image_max_tokens > _QWEN_MAX_IMAGE_TOKENS:
+        raise ValueError("Qwen image-token bounds are inconsistent")
+
+    alignment = _QWEN_IMAGE_ALIGNMENT
+    minimum_pixels = (
+        image_min_tokens * _QWEN_PATCH_SIZE**2 * _QWEN_SPATIAL_MERGE_SIZE**2
+    )
+    maximum_pixels = (
+        image_max_tokens * _QWEN_PATCH_SIZE**2 * _QWEN_SPATIAL_MERGE_SIZE**2
+    )
+
+    def round_by_factor(value: float) -> int:
+        ratio = _float32(_float32(value) / _float32(alignment))
+        return math.floor(ratio + 0.5) * alignment
+
+    def ceil_by_factor(value: float) -> int:
+        ratio = _float32(_float32(value) / _float32(alignment))
+        return math.ceil(ratio) * alignment
+
+    def floor_by_factor(value: float) -> int:
+        ratio = _float32(_float32(value) / _float32(alignment))
+        return math.floor(ratio) * alignment
+
+    aligned_height = max(alignment, round_by_factor(height))
+    aligned_width = max(alignment, round_by_factor(width))
+    if aligned_height * aligned_width > maximum_pixels:
+        beta = _float32(
+            math.sqrt(_float32(_float32(height * width) / _float32(maximum_pixels)))
+        )
+        aligned_height = max(
+            alignment,
+            floor_by_factor(_float32(_float32(height) / beta)),
+        )
+        aligned_width = max(
+            alignment,
+            floor_by_factor(_float32(_float32(width) / beta)),
+        )
+    elif aligned_height * aligned_width < minimum_pixels:
+        beta = _float32(
+            math.sqrt(_float32(_float32(minimum_pixels) / _float32(height * width)))
+        )
+        aligned_height = ceil_by_factor(_float32(_float32(height) * beta))
+        aligned_width = ceil_by_factor(_float32(_float32(width) * beta))
+
+    scale_width = _float32(_float32(aligned_width) / _float32(width))
+    scale_height = _float32(_float32(aligned_height) / _float32(height))
+    scale = min(scale_width, scale_height)
+    content_width = min(
+        math.ceil(_float32(_float32(width) * scale)), aligned_width
+    )
+    content_height = min(
+        math.ceil(_float32(_float32(height) * scale)), aligned_height
+    )
+    padding_left = (aligned_width - content_width) // 2
+    padding_top = (aligned_height - content_height) // 2
+    grid_width = aligned_width // alignment
+    grid_height = aligned_height // alignment
+    return QwenImageGeometry(
+        source_width=width,
+        source_height=height,
+        canvas_width=aligned_width,
+        canvas_height=aligned_height,
+        content_width=content_width,
+        content_height=content_height,
+        padding_left=padding_left,
+        padding_top=padding_top,
+        grid_width=grid_width,
+        grid_height=grid_height,
+        merged_image_tokens=grid_width * grid_height,
+    )
 
 
 def _sha256_file(path: Path) -> str:
@@ -151,13 +323,18 @@ class LlamaCppComponent:
 
 @dataclass(frozen=True, slots=True)
 class LlamaCppConfiguration:
-    """Hold the exact local paths and finite generation limit for execution."""
+    """Bind runtime files to device, context, generation, and image limits."""
 
     executable_path: Path
     model_component: LlamaCppComponent
     projector_component: LlamaCppComponent
     max_tokens: int = _DEFAULT_GENERATION_TOKENS
     hardware_fingerprint_sha256: str | None = None
+    metal_device: str | None = None
+    context_tokens: int = MAX_CONTEXT_TOKENS
+    image_min_tokens: int | None = None
+    image_max_tokens: int | None = None
+    coordinate_convention: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -181,8 +358,68 @@ class LlamaCppConfiguration:
             raise ValueError(
                 f"max_tokens must be between 1 and {_MAX_GENERATION_TOKENS}"
             )
+        is_qwen_vision = (
+            self.image_min_tokens is not None or self.image_max_tokens is not None
+        )
+        context_ceiling = (
+            _QWEN_MAX_CONTEXT_TOKENS if is_qwen_vision else MAX_CONTEXT_TOKENS
+        )
+        if (
+            isinstance(self.context_tokens, bool)
+            or not isinstance(self.context_tokens, int)
+            or self.context_tokens <= 0
+            or self.context_tokens < self.max_tokens
+            or self.context_tokens > context_ceiling
+        ):
+            raise ValueError(
+                "context_tokens must be between max_tokens and "
+                f"{context_ceiling}"
+            )
+        if (self.image_min_tokens is None) != (self.image_max_tokens is None):
+            raise ValueError("Qwen image-token bounds must be supplied together")
+        if self.image_min_tokens is not None:
+            for name, value in (
+                ("image_min_tokens", self.image_min_tokens),
+                ("image_max_tokens", self.image_max_tokens),
+            ):
+                minimum = (
+                    _QWEN_MIN_IMAGE_TOKENS if name == "image_min_tokens" else 1
+                )
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, int)
+                    or value < minimum
+                    or value > _QWEN_MAX_IMAGE_TOKENS
+                ):
+                    raise ValueError(
+                        f"{name} must be between {minimum} and "
+                        f"{_QWEN_MAX_IMAGE_TOKENS}"
+                    )
+            if self.image_min_tokens > self.image_max_tokens:
+                raise ValueError("image_min_tokens cannot exceed image_max_tokens")
+        if self.coordinate_convention is not None:
+            if self.coordinate_convention != "processed-image-pixels":
+                raise ValueError("coordinate_convention is unsupported")
+            if self.image_min_tokens is None:
+                raise ValueError("Qwen coordinates require image-token bounds")
+        elif self.image_min_tokens is not None:
+            raise ValueError("Qwen image-token bounds require a coordinate convention")
         if self.hardware_fingerprint_sha256 is not None:
             _digest(self.hardware_fingerprint_sha256, "hardware fingerprint sha256")
+        if self.metal_device is not None:
+            if (
+                not isinstance(self.metal_device, str)
+                or not self.metal_device
+                or self.metal_device != self.metal_device.strip()
+                or not self.metal_device.isprintable()
+            ):
+                raise ValueError("metal_device must be a printable enumerated device name")
+            try:
+                encoded_device = self.metal_device.encode("utf-8")
+            except UnicodeEncodeError as error:
+                raise ValueError("metal_device must be valid UTF-8 text") from error
+            if len(encoded_device) > 128:
+                raise ValueError("metal_device exceeds the supported name length")
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +465,7 @@ class PreparedInvocation:
     argv: tuple[str, ...]
     environment: Mapping[str, str]
     schema_sha256: str
+    processed_image_geometry: QwenImageGeometry | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.runtime_config, LlamaCppConfiguration):
@@ -251,6 +489,16 @@ class PreparedInvocation:
             MappingProxyType(dict(self.environment)),
         )
         _digest(self.schema_sha256, "schema_sha256")
+        if self.processed_image_geometry is not None and not isinstance(
+            self.processed_image_geometry, QwenImageGeometry
+        ):
+            raise TypeError("processed_image_geometry must be QwenImageGeometry or None")
+        if (
+            self.runtime_config.coordinate_convention is not None
+            and self.request.kind is InferenceKind.VISION
+            and self.processed_image_geometry is None
+        ):
+            raise ValueError("Qwen vision invocation requires processed image geometry")
 
     @property
     def adapter_id(self) -> str:
@@ -263,12 +511,36 @@ class PreparedInvocation:
         response_contracts = {
             kind.value: _contract_mapping(kind) for kind in InferenceKind
         }
-        privacy = invocation_privacy_settings(self.argv, self.environment)
+        allow_owned_llama_cache = self.runtime_config.metal_device is not None
+        privacy = invocation_privacy_settings(
+            self.argv,
+            self.environment,
+            allow_owned_llama_cache=allow_owned_llama_cache,
+        )
         if set(privacy) != _PRIVACY_SETTING_NAMES or any(
             type(value) is not bool for value in privacy.values()
         ):
             raise RuntimeError("invocation privacy settings are not fully classified")
-        return {
+        runtime = {"executable_path": str(self.runtime_config.executable_path)}
+        if self.runtime_config.metal_device is not None:
+            runtime["metal_device"] = self.runtime_config.metal_device
+        if "LLAMA_CACHE" in self.environment:
+            runtime["cache_directory"] = self.environment["LLAMA_CACHE"]
+        image_limits: dict[str, int | None] = {
+            "max_pixels": (
+                MAX_INFERENCE_IMAGE_PIXELS
+                if self.request.kind is InferenceKind.VISION
+                else None
+            )
+        }
+        if (
+            self.request.kind is InferenceKind.VISION
+            and self.runtime_config.image_min_tokens is not None
+            and self.runtime_config.image_max_tokens is not None
+        ):
+            image_limits["min_tokens"] = self.runtime_config.image_min_tokens
+            image_limits["max_tokens"] = self.runtime_config.image_max_tokens
+        configuration = {
             "adapter_id": LLAMA_CPP_ADAPTER_ID,
             "backend_kind": "local-inference",
             "invocation_contract": "llama-cpp-mtmd-exec-v1",
@@ -279,7 +551,7 @@ class PreparedInvocation:
                 "version": LLAMA_CPP_SOURCE_VERSION,
             },
             "source_commit": LLAMA_CPP_SOURCE_COMMIT,
-            "runtime": {"executable_path": str(self.runtime_config.executable_path)},
+            "runtime": runtime,
             "components": {
                 "model": {
                     "role": self.runtime_config.model_component.role,
@@ -292,20 +564,28 @@ class PreparedInvocation:
                     "sha256": self.runtime_config.projector_component.sha256,
                 },
             },
-        "context_tokens": MAX_CONTEXT_TOKENS,
-        "image_limits": {
-            "max_pixels": (
-                MAX_INFERENCE_IMAGE_PIXELS
-                if self.request.kind is InferenceKind.VISION
-                else None
-            )
-        },
+            "context_tokens": self.runtime_config.context_tokens,
+            "image_limits": image_limits,
         "generation": {"max_tokens": self.runtime_config.max_tokens},
             "responses": response_contracts,
             "privacy": privacy,
             "offline": True,
             "dispatch_readiness": "requires-evidence",
         }
+        if (
+            self.request.kind is InferenceKind.VISION
+            and self.runtime_config.coordinate_convention is not None
+        ):
+            configuration["vision_coordinate_convention"] = (
+                self.runtime_config.coordinate_convention
+            )
+            configuration["vision_coordinate_normalization"] = (
+                "processed-canvas-pixels-to-normalized/v1"
+            )
+            configuration["vision_preprocessing"] = (
+                "qwen-dynamic-size-patch14-merge2/v1"
+            )
+        return configuration
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,6 +597,7 @@ class RuntimeBuildEvidence:
     binary_sha256: str
     build_id: str
     evidence_sha256: str
+    metal_enabled: bool | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -328,6 +609,8 @@ class RuntimeBuildEvidence:
         _digest(self.evidence_sha256, "build evidence sha256")
         if not isinstance(self.build_id, str) or not self.build_id.strip():
             raise ValueError("build_id must identify the runtime build")
+        if self.metal_enabled is not None and type(self.metal_enabled) is not bool:
+            raise ValueError("metal_enabled must be a boolean or None")
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,6 +656,7 @@ class HardwareCompatibilityEvidence:
     hardware_fingerprint_sha256: str
     assessment: str
     evidence_sha256: str
+    metal_device: str | None = None
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -385,6 +669,20 @@ class HardwareCompatibilityEvidence:
             _digest(getattr(self, field_name), field_name)
         if self.assessment != "compatible":
             raise ValueError("hardware evidence must report compatible")
+        if self.metal_device is not None and (
+            not isinstance(self.metal_device, str)
+            or not self.metal_device
+            or self.metal_device != self.metal_device.strip()
+            or not self.metal_device.isprintable()
+        ):
+            raise ValueError("metal_device must be a printable enumerated device name")
+        if self.metal_device is not None:
+            try:
+                encoded_device = self.metal_device.encode("utf-8")
+            except UnicodeEncodeError as error:
+                raise ValueError("metal_device must be valid UTF-8 text") from error
+            if len(encoded_device) > 128:
+                raise ValueError("metal_device exceeds the supported name length")
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,6 +699,9 @@ class ResourceDemandEvidence:
     measured_peak_bytes: int
     available_memory_bytes: int
     evidence_sha256: str
+    image_min_tokens: int | None = None
+    image_max_tokens: int | None = None
+    coordinate_convention: str | None = None
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -428,27 +729,89 @@ class ResourceDemandEvidence:
             or self.max_image_pixels <= 0
         ):
             raise ValueError("max_image_pixels must be a positive integer or None")
+        if (self.image_min_tokens is None) != (self.image_max_tokens is None):
+            raise ValueError("image-token bounds must be supplied together")
+        if self.image_min_tokens is not None:
+            for name, value in (
+                ("image_min_tokens", self.image_min_tokens),
+                ("image_max_tokens", self.image_max_tokens),
+            ):
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, int)
+                    or value <= 0
+                    or value > _QWEN_MAX_IMAGE_TOKENS
+                ):
+                    raise ValueError(
+                        f"{name} must be between 1 and {_QWEN_MAX_IMAGE_TOKENS}"
+                    )
+            if self.image_min_tokens > self.image_max_tokens:
+                raise ValueError("image_min_tokens cannot exceed image_max_tokens")
+            if self.coordinate_convention != "processed-image-pixels":
+                raise ValueError("Qwen resource evidence requires its coordinate convention")
+        elif self.coordinate_convention is not None:
+            raise ValueError("coordinate convention requires image-token bounds")
 
 
 @dataclass(frozen=True, slots=True)
 class RuntimeQualification:
-    """Require separate build, stream, hardware, and resource evidence."""
+    """Bind static runtime identity and optional execution qualification records."""
 
     build: RuntimeBuildEvidence
-    response_stream: ResponseStreamVerification
-    hardware: HardwareCompatibilityEvidence
-    resources: ResourceDemandEvidence
+    response_stream: ResponseStreamVerification | None
+    hardware: HardwareCompatibilityEvidence | None
+    resources: ResourceDemandEvidence | None
 
     def __post_init__(self) -> None:
-        expected = (
-            ("build", self.build, RuntimeBuildEvidence),
+        if not isinstance(self.build, RuntimeBuildEvidence):
+            raise TypeError("build must be an explicit evidence record")
+        dynamic_records = (
             ("response_stream", self.response_stream, ResponseStreamVerification),
             ("hardware", self.hardware, HardwareCompatibilityEvidence),
             ("resources", self.resources, ResourceDemandEvidence),
         )
-        for name, record, record_type in expected:
-            if not isinstance(record, record_type):
-                raise TypeError(f"{name} must be an explicit evidence record")
+        absent = [record is None for _, record, _ in dynamic_records]
+        if any(absent) and not all(absent):
+            raise TypeError("execution qualification evidence must be complete or deferred")
+        for name, record, record_type in dynamic_records:
+            if record is not None and not isinstance(record, record_type):
+                raise TypeError(f"{name} must be an explicit evidence record or None")
+
+    def require_static_for(
+        self,
+        configuration: LlamaCppConfiguration,
+        kind: InferenceKind,
+    ) -> None:
+        """Require exact build, component, host and Metal selection before calibration."""
+        if not isinstance(configuration, LlamaCppConfiguration):
+            raise TypeError("configuration must be a LlamaCppConfiguration")
+        if not isinstance(kind, InferenceKind):
+            raise TypeError("kind must be an InferenceKind")
+        _verify_component_hashes(configuration)
+        binary_sha256 = _sha256_file(configuration.executable_path)
+        if (
+            self.build.executable_path != configuration.executable_path
+            or self.build.source_version != LLAMA_CPP_SOURCE_VERSION
+            or self.build.binary_sha256 != binary_sha256
+        ):
+            raise RuntimeQualificationError("runtime build evidence does not match binary")
+        if configuration.hardware_fingerprint_sha256 is None:
+            raise RuntimeQualificationError("hardware fingerprint evidence is required")
+        if configuration.metal_device is not None and self.build.metal_enabled is not True:
+            raise RuntimeQualificationError("Metal build evidence is required for calibration")
+        if self.hardware is not None and (
+            self.hardware.executable_sha256 != binary_sha256
+            or self.hardware.model_sha256 != configuration.model_component.sha256
+            or self.hardware.projector_sha256 != configuration.projector_component.sha256
+            or self.hardware.hardware_fingerprint_sha256
+            != configuration.hardware_fingerprint_sha256
+            or self.hardware.assessment != "compatible"
+            or (
+                configuration.metal_device is not None
+                and self.hardware.metal_device != configuration.metal_device
+            )
+        ):
+            raise RuntimeQualificationError("hardware evidence does not match configuration")
 
     def require_for(
         self,
@@ -499,6 +862,13 @@ class RuntimeQualification:
         model_sha256 = configuration.model_component.sha256
         projector_sha256 = configuration.projector_component.sha256
         build = self.build
+        stream = self.response_stream
+        hardware = self.hardware
+        resources = self.resources
+        if stream is None or hardware is None or resources is None:
+            raise RuntimeQualificationError(
+                "stream, hardware, and resource evidence are required for ordinary dispatch"
+            )
         if (
             build.executable_path != configuration.executable_path
             or build.source_version != LLAMA_CPP_SOURCE_VERSION
@@ -506,7 +876,6 @@ class RuntimeQualification:
         ):
             raise RuntimeQualificationError("runtime build evidence does not match binary")
 
-        stream = self.response_stream
         if (
             stream.executable_sha256 != binary_sha256
             or stream.source_version != LLAMA_CPP_SOURCE_VERSION
@@ -519,8 +888,13 @@ class RuntimeQualification:
         ):
             raise RuntimeQualificationError("response stream evidence does not match invocation")
 
-        hardware = self.hardware
-        resources = self.resources
+        if configuration.metal_device is not None and (
+            build.metal_enabled is not True
+            or hardware.metal_device != configuration.metal_device
+        ):
+            raise RuntimeQualificationError(
+                "Metal build and selected-device evidence do not match invocation"
+            )
         if configuration.hardware_fingerprint_sha256 is None:
             raise RuntimeQualificationError("hardware fingerprint evidence is required")
         if (
@@ -539,13 +913,17 @@ class RuntimeQualification:
             or resources.hardware_fingerprint_sha256
             != configuration.hardware_fingerprint_sha256
             or resources.max_tokens != configuration.max_tokens
-            or resources.context_tokens != MAX_CONTEXT_TOKENS
+            or resources.context_tokens != configuration.context_tokens
             or resources.max_image_pixels
             != (
                 MAX_INFERENCE_IMAGE_PIXELS
                 if kind is InferenceKind.VISION
                 else None
             )
+            or resources.image_min_tokens != configuration.image_min_tokens
+            or resources.image_max_tokens != configuration.image_max_tokens
+            or resources.coordinate_convention
+            != configuration.coordinate_convention
             or resources.measured_peak_bytes > resources.available_memory_bytes
         ):
             raise RuntimeQualificationError(
@@ -588,14 +966,19 @@ class LlamaCppOutcome:
 
     response: ResponseResult
     observation: ProcessObservation
-    qualification: DispatchQualificationReceipt
+    qualification: DispatchQualificationReceipt | None
     stdout_prefix: bytes
     stdout_bytes: int
     stdout_sha256: str
+    stderr_prefix: bytes = b""
 
     def __post_init__(self) -> None:
         if not isinstance(self.stdout_prefix, bytes):
             raise TypeError("stdout_prefix must be bytes")
+        if not isinstance(self.stderr_prefix, bytes):
+            raise TypeError("stderr_prefix must be bytes")
+        if len(self.stderr_prefix) > _MAX_CALIBRATION_STDERR_BYTES:
+            raise ValueError("stderr_prefix exceeds the calibration diagnostic bound")
         if len(self.stdout_prefix) > _MAX_RESPONSE_BYTES:
             raise ValueError("stdout_prefix exceeds the capture limit")
         if (
@@ -661,6 +1044,7 @@ def prepare_invocation(
     _verify_component_hashes(configuration)
     private_path = _private_directory(Path(workspace))
     image_path: Path | None = None
+    processed_image_geometry: QwenImageGeometry | None = None
     if request.kind is InferenceKind.VISION:
         if request.image_path is None:
             raise ValueError("vision inference requires an image")
@@ -669,6 +1053,24 @@ def prepare_invocation(
             raise ValueError("local image path cannot contain a comma")
     elif request.image_path is not None:
         raise ValueError("text inference cannot include an image")
+    if configuration.coordinate_convention is not None:
+        if request.kind is not InferenceKind.VISION or image_path is None:
+            raise ValueError("Qwen coordinate processing requires a vision image")
+        if (
+            configuration.image_min_tokens is None
+            or configuration.image_max_tokens is None
+        ):
+            raise ValueError("Qwen image-token bounds are missing")
+        with image_path.open("rb") as source:
+            image_info = validate_image(
+                source, max_pixels=MAX_INFERENCE_IMAGE_PIXELS
+            )
+        processed_image_geometry = qwen_processed_image_geometry(
+            image_info.width,
+            image_info.height,
+            image_min_tokens=configuration.image_min_tokens,
+            image_max_tokens=configuration.image_max_tokens,
+        )
 
     contract = _contract_mapping(request.kind)
     schema = response_schema(request.kind)
@@ -691,7 +1093,9 @@ def prepare_invocation(
         schema_path=schema_path,
         image_path=image_path,
     )
-    environment = _owned_environment()
+    environment = _owned_environment(
+        metal=configuration.metal_device is not None
+    )
     return PreparedInvocation(
         runtime_config=configuration,
         request=request,
@@ -699,6 +1103,7 @@ def prepare_invocation(
         argv=tuple(argv),
         environment=environment,
         schema_sha256=contract["schema_sha256"],
+        processed_image_geometry=processed_image_geometry,
     )
 
 
@@ -707,23 +1112,39 @@ def execute_invocation(
     supervisor: ProcessSupervisor,
     *,
     qualification: RuntimeQualification | None,
+    calibration: bool = False,
 ) -> LlamaCppOutcome:
     """Run once after all evidence matches, then validate the captured JSON."""
     if not isinstance(prepared, PreparedInvocation):
         raise TypeError("prepared must be a PreparedInvocation")
-    _validate_prepared_invocation(prepared)
     if not isinstance(qualification, RuntimeQualification):
         raise RuntimeQualificationError(
             "explicit build, stream, hardware, and resource evidence is required"
         )
+    if not isinstance(calibration, bool):
+        raise TypeError("calibration must be a bool")
     if not isinstance(supervisor, ProcessSupervisor):
         raise TypeError("supervisor must be a ProcessSupervisor")
-    receipt = qualification.require_for(prepared.runtime_config, prepared)
+    receipt = (
+        None
+        if calibration
+        else qualification.require_for(prepared.runtime_config, prepared)
+    )
+    if calibration:
+        qualification.require_static_for(
+            prepared.runtime_config, prepared.request.kind
+        )
+    _validate_prepared_invocation(prepared)
     captured = supervisor.run_capturing_streams(
         prepared.argv,
         env=prepared.environment,
         cwd=prepared.workspace,
         max_stdout_bytes=_MAX_RESPONSE_BYTES,
+        max_stderr_bytes=(
+            _MAX_CALIBRATION_STDERR_BYTES
+            if calibration and prepared.runtime_config.metal_device is not None
+            else 0
+        ),
     )
     response = _validate_captured(prepared, captured)
     return LlamaCppOutcome(
@@ -733,17 +1154,264 @@ def execute_invocation(
         stdout_prefix=captured.stdout_prefix,
         stdout_bytes=captured.observation.stdout_bytes,
         stdout_sha256=captured.observation.stdout_sha256,
+        stderr_prefix=captured.stderr_prefix,
     )
 
 
-def _owned_environment() -> Mapping[str, str]:
-    return MappingProxyType(
-        {
-            "PATH": os.defpath,
-            "LLAMA_OFFLINE": "1",
-            "LC_ALL": "C",
+def summarize_metal_calibration_diagnostics(
+    stderr_prefix: bytes,
+    *,
+    stderr_bytes: int,
+    kind: InferenceKind,
+    device: str,
+    projector_offload_requested: bool = False,
+    expected_projector_grid: tuple[int, int] | None = None,
+) -> dict[str, object]:
+    """Summarize bounded Metal and image-token evidence without retaining logs.
+
+    Qwen grid dimensions come from the verified processed canvas and projector
+    metadata. The observed image-token count comes from completed runtime batches.
+    """
+    if not isinstance(stderr_prefix, bytes):
+        raise TypeError("stderr_prefix must be bytes")
+    if (
+        isinstance(stderr_bytes, bool)
+        or not isinstance(stderr_bytes, int)
+        or stderr_bytes != len(stderr_prefix)
+    ):
+        raise RuntimeQualificationError(
+            "complete Metal diagnostics are required",
+            evidence_stage="diagnostic_stream",
+        )
+    if not isinstance(kind, InferenceKind):
+        raise TypeError("kind must be an InferenceKind")
+    if type(projector_offload_requested) is not bool:
+        raise TypeError("projector_offload_requested must be a boolean")
+    if expected_projector_grid is not None and (
+        kind is not InferenceKind.VISION
+        or not isinstance(expected_projector_grid, tuple)
+        or len(expected_projector_grid) != 2
+        or any(
+            isinstance(value, bool) or not isinstance(value, int) or value <= 0
+            for value in expected_projector_grid
+        )
+    ):
+        raise ValueError("expected_projector_grid must be a positive vision grid")
+    if not isinstance(device, str) or not device:
+        raise ValueError("device must be a non-empty backend device name")
+    try:
+        diagnostics = stderr_prefix.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as error:
+        raise RuntimeQualificationError(
+            "Metal diagnostics are not valid UTF-8",
+            evidence_stage="diagnostic_stream",
+        ) from error
+
+    selected_device = re.compile(
+        rf"\busing device\s+{re.escape(device)}\s+\([^\r\n]*\)"
+    )
+    if selected_device.search(diagnostics) is None:
+        raise RuntimeQualificationError(
+            "runtime did not report the selected Metal device",
+            evidence_stage="metal_device",
+        )
+
+    offload_records = [
+        (int(offloaded), int(total))
+        for offloaded, total in re.findall(
+            r"\boffloaded\s+(\d+)\s*/\s*(\d+)\s+layers to GPU\b",
+            diagnostics,
+        )
+    ]
+    if not offload_records:
+        raise RuntimeQualificationError(
+            "runtime did not report complete GPU layer offload",
+            evidence_stage="model_offload",
+        )
+    offloaded_layers, total_layers = max(offload_records, key=lambda pair: pair[1])
+    if offloaded_layers <= 0 or total_layers <= 0 or offloaded_layers != total_layers:
+        raise RuntimeQualificationError(
+            "runtime did not offload all model layers to Metal",
+            evidence_stage="model_offload",
+        )
+
+    buffer_pattern = re.compile(
+        rf"\b{re.escape(device)}(?:_[A-Za-z0-9]+)?\s+"
+        r"(model|KV|compute|output) buffer size\s*=\s*([0-9]+(?:\.[0-9]+)?) MiB\b"
+    )
+    buffer_bytes = 0
+    buffer_counts = {"model": 0, "KV": 0, "compute": 0, "output": 0}
+    for category, size_mib in buffer_pattern.findall(diagnostics):
+        size_bytes = int(round(float(size_mib) * 1024 * 1024))
+        if size_bytes <= 0:
+            continue
+        buffer_bytes += size_bytes
+        buffer_counts[category] += 1
+    if buffer_counts["model"] == 0 or buffer_bytes == 0:
+        raise RuntimeQualificationError(
+            "runtime Metal buffer allocation evidence is missing",
+            evidence_stage="metal_buffers",
+        )
+    projector_metal_backend_observed = False
+    if kind is InferenceKind.VISION:
+        if re.search(
+            r"\bthe CLIP graph uses unsupported operators by the backend\b",
+            diagnostics,
+            re.IGNORECASE,
+        ):
+            raise RuntimeQualificationError(
+                "vision projector reports unsupported operators for its Metal backend",
+                evidence_stage="projector_operators",
+            )
+        if re.search(r"\bCLIP using CPU backend\b", diagnostics, re.IGNORECASE):
+            raise RuntimeQualificationError(
+                "vision projector selected the CPU backend",
+                evidence_stage="projector_backend",
+            )
+        if re.search(
+            r"\bflash attention is not supported by the current backend; "
+            r"falling back to CPU\b",
+            diagnostics,
+            re.IGNORECASE,
+        ):
+            raise RuntimeQualificationError(
+                "vision projector reports a CPU fallback",
+                evidence_stage="projector_backend",
+            )
+        projector_metal_backend_observed = (
+            re.search(
+                rf"\bCLIP using {re.escape(device)} backend\b",
+                diagnostics,
+                re.IGNORECASE,
+            )
+            is not None
+        )
+        if not projector_metal_backend_observed:
+            raise RuntimeQualificationError(
+                "vision qualification requires a CLIP backend on the selected Metal device",
+                evidence_stage="projector_backend",
+            )
+        if buffer_counts["compute"] == 0 or not projector_offload_requested:
+            raise RuntimeQualificationError(
+                "vision request lacks Metal compute-buffer evidence",
+                evidence_stage="projector_offload",
+            )
+
+    result: dict[str, object] = {
+        "version": 1,
+        "selected_device": device,
+        "offloaded_layers": offloaded_layers,
+        "total_layers": total_layers,
+        "metal_buffer_bytes": buffer_bytes,
+        "model_buffer_count": buffer_counts["model"],
+        "kv_buffer_count": buffer_counts["KV"],
+        "compute_buffer_count": buffer_counts["compute"],
+        "output_buffer_count": buffer_counts["output"],
+        "projector_offload_requested": projector_offload_requested,
+        "projector_metal_backend_observed": projector_metal_backend_observed,
+    }
+    if expected_projector_grid is not None:
+        patch_sizes = {
+            int(value)
+            for value in re.findall(r"\bpatch_size:\s*(\d+)\b", diagnostics)
         }
-    )
+        merge_sizes = {
+            int(value)
+            for value in re.findall(r"\bn_merge:\s*(\d+)\b", diagnostics)
+        }
+        flash_attention = {
+            value.lower()
+            for value in re.findall(
+                r"\bflash attention is\s+(enabled|disabled)\b",
+                diagnostics,
+                re.IGNORECASE,
+            )
+        }
+        expected_width, expected_height = expected_projector_grid
+        encoding_started = len(
+            re.findall(r"\bencoding image slice\.\.\.", diagnostics)
+        )
+        encoding_completed = len(re.findall(
+            r"\bimage slice encoded in\s+\d+\s+ms\b", diagnostics
+        ))
+        image_batches = [
+            (int(index), int(total), int(token_count))
+            for index, total, token_count in re.findall(
+                r"\bdecoding image batch\s+(\d+)/(\d+),\s*"
+                r"n_tokens_batch\s*=\s*(\d+)\b",
+                diagnostics,
+            )
+        ]
+        completed_batches = [
+            (int(index), int(total))
+            for index, total in re.findall(
+                r"\bimage decoded\s+\(batch\s+(\d+)/(\d+)\)\s+in\s+\d+\s+ms\b",
+                diagnostics,
+            )
+        ]
+        expected_image_tokens = expected_width * expected_height
+        observed_image_tokens = sum(batch[2] for batch in image_batches)
+        batch_total = image_batches[0][1] if image_batches else 0
+        if (
+            patch_sizes != {_QWEN_PATCH_SIZE}
+            or merge_sizes != {_QWEN_SPATIAL_MERGE_SIZE}
+            or len(flash_attention) != 1
+        ):
+            raise RuntimeQualificationError(
+                "runtime projector metadata does not match the Qwen configuration",
+                evidence_stage="projector_metadata",
+            )
+        if (
+            encoding_started != 1
+            or encoding_completed != 1
+            or len(image_batches) != batch_total
+            or batch_total <= 0
+            or [batch[0] for batch in image_batches]
+            != list(range(1, batch_total + 1))
+            or any(batch[1] != batch_total or batch[2] <= 0 for batch in image_batches)
+            or completed_batches
+            != [(batch[0], batch[1]) for batch in image_batches]
+            or observed_image_tokens != expected_image_tokens
+        ):
+            raise RuntimeQualificationError(
+                "runtime image-token batches do not match the Qwen configuration",
+                evidence_stage="projector_image_execution",
+            )
+        if not projector_metal_backend_observed:
+            raise RuntimeQualificationError(
+                "Qwen projector Metal execution evidence is missing",
+                evidence_stage="projector_backend",
+            )
+        result["projector_execution"] = {
+            "backend": device,
+            "patch_size": _QWEN_PATCH_SIZE,
+            "spatial_merge_size": _QWEN_SPATIAL_MERGE_SIZE,
+            "derived_grid_width": expected_width,
+            "derived_grid_height": expected_height,
+            "grid_source": "processed_canvas_and_projector_metadata",
+            "expected_merged_image_tokens": expected_image_tokens,
+            "observed_image_tokens": observed_image_tokens,
+            "completed_image_batches": len(image_batches),
+            "flash_attention": next(iter(flash_attention)),
+            "unsupported_operators_observed": False,
+        }
+    return result
+
+
+def _owned_environment(*, metal: bool = False) -> Mapping[str, str]:
+    """Build a minimal child environment for the selected runtime.
+
+    Mac Metal launches resolve their legacy cache inside the private working
+    directory. Other platforms keep the existing environment contract.
+    """
+    environment = {
+        "PATH": os.defpath,
+        "LLAMA_OFFLINE": "1",
+        "LC_ALL": "C",
+    }
+    if metal:
+        environment["LLAMA_CACHE"] = LLAMA_CPP_CACHE_DIRECTORY
+    return MappingProxyType(environment)
 
 
 def _build_argv(
@@ -761,7 +1429,7 @@ def _build_argv(
         "--mmproj",
         str(configuration.projector_component.path),
         "--ctx-size",
-        str(MAX_CONTEXT_TOKENS),
+        str(configuration.context_tokens),
         "--offline",
         "--file",
         str(prompt_path),
@@ -771,6 +1439,31 @@ def _build_argv(
         str(configuration.max_tokens),
         "--no-perf",
     ]
+    if (
+        request.kind is InferenceKind.VISION
+        and configuration.image_min_tokens is not None
+        and configuration.image_max_tokens is not None
+    ):
+        argv.extend(
+            (
+                "--image-min-tokens",
+                str(configuration.image_min_tokens),
+                "--image-max-tokens",
+                str(configuration.image_max_tokens),
+            )
+        )
+    if configuration.metal_device is not None:
+        argv.extend(
+            (
+                "--n-gpu-layers",
+                "all",
+                "--device",
+                configuration.metal_device,
+                "--mmproj-offload",
+                "--log-verbosity",
+                "3",
+            )
+        )
     if image_path is not None:
         argv.extend(("--image", str(image_path)))
     if request.prompt in argv:
@@ -825,6 +1518,26 @@ def _validate_prepared_invocation(prepared: PreparedInvocation) -> None:
         image_path = _local_file(prepared.request.image_path, "local image")
     elif prepared.request.image_path is not None:
         raise RuntimeQualificationError("text invocation includes an image")
+    expected_geometry: QwenImageGeometry | None = None
+    if prepared.runtime_config.coordinate_convention is not None:
+        if image_path is None:
+            raise RuntimeQualificationError("Qwen invocation has no local image")
+        image_min_tokens = prepared.runtime_config.image_min_tokens
+        image_max_tokens = prepared.runtime_config.image_max_tokens
+        if image_min_tokens is None or image_max_tokens is None:
+            raise RuntimeQualificationError("Qwen image-token bounds are missing")
+        with image_path.open("rb") as source:
+            image_info = validate_image(
+                source, max_pixels=MAX_INFERENCE_IMAGE_PIXELS
+            )
+        expected_geometry = qwen_processed_image_geometry(
+            image_info.width,
+            image_info.height,
+            image_min_tokens=image_min_tokens,
+            image_max_tokens=image_max_tokens,
+        )
+    if prepared.processed_image_geometry != expected_geometry:
+        raise RuntimeQualificationError("prepared image geometry changed")
     expected_argv = _build_argv(
         prepared.runtime_config,
         prepared.request,
@@ -834,9 +1547,26 @@ def _validate_prepared_invocation(prepared: PreparedInvocation) -> None:
     )
     if prepared.argv != expected_argv:
         raise RuntimeQualificationError("prepared invocation arguments changed")
-    if dict(prepared.environment) != dict(_owned_environment()):
+    metal = prepared.runtime_config.metal_device is not None
+    if dict(prepared.environment) != dict(_owned_environment(metal=metal)):
         raise RuntimeQualificationError("prepared invocation environment changed")
-    privacy = invocation_privacy_settings(prepared.argv, prepared.environment)
+    if metal:
+        cache_directory = Path(prepared.environment["LLAMA_CACHE"])
+        if cache_directory.is_absolute():
+            raise RuntimeQualificationError(
+                "prepared invocation cache path must be relative"
+            )
+        try:
+            (workspace / cache_directory).resolve(strict=False).relative_to(workspace)
+        except (OSError, RuntimeError, ValueError) as error:
+            raise RuntimeQualificationError(
+                "prepared invocation cache path escapes the private workspace"
+            ) from error
+    privacy = invocation_privacy_settings(
+        prepared.argv,
+        prepared.environment,
+        allow_owned_llama_cache=metal,
+    )
     if set(privacy) != _PRIVACY_SETTING_NAMES or any(
         value is not False for value in privacy.values()
     ):
@@ -863,7 +1593,135 @@ def _validate_captured(
         if source_text is None:
             source_text = prepared.request.prompt
         return validate_text_response(raw_response, source_text)
+    if prepared.runtime_config.coordinate_convention is not None:
+        geometry = prepared.processed_image_geometry
+        if geometry is None:
+            raise RuntimeQualificationError("Qwen processed image geometry is missing")
+        return _validate_qwen_vision_response(
+            raw_response,
+            geometry=geometry,
+        )
     return validate_vision_response(raw_response)
+
+
+def _qwen_context_token_upper_bound(
+    prepared: PreparedInvocation,
+) -> int | None:
+    """Bound Qwen prompt, image and generation tokens for preflight admission.
+
+    Qwen's byte-level tokenizer can emit at most one token per UTF-8 prompt
+    byte. The 1,024-token reserve exceeds the pinned GGUF's 1,017-byte chat
+    template. The MTMD CLI disables Jinja, so the reserve is conservative room
+    for chat wrappers rather than a claim that the Jinja source is rendered.
+    The remaining terms count the media marker, vision delimiters, image
+    positions, one extra token, and the configured output allowance.
+    """
+    if prepared.runtime_config.coordinate_convention is None:
+        return None
+    geometry = prepared.processed_image_geometry
+    if not isinstance(geometry, QwenImageGeometry):
+        raise RuntimeQualificationError("Qwen processed image geometry is missing")
+    prompt_bytes = len(prepared.request.prompt.encode("utf-8"))
+    return (
+        prompt_bytes
+        + _QWEN_CHAT_TEMPLATE_TOKEN_BOUND
+        + len("<__media__>".encode("utf-8"))
+        + 2
+        + geometry.merged_image_tokens
+        + 1
+        + prepared.runtime_config.max_tokens
+    )
+
+
+def _validate_qwen_vision_response(
+    raw_json: str,
+    *,
+    geometry: QwenImageGeometry,
+) -> ResponseResult:
+    """Map Qwen canvas boxes into the source image before semantic validation."""
+    if not isinstance(geometry, QwenImageGeometry):
+        raise ValueError("Qwen image geometry is required")
+    dimensions = (
+        geometry.source_width,
+        geometry.source_height,
+        geometry.canvas_width,
+        geometry.canvas_height,
+        geometry.content_width,
+        geometry.content_height,
+        geometry.padding_left,
+        geometry.padding_top,
+    )
+    if (
+        any(type(value) is not int for value in dimensions)
+        or any(value <= 0 for value in dimensions[:6])
+        or geometry.padding_left < 0
+        or geometry.padding_top < 0
+        or geometry.padding_left + geometry.content_width > geometry.canvas_width
+        or geometry.padding_top + geometry.content_height > geometry.canvas_height
+    ):
+        raise ValueError("Qwen image geometry is inconsistent")
+
+    parsed = validate_vision_response(raw_json)
+    if parsed.category not in {
+        ResponseCategory.VALID_OUTPUT,
+        ResponseCategory.SEMANTIC_REJECTION,
+    }:
+        return parsed
+    if not isinstance(parsed.value, Mapping) or parsed.value.get("status") != "ok":
+        return parsed
+    observations = parsed.value.get("observations")
+    if not isinstance(observations, list):
+        return parsed
+
+    normalized_observations: list[dict[str, object]] = []
+    for observation in observations:
+        if not isinstance(observation, Mapping):
+            return parsed
+        box = observation.get("normalized_box")
+        if not isinstance(box, list) or len(box) != 4:
+            return parsed
+        if any(
+            isinstance(coordinate, bool)
+            or not isinstance(coordinate, (int, float))
+            or (isinstance(coordinate, float) and not math.isfinite(coordinate))
+            for coordinate in box
+        ):
+            return ResponseResult(
+                ResponseCategory.SEMANTIC_REJECTION,
+                value=parsed.value,
+                detail="bounding box coordinates must be finite numbers",
+            )
+        # Compare integers to the image bounds before converting them to floats.
+        left, top, right, bottom = box
+        content_right = geometry.padding_left + geometry.content_width
+        content_bottom = geometry.padding_top + geometry.content_height
+        if not (
+            geometry.padding_left <= left < right <= content_right
+            and geometry.padding_top <= top < bottom <= content_bottom
+        ):
+            return ResponseResult(
+                ResponseCategory.SEMANTIC_REJECTION,
+                value=parsed.value,
+                detail="bounding box is outside image content or degenerate",
+            )
+        normalized = dict(observation)
+        normalized["normalized_box"] = [
+            (float(left) - geometry.padding_left) / geometry.content_width,
+            (float(top) - geometry.padding_top) / geometry.content_height,
+            (float(right) - geometry.padding_left) / geometry.content_width,
+            (float(bottom) - geometry.padding_top) / geometry.content_height,
+        ]
+        normalized_observations.append(normalized)
+
+    normalized_value = dict(parsed.value)
+    normalized_value["observations"] = normalized_observations
+    normalized_json = json.dumps(
+        normalized_value,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    )
+    return validate_vision_response(normalized_json)
 
 
 def _verify_component_hashes(configuration: LlamaCppConfiguration) -> None:

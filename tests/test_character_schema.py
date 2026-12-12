@@ -9,7 +9,7 @@ from media_generation.store import (
 )
 
 
-def test_fresh_store_creates_character_revision_schema_v16(tmp_path) -> None:
+def test_fresh_store_creates_character_revision_schema_v17(tmp_path) -> None:
     database = tmp_path / "characters.sqlite3"
 
     SQLiteStore(database)
@@ -23,7 +23,7 @@ def test_fresh_store_creates_character_revision_schema_v16(tmp_path) -> None:
             )
         }
 
-    assert version == 16
+    assert version == 17
     assert {
         "characters",
         "character_revisions",

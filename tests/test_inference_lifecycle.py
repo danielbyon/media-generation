@@ -188,7 +188,9 @@ def _service(
         },
     )
     monkeypatch.setattr(
-        InferenceService, "_candidate_matches_configuration", lambda self, _: True
+        InferenceService,
+        "_candidate_matches_configuration",
+        lambda self, *_: True,
     )
     demand = _demand(kind)
     service = InferenceService(
@@ -1199,6 +1201,48 @@ def test_reenqueuing_inference_keeps_original_deadline_and_digest(
     assert not counter_file.exists()
 
 
+def test_expired_queued_inference_releases_admission_without_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, request, counter_file = _service(
+        tmp_path,
+        monkeypatch,
+        InferenceKind.TEXT,
+        "A short source.",
+        [{"status": "ok", "answer": "short", "evidence_spans": ["short"]}],
+    )
+    clock = [inference_service_module._utc_now()]
+    monkeypatch.setattr(inference_service_module, "_utc_now", lambda: clock[0])
+
+    queued = service.enqueue(
+        "expired-inference-before-dispatch", request, deadline_seconds=5
+    )
+    assert queued["status"] == "queued"
+    clock[0] += timedelta(seconds=6)
+
+    report = service.work()
+
+    assert report == {
+        "status": "preflight_blocked",
+        "job_id": queued["job_id"],
+        "reason": "inference deadline expired before dispatch",
+        "jobs": [
+            {
+                "job_id": queued["job_id"],
+                "status": "preflight_blocked",
+                "reason": "inference deadline expired before dispatch",
+            }
+        ],
+    }
+    provenance = service._store.get_inference_provenance(queued["job_id"])
+    assert provenance["status"] == "failed"
+    assert provenance["admission"]["decision"] == "released"
+    assert provenance["attempts"] == []
+    assert service._store.resource_snapshot()["state"] == "available"
+    assert not counter_file.exists()
+
+
 def test_reenqueuing_inference_reports_persisted_admission_decision(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1216,9 +1260,10 @@ def test_reenqueuing_inference_reports_persisted_admission_decision(
     def block_on_retry(
         kind: InferenceKind,
         privacy: PrivacyComplianceResult,
+        **options: object,
     ) -> PendingAdmission:
         nonlocal admission_calls
-        pending = original_admission_for(kind, privacy)
+        pending = original_admission_for(kind, privacy, **options)
         admission_calls += 1
         if admission_calls == 2:
             return replace(pending, decision="blocked", reason="capacity_changed")

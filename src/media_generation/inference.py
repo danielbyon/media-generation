@@ -196,6 +196,8 @@ def render_prompt(
     *,
     repair_category: ResponseCategory | None = None,
     prior_response: str | None = None,
+    coordinate_convention: str | None = None,
+    processed_image_dimensions: tuple[int, int] | None = None,
 ) -> str:
     """Build the versioned user message for one fixed response contract."""
     normalized = _normalize_kind(kind)
@@ -207,11 +209,39 @@ def render_prompt(
         )
     if (repair_category is None) != (prior_response is None):
         raise ValueError("repair category and prior response must be supplied together")
+    if coordinate_convention is None:
+        if processed_image_dimensions is not None:
+            raise ValueError("processed image dimensions require a coordinate convention")
+    elif coordinate_convention != "processed-image-pixels":
+        raise ValueError("coordinate convention is unsupported")
+    elif normalized is not InferenceKind.VISION:
+        raise ValueError("processed image coordinates require a vision request")
+    if coordinate_convention is not None:
+        if (
+            not isinstance(processed_image_dimensions, tuple)
+            or len(processed_image_dimensions) != 2
+            or any(
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value <= 0
+                for value in processed_image_dimensions
+            )
+        ):
+            raise ValueError("processed image dimensions must be positive integers")
 
     if normalized is InferenceKind.TEXT:
         task = (
             "Answer only from the supplied text. Every evidence span must be an "
             "exact substring of that text."
+        )
+    elif coordinate_convention == "processed-image-pixels":
+        width, height = processed_image_dimensions
+        task = (
+            "Answer about the image attached separately. Give each bounding box "
+            "as [x_min, y_min, x_max, y_max] in processed-image pixel coordinates "
+            f"on the full {width} by {height} pixel canvas, including any padding. "
+            "Keep the required field name normalized_box; the application converts "
+            "these pixel values to normalized coordinates."
         )
     else:
         task = (

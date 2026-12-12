@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import BinaryIO, Callable, Literal
 
 from .backend_provenance import (
+    DARWIN_PROCESS_RESOURCE_OBSERVED_RECORD_SCHEMA_VERSION,
     METAL_OBSERVED_RECORD_SCHEMA_VERSION,
     LAUNCH_SCHEMA,
     OBSERVED_SCHEMA,
@@ -39,6 +40,7 @@ from .backend_provenance import (
     OutputClassification,
     classify_output,
 )
+from .darwin import DarwinProcessFootprint
 from .errors import BackendEvidenceError, BackendPreparationError
 
 _CAPTURE_BYTES = 2048
@@ -115,6 +117,7 @@ class ProcessObservation:
     schema_version: int = RECORD_SCHEMA_VERSION
     stop_reason: StopReason | None = None
     metal_diagnostics: dict[str, object] | None = None
+    darwin_process_resource: dict[str, object] | None = None
 
     def to_mapping(self) -> dict[str, object]:
         """Return the versioned observation record persisted by the service."""
@@ -144,11 +147,18 @@ class ProcessObservation:
                if self.process_group_terminated is not None else {}),
             **(
                 {"stop_reason": self.stop_reason}
-                if self.schema_version == METAL_OBSERVED_RECORD_SCHEMA_VERSION else {}
+                if self.schema_version in (
+                    METAL_OBSERVED_RECORD_SCHEMA_VERSION,
+                    DARWIN_PROCESS_RESOURCE_OBSERVED_RECORD_SCHEMA_VERSION,
+                ) else {}
             ),
             **(
                 {"metal_diagnostics": self.metal_diagnostics}
                 if self.metal_diagnostics is not None else {}
+            ),
+            **(
+                {"darwin_process_resource": self.darwin_process_resource}
+                if self.darwin_process_resource is not None else {}
             ),
         }
 
@@ -191,6 +201,80 @@ class ExecutionEvidenceAuthority(ABC):
         """Persist one validated reaped-child fact for the bound attempt."""
 
 
+class _DarwinChildReaper:
+    """Sample a Darwin child before any wait operation can reap it."""
+
+    def __init__(
+        self,
+        process: subprocess.Popen[bytes],
+        footprint: DarwinProcessFootprint,
+    ) -> None:
+        self._process = process
+        self._footprint = footprint
+        self._lock = threading.Lock()
+
+    def poll(self) -> int | None:
+        """Return the exit status, sampling a zombie before reaping it."""
+        with self._lock:
+            return self._poll_locked()
+
+    def signal(self, signum: int) -> bool:
+        """Signal the child only while its PID is still owned by this Popen."""
+        with self._lock:
+            if self._poll_locked() is not None:
+                return False
+            os.kill(self._process.pid, signum)
+            return True
+
+    def wait(self, timeout_seconds: float) -> int | None:
+        """Wait within a bound while preserving the final pre-reap sample."""
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            returncode = self.poll()
+            if returncode is not None:
+                return returncode
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            time.sleep(min(0.01, remaining))
+
+    def final_poll_after_timeout(self) -> int | None:
+        """Make one last pre-reap observation after bounded cleanup expires."""
+        with self._lock:
+            return self._poll_locked()
+
+    def resource_evidence(self) -> dict[str, object]:
+        """Return the footprint record accumulated for this direct child."""
+        return self._footprint.to_dict()
+
+    def _poll_locked(self) -> int | None:
+        if self._process.returncode is not None:
+            self._footprint.mark_exit_sample_unavailable(self._process.pid)
+            return self._process.returncode
+        try:
+            status = os.waitid(
+                os.P_PID,
+                self._process.pid,
+                os.WEXITED | os.WNOHANG | os.WNOWAIT,
+            )
+        except (ChildProcessError, OSError):
+            self._footprint.observe(self._process.pid, exited=False)
+            returncode = self._process.poll()
+            if returncode is not None:
+                self._footprint.mark_exit_sample_unavailable(self._process.pid)
+            return returncode
+        if status is None or status.si_pid == 0:
+            self._footprint.observe(self._process.pid, exited=False)
+            return None
+        if status.si_pid != self._process.pid:
+            returncode = self._process.poll()
+            if returncode is not None:
+                self._footprint.mark_exit_sample_unavailable(self._process.pid)
+            return returncode
+        self._footprint.observe(self._process.pid, exited=True)
+        return self._process.poll()
+
+
 class ManagedProcessControl:
     """Control one live direct child owned by a managed supervisor call.
 
@@ -203,10 +287,12 @@ class ManagedProcessControl:
         process: subprocess.Popen[bytes],
         authority: ExecutionEvidenceAuthority,
         listener_owner_pid: Callable[[str, int], int] | None = None,
+        child_reaper: _DarwinChildReaper | None = None,
     ) -> None:
         self._process = process
         self._authority = authority
         self._listener_owner_pid = listener_owner_pid
+        self._child_reaper = child_reaper
         self._lock = threading.Lock()
         self._termination_requested = False
 
@@ -217,7 +303,7 @@ class ManagedProcessControl:
 
     def is_running(self) -> bool:
         """Return whether the direct child has not yet exited."""
-        return self._process.poll() is None
+        return self._poll_child() is None
 
     def require_listener_owner(self, host: str, port: int) -> None:
         """Require that the direct child uniquely owns one requested listener."""
@@ -263,20 +349,40 @@ class ManagedProcessControl:
             if self._termination_requested:
                 return
             self._termination_requested = True
-        if self._process.poll() is not None:
+        if self._poll_child() is not None:
             return
         try:
-            self._process.terminate()
+            self._signal_child(signal.SIGTERM)
         except OSError:
             pass
         deadline = time.monotonic() + float(timeout_seconds)
-        while self._process.poll() is None and time.monotonic() < deadline:
+        while self._poll_child() is None and time.monotonic() < deadline:
             time.sleep(0.01)
-        if self._process.poll() is None:
+        if self._poll_child() is None:
             try:
-                self._process.kill()
+                self._signal_child(signal.SIGKILL)
             except OSError:
                 pass
+
+    def _poll_child(self) -> int | None:
+        if self._child_reaper is not None:
+            return self._child_reaper.poll()
+        return self._process.poll()
+
+    def _signal_child(self, signum: int) -> bool:
+        if self._child_reaper is not None:
+            return self._child_reaper.signal(signum)
+        if signum == signal.SIGTERM:
+            if self._process.poll() is not None:
+                return False
+            self._process.terminate()
+        elif signum == signal.SIGKILL:
+            if self._process.poll() is not None:
+                return False
+            self._process.kill()
+        else:
+            raise ValueError("managed child control supports only terminate and kill")
+        return True
 
 
 class _PipeCapture:
@@ -348,6 +454,7 @@ class ProcessSupervisor:
         stop_requested: Callable[[], bool] | None = None,
         stop_reason_requested: Callable[[], StopReason | None] | None = None,
         on_settled: Callable[[], None] | None = None,
+        darwin_process_footprint: DarwinProcessFootprint | None = None,
     ) -> None:
         if not isinstance(authority, ExecutionEvidenceAuthority):
             raise TypeError("authority must implement ExecutionEvidenceAuthority")
@@ -377,6 +484,12 @@ class ProcessSupervisor:
         self._stop_reason_requested = stop_reason_requested
         self._stop_reason: StopReason | None = None
         self._on_settled = on_settled
+        if darwin_process_footprint is not None and not isinstance(
+            darwin_process_footprint, DarwinProcessFootprint
+        ):
+            raise TypeError("darwin_process_footprint must be DarwinProcessFootprint")
+        self._darwin_process_footprint = darwin_process_footprint
+        self._child_reaper: _DarwinChildReaper | None = None
         self._stops_process_group = stop_requested is not None or stop_reason_requested is not None
         self._group_signal_safe = False
         self._used = False
@@ -593,6 +706,10 @@ class ProcessSupervisor:
                 "engine_launch_failed",
                 "the resolved engine invocation could not be started",
             ) from error
+        if self._darwin_process_footprint is not None:
+            self._child_reaper = _DarwinChildReaper(
+                process, self._darwin_process_footprint
+            )
         self._process_started = True
         self._group_signal_safe = self._stops_process_group
         try:
@@ -671,7 +788,7 @@ class ProcessSupervisor:
             try:
                 drain_thread.start()
             except BaseException as error:
-                if not self._terminate_after_drain_failure(process):
+                if not self._terminate_after_drain_failure(process, self._child_reaper):
                     raise BackendEvidenceError(
                         "direct child termination could not be proven after drain startup failed"
                     ) from error
@@ -680,11 +797,14 @@ class ProcessSupervisor:
                 try:
                     drain_thread.join()
                 except BaseException:
-                    self._terminate_after_drain_failure(process)
+                    self._terminate_after_drain_failure(process, self._child_reaper)
                     raise
             else:
                 control = ManagedProcessControl(
-                    process, self._authority, listener_owner_pid
+                    process,
+                    self._authority,
+                    listener_owner_pid,
+                    child_reaper=self._child_reaper,
                 )
                 try:
                     callback_result = session(control)
@@ -700,7 +820,7 @@ class ProcessSupervisor:
                     )
                     if drain_thread.is_alive():
                         try:
-                            process.kill()
+                            self._signal_child(process, signal.SIGKILL)
                         except OSError:
                             pass
                         drain_thread.join(timeout=2.0)
@@ -748,10 +868,18 @@ class ProcessSupervisor:
             stream_state_unknown=stream_state_unknown,
             process_group_terminated=group_terminated,
             schema_version=(
-                METAL_OBSERVED_RECORD_SCHEMA_VERSION
-                if self._stop_reason_requested is not None else RECORD_SCHEMA_VERSION
+                DARWIN_PROCESS_RESOURCE_OBSERVED_RECORD_SCHEMA_VERSION
+                if self._child_reaper is not None
+                else (
+                    METAL_OBSERVED_RECORD_SCHEMA_VERSION
+                    if self._stop_reason_requested is not None else RECORD_SCHEMA_VERSION
+                )
             ),
             stop_reason=self._stop_reason,
+            darwin_process_resource=(
+                self._child_reaper.resource_evidence()
+                if self._child_reaper is not None else None
+            ),
         )
         captured_prefix = (
             stdout_capture.prefix if stdout_capture_bytes else b""
@@ -772,6 +900,24 @@ class ProcessSupervisor:
         if callback_error is not None:
             raise callback_error
         return callback_result, observation, captured_prefix, captured_stderr_prefix
+
+    def _poll_child(self, process: subprocess.Popen[bytes]) -> int | None:
+        """Observe or reap the child through its shared exit authority."""
+        if self._child_reaper is not None:
+            return self._child_reaper.poll()
+        return process.poll()
+
+    def _signal_child(self, process: subprocess.Popen[bytes], signum: int) -> bool:
+        """Signal a direct child without bypassing the pre-reap resource sample."""
+        if self._child_reaper is not None:
+            return self._child_reaper.signal(signum)
+        if signum == signal.SIGTERM:
+            process.terminate()
+        elif signum == signal.SIGKILL:
+            process.kill()
+        else:
+            raise ValueError("supervisor supports only terminate and kill signals")
+        return True
 
     def _drain_until_reaped(
         self,
@@ -835,7 +981,7 @@ class ProcessSupervisor:
                         # poll() can reap before setting Popen.returncode.
                         # An interrupt in that window must revoke signal authority.
                         self._group_signal_safe = False
-                        returncode = process.poll()
+                        returncode = self._poll_child(process)
                         self._group_signal_safe = self._stops_process_group and returncode is None
                     if returncode is not None:
                         deadline = time.monotonic() + self._drain_timeout_seconds
@@ -864,7 +1010,11 @@ class ProcessSupervisor:
             inherited, probe_unknown = self._streams_still_open(
                 ((stdout, stdout_capture), (stderr, stderr_capture))
             )
-            return process.wait(), inherited, stream_state_unknown or probe_unknown
+            if returncode is None:
+                raise BackendEvidenceError(
+                    "direct-child drain ended without a reaped process status"
+                )
+            return returncode, inherited, stream_state_unknown or probe_unknown
         finally:
             if selector is not None:
                 selector.close()
@@ -949,24 +1099,39 @@ class ProcessSupervisor:
                 self._signal_group(process.pid, signal.SIGKILL)
             except OSError:
                 pass
-        return self._terminate_after_drain_failure(process)
+        return self._terminate_after_drain_failure(process, self._child_reaper)
 
     @staticmethod
-    def _terminate_after_drain_failure(process: subprocess.Popen[bytes]) -> bool:
+    def _terminate_after_drain_failure(
+        process: subprocess.Popen[bytes],
+        child_reaper: _DarwinChildReaper | None = None,
+    ) -> bool:
         """Kill and reap the direct child, returning whether reaping was proven."""
         try:
-            process.kill()
+            if child_reaper is None:
+                process.kill()
+            else:
+                child_reaper.signal(signal.SIGKILL)
         except OSError:
             pass
-        try:
-            process.wait(timeout=5.0)
-        except (OSError, subprocess.TimeoutExpired):
+        if child_reaper is None:
             try:
-                reaped = process.poll() is not None
+                process.wait(timeout=5.0)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    reaped = process.poll() is not None
+                except OSError:
+                    reaped = False
+            else:
+                reaped = process.returncode is not None
+        else:
+            try:
+                returncode = child_reaper.wait(5.0)
+                if returncode is None:
+                    returncode = child_reaper.final_poll_after_timeout()
+                reaped = returncode is not None
             except OSError:
                 reaped = False
-        else:
-            reaped = process.returncode is not None
         for stream in (process.stdout, process.stderr):
             if stream is not None:
                 try:
