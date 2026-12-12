@@ -1920,8 +1920,9 @@ def test_preflight_requires_qualification_for_the_request_kind(tmp_path: Path) -
 
 
 def test_preflight_rejects_missing_candidate_for_deferred_metal_qualification(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(inference_service_module.sys, "platform", "darwin")
     profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
     profile = replace(
         profile,
