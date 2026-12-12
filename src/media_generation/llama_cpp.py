@@ -42,10 +42,12 @@ _PROMPT_VERSION = "llama.cpp-mtmd-prompt/v1"
 _SCHEMA_VERSION = "json-schema-draft-2020-12/v1"
 _MAX_GENERATION_TOKENS = 512
 MAX_CONTEXT_TOKENS = 4096
+_QWEN_MAX_CONTEXT_TOKENS = 8192
 MAX_INFERENCE_IMAGE_PIXELS = 8_388_608
 _QWEN_PATCH_SIZE = 14
 _QWEN_SPATIAL_MERGE_SIZE = 2
 _QWEN_IMAGE_ALIGNMENT = _QWEN_PATCH_SIZE * _QWEN_SPATIAL_MERGE_SIZE
+_QWEN_MIN_IMAGE_TOKENS = 1024
 _QWEN_MAX_IMAGE_TOKENS = 4096
 _MAX_CALIBRATION_STDERR_BYTES = 64 * 1024
 _CALIBRATION_FAILURE_STAGES = frozenset(
@@ -321,7 +323,7 @@ class LlamaCppComponent:
 
 @dataclass(frozen=True, slots=True)
 class LlamaCppConfiguration:
-    """Bind runtime files to device, token, and image-processing limits."""
+    """Bind runtime files to device, context, generation, and image limits."""
 
     executable_path: Path
     model_component: LlamaCppComponent
@@ -356,13 +358,23 @@ class LlamaCppConfiguration:
             raise ValueError(
                 f"max_tokens must be between 1 and {_MAX_GENERATION_TOKENS}"
             )
+        is_qwen_vision = (
+            self.image_min_tokens is not None or self.image_max_tokens is not None
+        )
+        context_ceiling = (
+            _QWEN_MAX_CONTEXT_TOKENS if is_qwen_vision else MAX_CONTEXT_TOKENS
+        )
         if (
             isinstance(self.context_tokens, bool)
             or not isinstance(self.context_tokens, int)
             or self.context_tokens <= 0
             or self.context_tokens < self.max_tokens
+            or self.context_tokens > context_ceiling
         ):
-            raise ValueError("context_tokens must be positive and contain max_tokens")
+            raise ValueError(
+                "context_tokens must be between max_tokens and "
+                f"{context_ceiling}"
+            )
         if (self.image_min_tokens is None) != (self.image_max_tokens is None):
             raise ValueError("Qwen image-token bounds must be supplied together")
         if self.image_min_tokens is not None:
@@ -370,14 +382,18 @@ class LlamaCppConfiguration:
                 ("image_min_tokens", self.image_min_tokens),
                 ("image_max_tokens", self.image_max_tokens),
             ):
+                minimum = (
+                    _QWEN_MIN_IMAGE_TOKENS if name == "image_min_tokens" else 1
+                )
                 if (
                     isinstance(value, bool)
                     or not isinstance(value, int)
-                    or value <= 0
+                    or value < minimum
                     or value > _QWEN_MAX_IMAGE_TOKENS
                 ):
                     raise ValueError(
-                        f"{name} must be between 1 and {_QWEN_MAX_IMAGE_TOKENS}"
+                        f"{name} must be between {minimum} and "
+                        f"{_QWEN_MAX_IMAGE_TOKENS}"
                     )
             if self.image_min_tokens > self.image_max_tokens:
                 raise ValueError("image_min_tokens cannot exceed image_max_tokens")

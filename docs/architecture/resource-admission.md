@@ -247,13 +247,26 @@ checkpoint and projector hashes, hardware fingerprint, response schema, token,
 context and image limits, and measured memory. The declared demand must cover
 the measured peak and fit the conservative capacity profile.
 
+The declared context must match the runtime configuration and stay within its
+ceiling: 4,096 tokens for non-Qwen runtimes or 8,192 for Qwen vision. Qwen
+vision image-token bounds must stay between 1,024 and 4,096 tokens.
+
+The qualified Mac profile uses one `unified_shared` pool: charge the 16 GiB
+text demand and 64 GiB Qwen vision demand once to `system_ram`, with an 8 GiB
+reserve. Metal's unified-memory entry aliases `system_ram`, so record demand
+once. This `local_host` profile tracks APEX qualification separately as
+`unverified`. Linux physical inference remains unqualified by these Mac
+records.
+
 When the qualification file defers execution evidence to a calibration
-receipt, pass `--candidate` and `--trusted-evidence` together to `inference
-enqueue`. The service uses the same candidate and trusted-evidence inputs as
-calibration to restore the matching receipt. For a given identity, the newest
-calibration request controls restoration. Older receipts remain historical and
-cannot qualify work while a newer request is pending or unqualified. Fully
-qualified runtime records can be enqueued without those options.
+receipt, pass the matching `--candidate` and `--trusted-evidence` pair to
+`inference enqueue` for text. For Qwen vision, supply `--vision-runtime-config`
+and the matching `--vision-candidate` and `--vision-trusted-evidence` pair.
+Use the same per-kind files for calibration and restoration. For a given
+identity, the newest calibration request controls restoration. Older receipts
+remain historical and cannot qualify work while a newer request is pending or
+unqualified. Fully qualified runtime records can be enqueued without candidate
+inputs.
 
 The profile's `apex_qualification` stays `unverified`; runtime evidence does
 not rewrite inventory status. The service rejects `synthetic_replay` profiles.

@@ -45,7 +45,8 @@ publication outcomes, and resource states.
 
 ## Text and vision inference
 
-V1 uses the F16 `SmolVLM2-2.2B-Instruct-f16.gguf` checkpoint and the F16
+The selected Mac text profile uses the F16
+`SmolVLM2-2.2B-Instruct-f16.gguf` checkpoint and the F16
 `mmproj-SmolVLM2-2.2B-Instruct-f16.gguf` projector from ggml-org repository
 revision [`1bc3c9f74ceafd4c8d4411cc9cf188bba3798f91`](https://huggingface.co/ggml-org/SmolVLM2-2.2B-Instruct-GGUF/tree/1bc3c9f74ceafd4c8d4411cc9cf188bba3798f91).
 The checkpoint is 3,627,118,624 bytes with SHA-256
@@ -54,6 +55,23 @@ projector is 872,303,680 bytes with SHA-256
 `db9a3a1648cab1ebc3af4a2b0c8145dd8faebf6f7dd7b16e7dc1842229f14ac4`. The
 conversion history for the published GGUF files is not established here. Use
 these files as published and do not convert them during setup.
+
+The selected Mac vision profile uses the F16 `Qwen2.5-VL-7B-Instruct-f16.gguf`
+checkpoint and `mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf` projector from ggml-org
+repository revision
+[`508edd0afaa66bb9e9f40587acc2184f02daf1f6`](https://huggingface.co/ggml-org/Qwen2.5-VL-7B-Instruct-GGUF/tree/508edd0afaa66bb9e9f40587acc2184f02daf1f6).
+The checkpoint is 15,237,851,680 bytes with SHA-256
+`7b32d3b89735797b7e0e79a241b77da918cdedec6135f7c3d4ec6383a044211b`; the
+projector is 1,354,162,912 bytes with SHA-256
+`c24a7f5fcfc68286f0a217023b6738e73bea4f11787a43e8238d4bb1b8604cde`.
+
+Keep the selected Mac profiles separate. Text uses SmolVLM2 at 4,096 context
+tokens, 512 output tokens, and a 16 GiB demand. Qwen vision uses 8,192 context
+tokens, 512 output tokens, image-token bounds of 1,024–4,096, the existing
+8,388,608-pixel input limit, and a 64 GiB demand. Both use the 8 GiB shared
+unified-memory reserve and a maximum 300-second request deadline. These
+qualifications apply to Mac hardware. Linux keeps its existing non-Qwen
+configuration and remains unqualified for physical execution.
 
 V1 keeps the existing patched `llama-mtmd-cli` adapter on Mac and Linux. The
 adapter uses the pinned llama.cpp source revision
@@ -73,26 +91,32 @@ incompatibility for an owner decision.
 
 The Mac invocation adds `--n-gpu-layers all`, the configured Metal device, and
 `--mmproj-offload`. The device name comes from `llama-mtmd-cli --list-devices`;
-the prepared host reports `MTL0`. The worker passes `--offline` and
-`--ctx-size 4096`, and caps output at 512 tokens. A lower output limit is
-allowed. Each request has one absolute deadline of at most 300 seconds from
+the prepared host reports `MTL0`. The worker passes `--offline` and the
+configured `--ctx-size`, capped at 4,096 tokens for non-Qwen runtimes and
+8,192 for Qwen vision. Output is capped at 512 tokens; lower limits are
+allowed. Qwen vision image-token bounds range from 1,024 to 4,096. Each request
+has one absolute deadline of at most 300 seconds from
 enqueue. Vision accepts images up to 8,388,608 pixels. Image generation keeps
 its 16,777,216-pixel limit. Captured stdout is capped at 1 MiB and stderr at
 64 KiB. The response contract remains one JSON document on stdout, with
 diagnostics on stderr.
 
+The text profile invokes `--ctx-size 4096`. Qwen vision invokes
+`--ctx-size 8192 --image-min-tokens 1024 --image-max-tokens 4096`. Both
+profiles retain the 512-token output cap; Qwen image-token arguments apply to
+vision requests.
+
 Mac admission uses one physical unified-memory pool. T02 records installed
 memory as `system_ram` and marks Metal's `unified_memory` pool as a shared
 alias. The profile applies one 8 GiB configurable reserve, and each workload
-records its demand once under `system_ram`. The provisional demand floor is
-16 GiB for text and 24 GiB for vision.
-The 16 GiB floor leaves room for the 3.63 GiB checkpoint and 0.87 GiB
-projector, context and output buffers, and runtime working memory. The vision
-floor adds 8 GiB for image decoding, projector activations and vision working
-buffers at the image limit. These are provisional admission demands, not
-measured peaks. Record unified-memory demand once; do not add the same bytes
-again as separate accelerator memory. Do not lower the floors from a sampled
-peak alone.
+records its demand once under `system_ram`. Keep the 8 GiB reserve, with an
+approved 16 GiB demand for text and 64 GiB for Qwen vision. The text demand
+covers its checkpoint and projector, context and output buffers, and runtime
+working memory. The Qwen vision demand covers its larger checkpoint and
+projector, 8,192-token context, and image-processing working memory at the
+image limit. These are the approved admission demands; record measured peaks
+separately. Record unified-memory demand once under `system_ram`. Keep the 8 GiB
+reserve and do not lower either demand from a sampled peak alone.
 
 Before launch, `hw.memsize` must match the selected unified-memory pool total.
 Metal preflight reads three pressure samples, five seconds apart, and measures
@@ -120,24 +144,29 @@ have passed the qualification campaign. The software build and device listing
 do not establish physical inference compatibility.
 
 The worker checks the candidate against independently trusted T07 evidence.
-Its T05 profile must match the effective llama.cpp settings. Admission also
-requires a ready APEX capacity profile and a separate T06 demand for each
-request kind. The demand must declare a known 4,096-token context. Resource
-qualification must bind that context, the configured output limit, and the
-request kind's image limit. The runtime hardware fingerprint and measured
+Its T05 profile must match the effective llama.cpp settings. Admission requires
+a ready `local_host` capacity profile and a separate T06 demand for each
+request kind. The Mac profile tracks APEX qualification separately as
+`unverified`. The demand must declare a known context matching the runtime
+configuration. Context is capped at 4,096 tokens for non-Qwen runtimes and
+8,192 for Qwen vision; Qwen image-token bounds must remain within 1,024–4,096.
+Resource qualification must bind that context, the configured output limit,
+and the request kind's image limit. The runtime hardware fingerprint and measured
 memory demand must match those records. These checks record evidence; they do
 not impose operating-system network isolation.
 
 Write each request to a JSON file so prompt text does not appear in the
 command line. Vision requests also name a local image path; a relative image
 path is resolved from the request file's directory. Enqueue requests before
-starting the qualified worker. The runtime configuration names the executable,
-model and projector components, token limit, and hardware fingerprint. Paths
-in it are relative to that file. The effective invocation record also includes
-the context and image bounds. The qualification file has one record per
-request kind, with build, response-stream, hardware, and resource evidence.
-The workload-demand file maps each kind to its T06 demand, including the known
-context size.
+starting the qualified worker. `--runtime-config` selects the text runtime;
+`--vision-runtime-config` selects the Qwen vision runtime. Text calibration
+uses `--candidate` and `--trusted-evidence`; Qwen vision calibration uses
+`--vision-candidate` and `--vision-trusted-evidence`. Use the same per-kind
+files when enqueue or worker must restore calibration evidence. Each runtime
+configuration names its executable, model and projector components, token
+limit, and hardware fingerprint. Paths in it are relative to that file. The
+effective invocation record includes context and image bounds. Qualification
+and workload-demand files each contain separate text and vision entries.
 
 Each qualification record points to private JSON receipts. The CLI hashes the
 receipt bytes, checks their schemas, and matches the runtime, model, projector,
@@ -151,12 +180,12 @@ request is bound to that directory, which the worker uses for private execution
 staging. The enqueue directory must be absolute because the worker may start
 from a different current directory.
 
-Pass `--candidate` and `--trusted-evidence` together when enqueue restores
-execution evidence from a calibration receipt. Use the same files supplied to
-calibration so the service can match the receipt to the current candidate and
-runtime configuration. A fully qualified runtime record can be enqueued
-without these options. An incomplete pair is rejected, and a pair that does not
-match the receipt leaves the request blocked.
+When receipt restoration is needed, pass the matching candidate and trusted
+evidence pair used for calibration. Text uses `--candidate` and
+`--trusted-evidence`; Qwen vision uses `--vision-candidate` and
+`--vision-trusted-evidence` together with `--vision-runtime-config`. A fully
+qualified runtime record can be enqueued without candidate inputs. Incomplete
+or mismatched pairs leave the request blocked.
 
 ```sh
 media-generation inference enqueue \
@@ -164,22 +193,28 @@ media-generation inference enqueue \
   --output-dir /var/lib/media-generation/private-stage \
   --idempotency-key request-001 \
   --request-file /var/lib/media-generation/requests/request-001.json \
-  --runtime-config /etc/media-generation/llama-runtime.json \
+  --runtime-config /etc/media-generation/smolvlm2-runtime.json \
+  --vision-runtime-config /etc/media-generation/qwen-vision-runtime.json \
   --runtime-qualification /etc/media-generation/llama-qualification.json \
   --candidate /etc/media-generation/smolvlm2-candidate.json \
   --trusted-evidence /etc/media-generation/trusted-evidence.json \
-  --inventory-report /var/lib/media-generation/apex-inventory.json \
+  --vision-candidate /etc/media-generation/qwen-vision-candidate.json \
+  --vision-trusted-evidence /etc/media-generation/trusted-evidence.json \
+  --inventory-report /var/lib/media-generation/host-inventory.json \
   --admission-policy /etc/media-generation/admission-policy.json \
   --workload-demands /etc/media-generation/inference-demands.json
 
 media-generation inference worker \
   --db /var/lib/media-generation/jobs.sqlite3 \
   --output-dir /var/lib/media-generation/private-stage \
-  --runtime-config /etc/media-generation/llama-runtime.json \
+  --runtime-config /etc/media-generation/smolvlm2-runtime.json \
+  --vision-runtime-config /etc/media-generation/qwen-vision-runtime.json \
   --runtime-qualification /etc/media-generation/llama-qualification.json \
   --candidate /etc/media-generation/smolvlm2-candidate.json \
   --trusted-evidence /etc/media-generation/trusted-evidence.json \
-  --inventory-report /var/lib/media-generation/apex-inventory.json \
+  --vision-candidate /etc/media-generation/qwen-vision-candidate.json \
+  --vision-trusted-evidence /etc/media-generation/trusted-evidence.json \
+  --inventory-report /var/lib/media-generation/host-inventory.json \
   --admission-policy /etc/media-generation/admission-policy.json \
   --workload-demands /etc/media-generation/inference-demands.json
 ```
@@ -214,18 +249,23 @@ media-generation inference calibrate \
   --output-dir /var/lib/media-generation/private-stage \
   --idempotency-key text-calibration-v1 \
   --request-file /var/lib/media-generation/requests/text-calibration.json \
-  --runtime-config /etc/media-generation/llama-runtime.json \
+  --runtime-config /etc/media-generation/smolvlm2-runtime.json \
+  --vision-runtime-config /etc/media-generation/qwen-vision-runtime.json \
   --runtime-qualification /etc/media-generation/llama-qualification.json \
   --candidate /etc/media-generation/smolvlm2-candidate.json \
   --trusted-evidence /etc/media-generation/trusted-evidence.json \
-  --inventory-report /var/lib/media-generation/apex-inventory.json \
+  --vision-candidate /etc/media-generation/qwen-vision-candidate.json \
+  --vision-trusted-evidence /etc/media-generation/trusted-evidence.json \
+  --inventory-report /var/lib/media-generation/host-inventory.json \
   --admission-policy /etc/media-generation/admission-policy.json \
   --workload-demands /etc/media-generation/inference-demands.json
 ```
 
 Review the returned hashes and copy `confirmation` into the same command as
 `--confirm '<confirmation value>'`. That command queues and runs one calibration
-attempt. Replaying the same submission with its original idempotency key reuses
+attempt. The example request is text; a Qwen vision calibration uses a vision
+request file, which selects `--vision-runtime-config` and the vision candidate
+pair. Replaying the same submission with its original idempotency key reuses
 its record; a different request under that key is rejected. A separate
 calibration needs a new key and its own challenge. A canceled, failed or refused
 calibration remains in the database and does not block a later confirmed

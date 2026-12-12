@@ -716,6 +716,37 @@ def test_configuration_rejects_unbounded_or_invalid_token_limits(
         _configuration(tmp_path, max_tokens=max_tokens)
 
 
+@pytest.mark.parametrize(
+    ("context_tokens", "image_min_tokens", "image_max_tokens", "message"),
+    [
+        (4097, None, None, "context_tokens"),
+        (8193, 1024, 4096, "context_tokens"),
+        (4096, 1023, 4096, "image_min_tokens"),
+        (8192, 1024, 4097, "image_max_tokens"),
+        (8192, 4097, 4096, "image_min_tokens"),
+        (8192, 2048, 1024, "image_min_tokens cannot exceed image_max_tokens"),
+    ],
+)
+def test_configuration_rejects_context_and_qwen_image_bounds_outside_policy(
+    tmp_path: Path,
+    context_tokens: int,
+    image_min_tokens: int | None,
+    image_max_tokens: int | None,
+    message: str,
+) -> None:
+    is_qwen = image_min_tokens is not None or image_max_tokens is not None
+    with pytest.raises(ValueError, match=message):
+        _configuration(
+            tmp_path,
+            context_tokens=context_tokens,
+            image_min_tokens=image_min_tokens,
+            image_max_tokens=image_max_tokens,
+            coordinate_convention=(
+                "processed-image-pixels" if is_qwen else None
+            ),
+        )
+
+
 def test_runtime_configuration_binds_context_and_image_bounds(tmp_path: Path) -> None:
     config = _configuration(tmp_path, max_tokens=512)
     image_path = tmp_path / "image.png"

@@ -538,7 +538,7 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
         system_ram_bytes=demand_bytes,
         accelerator_memory_bytes=0,
     )
-    context_tokens = 4096 if kind is InferenceKind.TEXT else 8192
+    context_tokens = 8192 if qwen_vision else 4096
     demand_payload["context"] = {"status": "known", "tokens": context_tokens}
     demand = parse_workload_demand(demand_payload)
 
