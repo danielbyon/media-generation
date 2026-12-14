@@ -249,6 +249,12 @@ def test_run_web_verifies_the_adapter_before_starting_uvicorn(
         lambda *_args: calls.append("profile-validated"),
     )
     monkeypatch.setattr(cli, "_protected_qualification_paths", lambda _options: marker)
+    monkeypatch.setattr(
+        web,
+        "prepare_web_storage_paths",
+        lambda *_args, **_kwargs: calls.append("storage-prepared")
+        or (marker, marker, marker),
+    )
     monkeypatch.setattr(web, "WebSettings", lambda **values: values)
     monkeypatch.setattr(
         web,
@@ -266,6 +272,11 @@ def test_run_web_verifies_the_adapter_before_starting_uvicorn(
         port=8765,
         public_origin=None,
         trusted_proxy_ip=[],
+        character_analysis_runtime_config=None,
+        character_analysis_runtime_qualification=None,
+        character_analysis_candidate=None,
+        character_analysis_trusted_evidence=None,
+        character_analysis_workload_demands=None,
         db=tmp_path / "studio.sqlite3",
         media_dir=tmp_path / "media",
         staging_dir=tmp_path / "staging",
@@ -279,6 +290,119 @@ def test_run_web_verifies_the_adapter_before_starting_uvicorn(
 
     assert cli._run_web(options) == 0
     assert calls[0:2] == ["profile-validated", "candidate-verified"]
-    assert calls[2][0] == "app-created"
-    assert calls[3][0] == "uvicorn"
-    assert calls[3][2]["workers"] == 1
+    assert calls[2] == "storage-prepared"
+    assert calls[3][0] == "app-created"
+    assert calls[4][0] == "uvicorn"
+    assert calls[4][2]["workers"] == 1
+
+
+def _configured_analysis_options(tmp_path: Path) -> SimpleNamespace:
+    qualification = tmp_path / "qualification"
+    qualification.mkdir()
+    (qualification / "qualified.sqlite3").touch(mode=0o600)
+    for name in ("qualification-media", "qualification-evidence"):
+        (qualification / name).mkdir(mode=0o700)
+    application = tmp_path / "application"
+    return SimpleNamespace(
+        host="127.0.0.1",
+        port=8765,
+        public_origin=None,
+        trusted_proxy_ip=[],
+        character_analysis_runtime_config=tmp_path / "runtime.json",
+        character_analysis_runtime_qualification=tmp_path / "qualification.json",
+        character_analysis_candidate=tmp_path / "candidate.json",
+        character_analysis_trusted_evidence=tmp_path / "trusted-evidence.json",
+        character_analysis_workload_demands=tmp_path / "demands.json",
+        db=application / "studio.sqlite3",
+        media_dir=application / "media",
+        staging_dir=application / "staging",
+        protected_qualification_db=qualification / "qualified.sqlite3",
+        protected_qualification_media_dir=qualification / "qualification-media",
+        protected_qualification_evidence_dir=qualification / "qualification-evidence",
+    )
+
+
+def _stub_configured_analysis_startup(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    service_factory,
+) -> None:
+    import uvicorn
+
+    import media_generation.inference_service as inference_service_module
+    from media_generation import candidate
+    from media_generation.inference import InferenceKind
+
+    class QualifiedAdapter:
+        def verify_candidate_binding(self) -> None:
+            return None
+
+    monkeypatch.setattr(cli, "StableDiffusionCppAdapter", QualifiedAdapter)
+    monkeypatch.setattr(cli, "_engine_adapter", lambda *_args: QualifiedAdapter())
+    monkeypatch.setattr(cli, "_admission_inputs", lambda _options: (object(), object()))
+    monkeypatch.setattr(cli, "_validate_web_runtime_configuration", lambda *_args: None)
+    monkeypatch.setattr(cli, "_load_llama_cpp_configuration", lambda _path: object())
+    monkeypatch.setattr(
+        cli,
+        "_load_runtime_qualifications",
+        lambda _path: {InferenceKind.VISION: object()},
+    )
+    monkeypatch.setattr(
+        cli,
+        "_load_inference_workload_demands",
+        lambda _path: {InferenceKind.VISION: object()},
+    )
+    monkeypatch.setattr(candidate, "parse_trusted_evidence", lambda _path: object())
+    monkeypatch.setattr(inference_service_module, "InferenceService", service_factory)
+    monkeypatch.setattr(web, "create_app", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+
+
+def test_configured_analysis_prepares_fresh_private_storage_before_service_creation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    options = _configured_analysis_options(tmp_path)
+    created: list[object] = []
+
+    def create_inference_service(**values: object) -> SimpleNamespace:
+        database = Path(values["database_path"])
+        staging = Path(values["output_directory"])
+        assert database.is_file()
+        assert database.stat().st_mode & 0o777 == 0o600
+        assert staging.is_dir()
+        assert staging.stat().st_mode & 0o777 == 0o700
+        created.append(values)
+        return SimpleNamespace(
+            database_path=database.resolve(), output_directory=staging.resolve()
+        )
+
+    _stub_configured_analysis_startup(
+        monkeypatch, service_factory=create_inference_service
+    )
+
+    assert cli._run_web(options) == 0
+    assert len(created) == 1
+    assert options.media_dir.is_dir()
+    assert options.media_dir.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("conflict", ["protected", "application-overlap"])
+def test_configured_analysis_rejects_unsafe_paths_before_storage_mutation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, conflict: str
+) -> None:
+    options = _configured_analysis_options(tmp_path)
+    if conflict == "protected":
+        options.media_dir = options.protected_qualification_media_dir
+    else:
+        options.staging_dir = options.media_dir / "nested-staging"
+    created: list[object] = []
+
+    _stub_configured_analysis_startup(
+        monkeypatch,
+        service_factory=lambda **values: created.append(values) or object(),
+    )
+
+    with pytest.raises(ValueError, match="overlap"):
+        cli._run_web(options)
+    assert created == []
+    assert not (tmp_path / "application").exists()

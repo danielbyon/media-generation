@@ -13,7 +13,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +42,7 @@ from .characters import (
     ImagePreprocessing,
     validate_character_attributes,
 )
+from .inference import CHARACTER_ANALYSIS_CONTRACT_ID
 from .domain import (
     CharacterRevisionBinding,
     GenerationRequest,
@@ -66,11 +67,12 @@ from .service import (
     ExecutionClaimControl,
     GenerationService,
 )
+from .inference_service import InferenceService, _PreflightBlocked
 from .adapters import GenerationAdapter
 from .admission import AdmissionProfile, WorkloadDemand
 from .scene_service import SceneService
 from .scenes import SceneConflictError, SceneNotFoundError
-from .store import SQLiteStore
+from .store import InferenceExecutionClaim, SQLiteStore
 from .web_auth import (
     AuthenticationRateLimited,
     AuthenticationRejected,
@@ -190,6 +192,22 @@ class _CharacterRevisionBody(BaseModel):
     expected_current_revision_id: str = Field(min_length=1, max_length=200)
     attributes: list[_CharacterAttributeBody] = Field(default_factory=list)
     references: list[_CharacterReferenceBody] = Field(default_factory=list)
+
+
+class _CharacterAnalysisReferenceBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    artifact_id: str = Field(min_length=1, max_length=200)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class _CharacterAnalysisStartBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(min_length=1, max_length=200)
+    character_id: str | None = Field(default=None, max_length=200)
+    expected_current_revision_id: str | None = Field(default=None, max_length=200)
+    references: list[_CharacterAnalysisReferenceBody] = Field(min_length=1, max_length=32)
 
 
 class _SceneFieldsBody(BaseModel):
@@ -828,12 +846,44 @@ def _scene_preview_fields(
     }
 
 
+def _recover_shared_execution_resource(
+    store: SQLiteStore,
+    service: GenerationService,
+    inference_service: InferenceService | None,
+) -> dict[str, object]:
+    """Recover an occupied shared resource through its durable workload owner."""
+    resource = store.resource_snapshot()
+    state = "available" if resource is None else str(resource.get("state"))
+    workload_kind = (
+        "generation"
+        if state == "available" or resource is None
+        else store.claimed_workload_kind(resource)
+    )
+    if workload_kind == "inference":
+        if inference_service is None:
+            return {
+                "status": "inference_service_unavailable",
+                "resource_state": state,
+                "workload_kind": workload_kind,
+            }
+        result = inference_service.recover(expected_workload_kind="inference")
+    elif state == "available" or resource is None:
+        result = service.recover(after_host_restart=False)
+    else:
+        result = service.recover(
+            after_host_restart=False,
+            expected_workload_kind="generation",
+        )
+    return {**result, "workload_kind": workload_kind}
+
+
 def create_app(
     settings: WebSettings,
     *,
     adapter: GenerationAdapter | None = None,
     admission_profile: AdmissionProfile | None = None,
     workload_demand: WorkloadDemand | None = None,
+    inference_service: InferenceService | None = None,
 ) -> FastAPI:
     """Create the secured same-origin application and validate its storage paths."""
     if adapter is None:
@@ -854,6 +904,13 @@ def create_app(
         settings.staging_directory,
         protected_qualification_paths=settings.protected_qualification_paths,
     )
+    if inference_service is not None and (
+        inference_service.database_path.resolve() != database.resolve()
+        or inference_service.output_directory.resolve() != staging.resolve()
+    ):
+        raise ValueError(
+            "character analysis must use the web database and staging directory"
+        )
 
     store = SQLiteStore(database)
     service = GenerationService(
@@ -922,6 +979,11 @@ def create_app(
                 pass
             worker_wakeup.clear()
 
+        def recover_shared_resource() -> dict[str, object]:
+            return _recover_shared_execution_resource(
+                store, service, inference_service
+            )
+
         async def dispatch_worker() -> None:
             cancelled = False
             try:
@@ -934,7 +996,7 @@ def create_app(
                     )
                     try:
                         recovery = await run_in_threadpool(
-                            service.recover, after_host_restart=False
+                            recover_shared_resource
                         )
                     except Exception as error:
                         LOGGER.warning(
@@ -1028,17 +1090,61 @@ def create_app(
                         dispatch_state="waiting",
                         imports_blocked=False,
                     )
+                    inference_first = False
                     while not worker_stop.is_set():
                         worker_wakeup.clear()
                         try:
-                            result = await run_in_threadpool(
-                                service.work_web_queue,
-                                workload_demand=workload_demand,
-                                claim_control=claim_control,
+                            workloads = (
+                                [("inference", inference_service), ("generation", service)]
+                                if inference_first and inference_service is not None
+                                else [("generation", service), ("inference", inference_service)]
+                                if inference_service is not None
+                                else [("generation", service)]
                             )
+                            inference_first = not inference_first
+                            result: dict[str, object] | None = None
+                            result_kind: str | None = None
+                            for workload_kind, worker_service in workloads:
+                                if worker_service is None:
+                                    continue
+                                if workload_kind == "inference":
+                                    workload_result = await run_in_threadpool(
+                                        worker_service.work,
+                                        limit=1,
+                                        claim_control=claim_control,
+                                    )
+                                else:
+                                    workload_result = await run_in_threadpool(
+                                        worker_service.work_web_queue,
+                                        workload_demand=workload_demand,
+                                        claim_control=claim_control,
+                                    )
+                                if workload_result.get("status") == "idle":
+                                    continue
+                                if (
+                                    workload_kind == "inference"
+                                    and workload_result.get("status") == "request_failed"
+                                ):
+                                    LOGGER.info(
+                                        "isolated inference request failed before launch"
+                                    )
+                                    continue
+                                result = workload_result
+                                result_kind = workload_kind
+                                break
+                            if result is None:
+                                publish_worker_state(
+                                    status="complete",
+                                    worker_state="ready",
+                                    dispatch_state="waiting",
+                                    imports_blocked=False,
+                                )
+                                await wait_for_queue_change()
+                                continue
                         except Exception as error:
                             LOGGER.warning(
-                                "web generation dispatch failed (%s)",
+                                "web %s dispatch failed (%s)",
+                                result_kind or "workload",
                                 type(error).__name__,
                             )
                             publish_worker_state(
@@ -1177,22 +1283,32 @@ def create_app(
 
                 remaining = max(0.0, deadline - loop.time())
                 if lock_observed and active_claim is not None and remaining > 0:
-                    cancel_task = asyncio.create_task(
-                        run_in_threadpool(service.cancel_claim, active_claim)
+                    cancel_service = (
+                        inference_service
+                        if isinstance(active_claim, InferenceExecutionClaim)
+                        else service
                     )
-                    try:
-                        await asyncio.wait_for(
-                            asyncio.shield(cancel_task),
-                            timeout=min(WEB_CANCEL_OBSERVATION_SECONDS, remaining),
-                        )
-                    except TimeoutError:
+                    if cancel_service is None:
                         unresolved = True
-                    except Exception as error:
-                        LOGGER.warning(
-                            "web worker cancellation request failed (%s)",
-                            type(error).__name__,
+                    else:
+                        cancel_task = asyncio.create_task(
+                            run_in_threadpool(
+                                cancel_service.cancel_claim, active_claim
+                            )
                         )
-                        unresolved = True
+                        try:
+                            await asyncio.wait_for(
+                                asyncio.shield(cancel_task),
+                                timeout=min(WEB_CANCEL_OBSERVATION_SECONDS, remaining),
+                            )
+                        except TimeoutError:
+                            unresolved = True
+                        except Exception as error:
+                            LOGGER.warning(
+                                "web worker cancellation request failed (%s)",
+                                type(error).__name__,
+                            )
+                            unresolved = True
 
                 remaining = max(0.0, deadline - loop.time())
                 if remaining > 0:
@@ -1227,6 +1343,8 @@ def create_app(
         openapi_url=None,
         lifespan=lifespan,
     )
+    app.state.inference_service = inference_service
+    app.state.service = service
 
     @app.exception_handler(CharacterNotFoundError)
     async def character_not_found(
@@ -1554,6 +1672,266 @@ def create_app(
             character.to_dict()
             for character in character_profiles.list_project_characters(project_id)
         ]
+
+    @app.get("/api/projects/{project_id}/character-analysis/capability")
+    def character_analysis_capability(
+        project_id: str,
+        _: dict[str, object] = Depends(current_session),
+    ) -> dict[str, object]:
+        if inference_service is None:
+            return {
+                "enabled": False,
+                "response_contract": CHARACTER_ANALYSIS_CONTRACT_ID,
+            }
+        artifacts = [
+            artifact
+            for artifact in service.project_reference_artifacts(project_id)
+            if isinstance(artifact, ImportedArtifact)
+        ]
+        if not artifacts:
+            return {
+                "enabled": False,
+                "response_contract": CHARACTER_ANALYSIS_CONTRACT_ID,
+            }
+        artifact = min(artifacts, key=lambda item: item.artifact_id)
+        try:
+            snapshot = service.get_project_reference_image(
+                project_id, artifact.artifact_id
+            )
+            context = inference_service.character_analysis_context(
+                Path(artifact.path), snapshot.sha256
+            )
+        except (
+            _PreflightBlocked,
+            OSError,
+            ValueError,
+            TypeError,
+            PublicationError,
+            CharacterMediaIntegrityError,
+        ):
+            return {
+                "enabled": False,
+                "response_contract": CHARACTER_ANALYSIS_CONTRACT_ID,
+            }
+        return {
+            "enabled": context.get("admission_ready") is True,
+            "response_contract": CHARACTER_ANALYSIS_CONTRACT_ID,
+        }
+
+    @app.post("/api/projects/{project_id}/character-analysis")
+    def start_character_analysis(
+        project_id: str,
+        body: _CharacterAnalysisStartBody,
+        operation_key: str = Header(
+            alias="Idempotency-Key", min_length=1, max_length=200
+        ),
+        _: dict[str, object] = Depends(mutation_session),
+    ) -> Response:
+        if inference_service is None:
+            raise HTTPException(status_code=503, detail="character analysis is not configured")
+        if (body.character_id is None) != (
+            body.expected_current_revision_id is None
+        ):
+            raise HTTPException(status_code=422, detail="analysis target is invalid")
+        if body.character_id is not None:
+            character = character_profiles.get_character(
+                project_id, body.character_id
+            )
+            if character.current_revision_id != body.expected_current_revision_id:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "accepted": False,
+                        "detail": "character revision changed; refresh before analysis",
+                    },
+                )
+        artifacts = {
+            artifact.artifact_id: artifact
+            for artifact in service.project_reference_artifacts(project_id)
+            if isinstance(artifact, ImportedArtifact)
+        }
+        verified_references: list[dict[str, object]] = []
+        for reference in body.references:
+            artifact = artifacts.get(reference.artifact_id)
+            if artifact is None:
+                return JSONResponse(
+                    status_code=404,
+                    content={"accepted": False, "detail": "project reference not found"},
+                )
+            try:
+                snapshot = service.get_project_reference_image(
+                    project_id, reference.artifact_id
+                )
+            except (OSError, PublicationError, CharacterMediaIntegrityError) as error:
+                raise HTTPException(
+                    status_code=503,
+                    detail="stored reference could not be verified",
+                ) from error
+            if (
+                snapshot.sha256 != reference.sha256
+                or snapshot.sha256 != artifact.sha256
+            ):
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "accepted": False,
+                        "detail": "project reference content changed; refresh before analysis",
+                    },
+                )
+            verified_references.append(
+                {
+                    "artifact_id": artifact.artifact_id,
+                    "content_sha256": snapshot.sha256,
+                    "image_path": artifact.path,
+                }
+            )
+        try:
+            result = inference_service.start_character_analysis(
+                operation_key,
+                session_id=body.session_id,
+                project_id=project_id,
+                character_id=body.character_id,
+                expected_current_revision_id=body.expected_current_revision_id,
+                references=verified_references,
+            )
+        except (OSError, ValueError, TypeError) as error:
+            raise HTTPException(
+                status_code=409, detail="analysis start intent could not be validated"
+            ) from error
+        status = result.get("status")
+        if status == "conflict":
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": status,
+                    "accepted": False,
+                    "detail": "analysis start key is already bound to a different operation",
+                },
+            )
+        if status == "preflight_blocked":
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": status,
+                    "accepted": False,
+                    "reason": result.get("reason"),
+                },
+            )
+        if result.get("new_job_ids"):
+            worker_wakeup.set()
+        return JSONResponse(
+            status_code=202 if status in {"queued", "partial"} else 200,
+            content=result,
+        )
+
+    @app.get(
+        "/api/projects/{project_id}/character-analysis/sessions/{session_id}"
+    )
+    def get_character_analysis_session(
+        project_id: str,
+        session_id: str,
+        operation_key: str | None = None,
+        _: dict[str, object] = Depends(current_session),
+    ) -> dict[str, object]:
+        if inference_service is None:
+            raise HTTPException(status_code=503, detail="character analysis is not configured")
+        service.get_project(project_id)
+        intent = (
+            None
+            if operation_key is None
+            else inference_service.character_analysis_intent(
+                session_id, project_id, operation_key
+            )
+        )
+        if intent is None:
+            return inference_service.character_analysis_session(
+                session_id,
+                project_id,
+                operation_key=operation_key,
+            )
+
+        target_is_current = True
+        character_id = intent.get("character_id")
+        if isinstance(character_id, str):
+            try:
+                character = character_profiles.get_character(project_id, character_id)
+            except CharacterNotFoundError:
+                target_is_current = False
+            else:
+                target_is_current = (
+                    character.current_revision_id
+                    == intent.get("expected_current_revision_id")
+                )
+
+        artifacts = {
+            artifact.artifact_id: artifact
+            for artifact in service.project_reference_artifacts(project_id)
+            if isinstance(artifact, ImportedArtifact)
+        }
+        current_references: dict[str, str] = {}
+        context_path: Path | None = None
+        reference_intents = intent.get("references")
+        if not isinstance(reference_intents, list):
+            raise HTTPException(status_code=503, detail="stored analysis intent is invalid")
+        for reference in reference_intents:
+            if not isinstance(reference, Mapping):
+                raise HTTPException(status_code=503, detail="stored analysis intent is invalid")
+            artifact_id = str(reference["artifact_id"])
+            artifact = artifacts.get(artifact_id)
+            if artifact is None:
+                current_references.clear()
+                context_path = None
+                break
+            try:
+                snapshot = service.get_project_reference_image(project_id, artifact_id)
+            except (
+                OSError,
+                PublicationError,
+                CharacterMediaIntegrityError,
+            ):
+                current_references.clear()
+                context_path = None
+                break
+            current_references[artifact_id] = snapshot.sha256
+            if context_path is None:
+                context_path = Path(artifact.path)
+
+        configuration_sha256: str | None = None
+        if context_path is not None:
+            try:
+                context = inference_service.character_analysis_result_context(
+                    context_path
+                )
+                configuration_sha256 = str(context["configuration_sha256"])
+            except (_PreflightBlocked, OSError, ValueError, TypeError):
+                current_references.clear()
+                configuration_sha256 = None
+        return inference_service.character_analysis_session(
+            session_id,
+            project_id,
+            configuration_sha256,
+            operation_key=operation_key,
+            current_references=current_references,
+            target_is_current=target_is_current,
+        )
+
+    @app.post(
+        "/api/projects/{project_id}/character-analysis/jobs/{job_id}/cancel"
+    )
+    def cancel_character_analysis(
+        project_id: str,
+        job_id: str,
+        _: dict[str, object] = Depends(mutation_session),
+    ) -> dict[str, object]:
+        if inference_service is None:
+            raise HTTPException(status_code=503, detail="character analysis is not configured")
+        record = store.get_character_analysis_request(job_id)
+        marker = record.get("marker") if isinstance(record, Mapping) else None
+        if not isinstance(marker, Mapping) or marker.get("project_id") != project_id:
+            raise HTTPException(status_code=404, detail="analysis job not found")
+        result = inference_service.cancel(job_id)
+        worker_wakeup.set()
+        return result
 
     @app.post("/api/projects/{project_id}/characters", status_code=201)
     def create_character(

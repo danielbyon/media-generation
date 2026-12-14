@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import sys
+from types import SimpleNamespace
 from dataclasses import replace
 from pathlib import Path
 
@@ -14,9 +15,11 @@ import pytest
 
 from media_generation import llama_cpp
 from media_generation.inference import (
+    CHARACTER_ANALYSIS_CONTRACT_ID,
     InferenceKind,
     ResponseCategory,
     response_contract,
+    response_contract_identity_sha256,
     response_schema,
     render_prompt,
 )
@@ -117,8 +120,9 @@ def _qualification(
     prepared: llama_cpp.PreparedInvocation,
     *,
     model_hash: str | None = None,
+    contract_id: str | None = None,
 ) -> llama_cpp.RuntimeQualification:
-    contract = response_contract(prepared.request.kind)
+    contract = response_contract(prepared.request.kind, contract_id)
     actual_binary_hash = hashlib.sha256(config.executable_path.read_bytes()).hexdigest()
     model_hash = model_hash or config.model_component.sha256
     host_hash = config.hardware_fingerprint_sha256 or _digest("qualified host")
@@ -140,6 +144,10 @@ def _qualification(
             stdout_contract="single-json-document",
             stderr_contract="diagnostics-only",
             evidence_sha256=_digest("stream record"),
+            contract_id=contract_id,
+            response_contract_identity_sha256=response_contract_identity_sha256(
+                prepared.request.kind, contract_id
+            ),
         ),
         hardware=llama_cpp.HardwareCompatibilityEvidence(
             executable_sha256=actual_binary_hash,
@@ -155,10 +163,13 @@ def _qualification(
             projector_sha256=config.projector_component.sha256,
             hardware_fingerprint_sha256=host_hash,
             max_tokens=config.max_tokens,
-            context_tokens=4096,
+            context_tokens=config.context_tokens,
             max_image_pixels=(
                 8_388_608 if prepared.request.kind is InferenceKind.VISION else None
             ),
+            image_min_tokens=config.image_min_tokens,
+            image_max_tokens=config.image_max_tokens,
+            coordinate_convention=config.coordinate_convention,
             measured_peak_bytes=768,
             available_memory_bytes=1024,
             evidence_sha256=_digest("resource record"),
@@ -336,6 +347,7 @@ def test_qwen_configuration_binds_vision_context_tokens_and_coordinate_mode(
         image_min_tokens=1024,
         image_max_tokens=4096,
         coordinate_convention="processed-image-pixels",
+        hardware_fingerprint_sha256=_digest("qualified host"),
     )
 
     with llama_cpp.private_workspace(tmp_path) as workspace:
@@ -370,6 +382,121 @@ def test_qwen_configuration_binds_vision_context_tokens_and_coordinate_mode(
         control.value for control in PrivacyControl
     }
     assert all(value is False for value in prepared.configuration["privacy"].values())
+
+
+def test_qwen_character_analysis_revalidates_geometry_and_contract_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+
+    image_path = tmp_path / "character-reference.png"
+    with Image.new("RGB", (1600, 900), color="white") as image:
+        image.save(image_path, format="PNG")
+    configuration = _configuration(
+        tmp_path / "qwen-character-runtime",
+        context_tokens=8192,
+        image_min_tokens=1024,
+        image_max_tokens=4096,
+        coordinate_convention="processed-image-pixels",
+        hardware_fingerprint_sha256=_digest("qualified host"),
+    )
+    request = llama_cpp.LlamaCppRequest(
+        kind=InferenceKind.VISION,
+        prompt="Describe visible character traits in this reference image.",
+        image_path=image_path,
+        contract_id=CHARACTER_ANALYSIS_CONTRACT_ID,
+    )
+
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(
+            configuration, request, workspace=workspace
+        )
+        assert prepared.processed_image_geometry is not None
+        llama_cpp._validate_prepared_invocation(prepared)
+
+        response = json.dumps(
+            {
+                "status": "ok",
+                "traits": [
+                    {
+                        "key": "Coat color",
+                        "value": "white",
+                        "observation": "White fur is visible across the chest.",
+                        "uncertainty_note": "The background lighting may affect shade.",
+                    }
+                ],
+            }
+        ).encode("utf-8")
+        captured = SimpleNamespace(
+            observation=SimpleNamespace(stdout_bytes=len(response), exit_code=0),
+            stdout_prefix=response,
+        )
+        monkeypatch.setattr(
+            llama_cpp,
+            "_validate_qwen_vision_response",
+            lambda *_args, **_kwargs: pytest.fail(
+                "character analysis must use its versioned response validator"
+            ),
+        )
+
+        result = llama_cpp._validate_captured(prepared, captured)
+
+    assert result.category is ResponseCategory.VALID_OUTPUT
+    assert isinstance(result.value, dict)
+    assert result.value["traits"][0]["key"] == "Coat color"
+
+
+def test_qwen_character_qualification_rejects_a_different_prompt_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+
+    image_path = tmp_path / "character-reference.png"
+    with Image.new("RGB", (1600, 900), color="white") as image:
+        image.save(image_path, format="PNG")
+    configuration = _configuration(
+        tmp_path / "qwen-character-runtime",
+        context_tokens=8192,
+        image_min_tokens=1024,
+        image_max_tokens=4096,
+        coordinate_convention="processed-image-pixels",
+    )
+    request = llama_cpp.LlamaCppRequest(
+        kind=InferenceKind.VISION,
+        prompt="Describe visible character traits in this reference image.",
+        image_path=image_path,
+        contract_id=CHARACTER_ANALYSIS_CONTRACT_ID,
+    )
+
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(
+            configuration, request, workspace=workspace
+        )
+    monkeypatch.setattr(
+        "media_generation.inference._CHARACTER_ANALYSIS_TEMPLATE_VERSION",
+        "character-analysis-prompt/v1",
+    )
+    qualification = _qualification(
+        configuration, prepared, contract_id=CHARACTER_ANALYSIS_CONTRACT_ID
+    )
+    monkeypatch.setattr(
+        "media_generation.inference._CHARACTER_ANALYSIS_TEMPLATE_VERSION",
+        "character-analysis-prompt/v2",
+    )
+
+    with pytest.raises(
+        llama_cpp.RuntimeQualificationError,
+        match="response stream evidence does not match invocation",
+    ):
+        qualification.require_for(configuration, prepared)
+
+    with pytest.raises(
+        llama_cpp.RuntimeQualificationError,
+        match="response stream evidence does not match invocation",
+    ):
+        qualification.require_for_admission(
+            configuration, InferenceKind.VISION, CHARACTER_ANALYSIS_CONTRACT_ID
+        )
 
 
 def test_qwen_preprocessing_geometry_tracks_aligned_canvas_and_padding() -> None:

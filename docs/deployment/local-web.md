@@ -126,6 +126,23 @@ or contradictory evidence requires reconciliation and stops the queue. Read-only
 dispatch inspection uses the same checks. Headless claims keep their exact
 selection filters and defaults.
 
+Character analysis is optional. Enable it by adding all five options below to
+the `web` command; omit all five to leave it disabled:
+
+```text
+--character-analysis-runtime-config /etc/media-generation/character-analysis-runtime.json
+--character-analysis-runtime-qualification /etc/media-generation/character-analysis-qualification.json
+--character-analysis-candidate /etc/media-generation/character-analysis-candidate.json
+--character-analysis-trusted-evidence /etc/media-generation/character-analysis-trusted-evidence.json
+--character-analysis-workload-demands /etc/media-generation/character-analysis-workload-demands.json
+```
+
+The runtime and workload demand must select VISION. The response-stream record
+in the qualification file must identify `character-analysis/v1` and its
+matching schema digest. The candidate and trusted-evidence files use the
+existing inference checks. Keep these inputs owner-controlled and preserve the
+existing model configuration and memory demand.
+
 ## 2. Put an HTTPS proxy in front for LAN access
 
 The app listens on loopback. Run the owner-managed reverse proxy on the same

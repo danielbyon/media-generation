@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -11,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import sys
+from typing import Protocol
 import uuid
 
 from ._candidate_evaluation import LLAMA_CPP_BACKEND_KIND
@@ -18,19 +20,34 @@ from ._candidate_contract import CandidateDeclaration, TrustedEvidence
 from .admission import AdmissionProfile, CapacityPool, WorkloadDemand, evaluate_admission
 from .admission_store import AdmissionEvidenceMismatchError, PendingAdmission
 from .candidate import parse_candidate, verify_candidate
+from .character_analysis import (
+    ANALYSIS_MARKER_KEY,
+    aggregate_character_analysis,
+    analysis_reference_idempotency_key,
+    make_character_analysis_marker,
+    sha256_json,
+    validate_character_analysis_marker,
+)
 from .darwin import (
     UNIFIED_POOL_KIND,
     UNIFIED_POOL_NAME,
     DarwinProcessFootprint,
 )
-from .errors import BackendPreparationError, IdempotencyConflictError, RecordNotFoundError
-from .images import copy_source, open_regular, validate_image
+from .errors import (
+    BackendEvidenceError,
+    BackendPreparationError,
+    IdempotencyConflictError,
+    RecordNotFoundError,
+)
+from .images import InputValidationError, copy_source, open_regular, validate_image
 from .inference import (
+    CHARACTER_ANALYSIS_CONTRACT_ID,
     InferenceKind,
     ResponseCategory,
     ResponseResult,
     render_prompt,
     response_contract,
+    response_contract_identity_sha256,
 )
 from .llama_cpp import (
     MAX_INFERENCE_IMAGE_PIXELS,
@@ -44,6 +61,7 @@ from .llama_cpp import (
     ResponseStreamVerification,
     RuntimeQualification,
     RuntimeQualificationError,
+    configuration_for_request,
     execute_invocation,
     prepare_invocation,
     private_workspace,
@@ -59,7 +77,12 @@ from .privacy import (
     application_privacy_policy,
 )
 from .metal_attempt import MetalAttempt
-from .store import InferenceExecutionClaim, InferenceRequestPeek, SQLiteStore
+from .store import (
+    ExecutionClaim,
+    InferenceExecutionClaim,
+    InferenceRequestPeek,
+    SQLiteStore,
+)
 from .supervisor import (
     ExecutionEvidenceAuthority,
     LaunchFact,
@@ -95,12 +118,29 @@ _CALIBRATION_RESOURCE_TOP_LEVEL_FIELDS = (
 )
 
 
+class _ExecutionClaimControl(Protocol):
+    @property
+    def is_stopping(self) -> bool: ...
+
+    def claim(
+        self,
+        create_claim: Callable[
+            [], "ExecutionClaim | InferenceExecutionClaim | None"
+        ],
+    ) -> "ExecutionClaim | InferenceExecutionClaim | None": ...
+
+    def settled(self, claim: "ExecutionClaim | InferenceExecutionClaim") -> None: ...
+
+
 class _PreflightBlocked(Exception):
     """Carry a stable reason code without retaining request data."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, scope: str = "authority") -> None:
+        if scope not in {"request", "authority"}:
+            raise ValueError("preflight failure scope is unsupported")
         super().__init__(reason)
         self.reason = reason
+        self.scope = scope
 
 
 def _mac_unified_memory_pool(profile: AdmissionProfile) -> CapacityPool | None:
@@ -141,20 +181,44 @@ def _calibration_marker(document: Mapping[str, object]) -> dict[str, str] | None
     if "_calibration" not in document:
         return None
     value = document["_calibration"]
-    if not isinstance(value, Mapping) or set(value) != {
+    legacy_keys = {
         "version",
         "kind",
         "candidate_sha256",
         "configuration_sha256",
+    }
+    contract_keys = legacy_keys | {
+        "response_contract_id",
+        "response_contract_identity_sha256",
+    }
+    if not isinstance(value, Mapping) or frozenset(value) not in {
+        frozenset(legacy_keys),
+        frozenset(contract_keys),
     }:
         raise _PreflightBlocked("calibration_marker_invalid")
-    if type(value["version"]) is not int or value["version"] != 1:
+    marker_version = value["version"]
+    if type(marker_version) is not int or marker_version not in {1, 2}:
+        raise _PreflightBlocked("calibration_marker_invalid")
+    if (marker_version == 1) != (set(value) == legacy_keys):
         raise _PreflightBlocked("calibration_marker_invalid")
     kind = value["kind"]
-    if kind not in {InferenceKind.TEXT.value, InferenceKind.VISION.value}:
+    if not isinstance(kind, str) or kind not in {
+        InferenceKind.TEXT.value,
+        InferenceKind.VISION.value,
+    }:
+        raise _PreflightBlocked("calibration_marker_invalid")
+    if marker_version == 2 and (
+        kind != InferenceKind.VISION.value
+        or value.get("response_contract_id") != CHARACTER_ANALYSIS_CONTRACT_ID
+    ):
         raise _PreflightBlocked("calibration_marker_invalid")
     identity = {"kind": str(kind)}
-    for name in ("candidate_sha256", "configuration_sha256"):
+    if marker_version == 2:
+        identity["response_contract_id"] = str(value["response_contract_id"])
+    digest_names = ["candidate_sha256", "configuration_sha256"]
+    if marker_version == 2:
+        digest_names.append("response_contract_identity_sha256")
+    for name in digest_names:
         digest = value[name]
         if (
             not isinstance(digest, str)
@@ -540,11 +604,674 @@ class InferenceService:
             )
         return self.candidate_declaration_path, self.candidate_trusted_evidence
 
+    def character_analysis_context(
+        self, image_path: Path, expected_content_sha256: str
+    ) -> dict[str, object]:
+        """Bind an analysis session and report whether inference can be queued."""
+        kind = InferenceKind.VISION
+        contract_id = CHARACTER_ANALYSIS_CONTRACT_ID
+        configuration = self._configuration_for(kind)
+        profile = self.admission_profile
+        demand = self.workload_demands.get(kind)
+        if configuration is None or profile is None or demand is None:
+            raise _PreflightBlocked("character_analysis_configuration_missing")
+        if demand.kind != kind.value:
+            raise _PreflightBlocked("workload_demand_kind_mismatch")
+        request = LlamaCppRequest(
+            kind=kind,
+            prompt="Describe visible character traits in this reference image.",
+            image_path=Path(image_path),
+            contract_id=contract_id,
+        )
+        now = _utc_now()
+        request_document = self._request_document(
+            request,
+            _timestamp(now + timedelta(seconds=_MAX_DEADLINE_SECONDS)),
+            _MAX_DEADLINE_SECONDS,
+        )
+        image = request_document.get("image")
+        if (
+            not isinstance(image, Mapping)
+            or image.get("sha256") != expected_content_sha256
+        ):
+            raise _PreflightBlocked("character_analysis_reference_changed")
+        with private_workspace(self.output_directory) as workspace:
+            prepared = prepare_invocation(
+                configuration,
+                self._execution_request(request, request_document),
+                workspace=workspace,
+            )
+            qualification = self._runtime_qualification_for(
+                kind, prepared.configuration, contract_id
+            )
+            if qualification is None:
+                raise _PreflightBlocked("runtime_qualification_missing")
+            try:
+                qualification.require_for(configuration, prepared)
+            except RuntimeQualificationError as error:
+                raise _PreflightBlocked("runtime_qualification_mismatch") from error
+            admission = self._admission_for(
+                kind,
+                self._privacy_result(prepared),
+                configuration_mapping=prepared.configuration,
+                contract_id=contract_id,
+            )
+            context_sha256 = self._character_analysis_configuration_fingerprint(
+                prepared.configuration
+            )
+        return {
+            "configuration_sha256": context_sha256,
+            "response_contract": response_contract(kind, contract_id),
+            "admission_ready": (
+                admission is not None and admission.decision == "queued"
+            ),
+        }
+
+    def _character_analysis_configuration_fingerprint(
+        self, configuration_mapping: Mapping[str, object]
+    ) -> str:
+        """Hash the candidate, runtime, admission, and response contract as one identity."""
+        kind = InferenceKind.VISION
+        profile = self.admission_profile
+        demand = self.workload_demands.get(kind)
+        if profile is None or demand is None:
+            raise _PreflightBlocked("character_analysis_configuration_missing")
+        identity = self._calibration_identity(
+            kind, configuration_mapping, CHARACTER_ANALYSIS_CONTRACT_ID
+        )
+        return sha256_json(
+            {
+                "attempt_policy": 1,
+                "candidate_sha256": identity["candidate_sha256"],
+                "configuration_sha256": identity["configuration_sha256"],
+                "admission_profile_sha256": profile.fingerprint,
+                "workload_demand_sha256": sha256_json(demand.to_dict()),
+                "response_contract_id": CHARACTER_ANALYSIS_CONTRACT_ID,
+                "response_contract_identity_sha256": identity[
+                    "response_contract_identity_sha256"
+                ],
+            }
+        )
+
+    def character_analysis_result_context(self, image_path: Path) -> dict[str, str]:
+        """Return the current declared context without preparing a runtime launch."""
+        kind = InferenceKind.VISION
+        configuration = self._configuration_for(kind)
+        if configuration is None:
+            raise _PreflightBlocked("character_analysis_configuration_missing")
+        request = LlamaCppRequest(
+            kind=kind,
+            prompt="Describe visible character traits in this reference image.",
+            image_path=Path(image_path),
+            contract_id=CHARACTER_ANALYSIS_CONTRACT_ID,
+        )
+        mapping = configuration_for_request(
+            configuration,
+            request,
+            workspace=self.output_directory / ".character-analysis-context",
+        )
+        return {
+            "configuration_sha256": self._character_analysis_configuration_fingerprint(
+                mapping
+            )
+        }
+
+    def character_analysis_intent(
+        self, session_id: str, project_id: str, operation_key: str
+    ) -> dict[str, object] | None:
+        """Return the durable marker that binds a start key to its full intent."""
+        if (
+            not isinstance(operation_key, str)
+            or not operation_key
+            or len(operation_key.encode("utf-8")) > 255
+        ):
+            raise ValueError("analysis operation key is invalid")
+        start_key_sha256 = hashlib.sha256(operation_key.encode("utf-8")).hexdigest()
+        records = self._store.list_character_analysis_requests(start_key_sha256)
+        if not records:
+            return None
+        marker = records[0]["marker"]
+        intent_sha256 = marker.get("intent_sha256")
+        for record in records:
+            candidate = record["marker"]
+            if (
+                candidate.get("start_key_sha256") != start_key_sha256
+                or candidate.get("intent_sha256") != intent_sha256
+                or candidate.get("session_id") != session_id
+                or candidate.get("project_id") != project_id
+                or candidate.get("references") != marker.get("references")
+                or candidate.get("character_id") != marker.get("character_id")
+                or candidate.get("expected_current_revision_id")
+                != marker.get("expected_current_revision_id")
+                or candidate.get("configuration_sha256")
+                != marker.get("configuration_sha256")
+                or candidate.get("response_contract") != marker.get("response_contract")
+            ):
+                raise BackendEvidenceError(
+                    "stored character analysis operation identity is inconsistent"
+                )
+        return marker
+
+    def start_character_analysis(
+        self,
+        idempotency_key: str,
+        *,
+        session_id: str,
+        project_id: str,
+        character_id: str | None,
+        expected_current_revision_id: str | None,
+        references: Sequence[Mapping[str, object]],
+        deadline_seconds: float = 300.0,
+    ) -> dict[str, object]:
+        """Submit one explicit operation and recover its partial per-reference jobs."""
+        try:
+            key_size = len(idempotency_key.encode("utf-8"))
+        except (AttributeError, UnicodeEncodeError):
+            key_size = 0
+        if not isinstance(idempotency_key, str) or not 1 <= key_size <= 255:
+            return {"status": "preflight_blocked", "reason": "idempotency_key_invalid"}
+        if (
+            not isinstance(session_id, str)
+            or not session_id
+            or len(session_id.encode("utf-8")) > 255
+            or not isinstance(project_id, str)
+            or not project_id
+            or len(project_id.encode("utf-8")) > 255
+            or (character_id is None) != (expected_current_revision_id is None)
+        ):
+            return {"status": "preflight_blocked", "reason": "analysis_identity_invalid"}
+        if not isinstance(references, Sequence) or not references or len(references) > 32:
+            return {"status": "preflight_blocked", "reason": "analysis_references_invalid"}
+        normalized: list[dict[str, object]] = []
+        seen: set[str] = set()
+        for reference in references:
+            if not isinstance(reference, Mapping) or set(reference) != {
+                "artifact_id",
+                "content_sha256",
+                "image_path",
+            }:
+                return {"status": "preflight_blocked", "reason": "analysis_references_invalid"}
+            artifact_id = reference.get("artifact_id")
+            digest = reference.get("content_sha256")
+            image_path = reference.get("image_path")
+            if (
+                not isinstance(artifact_id, str)
+                or not artifact_id
+                or len(artifact_id.encode("utf-8")) > 255
+                or artifact_id in seen
+                or not isinstance(digest, str)
+                or len(digest) != 64
+                or any(character not in "0123456789abcdef" for character in digest)
+                or not isinstance(image_path, (str, Path))
+            ):
+                return {"status": "preflight_blocked", "reason": "analysis_references_invalid"}
+            seen.add(artifact_id)
+            normalized.append(
+                {
+                    "artifact_id": artifact_id,
+                    "content_sha256": digest,
+                    "image_path": Path(image_path),
+                }
+            )
+        try:
+            context = self.character_analysis_context(
+                Path(normalized[0]["image_path"]),
+                str(normalized[0]["content_sha256"]),
+            )
+        except _PreflightBlocked as error:
+            return {"status": "preflight_blocked", "reason": error.reason}
+        except (OSError, ValueError, TypeError):
+            return {
+                "status": "preflight_blocked",
+                "reason": "character_analysis_configuration_invalid",
+            }
+        start_key_sha256 = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
+        existing = self._store.list_character_analysis_requests(start_key_sha256)
+        marker_template: dict[str, object] | None = None
+        if existing:
+            marker_template = existing[0]["marker"]
+            if any(
+                record["marker"].get("intent_sha256")
+                != marker_template.get("intent_sha256")
+                for record in existing
+            ):
+                return {"status": "conflict", "reason": "operation_identity_conflict"}
+            stored_references = marker_template["references"]
+            requested_references = [
+                {
+                    "artifact_id": item["artifact_id"],
+                    "content_sha256": item["content_sha256"],
+                }
+                for item in normalized
+            ]
+            stored_references_identity = [
+                {
+                    "artifact_id": item["artifact_id"],
+                    "content_sha256": item["content_sha256"],
+                }
+                for item in stored_references
+            ]
+            if (
+                marker_template.get("session_id") != session_id
+                or marker_template.get("project_id") != project_id
+                or marker_template.get("character_id") != character_id
+                or marker_template.get("expected_current_revision_id")
+                != expected_current_revision_id
+                or marker_template.get("configuration_sha256")
+                != context["configuration_sha256"]
+                or marker_template.get("response_contract")
+                != context["response_contract"]
+                or stored_references_identity != requested_references
+            ):
+                return {"status": "conflict", "reason": "operation_identity_conflict"}
+        else:
+            prior_requests = self._store.list_character_analysis_session_requests(
+                session_id, project_id
+            )
+            if any(
+                record["marker"].get("character_id") != character_id
+                or record["marker"].get("expected_current_revision_id")
+                != expected_current_revision_id
+                for record in prior_requests
+            ):
+                return {"status": "conflict", "reason": "analysis_session_target_changed"}
+            reusable: dict[tuple[str, str], tuple[str, str]] = {}
+            for prior in prior_requests:
+                prior_marker = prior["marker"]
+                if (
+                    prior_marker.get("configuration_sha256")
+                    != context["configuration_sha256"]
+                    or prior_marker.get("response_contract")
+                    != context["response_contract"]
+                ):
+                    continue
+                reference_id = str(prior_marker["submitted_reference_id"])
+                ref_entry = next(
+                    (
+                        item
+                        for item in prior_marker["references"]
+                        if item["artifact_id"] == reference_id
+                    ),
+                    None,
+                )
+                if not isinstance(ref_entry, Mapping):
+                    continue
+                if not self._has_valid_character_analysis_result(
+                    str(prior["job_id"]), prior_marker
+                ):
+                    continue
+                reuse_key = (reference_id, str(ref_entry["content_sha256"]))
+                current = reusable.get(reuse_key)
+                created_at = str(prior["created_at"])
+                if current is None or created_at > current[0]:
+                    reusable[reuse_key] = (created_at, str(prior["job_id"]))
+            reference_intent = [
+                {
+                    "artifact_id": item["artifact_id"],
+                    "content_sha256": item["content_sha256"],
+                    "reuse_job_id": (
+                        None
+                        if reusable.get(
+                            (str(item["artifact_id"]), str(item["content_sha256"]))
+                        ) is None
+                        else reusable[
+                            (str(item["artifact_id"]), str(item["content_sha256"]))
+                        ][1]
+                    ),
+                }
+                for item in normalized
+            ]
+            if all(item["reuse_job_id"] is not None for item in reference_intent):
+                return {
+                    "status": "preflight_blocked",
+                    "reason": "all_references_already_analyzed",
+                }
+            marker_template = make_character_analysis_marker(
+                start_key_sha256=start_key_sha256,
+                session_id=session_id,
+                project_id=project_id,
+                character_id=character_id,
+                expected_current_revision_id=expected_current_revision_id,
+                configuration_sha256=str(context["configuration_sha256"]),
+                response_contract=context["response_contract"],
+                references=reference_intent,
+                submitted_reference_id=next(
+                    str(item["artifact_id"])
+                    for item in reference_intent
+                    if item["reuse_job_id"] is None
+                ),
+            )
+
+        submitted_jobs = {
+            str(record["marker"]["submitted_reference_id"]): str(record["job_id"])
+            for record in existing
+        }
+        new_job_ids: list[str] = []
+        reused_job_ids = [
+            str(reference["reuse_job_id"])
+            for reference in marker_template["references"]
+            if reference["reuse_job_id"] is not None
+        ]
+        blocked_existing = [
+            record for record in existing if record.get("status") == "blocked"
+        ]
+        if blocked_existing:
+            blocked_job_ids = sorted(str(record["job_id"]) for record in blocked_existing)
+            return {
+                "status": "partial",
+                "reason": "admission_blocked",
+                "session_id": session_id,
+                "start_key_sha256": start_key_sha256,
+                "job_ids": sorted(
+                    set(submitted_jobs.values())
+                    | set(reused_job_ids)
+                    | set(blocked_job_ids)
+                ),
+                "new_job_ids": [],
+                "reused_job_ids": sorted(set(reused_job_ids)),
+                "blocked_job_ids": blocked_job_ids,
+            }
+        for item in normalized:
+            artifact_id = str(item["artifact_id"])
+            intent_reference = next(
+                reference
+                for reference in marker_template["references"]
+                if reference["artifact_id"] == artifact_id
+            )
+            if intent_reference["reuse_job_id"] is not None or artifact_id in submitted_jobs:
+                continue
+            request = LlamaCppRequest(
+                kind=InferenceKind.VISION,
+                prompt="Describe visible character traits in this reference image.",
+                image_path=Path(item["image_path"]),
+                contract_id=CHARACTER_ANALYSIS_CONTRACT_ID,
+            )
+            marker = make_character_analysis_marker(
+                start_key_sha256=start_key_sha256,
+                session_id=session_id,
+                project_id=project_id,
+                character_id=character_id,
+                expected_current_revision_id=expected_current_revision_id,
+                configuration_sha256=str(context["configuration_sha256"]),
+                response_contract=context["response_contract"],
+                references=marker_template["references"],
+                submitted_reference_id=artifact_id,
+            )
+            queued = self.enqueue(
+                analysis_reference_idempotency_key(start_key_sha256, artifact_id),
+                request,
+                deadline_seconds,
+                analysis_marker=marker,
+            )
+            queued_status = queued.get("status")
+            if queued_status in {"preflight_blocked", "conflict", "blocked"}:
+                blocked_job_ids: list[str] = []
+                blocked_job_id = queued.get("job_id")
+                if queued_status == "blocked" and isinstance(blocked_job_id, str):
+                    submitted_jobs[artifact_id] = blocked_job_id
+                    blocked_job_ids.append(blocked_job_id)
+                durable_job_ids = sorted(
+                    set(submitted_jobs.values()) | set(reused_job_ids)
+                )
+                if durable_job_ids:
+                    return {
+                        "status": "partial",
+                        "reason": queued.get("reason", "request_rejected"),
+                        "session_id": session_id,
+                        "start_key_sha256": start_key_sha256,
+                        "job_ids": durable_job_ids,
+                        "new_job_ids": new_job_ids,
+                        "reused_job_ids": sorted(set(reused_job_ids)),
+                        "blocked_job_ids": blocked_job_ids,
+                    }
+                return {
+                    "status": "preflight_blocked",
+                    "reason": queued.get("reason", "request_rejected"),
+                    "job_ids": [],
+                }
+            job_id = queued.get("job_id")
+            if isinstance(job_id, str):
+                submitted_jobs[artifact_id] = job_id
+                new_job_ids.append(job_id)
+        if not new_job_ids and not existing:
+            return {"status": "preflight_blocked", "reason": "operation_not_persisted"}
+        return {
+            "status": "queued" if new_job_ids else "replayed",
+            "session_id": session_id,
+            "start_key_sha256": start_key_sha256,
+            "job_ids": sorted(set(submitted_jobs.values()) | set(reused_job_ids)),
+            "new_job_ids": new_job_ids,
+            "reused_job_ids": sorted(set(reused_job_ids)),
+        }
+
+    def character_analysis_session(
+        self,
+        session_id: str,
+        project_id: str,
+        configuration_sha256: str | None = None,
+        *,
+        operation_key: str | None = None,
+        current_references: Mapping[str, str] | None = None,
+        target_is_current: bool = True,
+    ) -> dict[str, object]:
+        """Return validated results for one durable start intent and its references."""
+        session_records = self._store.list_character_analysis_session_requests(
+            session_id, project_id
+        )
+        accepted_jobs = [
+            {
+                "job_id": str(record["job_id"]),
+                "status": str(record["status"]),
+                "cancellation_settled": self._character_analysis_cancellation_settled(
+                    record
+                ),
+            }
+            for record in session_records
+        ]
+        empty: dict[str, object] = {
+            "status": "empty",
+            "session_id": session_id,
+            "operation_key": operation_key,
+            "configuration_sha256": configuration_sha256,
+            "configuration_matches": False,
+            "target_is_current": target_is_current,
+            "accepted_jobs": accepted_jobs,
+            "references": [],
+            "suggestions": [],
+        }
+        if operation_key is None:
+            return empty
+
+        operation_marker = self.character_analysis_intent(
+            session_id, project_id, operation_key
+        )
+        if operation_marker is None:
+            return {**empty, "status": "pending"}
+
+        start_key_sha256 = str(operation_marker["start_key_sha256"])
+        operation_records = self._store.list_character_analysis_requests(
+            start_key_sha256
+        )
+        records_by_id = {str(record["job_id"]): record for record in session_records}
+        submitted_by_reference = {
+            str(record["marker"]["submitted_reference_id"]): record
+            for record in operation_records
+        }
+        configuration_matches = (
+            configuration_sha256 is not None
+            and operation_marker.get("configuration_sha256") == configuration_sha256
+        )
+        references: list[dict[str, object]] = []
+        validated_results: list[dict[str, object]] = []
+        reference_intents = operation_marker["references"]
+        assert isinstance(reference_intents, list)
+        for reference_intent in reference_intents:
+            reference_id = str(reference_intent["artifact_id"])
+            content_sha256 = str(reference_intent["content_sha256"])
+            reused_job_id = reference_intent.get("reuse_job_id")
+            candidate = (
+                records_by_id.get(str(reused_job_id))
+                if reused_job_id is not None
+                else submitted_by_reference.get(reference_id)
+            )
+            current_digest = (
+                None
+                if current_references is None
+                else current_references.get(reference_id)
+            )
+            reference_is_current = current_digest == content_sha256
+            entry: dict[str, object] = {
+                "artifact_id": reference_id,
+                "content_sha256": content_sha256,
+                "status": "pending",
+                "traits": [],
+            }
+            if candidate is not None:
+                entry["job_id"] = str(candidate["job_id"])
+            if (
+                not configuration_matches
+                or not target_is_current
+                or not reference_is_current
+            ):
+                entry["status"] = "stale"
+                references.append(entry)
+                continue
+            if candidate is None:
+                references.append(entry)
+                continue
+
+            marker = candidate["marker"]
+            submitted_id = str(marker["submitted_reference_id"])
+            submitted_reference = next(
+                (
+                    item
+                    for item in marker["references"]
+                    if item["artifact_id"] == submitted_id
+                ),
+                None,
+            )
+            if (
+                marker.get("session_id") != session_id
+                or marker.get("project_id") != project_id
+                or marker.get("character_id") != operation_marker.get("character_id")
+                or marker.get("expected_current_revision_id")
+                != operation_marker.get("expected_current_revision_id")
+                or marker.get("configuration_sha256")
+                != operation_marker.get("configuration_sha256")
+                or marker.get("response_contract")
+                != operation_marker.get("response_contract")
+                or not isinstance(submitted_reference, Mapping)
+                or submitted_id != reference_id
+                or submitted_reference.get("content_sha256") != content_sha256
+            ):
+                entry["status"] = "stale"
+                references.append(entry)
+                continue
+
+            entry["status"] = str(candidate["status"])
+            candidate_job_id = str(candidate["job_id"])
+            if self._has_valid_character_analysis_result(candidate_job_id, marker):
+                provenance = self._store.get_inference_provenance(candidate_job_id)
+                attempt = provenance.get("attempt")
+                result = attempt.get("result") if isinstance(attempt, Mapping) else None
+                value = result.get("value") if isinstance(result, Mapping) else None
+                if isinstance(value, Mapping) and value.get("status") == "ok":
+                    traits = value.get("traits")
+                    entry["status"] = "succeeded"
+                    entry["traits"] = traits if isinstance(traits, list) else []
+                    validated_results.append(
+                        {
+                            "reference_id": reference_id,
+                            "content_sha256": content_sha256,
+                            "traits": entry["traits"],
+                        }
+                    )
+                elif isinstance(value, Mapping) and value.get("status") == "refused":
+                    entry["status"] = "refused"
+            elif entry["status"] == "succeeded":
+                provenance = self._store.get_inference_provenance(candidate_job_id)
+                attempt = provenance.get("attempt")
+                result = attempt.get("result") if isinstance(attempt, Mapping) else None
+                outcome = result.get("outcome") if isinstance(result, Mapping) else None
+                entry["status"] = "refused" if outcome == "refused" else "failed"
+            if entry["status"] in {"failed", "canceled", "ambiguous"}:
+                entry["error"] = "analysis_request_failed"
+            references.append(entry)
+
+        terminal = {"succeeded", "refused", "failed", "canceled", "ambiguous", "stale"}
+        suggestions = aggregate_character_analysis(validated_results)
+        if not target_is_current:
+            suggestions = []
+        return {
+            "status": (
+                "configuration_changed"
+                if not configuration_matches
+                else "stale"
+                if not target_is_current or any(item["status"] == "stale" for item in references)
+                else "complete"
+                if references and all(item["status"] in terminal for item in references)
+                else "running"
+            ),
+            "session_id": session_id,
+            "operation_key": operation_key,
+            "configuration_sha256": configuration_sha256,
+            "configuration_matches": configuration_matches,
+            "target_is_current": target_is_current,
+            "accepted_jobs": accepted_jobs,
+            "references": references,
+            "suggestions": suggestions if configuration_matches else [],
+        }
+
+    @staticmethod
+    def _character_analysis_cancellation_settled(
+        record: Mapping[str, object],
+    ) -> bool:
+        """Require terminal job and attempt evidence before closing a discard."""
+        status = record.get("status")
+        if status not in {"succeeded", "failed", "canceled"}:
+            return False
+        attempt_status = record.get("attempt_status")
+        if attempt_status in {"starting", "running"}:
+            return False
+        if record.get("resource_state") == "quarantined" and (
+            record.get("resource_job_id") == record.get("job_id")
+        ):
+            return False
+        if attempt_status is not None and not record.get("termination_proven", False):
+            return False
+        return True
+
+    def _has_valid_character_analysis_result(
+        self, job_id: str, marker: Mapping[str, object]
+    ) -> bool:
+        """Accept only a completed response validated under the stored contract."""
+        try:
+            provenance = self._store.get_inference_provenance(job_id)
+        except RecordNotFoundError:
+            return False
+        attempt = provenance.get("attempt")
+        result = attempt.get("result") if isinstance(attempt, Mapping) else None
+        validation = result.get("validation") if isinstance(result, Mapping) else None
+        value = result.get("value") if isinstance(result, Mapping) else None
+        return (
+            provenance.get("status") == "succeeded"
+            and isinstance(result, Mapping)
+            and result.get("outcome") == "succeeded"
+            and isinstance(validation, Mapping)
+            and validation.get("category") == ResponseCategory.VALID_OUTPUT.value
+            and isinstance(value, Mapping)
+            and value.get("status") == "ok"
+            and marker.get("response_contract")
+            == response_contract(InferenceKind.VISION, CHARACTER_ANALYSIS_CONTRACT_ID)
+        )
+
     def enqueue(
         self,
         idempotency_key: str,
         request: LlamaCppRequest,
         deadline_seconds: float = 300.0,
+        *,
+        analysis_marker: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         """Persist a request with an absolute deadline and stable retry identity."""
         configuration = (
@@ -559,6 +1286,22 @@ class InferenceService:
             }
         if not isinstance(request, LlamaCppRequest):
             return {"status": "preflight_blocked", "reason": "request_type_invalid"}
+        if analysis_marker is not None:
+            try:
+                analysis_marker = validate_character_analysis_marker(analysis_marker)
+            except (TypeError, ValueError):
+                return {
+                    "status": "preflight_blocked",
+                    "reason": "character_analysis_marker_invalid",
+                }
+            if (
+                request.kind is not InferenceKind.VISION
+                or request.contract_id != CHARACTER_ANALYSIS_CONTRACT_ID
+            ):
+                return {
+                    "status": "preflight_blocked",
+                    "reason": "character_analysis_contract_mismatch",
+                }
         if (
             isinstance(deadline_seconds, bool)
             or not isinstance(deadline_seconds, (int, float))
@@ -572,6 +1315,28 @@ class InferenceService:
             request_value = self._request_document(
                 request, deadline_at, float(deadline_seconds)
             )
+            if analysis_marker is not None:
+                image = request_value.get("image")
+                submitted_reference = next(
+                    (
+                        item
+                        for item in analysis_marker["references"]
+                        if item["artifact_id"]
+                        == analysis_marker["submitted_reference_id"]
+                    ),
+                    None,
+                )
+                if (
+                    not isinstance(image, Mapping)
+                    or not isinstance(submitted_reference, Mapping)
+                    or image.get("sha256")
+                    != submitted_reference.get("content_sha256")
+                ):
+                    return {
+                        "status": "preflight_blocked",
+                        "reason": "character_analysis_reference_changed",
+                    }
+                request_value[ANALYSIS_MARKER_KEY] = dict(analysis_marker)
             request_json = _canonical_json(request_value)
             request_digest = _request_digest(request_value)
             with private_workspace(self.output_directory) as workspace:
@@ -580,17 +1345,30 @@ class InferenceService:
                     self._execution_request(request, request_value),
                     workspace=workspace,
                 )
+                if analysis_marker is not None and self._character_analysis_configuration_fingerprint(
+                    prepared.configuration
+                ) != analysis_marker["configuration_sha256"]:
+                    return {
+                        "status": "preflight_blocked",
+                        "reason": "character_analysis_configuration_changed",
+                    }
                 privacy = self._privacy_result(prepared)
                 configuration_json = _canonical_json(prepared.configuration)
             pending = self._admission_for(
                 request.kind,
                 privacy,
                 configuration_mapping=prepared.configuration,
+                contract_id=request.contract_id,
             )
             if pending is None:
                 return {
                     "status": "preflight_blocked",
                     "reason": "admission_evidence_missing",
+                }
+            if analysis_marker is not None and pending.decision != "queued":
+                return {
+                    "status": "preflight_blocked",
+                    "reason": pending.reason or "admission_blocked",
                 }
             privacy_json = _canonical_json(privacy.to_dict())
             queued = self._store.create_queued_inference(
@@ -606,6 +1384,7 @@ class InferenceService:
                 deadline_at=deadline_at,
                 timestamp=_timestamp(now),
                 admission=pending,
+                max_attempts=1 if analysis_marker is not None else 2,
             )
         except IdempotencyConflictError:
             return {"status": "preflight_blocked", "reason": "idempotency_conflict"}
@@ -631,6 +1410,7 @@ class InferenceService:
             "status": status,
             "reason": reason,
             "created": queued.created,
+            "max_attempts": queued.max_attempts,
         }
 
     def _calibration_confirmation_phrase(
@@ -675,7 +1455,7 @@ class InferenceService:
                 workspace=workspace,
             )
             identity = self._calibration_identity(
-                request.kind, prepared.configuration
+                request.kind, prepared.configuration, request.contract_id
             )
         workload_sha256 = self._calibration_workload_sha256(
             request, request_value, float(deadline_seconds)
@@ -867,7 +1647,7 @@ class InferenceService:
                     workspace=workspace,
                 )
                 identity = self._calibration_identity(
-                    request.kind, prepared.configuration
+                    request.kind, prepared.configuration, request.contract_id
                 )
                 workload_sha256 = self._calibration_workload_sha256(
                     request, request_value, float(deadline_seconds)
@@ -891,6 +1671,7 @@ class InferenceService:
                     privacy,
                     calibration=True,
                     configuration_mapping=prepared.configuration,
+                    contract_id=request.contract_id,
                 )
                 if pending is None or pending.decision != "queued":
                     return {
@@ -901,7 +1682,7 @@ class InferenceService:
                         ),
                     }
                 request_value["_calibration"] = {
-                    "version": 1,
+                    "version": 2 if request.contract_id is not None else 1,
                     **identity,
                 }
                 request_json = _canonical_json(request_value)
@@ -938,7 +1719,10 @@ class InferenceService:
         }
 
     def _calibration_identity(
-        self, kind: InferenceKind, configuration: Mapping[str, object]
+        self,
+        kind: InferenceKind,
+        configuration: Mapping[str, object],
+        contract_id: str | None = None,
     ) -> dict[str, str]:
         candidate_path, trusted_evidence = self._candidate_inputs_for(kind)
         if candidate_path is None:
@@ -969,20 +1753,37 @@ class InferenceService:
         configuration_sha256 = hashlib.sha256(
             _canonical_json(configuration).encode("utf-8")
         ).hexdigest()
-        return {
+        identity = {
             "kind": kind.value,
             "candidate_sha256": candidate_sha256,
             "configuration_sha256": configuration_sha256,
         }
+        if contract_id is not None:
+            identity["response_contract_id"] = contract_id
+            identity["response_contract_identity_sha256"] = (
+                response_contract_identity_sha256(kind, contract_id)
+            )
+        return identity
 
     def _runtime_qualification_for(
         self,
         kind: InferenceKind,
         configuration_mapping: Mapping[str, object],
+        contract_id: str | None = None,
     ) -> RuntimeQualification | None:
         """Restore qualification from the newest matching calibration request."""
         configured = self.runtime_qualifications.get(kind)
-        if configured is None or configured.response_stream is not None:
+        if configured is None:
+            return configured
+        contract = response_contract(kind, contract_id)
+        if (
+            configured.response_stream is not None
+            and configured.response_stream.inference_kind is kind
+            and configured.response_stream.contract_id == contract_id
+            and configured.response_stream.schema_sha256 == contract["schema_sha256"]
+            and configured.response_stream.response_contract_identity_sha256
+            == response_contract_identity_sha256(kind, contract_id)
+        ):
             return configured
         runtime = self._configuration_for(kind)
         profile = self.admission_profile
@@ -995,7 +1796,9 @@ class InferenceService:
             or demand is None
         ):
             return configured
-        identity = self._calibration_identity(kind, configuration_mapping)
+        identity = self._calibration_identity(
+            kind, configuration_mapping, contract_id
+        )
         try:
             calibration = self._store.get_completed_inference_calibration(
                 adapter_id=LLAMA_CPP_ADAPTER_ID,
@@ -1029,12 +1832,25 @@ class InferenceService:
             *_CALIBRATION_RESOURCE_TOP_LEVEL_FIELDS,
             "metal",
         }
+        if contract_id is not None:
+            expected_evidence_keys.update(
+                {"response_contract_id", "response_contract_identity_sha256"}
+            )
         if set(evidence) != expected_evidence_keys:
             raise _PreflightBlocked("calibration_evidence_shape_invalid")
         if (
             evidence.get("candidate_sha256") != identity["candidate_sha256"]
             or evidence.get("configuration_sha256")
             != identity["configuration_sha256"]
+            or (
+                contract_id is not None
+                and (
+                    evidence.get("response_contract_id")
+                    != identity["response_contract_id"]
+                    or evidence.get("response_contract_identity_sha256")
+                    != identity["response_contract_identity_sha256"]
+                )
+            )
         ):
             raise _PreflightBlocked("calibration_evidence_identity_invalid")
         validation = calibration.get("validation")
@@ -1202,7 +2018,7 @@ class InferenceService:
             "configuration_sha256": identity["configuration_sha256"],
             "kind": kind.value,
             "category": str(validation["category"]),
-            "response_contract_sha256": response_contract(kind)["schema_sha256"],
+            "response_contract_sha256": contract["schema_sha256"],
             "stdout_sha256": evidence.get("response_sha256"),
             "stdout_bytes": evidence.get("response_size"),
             "stderr_sha256": observation.get("stderr_sha256"),
@@ -1302,12 +2118,16 @@ class InferenceService:
                 model_sha256=runtime.model_component.sha256,
                 projector_sha256=runtime.projector_component.sha256,
                 inference_kind=kind,
-                schema_sha256=response_contract(kind)["schema_sha256"],
+                schema_sha256=contract["schema_sha256"],
                 stdout_contract="single-json-document",
                 stderr_contract="diagnostics-only",
                 evidence_sha256=stream_hash,
+                contract_id=contract_id,
+                response_contract_identity_sha256=identity.get(
+                    "response_contract_identity_sha256"
+                ),
             ),
-            hardware=HardwareCompatibilityEvidence(
+            hardware=configured.hardware or HardwareCompatibilityEvidence(
                 executable_sha256=configured.build.binary_sha256,
                 model_sha256=runtime.model_component.sha256,
                 projector_sha256=runtime.projector_component.sha256,
@@ -1316,7 +2136,7 @@ class InferenceService:
                 evidence_sha256=hardware_hash,
                 metal_device=runtime.metal_device,
             ),
-            resources=ResourceDemandEvidence(
+            resources=configured.resources or ResourceDemandEvidence(
                 executable_sha256=configured.build.binary_sha256,
                 model_sha256=runtime.model_component.sha256,
                 projector_sha256=runtime.projector_component.sha256,
@@ -1337,12 +2157,19 @@ class InferenceService:
             ),
         )
 
-    def work(self, limit: int = 1, job_id: str | None = None) -> dict[str, object]:
+    def work(
+        self,
+        limit: int = 1,
+        job_id: str | None = None,
+        *,
+        claim_control: _ExecutionClaimControl | None = None,
+    ) -> dict[str, object]:
         """Preflight queued requests, then claim and supervise eligible work."""
         return self._work(
             limit=limit,
             job_id=job_id,
             authorized_calibration_job_id=None,
+            claim_control=claim_control,
         )
 
     def _work_authorized_calibration(self, job_id: str) -> dict[str, object]:
@@ -1351,6 +2178,7 @@ class InferenceService:
             limit=1,
             job_id=job_id,
             authorized_calibration_job_id=job_id,
+            claim_control=None,
         )
 
     def _work(
@@ -1359,6 +2187,7 @@ class InferenceService:
         limit: int,
         job_id: str | None,
         authorized_calibration_job_id: str | None,
+        claim_control: _ExecutionClaimControl | None,
     ) -> dict[str, object]:
         if (
             isinstance(limit, bool)
@@ -1382,6 +2211,7 @@ class InferenceService:
                 return {"status": "idle", "jobs": []}
             completed: list[dict[str, object]] = []
             blocked: list[dict[str, object]] = []
+            request_failures: list[dict[str, object]] = []
             for candidate_job_id, request_digest in references:
                 peek = self._store.peek_next_inference_request(
                     adapter_id=LLAMA_CPP_ADAPTER_ID,
@@ -1418,11 +2248,54 @@ class InferenceService:
                         "status": "preflight_blocked",
                         "reason": "calibration_request_invalid",
                     }
-                result = self._run_job(peek, request_digest)
+                result = self._run_job(
+                    peek, request_digest, claim_control=claim_control
+                )
                 if result.get("status") == "preflight_blocked":
-                    blocked.append(result)
-                    if job_id is not None:
-                        return result
+                    if result.get("failure_scope") == "request":
+                        reason = result.get("reason")
+                        if not isinstance(reason, str):
+                            blocked.append(result)
+                            break
+                        settled = self._store.fail_queued_inference_request(
+                            candidate_job_id, _timestamp(_utc_now()), reason
+                        )
+                        if settled:
+                            failure = {
+                                "job_id": candidate_job_id,
+                                "status": "failed",
+                                "reason": reason,
+                            }
+                            request_failures.append(failure)
+                            if job_id is not None:
+                                return {"status": "request_failed", "jobs": [failure]}
+                            continue
+                        current = self._store.get_inference_provenance(candidate_job_id)
+                        if current.get("status") in {
+                            "failed",
+                            "canceled",
+                            "succeeded",
+                            "ambiguous",
+                        }:
+                            request_failures.append(
+                                {
+                                    "job_id": candidate_job_id,
+                                    "status": current["status"],
+                                }
+                            )
+                            continue
+                        blocked.append(
+                            {
+                                "job_id": candidate_job_id,
+                                "status": "preflight_blocked",
+                                "reason": "request_failure_settlement_failed",
+                                "failure_scope": "authority",
+                            }
+                        )
+                    else:
+                        blocked.append(result)
+                    if job_id is not None or blocked:
+                        break
                     continue
                 if result.get("status") == "not_claimed":
                     if job_id is not None:
@@ -1436,10 +2309,16 @@ class InferenceService:
             if completed:
                 status = (
                     "attention_required"
-                    if any(item.get("status") == "attention_required" for item in completed)
+                    if blocked
+                    or any(item.get("status") == "attention_required" for item in completed)
                     else "complete"
                 )
-                return {"status": status, "jobs": completed, "preflight_blocked": blocked}
+                return {
+                    "status": status,
+                    "jobs": completed,
+                    "preflight_blocked": blocked,
+                    "request_failures": request_failures,
+                }
             if blocked:
                 return {
                     "status": "preflight_blocked",
@@ -1447,6 +2326,8 @@ class InferenceService:
                     "reason": blocked[0].get("reason"),
                     "jobs": blocked,
                 }
+            if request_failures:
+                return {"status": "request_failed", "jobs": request_failures}
             return {"status": "idle", "jobs": []}
 
     def cancel(self, job_id: str) -> dict[str, object]:
@@ -1459,13 +2340,40 @@ class InferenceService:
             return {"job_id": job_id, "status": "not_found"}
         return {"job_id": job_id, "status": outcome}
 
-    def recover(self) -> dict[str, object]:
+    def cancel_claim(
+        self, claim: InferenceExecutionClaim
+    ) -> dict[str, object]:
+        """Cancel only the inference attempt held by the shared web worker."""
+        if not isinstance(claim, InferenceExecutionClaim):
+            raise TypeError("claim must be an InferenceExecutionClaim")
+        outcome = self._store.cancel_execution(
+            claim.job_id,
+            _timestamp(_utc_now()),
+            expected_attempt_id=claim.attempt_id,
+            expected_owner_id=claim.owner_id,
+            expected_claim_epoch=claim.claim_epoch,
+        )
+        return {"job_id": claim.job_id, "outcome": outcome}
+
+    def recover(
+        self, *, expected_workload_kind: str | None = None
+    ) -> dict[str, object]:
         """Fail interrupted attempts only when persisted ownership evidence permits it."""
         with self._store.resource_lock() as locked:
             if not locked:
                 return {"status": "resource_busy"}
             resource = self._store.resource_snapshot()
             state = "available" if resource is None else str(resource.get("state"))
+            if state != "available" and resource is not None:
+                workload_kind = self._store.claimed_workload_kind(resource)
+                if workload_kind != "inference" or (
+                    expected_workload_kind is not None
+                    and expected_workload_kind != workload_kind
+                ):
+                    return {
+                        "status": "resource_identity_changed",
+                        "resource_state": state,
+                    }
             if state == "available":
                 return {"status": "complete", "resource_state": state}
             if state == "quarantined":
@@ -1570,14 +2478,21 @@ class InferenceService:
             }
         elif request.image_path is not None:
             raise ValueError("text request contains an image")
-        self._render_request_prompt(request.kind, request.prompt, image)
+        self._render_request_prompt(
+            request.kind,
+            request.prompt,
+            image,
+            contract_id=request.contract_id,
+        )
         return {
             "schema": _REQUEST_SCHEMA,
             "schema_version": _REQUEST_SCHEMA_VERSION,
             "kind": request.kind.value,
             "prompt": request.prompt,
             "image": image,
-            "response_contract": response_contract(request.kind),
+            "response_contract": response_contract(
+                request.kind, request.contract_id
+            ),
             "deadline_at": deadline_at,
             "deadline_seconds": float(deadline_seconds),
         }
@@ -1608,6 +2523,7 @@ class InferenceService:
             request.kind,
             request.prompt,
             image,
+            contract_id=request.contract_id,
             repair_category=repair_category,
             prior_response=prior_response,
         )
@@ -1619,6 +2535,7 @@ class InferenceService:
             prompt,
             image_path,
             source_text=source_text,
+            contract_id=request.contract_id,
         )
 
     def _render_request_prompt(
@@ -1627,6 +2544,7 @@ class InferenceService:
         prompt: str,
         image: Mapping[str, object] | None,
         *,
+        contract_id: str | None = None,
         repair_category: ResponseCategory | None = None,
         prior_response: str | None = None,
     ) -> str:
@@ -1640,6 +2558,7 @@ class InferenceService:
             return render_prompt(
                 kind,
                 prompt,
+                contract_id=contract_id,
                 repair_category=repair_category,
                 prior_response=prior_response,
             )
@@ -1666,6 +2585,7 @@ class InferenceService:
         return render_prompt(
             kind,
             prompt,
+            contract_id=contract_id,
             repair_category=repair_category,
             prior_response=prior_response,
             coordinate_convention=configuration.coordinate_convention,
@@ -1683,6 +2603,7 @@ class InferenceService:
         *,
         calibration: bool = False,
         configuration_mapping: Mapping[str, object] | None = None,
+        contract_id: str | None = None,
     ) -> PendingAdmission | None:
         profile = self.admission_profile
         demand = self.workload_demands.get(kind)
@@ -1751,7 +2672,9 @@ class InferenceService:
         qualification = (
             self.runtime_qualifications.get(kind)
             if calibration or configuration_mapping is None
-            else self._runtime_qualification_for(kind, configuration_mapping)
+            else self._runtime_qualification_for(
+                kind, configuration_mapping, contract_id
+            )
         )
         if qualification is None:
             return PendingAdmission(
@@ -1766,7 +2689,9 @@ class InferenceService:
             if calibration:
                 qualification.require_static_for(configuration, kind)
             else:
-                qualification.require_for_admission(configuration, kind)
+                qualification.require_for_admission(
+                    configuration, kind, contract_id
+                )
         except (RuntimeQualificationError, OSError, ValueError, TypeError):
             return PendingAdmission(
                 profile=profile,
@@ -1856,9 +2781,14 @@ class InferenceService:
         return [(str(row["job_id"]), str(row["request_digest"])) for row in rows]
 
     def _run_job(
-        self, peek: InferenceRequestPeek, request_digest: str
+        self,
+        peek: InferenceRequestPeek,
+        request_digest: str,
+        *,
+        claim_control: _ExecutionClaimControl | None = None,
     ) -> dict[str, object]:
         calibration = False
+        analysis_marker: dict[str, object] | None = None
         try:
             document = json.loads(
                 peek.request_json,
@@ -1874,29 +2804,70 @@ class InferenceService:
                 raise _PreflightBlocked("request_digest_mismatch")
             marker = _calibration_marker(document)
             calibration = marker is not None
-            request_document = (
-                {key: value for key, value in document.items() if key != "_calibration"}
-                if calibration else document
-            )
+            if "_character_analysis" in document:
+                if calibration:
+                    raise _PreflightBlocked("request_private_markers_conflict")
+                try:
+                    analysis_marker = validate_character_analysis_marker(
+                        document["_character_analysis"]
+                    )
+                except (TypeError, ValueError) as error:
+                    raise _PreflightBlocked(
+                        "character_analysis_marker_invalid"
+                    ) from error
+            request_document = {
+                key: value
+                for key, value in document.items()
+                if key not in {"_calibration", "_character_analysis"}
+            }
             request = self._request_from_document(request_document)
+            if analysis_marker is not None:
+                references = analysis_marker.get("references")
+                image = request_document.get("image")
+                submitted_reference = next(
+                    (
+                        item
+                        for item in references
+                        if isinstance(item, Mapping)
+                        and item.get("artifact_id")
+                        == analysis_marker.get("submitted_reference_id")
+                    ),
+                    None,
+                )
+                if (
+                    request.kind is not InferenceKind.VISION
+                    or request.contract_id != CHARACTER_ANALYSIS_CONTRACT_ID
+                    or request_document.get("response_contract")
+                    != analysis_marker.get("response_contract")
+                    or not isinstance(image, Mapping)
+                    or not isinstance(submitted_reference, Mapping)
+                    or image.get("sha256")
+                    != submitted_reference.get("content_sha256")
+                    or submitted_reference.get("reuse_job_id") is not None
+                ):
+                    raise _PreflightBlocked(
+                        "character_analysis_request_identity_mismatch"
+                    )
             if calibration and marker is not None and marker["kind"] != request.kind.value:
                 raise _PreflightBlocked("calibration_kind_mismatch")
             if document.get("deadline_at") != peek.deadline_at:
                 raise _PreflightBlocked("request_deadline_mismatch")
             deadline = _parse_timestamp(peek.deadline_at)
             if _utc_now() >= deadline:
-                raise _PreflightBlocked("request_deadline_expired")
+                raise _PreflightBlocked("request_deadline_expired", scope="request")
         except _PreflightBlocked as error:
             return {
                 "job_id": peek.job_id,
                 "status": "preflight_blocked",
                 "reason": error.reason,
+                "failure_scope": error.scope,
             }
         except Exception:
             return {
                 "job_id": peek.job_id,
                 "status": "preflight_blocked",
                 "reason": "request_parse_failed",
+                "failure_scope": "authority",
             }
 
         repair: tuple[ResponseCategory, str] | None = None
@@ -1918,6 +2889,7 @@ class InferenceService:
                     "job_id": peek.job_id,
                     "status": "preflight_blocked",
                     "reason": "request_deadline_expired",
+                    "failure_scope": "request",
                 }
             try:
                 prior_bytes = persisted_repair.response_bytes
@@ -1962,6 +2934,7 @@ class InferenceService:
                         "job_id": peek.job_id,
                         "status": "preflight_blocked",
                         "reason": error.reason,
+                        "failure_scope": error.scope,
                     }
                 claim_time = _utc_now()
                 if claim_time >= deadline:
@@ -1969,12 +2942,13 @@ class InferenceService:
                         "job_id": peek.job_id,
                         "status": "preflight_blocked",
                         "reason": "request_deadline_expired",
+                        "failure_scope": "request",
                     }
                 now = _timestamp(claim_time)
                 owner_id = f"inference-worker-{uuid.uuid4().hex}"
                 attempt_id = f"attempt-{uuid.uuid4().hex}"
-                try:
-                    claim = self._store.claim_next_inference_execution(
+                def create_claim() -> InferenceExecutionClaim | None:
+                    return self._store.claim_next_inference_execution(
                         attempt_id=attempt_id,
                         owner_id=owner_id,
                         adapter_id=prepared.invocation.adapter_id,
@@ -1991,11 +2965,19 @@ class InferenceService:
                         expected_admission=prepared.admission,
                         job_id=peek.job_id,
                     )
+
+                try:
+                    claim = (
+                        create_claim()
+                        if claim_control is None
+                        else claim_control.claim(create_claim)
+                    )
                 except AdmissionEvidenceMismatchError:
                     return {
                         "job_id": peek.job_id,
                         "status": "preflight_blocked",
                         "reason": "admission_evidence_mismatch",
+                        "failure_scope": "authority",
                     }
                 if claim is None:
                     return {
@@ -2007,8 +2989,11 @@ class InferenceService:
                     claim, prepared, deadline, request.kind,
                     calibration=calibration,
                 )
+                if claim_control is not None:
+                    claim_control.settled(claim)
             if (
                 calibration
+                or analysis_marker is not None
                 or attempt_number != 1
                 or final_result.outcome != "invalid_output"
             ):
@@ -2105,6 +3090,12 @@ class InferenceService:
             kind = InferenceKind(document.get("kind"))
         except (TypeError, ValueError) as error:
             raise _PreflightBlocked("request_kind_unsupported") from error
+        response_contract_value = document.get("response_contract")
+        if not isinstance(response_contract_value, Mapping):
+            raise _PreflightBlocked("response_contract_invalid")
+        contract_id = response_contract_value.get("contract_id")
+        if contract_id is not None and not isinstance(contract_id, str):
+            raise _PreflightBlocked("response_contract_invalid")
         prompt = document.get("prompt")
         if not isinstance(prompt, str):
             raise _PreflightBlocked("request_prompt_invalid")
@@ -2126,7 +3117,12 @@ class InferenceService:
             image_path = Path(image["identity"])
         elif image is not None:
             raise _PreflightBlocked("text_request_contains_image")
-        return LlamaCppRequest(kind, prompt, image_path)
+        try:
+            return LlamaCppRequest(
+                kind, prompt, image_path, contract_id=contract_id
+            )
+        except (TypeError, ValueError) as error:
+            raise _PreflightBlocked("response_contract_unsupported") from error
 
     def _preflight(
         self,
@@ -2153,8 +3149,9 @@ class InferenceService:
         configuration = self._configuration_for(kind)
         if configuration is None:
             raise _PreflightBlocked("runtime_configuration_missing")
-        contract = response_contract(kind)
-        if document.get("response_contract") != contract:
+        if document.get("response_contract") != response_contract(
+            kind, request.contract_id
+        ):
             raise _PreflightBlocked("response_contract_mismatch")
         qualification = self.runtime_qualifications.get(kind)
         if qualification is None:
@@ -2204,16 +3201,35 @@ class InferenceService:
             invocation = prepare_invocation(
                 configuration, execution_request, workspace=workspace
             )
+            analysis_marker_value = document.get(ANALYSIS_MARKER_KEY)
+            if analysis_marker_value is not None:
+                analysis_marker = validate_character_analysis_marker(
+                    analysis_marker_value
+                )
+                if (
+                    request.kind is not InferenceKind.VISION
+                    or request.contract_id != CHARACTER_ANALYSIS_CONTRACT_ID
+                    or analysis_marker["configuration_sha256"]
+                    != self._character_analysis_configuration_fingerprint(
+                        invocation.configuration
+                    )
+                ):
+                    raise _PreflightBlocked(
+                        "character_analysis_configuration_changed",
+                        scope="request",
+                    )
             context_upper_bound = _qwen_context_token_upper_bound(invocation)
             if (
                 context_upper_bound is not None
                 and context_upper_bound > configuration.context_tokens
             ):
-                raise _PreflightBlocked("request_context_exceeded")
+                raise _PreflightBlocked("request_context_exceeded", scope="request")
             qualification = (
                 self.runtime_qualifications.get(kind)
                 if calibration
-                else self._runtime_qualification_for(kind, invocation.configuration)
+                else self._runtime_qualification_for(
+                    kind, invocation.configuration, request.contract_id
+                )
             )
             if qualification is None:
                 raise RuntimeQualificationError("runtime qualification is missing")
@@ -2227,7 +3243,7 @@ class InferenceService:
                 )
             if calibration:
                 expected_identity = self._calibration_identity(
-                    kind, invocation.configuration
+                    kind, invocation.configuration, request.contract_id
                 )
                 if marker != expected_identity:
                     raise RuntimeQualificationError(
@@ -2377,7 +3393,12 @@ class InferenceService:
                 evidence_stage="memory_reserve",
             )
 
-        identity = self._calibration_identity(kind, prepared.invocation.configuration)
+        contract_id = getattr(
+            getattr(prepared, "request", None), "contract_id", None
+        )
+        identity = self._calibration_identity(
+            kind, prepared.invocation.configuration, contract_id
+        )
         demand_digest = hashlib.sha256(
             _canonical_json(demand.to_dict()).encode("utf-8")
         ).hexdigest()
@@ -2389,7 +3410,9 @@ class InferenceService:
             "configuration_sha256": identity["configuration_sha256"],
             "kind": kind.value,
             "category": outcome.response.category.value,
-            "response_contract_sha256": response_contract(kind)["schema_sha256"],
+            "response_contract_sha256": response_contract(
+                kind, contract_id
+            )["schema_sha256"],
             "stdout_sha256": outcome.stdout_sha256,
             "stdout_bytes": outcome.stdout_bytes,
             "stderr_sha256": observation.stderr_sha256,
@@ -2501,25 +3524,40 @@ class InferenceService:
             raise _PreflightBlocked("request_image_invalid")
         path = Path(identity)
         snapshot_path = workspace / "inference-image"
-        try:
-            with open_regular(path) as source:
-                descriptor = os.open(
-                    snapshot_path,
-                    os.O_WRONLY
-                    | os.O_CREAT
-                    | os.O_EXCL
-                    | os.O_NOFOLLOW
-                    | os.O_CLOEXEC,
-                    0o600,
-                )
-                with os.fdopen(descriptor, "wb") as snapshot:
+        with ExitStack() as stack:
+            try:
+                source = stack.enter_context(open_regular(path))
+            except FileNotFoundError as error:
+                raise _PreflightBlocked(
+                    "request_image_unavailable", scope="request"
+                ) from error
+            except InputValidationError as error:
+                raise _PreflightBlocked("request_image_unsafe") from error
+            descriptor = os.open(
+                snapshot_path,
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | os.O_NOFOLLOW
+                | os.O_CLOEXEC,
+                0o600,
+            )
+            with os.fdopen(descriptor, "wb") as snapshot:
+                try:
                     copy_source(source, snapshot)
-            with open_regular(snapshot_path) as snapshot:
+                except InputValidationError as error:
+                    raise _PreflightBlocked(
+                        "request_image_changed", scope="request"
+                    ) from error
+            snapshot = stack.enter_context(open_regular(snapshot_path))
+            try:
                 info = validate_image(
                     snapshot, max_pixels=MAX_INFERENCE_IMAGE_PIXELS
                 )
-        except Exception as error:
-            raise _PreflightBlocked("request_image_unavailable") from error
+            except InputValidationError as error:
+                raise _PreflightBlocked(
+                    "request_image_invalid", scope="request"
+                ) from error
         observed = {
             "sha256": info.sha256,
             "size_bytes": info.file_size,
@@ -2529,7 +3567,7 @@ class InferenceService:
             "height": info.height,
         }
         if any(image.get(key) != value for key, value in observed.items()):
-            raise _PreflightBlocked("request_image_changed")
+            raise _PreflightBlocked("request_image_changed", scope="request")
         return snapshot_path
 
     def _candidate_matches_configuration(
@@ -2837,7 +3875,12 @@ class InferenceService:
             {
                 "category": response.category.value,
                 "kind": kind.value,
-                "schema_sha256": response_contract(kind)["schema_sha256"],
+                "schema_sha256": response_contract(
+                    kind,
+                    getattr(
+                        getattr(prepared, "request", None), "contract_id", None
+                    ),
+                )["schema_sha256"],
                 "repair_eligible": response.repair_eligible,
                 "prelaunch_pressure_stop_reason": (
                     stop_reason[0]
@@ -3001,6 +4044,20 @@ class InferenceService:
             if isinstance(admission, Mapping)
             else "request_not_queued"
         )
+        execution = provenance.get("execution")
+        failure_message = (
+            execution.get("failure_message")
+            if isinstance(execution, Mapping)
+            else None
+        )
+        if provenance.get("status") == "failed" and failure_message == (
+            "inference deadline expired before dispatch"
+        ):
+            return {
+                "job_id": job_id,
+                "status": "request_failed",
+                "reason": "inference deadline expired before dispatch",
+            }
         return {
             "job_id": job_id,
             "status": "preflight_blocked",

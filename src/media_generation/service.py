@@ -101,7 +101,12 @@ from .engine import (
     validate_metal_inputs,
 )
 from .metal_attempt import MetalAttempt
-from .store import ExecutionClaim, QueuedExecution, SQLiteStore
+from .store import (
+    ExecutionClaim,
+    InferenceExecutionClaim,
+    QueuedExecution,
+    SQLiteStore,
+)
 from .supervisor import (
     ExecutionEvidenceAuthority,
     LaunchFact,
@@ -124,7 +129,7 @@ class ExecutionClaimControl:
         self._condition = threading.Condition()
         self._stopping = threading.Event()
         self._claim_in_progress = threading.Event()
-        self._active_claim: ExecutionClaim | None = None
+        self._active_claim: ExecutionClaim | InferenceExecutionClaim | None = None
 
     @property
     def is_stopping(self) -> bool:
@@ -141,8 +146,11 @@ class ExecutionClaimControl:
         self._stopping.set()
 
     def claim(
-        self, create_claim: Callable[[], ExecutionClaim | None]
-    ) -> ExecutionClaim | None:
+        self,
+        create_claim: Callable[
+            [], ExecutionClaim | InferenceExecutionClaim | None
+        ],
+    ) -> ExecutionClaim | InferenceExecutionClaim | None:
         """Make and record a claim under the same lock used by shutdown."""
         self._claim_in_progress.set()
         try:
@@ -161,7 +169,7 @@ class ExecutionClaimControl:
             with self._condition:
                 self._condition.notify_all()
 
-    def settled(self, claim: ExecutionClaim) -> None:
+    def settled(self, claim: ExecutionClaim | InferenceExecutionClaim) -> None:
         """Clear only the exact claim whose work has returned to the worker."""
         identity = (claim.job_id, claim.attempt_id, claim.owner_id, claim.claim_epoch)
         with self._condition:
@@ -177,7 +185,7 @@ class ExecutionClaimControl:
 
     def stop_claims(
         self, *, timeout: float
-    ) -> tuple[bool, ExecutionClaim | None]:
+    ) -> tuple[bool, ExecutionClaim | InferenceExecutionClaim | None]:
         """Close claim admission and observe the owner within the time budget."""
         self.request_stop()
         if not self._condition.acquire(timeout=max(0.0, timeout)):
@@ -1047,13 +1055,28 @@ class GenerationService:
             raise GenerationError("job is not eligible for retry")
         return self._submission_for_job(job_id)
 
-    def recover(self, *, after_host_restart: bool = False) -> dict[str, object]:
+    def recover(
+        self,
+        *,
+        after_host_restart: bool = False,
+        expected_workload_kind: str | None = None,
+    ) -> dict[str, object]:
         """Reconcile a crashed journal or classify an interrupted invocation."""
         with self._resource_lock() as locked:
             if not locked:
                 return {"status": "resource_busy"}
             resource = self._store.resource_snapshot()
             state = str(resource["state"])
+            if state != "available":
+                workload_kind = self._store.claimed_workload_kind(resource)
+                if workload_kind != "generation" or (
+                    expected_workload_kind is not None
+                    and expected_workload_kind != workload_kind
+                ):
+                    return {
+                        "status": "resource_identity_changed",
+                        "resource_state": state,
+                    }
             if after_host_restart:
                 if state == "available":
                     return {**self._resource_result("complete"), "restart_recovery": "no_held_attempt"}

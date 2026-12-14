@@ -17,10 +17,12 @@ from pathlib import Path
 from types import MappingProxyType
 
 from .inference import (
+    CHARACTER_ANALYSIS_CONTRACT_ID,
     InferenceKind,
     ResponseCategory,
     ResponseResult,
     response_contract,
+    response_contract_identity_sha256,
     response_schema,
     validate_text_response,
     validate_vision_response,
@@ -280,9 +282,11 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _contract_mapping(kind: InferenceKind) -> dict[str, str]:
-    contract = response_contract(kind)
-    schema = response_schema(kind)
+def _contract_mapping(
+    kind: InferenceKind, contract_id: str | None = None
+) -> dict[str, str]:
+    contract = response_contract(kind, contract_id)
+    schema = response_schema(kind, contract_id)
     canonical_schema = json.dumps(
         schema,
         ensure_ascii=False,
@@ -297,13 +301,20 @@ def _contract_mapping(kind: InferenceKind) -> dict[str, str]:
         value = contract.get(key)
         if not isinstance(value, str) or not value:
             raise RuntimeError(f"response contract is missing {key}")
-    return {
-        "schema_version": _SCHEMA_VERSION,
+    result = {
+        "schema_version": (
+            _SCHEMA_VERSION if contract_id is None else contract["schema_version"]
+        ),
         "schema_sha256": schema_sha256,
-        "prompt_version": _PROMPT_VERSION,
+        "prompt_version": (
+            _PROMPT_VERSION if contract_id is None else contract["template_version"]
+        ),
         "validator_id": contract["validator_id"],
         "validator_package_version": contract["validator_package_version"],
     }
+    if contract_id is not None:
+        result["contract_id"] = contract_id
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -430,10 +441,16 @@ class LlamaCppRequest:
     prompt: str = field(repr=False)
     image_path: Path | None = None
     source_text: str | None = field(default=None, repr=False)
+    contract_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.kind, InferenceKind):
             raise TypeError("kind must be an InferenceKind")
+        if self.contract_id is not None and (
+            self.kind is not InferenceKind.VISION
+            or self.contract_id != CHARACTER_ANALYSIS_CONTRACT_ID
+        ):
+            raise ValueError("response contract is unsupported for this request")
         if not isinstance(self.prompt, str) or not self.prompt:
             raise ValueError("prompt must be non-empty text")
         if "\x00" in self.prompt:
@@ -508,84 +525,97 @@ class PreparedInvocation:
     @property
     def configuration(self) -> dict[str, object]:
         """Build the application privacy mapping from the exact process inputs."""
-        response_contracts = {
-            kind.value: _contract_mapping(kind) for kind in InferenceKind
-        }
-        allow_owned_llama_cache = self.runtime_config.metal_device is not None
-        privacy = invocation_privacy_settings(
-            self.argv,
-            self.environment,
-            allow_owned_llama_cache=allow_owned_llama_cache,
+        return _invocation_configuration(
+            self.runtime_config, self.request, self.argv, self.environment
         )
-        if set(privacy) != _PRIVACY_SETTING_NAMES or any(
-            type(value) is not bool for value in privacy.values()
-        ):
-            raise RuntimeError("invocation privacy settings are not fully classified")
-        runtime = {"executable_path": str(self.runtime_config.executable_path)}
-        if self.runtime_config.metal_device is not None:
-            runtime["metal_device"] = self.runtime_config.metal_device
-        if "LLAMA_CACHE" in self.environment:
-            runtime["cache_directory"] = self.environment["LLAMA_CACHE"]
-        image_limits: dict[str, int | None] = {
-            "max_pixels": (
-                MAX_INFERENCE_IMAGE_PIXELS
-                if self.request.kind is InferenceKind.VISION
-                else None
-            )
-        }
-        if (
-            self.request.kind is InferenceKind.VISION
-            and self.runtime_config.image_min_tokens is not None
-            and self.runtime_config.image_max_tokens is not None
-        ):
-            image_limits["min_tokens"] = self.runtime_config.image_min_tokens
-            image_limits["max_tokens"] = self.runtime_config.image_max_tokens
-        configuration = {
-            "adapter_id": LLAMA_CPP_ADAPTER_ID,
-            "backend_kind": "local-inference",
-            "invocation_contract": "llama-cpp-mtmd-exec-v1",
-            "cli_contract": "mtmd-cli-single-turn/v1",
-            "configuration_version": LLAMA_CPP_CONFIGURATION_VERSION,
-            "engine": {
-                "id": LLAMA_CPP_TOOL_ID,
-                "version": LLAMA_CPP_SOURCE_VERSION,
+
+
+def _invocation_configuration(
+    runtime_config: LlamaCppConfiguration,
+    request: LlamaCppRequest,
+    argv: Sequence[str],
+    environment: Mapping[str, str],
+) -> dict[str, object]:
+    """Build the stable configuration identity from declared launch inputs."""
+    response_contracts = {
+        kind.value: _contract_mapping(
+            kind,
+            request.contract_id if kind is request.kind else None,
+        )
+        for kind in InferenceKind
+    }
+    allow_owned_llama_cache = runtime_config.metal_device is not None
+    privacy = invocation_privacy_settings(
+        argv,
+        environment,
+        allow_owned_llama_cache=allow_owned_llama_cache,
+    )
+    if set(privacy) != _PRIVACY_SETTING_NAMES or any(
+        type(value) is not bool for value in privacy.values()
+    ):
+        raise RuntimeError("invocation privacy settings are not fully classified")
+    runtime = {"executable_path": str(runtime_config.executable_path)}
+    if runtime_config.metal_device is not None:
+        runtime["metal_device"] = runtime_config.metal_device
+    if "LLAMA_CACHE" in environment:
+        runtime["cache_directory"] = environment["LLAMA_CACHE"]
+    image_limits: dict[str, int | None] = {
+        "max_pixels": (
+            MAX_INFERENCE_IMAGE_PIXELS
+            if request.kind is InferenceKind.VISION
+            else None
+        )
+    }
+    if (
+        request.kind is InferenceKind.VISION
+        and runtime_config.image_min_tokens is not None
+        and runtime_config.image_max_tokens is not None
+    ):
+        image_limits["min_tokens"] = runtime_config.image_min_tokens
+        image_limits["max_tokens"] = runtime_config.image_max_tokens
+    configuration = {
+        "adapter_id": LLAMA_CPP_ADAPTER_ID,
+        "backend_kind": "local-inference",
+        "invocation_contract": "llama-cpp-mtmd-exec-v1",
+        "cli_contract": "mtmd-cli-single-turn/v1",
+        "configuration_version": LLAMA_CPP_CONFIGURATION_VERSION,
+        "engine": {"id": LLAMA_CPP_TOOL_ID, "version": LLAMA_CPP_SOURCE_VERSION},
+        "source_commit": LLAMA_CPP_SOURCE_COMMIT,
+        "runtime": runtime,
+        "components": {
+            "model": {
+                "role": runtime_config.model_component.role,
+                "path": str(runtime_config.model_component.path),
+                "sha256": runtime_config.model_component.sha256,
             },
-            "source_commit": LLAMA_CPP_SOURCE_COMMIT,
-            "runtime": runtime,
-            "components": {
-                "model": {
-                    "role": self.runtime_config.model_component.role,
-                    "path": str(self.runtime_config.model_component.path),
-                    "sha256": self.runtime_config.model_component.sha256,
-                },
-                "projector": {
-                    "role": self.runtime_config.projector_component.role,
-                    "path": str(self.runtime_config.projector_component.path),
-                    "sha256": self.runtime_config.projector_component.sha256,
-                },
+            "projector": {
+                "role": runtime_config.projector_component.role,
+                "path": str(runtime_config.projector_component.path),
+                "sha256": runtime_config.projector_component.sha256,
             },
-            "context_tokens": self.runtime_config.context_tokens,
-            "image_limits": image_limits,
-        "generation": {"max_tokens": self.runtime_config.max_tokens},
-            "responses": response_contracts,
-            "privacy": privacy,
-            "offline": True,
-            "dispatch_readiness": "requires-evidence",
-        }
-        if (
-            self.request.kind is InferenceKind.VISION
-            and self.runtime_config.coordinate_convention is not None
-        ):
-            configuration["vision_coordinate_convention"] = (
-                self.runtime_config.coordinate_convention
-            )
-            configuration["vision_coordinate_normalization"] = (
-                "processed-canvas-pixels-to-normalized/v1"
-            )
-            configuration["vision_preprocessing"] = (
-                "qwen-dynamic-size-patch14-merge2/v1"
-            )
-        return configuration
+        },
+        "context_tokens": runtime_config.context_tokens,
+        "image_limits": image_limits,
+        "generation": {"max_tokens": runtime_config.max_tokens},
+        "responses": response_contracts,
+        "privacy": privacy,
+        "offline": True,
+        "dispatch_readiness": "requires-evidence",
+    }
+    if (
+        request.kind is InferenceKind.VISION
+        and runtime_config.coordinate_convention is not None
+    ):
+        configuration["vision_coordinate_convention"] = (
+            runtime_config.coordinate_convention
+        )
+        configuration["vision_coordinate_normalization"] = (
+            "processed-canvas-pixels-to-normalized/v1"
+        )
+        configuration["vision_preprocessing"] = (
+            "qwen-dynamic-size-patch14-merge2/v1"
+        )
+    return configuration
 
 
 @dataclass(frozen=True, slots=True)
@@ -626,12 +656,36 @@ class ResponseStreamVerification:
     stdout_contract: str
     stderr_contract: str
     evidence_sha256: str
+    contract_id: str | None = None
+    response_contract_identity_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if self.source_version != LLAMA_CPP_SOURCE_VERSION:
             raise ValueError("stream evidence source version does not match")
         if not isinstance(self.inference_kind, InferenceKind):
             raise TypeError("stream evidence inference_kind must be an InferenceKind")
+        if self.contract_id is not None and not isinstance(self.contract_id, str):
+            raise TypeError("stream evidence contract_id must be text or None")
+        if self.contract_id is None:
+            if self.response_contract_identity_sha256 is not None:
+                raise ValueError(
+                    "legacy stream evidence cannot bind a versioned contract identity"
+                )
+        elif self.response_contract_identity_sha256 is None:
+            raise ValueError(
+                "versioned stream evidence must bind its response contract identity"
+            )
+        else:
+            _digest(
+                self.response_contract_identity_sha256,
+                "response contract identity sha256",
+            )
+        try:
+            expected_schema_sha256 = response_contract(
+                self.inference_kind, self.contract_id
+            )["schema_sha256"]
+        except (TypeError, ValueError) as error:
+            raise ValueError("stream evidence contract identity is invalid") from error
         for field_name in (
             "executable_sha256",
             "model_sha256",
@@ -640,6 +694,8 @@ class ResponseStreamVerification:
             "evidence_sha256",
         ):
             _digest(getattr(self, field_name), field_name)
+        if self.schema_sha256 != expected_schema_sha256:
+            raise ValueError("stream evidence schema does not match its contract")
         if self.stdout_contract != _STREAM_STDOUT_CONTRACT:
             raise ValueError("stream evidence must verify one JSON document on stdout")
         if self.stderr_contract != _STREAM_STDERR_CONTRACT:
@@ -830,12 +886,17 @@ class RuntimeQualification:
             configuration,
             prepared.request.kind,
             expected_schema_sha256=prepared.schema_sha256,
+            expected_contract_id=prepared.request.contract_id,
+            expected_contract_identity_sha256=response_contract_identity_sha256(
+                prepared.request.kind, prepared.request.contract_id
+            ),
         )
 
     def require_for_admission(
         self,
         configuration: LlamaCppConfiguration,
         kind: InferenceKind,
+        contract_id: str | None = None,
     ) -> "DispatchQualificationReceipt":
         """Check existing evidence before a matching workload enters the queue."""
         if not isinstance(configuration, LlamaCppConfiguration):
@@ -846,7 +907,11 @@ class RuntimeQualification:
         return self._require_bindings(
             configuration,
             kind,
-            expected_schema_sha256=response_contract(kind)["schema_sha256"],
+            expected_schema_sha256=response_contract(kind, contract_id)["schema_sha256"],
+            expected_contract_id=contract_id,
+            expected_contract_identity_sha256=response_contract_identity_sha256(
+                kind, contract_id
+            ),
         )
 
     def _require_bindings(
@@ -855,6 +920,8 @@ class RuntimeQualification:
         kind: InferenceKind,
         *,
         expected_schema_sha256: str,
+        expected_contract_id: str | None,
+        expected_contract_identity_sha256: str | None,
     ) -> "DispatchQualificationReceipt":
         """Match all qualification records to one runtime, kind, and bound."""
 
@@ -882,7 +949,10 @@ class RuntimeQualification:
             or stream.model_sha256 != model_sha256
             or stream.projector_sha256 != projector_sha256
             or stream.inference_kind is not kind
+            or stream.contract_id != expected_contract_id
             or stream.schema_sha256 != expected_schema_sha256
+            or stream.response_contract_identity_sha256
+            != expected_contract_identity_sha256
             or stream.stdout_contract != _STREAM_STDOUT_CONTRACT
             or stream.stderr_contract != _STREAM_STDERR_CONTRACT
         ):
@@ -1072,8 +1142,8 @@ def prepare_invocation(
             image_max_tokens=configuration.image_max_tokens,
         )
 
-    contract = _contract_mapping(request.kind)
-    schema = response_schema(request.kind)
+    contract = _contract_mapping(request.kind, request.contract_id)
+    schema = response_schema(request.kind, request.contract_id)
     schema_text = json.dumps(
         schema,
         ensure_ascii=False,
@@ -1471,6 +1541,32 @@ def _build_argv(
     return tuple(argv)
 
 
+def configuration_for_request(
+    configuration: LlamaCppConfiguration,
+    request: LlamaCppRequest,
+    *,
+    workspace: Path,
+) -> dict[str, object]:
+    """Return declared launch identity without preparing files or hashing assets."""
+    if not isinstance(configuration, LlamaCppConfiguration):
+        raise TypeError("configuration must be a LlamaCppConfiguration")
+    if not isinstance(request, LlamaCppRequest):
+        raise TypeError("request must be a LlamaCppRequest")
+    private_path = Path(workspace)
+    image_path = (
+        None if request.image_path is None else Path(request.image_path)
+    )
+    argv = _build_argv(
+        configuration,
+        request,
+        prompt_path=private_path / "prompt.txt",
+        schema_path=private_path / "response-schema.json",
+        image_path=image_path,
+    )
+    environment = _owned_environment(metal=configuration.metal_device is not None)
+    return _invocation_configuration(configuration, request, argv, environment)
+
+
 def _validate_prepared_invocation(prepared: PreparedInvocation) -> None:
     """Check generated files and process inputs again immediately before spawn."""
     workspace = _private_directory(prepared.workspace)
@@ -1496,7 +1592,9 @@ def _validate_prepared_invocation(prepared: PreparedInvocation) -> None:
             "model or projector component hash no longer matches its pin"
         ) from error
 
-    schema = response_schema(prepared.request.kind)
+    schema = response_schema(
+        prepared.request.kind, prepared.request.contract_id
+    )
     expected_schema_text = json.dumps(
         schema,
         ensure_ascii=False,
@@ -1504,7 +1602,9 @@ def _validate_prepared_invocation(prepared: PreparedInvocation) -> None:
         indent=2,
         sort_keys=True,
     ) + "\n"
-    contract = _contract_mapping(prepared.request.kind)
+    contract = _contract_mapping(
+        prepared.request.kind, prepared.request.contract_id
+    )
     if (
         schema_text != expected_schema_text
         or prepared.schema_sha256 != contract["schema_sha256"]
@@ -1593,7 +1693,10 @@ def _validate_captured(
         if source_text is None:
             source_text = prepared.request.prompt
         return validate_text_response(raw_response, source_text)
-    if prepared.runtime_config.coordinate_convention is not None:
+    if (
+        prepared.runtime_config.coordinate_convention is not None
+        and prepared.request.contract_id is None
+    ):
         geometry = prepared.processed_image_geometry
         if geometry is None:
             raise RuntimeQualificationError("Qwen processed image geometry is missing")
@@ -1601,7 +1704,9 @@ def _validate_captured(
             raw_response,
             geometry=geometry,
         )
-    return validate_vision_response(raw_response)
+    return validate_vision_response(
+        raw_response, prepared.request.contract_id
+    )
 
 
 def _qwen_context_token_upper_bound(

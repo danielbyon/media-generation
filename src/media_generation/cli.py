@@ -67,7 +67,11 @@ from .inventory import (
     collect_inventory,
     write_inventory,
 )
-from .inference import InferenceKind, response_contract
+from .inference import (
+    InferenceKind,
+    response_contract,
+    response_contract_identity_sha256,
+)
 from .llama_cpp import (
     HardwareCompatibilityEvidence,
     LlamaCppComponent,
@@ -359,6 +363,31 @@ def build_parser() -> argparse.ArgumentParser:
         web, required_candidate=True, required_trusted_evidence=True
     )
     _add_admission_arguments(web, required=True)
+    web.add_argument(
+        "--character-analysis-runtime-config",
+        type=Path,
+        help="pinned llama.cpp VISION runtime configuration for character analysis",
+    )
+    web.add_argument(
+        "--character-analysis-runtime-qualification",
+        type=Path,
+        help="existing VISION qualification evidence used for character analysis",
+    )
+    web.add_argument(
+        "--character-analysis-candidate",
+        type=Path,
+        help="strict candidate declaration for character-analysis inference",
+    )
+    web.add_argument(
+        "--character-analysis-trusted-evidence",
+        type=Path,
+        help="host-owned trusted-evidence pins for character-analysis inference",
+    )
+    web.add_argument(
+        "--character-analysis-workload-demands",
+        type=Path,
+        help="current VISION memory and context demand used for character analysis",
+    )
 
     submit = commands.add_parser("submit", help="persist and execute one generation request")
     submit.add_argument("--db", required=True, type=Path, help="SQLite database path")
@@ -1048,7 +1077,73 @@ def _run_web(options: argparse.Namespace) -> int:
         )
     adapter.verify_candidate_binding()
 
-    from .web import WebSettings, create_app
+    analysis_options = (
+        options.character_analysis_runtime_config,
+        options.character_analysis_runtime_qualification,
+        options.character_analysis_candidate,
+        options.character_analysis_trusted_evidence,
+        options.character_analysis_workload_demands,
+    )
+    from .web import WebSettings, create_app, prepare_web_storage_paths
+
+    protected_qualification_paths = _protected_qualification_paths(options)
+    prepare_web_storage_paths(
+        options.db,
+        options.media_dir,
+        options.staging_dir,
+        protected_qualification_paths=protected_qualification_paths,
+    )
+
+    inference_service = None
+    if any(value is not None for value in analysis_options):
+        if any(value is None for value in analysis_options):
+            raise InputValidationError(
+                "character analysis requires runtime, qualification, candidate, trusted evidence, and workload-demand inputs"
+            )
+        from .inference_service import InferenceService
+
+        from .candidate import parse_trusted_evidence
+
+        configuration = _load_llama_cpp_configuration(
+            options.character_analysis_runtime_config
+        )
+        runtime_qualifications = _load_runtime_qualifications(
+            options.character_analysis_runtime_qualification
+        )
+        demands = _load_inference_workload_demands(
+            options.character_analysis_workload_demands
+        )
+        if InferenceKind.VISION not in runtime_qualifications:
+            raise InputValidationError(
+                "character analysis requires the VISION runtime qualification"
+            )
+        if InferenceKind.VISION not in demands:
+            raise InputValidationError(
+                "character analysis requires the VISION workload demand"
+            )
+        try:
+            trusted_evidence = parse_trusted_evidence(
+                options.character_analysis_trusted_evidence
+            )
+        except (CandidateValidationError, OSError, UnicodeError, ValueError, TypeError) as error:
+            raise InputValidationError(
+                "character analysis trusted evidence is invalid"
+            ) from error
+        inference_service = InferenceService(
+            database_path=options.db,
+            output_directory=options.staging_dir,
+            configurations_by_kind={InferenceKind.VISION: configuration},
+            runtime_qualification=runtime_qualifications,
+            admission_profile=profile,
+            workload_demand=demands,
+            candidate_declarations_by_kind={
+                InferenceKind.VISION: options.character_analysis_candidate
+            },
+            candidate_trusted_evidence_by_kind={
+                InferenceKind.VISION: trusted_evidence
+            },
+        )
+
     import uvicorn
 
     app = create_app(
@@ -1056,13 +1151,14 @@ def _run_web(options: argparse.Namespace) -> int:
             database_path=options.db,
             media_directory=options.media_dir,
             staging_directory=options.staging_dir,
-            protected_qualification_paths=_protected_qualification_paths(options),
+            protected_qualification_paths=protected_qualification_paths,
             public_origin=public_origin,
             trusted_proxy_ips=tuple(trusted_proxies),
         ),
         adapter=adapter,
         admission_profile=profile,
         workload_demand=workload_demand,
+        inference_service=inference_service,
     )
     uvicorn.run(
         app,
@@ -1589,15 +1685,18 @@ def _parse_inference_request_file(source: Path) -> LlamaCppRequest:
     except (json.JSONDecodeError, UnicodeError) as error:
         raise InputValidationError("invalid inference request JSON") from error
     if not isinstance(payload, dict) or set(payload) - {
-        "kind", "prompt", "image_path"
+        "kind", "prompt", "image_path", "contract_id"
     }:
-        raise InputValidationError("inference request must contain only kind, prompt, and image_path")
+        raise InputValidationError(
+            "inference request contains unsupported fields"
+        )
     try:
         kind = InferenceKind(payload.get("kind"))
     except (TypeError, ValueError) as error:
         raise InputValidationError("inference request kind must be text or vision") from error
     prompt = payload.get("prompt")
     image_value = payload.get("image_path")
+    contract_id = payload.get("contract_id")
     if not isinstance(prompt, str):
         raise InputValidationError("inference request prompt must be text")
     if image_value is not None and not isinstance(image_value, str):
@@ -1606,7 +1705,12 @@ def _parse_inference_request_file(source: Path) -> LlamaCppRequest:
     if image_path is not None and not image_path.is_absolute():
         image_path = source.expanduser().resolve().parent / image_path
     try:
-        return LlamaCppRequest(kind=kind, prompt=prompt, image_path=image_path)
+        return LlamaCppRequest(
+            kind=kind,
+            prompt=prompt,
+            image_path=image_path,
+            contract_id=contract_id,
+        )
     except (TypeError, ValueError) as error:
         raise InputValidationError(f"invalid inference request: {error}") from error
 
@@ -1732,6 +1836,7 @@ def _verify_runtime_qualification_evidence(
     stream: dict[str, object] | None,
     hardware: dict[str, object] | None,
     resources: dict[str, object] | None,
+    contract_id: str | None,
 ) -> None:
     """Match private build, run, hardware, and resource receipts to one workload."""
     deferred = stream is None and hardware is None and resources is None
@@ -1872,12 +1977,31 @@ def _verify_runtime_qualification_evidence(
     ):
         raise InputValidationError("hardware evidence does not match runtime qualification")
 
-    response_schema_sha256 = response_contract(kind)["schema_sha256"]
+    try:
+        response_schema_sha256 = response_contract(kind, contract_id)["schema_sha256"]
+        contract_identity_sha256 = response_contract_identity_sha256(
+            kind, contract_id
+        )
+    except (TypeError, ValueError) as error:
+        raise InputValidationError(
+            "response stream contract identity is invalid"
+        ) from error
     if (
         stream.get("inference_kind") != kind.value
+        or stream.get("contract_id") != contract_id
         or stream.get("schema_sha256") != response_schema_sha256
         or stream_doc.get("kind") != kind.value
         or stream_doc.get("schema_sha256") != response_schema_sha256
+        or (
+            contract_id is not None
+            and (
+                stream_doc.get("contract_id") != contract_id
+                or stream.get("response_contract_identity_sha256")
+                != contract_identity_sha256
+                or stream_doc.get("response_contract_identity_sha256")
+                != contract_identity_sha256
+            )
+        )
         or stream_doc.get("stdout_complete") is not True
         or stream_doc.get("response_category") != "valid_output"
     ):
@@ -2012,17 +2136,24 @@ def _load_runtime_qualifications(
         build_raw = _require_inference_object(
             record["build"], build_keys, label=f"{name} build evidence"
         )
+        stream_keys = {
+            "executable_sha256", "source_version", "model_sha256",
+            "projector_sha256", "inference_kind", "schema_sha256",
+            "stdout_contract", "stderr_contract", "evidence_path",
+            "run_evidence_path", "run_evidence_sha256", "evidence_sha256",
+        }
+        if (
+            isinstance(record["response_stream"], dict)
+            and "contract_id" in record["response_stream"]
+        ):
+            stream_keys.add("contract_id")
+            stream_keys.add("response_contract_identity_sha256")
         stream_raw = (
             None
             if record["response_stream"] is None
             else _require_inference_object(
                 record["response_stream"],
-                {
-                    "executable_sha256", "source_version", "model_sha256",
-                    "projector_sha256", "inference_kind", "schema_sha256",
-                    "stdout_contract", "stderr_contract", "evidence_path",
-                    "run_evidence_path", "run_evidence_sha256", "evidence_sha256",
-                },
+                stream_keys,
                 label=f"{name} response-stream evidence",
             )
         )
@@ -2055,7 +2186,13 @@ def _load_runtime_qualifications(
             )
         )
         _verify_runtime_qualification_evidence(
-            kind, base, build_raw, stream_raw, hardware_raw, resources_raw
+            kind,
+            base,
+            build_raw,
+            stream_raw,
+            hardware_raw,
+            resources_raw,
+            None if stream_raw is None else stream_raw.get("contract_id"),
         )
         try:
             build_values = {

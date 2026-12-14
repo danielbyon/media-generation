@@ -12,6 +12,18 @@ _Avoid_: current profile as the contents of a historical request.
 An immutable snapshot of a Character's attributes, lock states, ordered reference images, roles, and preprocessing intent. A later save creates a new revision and leaves earlier snapshots intact.
 _Avoid_: latest revision as the identity of a historical request.
 
+**Character analysis**:
+A review step that suggests visible traits from selected Project references. Suggestions change a Character only when the creator explicitly saves a new CharacterRevision.
+_Avoid_: automatic character update.
+
+**Trait observation**:
+A note that ties a suggested value to visible evidence in one reference and records uncertainty. The observation retains the identity of the reference that supports it.
+_Avoid_: an unsupported model assertion.
+
+**Trait conflict**:
+A case where references support different values for the same trait. The creator chooses or corrects the value before applying that suggestion.
+_Avoid_: a model-selected winner.
+
 **Character reference**:
 An image included in a CharacterRevision with an ordered position, role, label, and preprocessing settings. The saved membership grants access through that revision; an artifact ID by itself does not.
 _Avoid_: artifact ID as authorization.

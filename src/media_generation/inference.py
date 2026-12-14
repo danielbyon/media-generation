@@ -37,6 +37,9 @@ class InferenceKind(StrEnum):
     VISION = "vision"
 
 
+CHARACTER_ANALYSIS_CONTRACT_ID = "character-analysis/v1"
+
+
 @dataclass(frozen=True, slots=True)
 class ResponseResult:
     """Hold a validation category, parsed value, and optional explanation."""
@@ -128,6 +131,51 @@ _VISION_RESPONSE_SCHEMA = {
         },
     ],
 }
+_CHARACTER_ANALYSIS_RESPONSE_SCHEMA = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "oneOf": [
+        {
+            "type": "object",
+            "properties": {
+                "status": {"const": "ok"},
+                "traits": {
+                    "type": "array",
+                    "maxItems": 48,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "key": {"type": "string", "minLength": 1, "maxLength": 80},
+                            "value": {"type": "string", "minLength": 1, "maxLength": 240},
+                            "observation": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 500,
+                            },
+                            "uncertainty_note": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 300,
+                            },
+                        },
+                        "required": ["key", "value", "observation", "uncertainty_note"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["status", "traits"],
+            "additionalProperties": False,
+        },
+        {
+            "type": "object",
+            "properties": {
+                "status": {"const": "refused"},
+                "reason": {"type": "string", "minLength": 1, "maxLength": 300},
+            },
+            "required": ["status", "reason"],
+            "additionalProperties": False,
+        },
+    ],
+}
 
 _SCHEMA_VERSIONS = {
     InferenceKind.TEXT: "local-inference-text-response/v1",
@@ -137,14 +185,19 @@ _TEMPLATE_VERSIONS = {
     InferenceKind.TEXT: "local-inference-text-prompt/v1",
     InferenceKind.VISION: "local-inference-vision-prompt/v1",
 }
+_CHARACTER_ANALYSIS_TEMPLATE_VERSION = "character-analysis-prompt/v2"
 _VALIDATOR_ID = "jsonschema-draft2020-12"
 MAX_INFERENCE_TEXT_BYTES = 65_536
 MAX_REPAIR_RESPONSE_BYTES = 16_384
 
 Draft202012Validator.check_schema(_TEXT_RESPONSE_SCHEMA)
 Draft202012Validator.check_schema(_VISION_RESPONSE_SCHEMA)
+Draft202012Validator.check_schema(_CHARACTER_ANALYSIS_RESPONSE_SCHEMA)
 _TEXT_VALIDATOR = Draft202012Validator(_TEXT_RESPONSE_SCHEMA)
 _VISION_VALIDATOR = Draft202012Validator(_VISION_RESPONSE_SCHEMA)
+_CHARACTER_ANALYSIS_VALIDATOR = Draft202012Validator(
+    _CHARACTER_ANALYSIS_RESPONSE_SCHEMA
+)
 
 _JSON_WHITESPACE = " \t\r\n"
 _PARTIAL_LITERAL_TOKENS = frozenset(
@@ -155,22 +208,29 @@ _PARTIAL_NUMBER = re.compile(
 )
 
 
-def response_schema(kind: InferenceKind) -> dict[str, object]:
+def response_schema(
+    kind: InferenceKind, contract_id: str | None = None
+) -> dict[str, object]:
     """Return a defensive copy of the fixed schema for one inference kind."""
     normalized = _normalize_kind(kind)
-    schema = (
-        _TEXT_RESPONSE_SCHEMA
-        if normalized is InferenceKind.TEXT
-        else _VISION_RESPONSE_SCHEMA
-    )
+    selected_contract = _normalize_contract_id(normalized, contract_id)
+    if selected_contract == CHARACTER_ANALYSIS_CONTRACT_ID:
+        schema = _CHARACTER_ANALYSIS_RESPONSE_SCHEMA
+    elif normalized is InferenceKind.TEXT:
+        schema = _TEXT_RESPONSE_SCHEMA
+    else:
+        schema = _VISION_RESPONSE_SCHEMA
     return deepcopy(schema)
 
 
-def response_contract(kind: InferenceKind) -> dict[str, str]:
+def response_contract(
+    kind: InferenceKind, contract_id: str | None = None
+) -> dict[str, str]:
     """Return stable schema, template, and validator provenance for a request."""
     normalized = _normalize_kind(kind)
+    selected_contract = _normalize_contract_id(normalized, contract_id)
     schema_json = json.dumps(
-        response_schema(normalized),
+        response_schema(normalized, selected_contract),
         ensure_ascii=False,
         allow_nan=False,
         separators=(",", ":"),
@@ -180,14 +240,42 @@ def response_contract(kind: InferenceKind) -> dict[str, str]:
         validator_version = version("jsonschema")
     except PackageNotFoundError as error:
         raise RuntimeError("jsonschema package version is unavailable") from error
-    return {
+    contract = {
         "kind": normalized.value,
-        "schema_version": _SCHEMA_VERSIONS[normalized],
+        "schema_version": (
+            "character-analysis-response/v1"
+            if selected_contract == CHARACTER_ANALYSIS_CONTRACT_ID
+            else _SCHEMA_VERSIONS[normalized]
+        ),
         "schema_sha256": hashlib.sha256(schema_json.encode("utf-8")).hexdigest(),
-        "template_version": _TEMPLATE_VERSIONS[normalized],
+        "template_version": (
+            _CHARACTER_ANALYSIS_TEMPLATE_VERSION
+            if selected_contract == CHARACTER_ANALYSIS_CONTRACT_ID
+            else _TEMPLATE_VERSIONS[normalized]
+        ),
         "validator_id": _VALIDATOR_ID,
         "validator_package_version": validator_version,
     }
+    if selected_contract is not None:
+        contract["contract_id"] = selected_contract
+    return contract
+
+
+def response_contract_identity_sha256(
+    kind: InferenceKind, contract_id: str | None = None
+) -> str | None:
+    """Hash every versioned schema, prompt, and validator contract identity."""
+    contract = response_contract(kind, contract_id)
+    if contract_id is None:
+        return None
+    contract_json = json.dumps(
+        contract,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return hashlib.sha256(contract_json.encode("utf-8")).hexdigest()
 
 
 def render_prompt(
@@ -198,9 +286,11 @@ def render_prompt(
     prior_response: str | None = None,
     coordinate_convention: str | None = None,
     processed_image_dimensions: tuple[int, int] | None = None,
+    contract_id: str | None = None,
 ) -> str:
     """Build the versioned user message for one fixed response contract."""
     normalized = _normalize_kind(kind)
+    selected_contract = _normalize_contract_id(normalized, contract_id)
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("inference prompt must contain non-whitespace text")
     if len(prompt.encode("utf-8")) > MAX_INFERENCE_TEXT_BYTES:
@@ -229,7 +319,21 @@ def render_prompt(
         ):
             raise ValueError("processed image dimensions must be positive integers")
 
-    if normalized is InferenceKind.TEXT:
+    if selected_contract == CHARACTER_ANALYSIS_CONTRACT_ID:
+        task = (
+            "Inspect only the attached reference image for concrete visible character "
+            "attributes a creator can review and correct. Examine hair or fur, "
+            "clothing, accessories, colors, and distinctive visible features. For "
+            "each supported attribute, return a short key, a concise suggested "
+            "value, visible evidence supporting that value, and an uncertainty "
+            "note. Use \"none\" for the uncertainty note when the evidence is clear; "
+            "otherwise describe what is uncertain. Include only attributes grounded "
+            "in the image. If the image supports no useful character attribute, "
+            "return an empty traits array. Do not infer character identity, "
+            "personality, history, or unseen details. Do not include confidence "
+            "scores or reference identifiers."
+        )
+    elif normalized is InferenceKind.TEXT:
         task = (
             "Answer only from the supplied text. Every evidence span must be an "
             "exact substring of that text."
@@ -335,10 +439,13 @@ def validate_text_response(raw_json: str, original_text: str) -> ResponseResult:
     return ResponseResult(category, value=value)
 
 
-def validate_vision_response(raw_json: str) -> ResponseResult:
+def validate_vision_response(
+    raw_json: str, contract_id: str | None = None
+) -> ResponseResult:
     """Validate a vision response and its normalized bounding boxes."""
     if not isinstance(raw_json, str):
         raise TypeError("raw_json must be a string")
+    selected_contract = _normalize_contract_id(InferenceKind.VISION, contract_id)
 
     try:
         value = json.loads(raw_json)
@@ -350,7 +457,12 @@ def validate_vision_response(raw_json: str) -> ResponseResult:
         )
         return ResponseResult(category, detail=error.msg)
 
-    schema_error = next(_VISION_VALIDATOR.iter_errors(value), None)
+    validator = (
+        _CHARACTER_ANALYSIS_VALIDATOR
+        if selected_contract == CHARACTER_ANALYSIS_CONTRACT_ID
+        else _VISION_VALIDATOR
+    )
+    schema_error = next(validator.iter_errors(value), None)
     if schema_error is not None:
         return ResponseResult(
             ResponseCategory.SCHEMA_REJECTION,
@@ -358,7 +470,11 @@ def validate_vision_response(raw_json: str) -> ResponseResult:
             detail=schema_error.message,
         )
 
-    semantic_error = _vision_semantic_error(value)
+    semantic_error = (
+        _character_analysis_semantic_error(value)
+        if selected_contract == CHARACTER_ANALYSIS_CONTRACT_ID
+        else _vision_semantic_error(value)
+    )
     if semantic_error is not None:
         return ResponseResult(
             ResponseCategory.SEMANTIC_REJECTION,
@@ -372,6 +488,36 @@ def validate_vision_response(raw_json: str) -> ResponseResult:
         else ResponseCategory.VALID_OUTPUT
     )
     return ResponseResult(category, value=value)
+
+
+def _normalize_contract_id(
+    kind: InferenceKind, contract_id: str | None
+) -> str | None:
+    """Accept the added character contract only for image requests."""
+    if contract_id is None:
+        return None
+    if kind is InferenceKind.VISION and contract_id == CHARACTER_ANALYSIS_CONTRACT_ID:
+        return contract_id
+    raise ValueError("response contract is unsupported for this inference kind")
+
+
+def _character_analysis_semantic_error(value: object) -> str | None:
+    if not isinstance(value, dict):
+        return "response must be an object"
+    if value.get("status") == "refused":
+        reason = value.get("reason")
+        return None if isinstance(reason, str) and reason.strip() else "refusal reason is empty"
+    traits = value.get("traits")
+    if not isinstance(traits, list):
+        return "traits must be an array"
+    for trait in traits:
+        if not isinstance(trait, dict):
+            return "trait must be an object"
+        for name in ("key", "value", "observation", "uncertainty_note"):
+            item = trait.get(name)
+            if not isinstance(item, str) or not item.strip():
+                return f"trait {name} must contain non-whitespace text"
+    return None
 
 
 def _is_incomplete_json_at_eof(
