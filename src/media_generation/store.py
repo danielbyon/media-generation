@@ -48,6 +48,12 @@ from .characters import (
     ImagePreprocessing,
     require_character_creation_references,
 )
+from .character_analysis import (
+    ANALYSIS_MARKER_KEY,
+    analysis_idempotency_prefix,
+    analysis_reference_idempotency_key,
+    validate_character_analysis_marker,
+)
 from .domain import (
     GenerationArtifact,
     ImportedArtifact,
@@ -1439,21 +1445,49 @@ class InferenceRepairContext:
     response_bytes: bytes
 
 
+def _is_sha256_digest(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
 def _inference_calibration_identity(value: object) -> dict[str, str] | None:
     """Validate the private marker that binds calibration evidence to a runtime."""
-    if not isinstance(value, dict) or set(value) != {
+    legacy_keys = {
         "version",
         "kind",
         "candidate_sha256",
         "configuration_sha256",
+    }
+    contract_keys = legacy_keys | {
+        "response_contract_id",
+        "response_contract_identity_sha256",
+    }
+    if not isinstance(value, Mapping) or frozenset(value) not in {
+        frozenset(legacy_keys),
+        frozenset(contract_keys),
     }:
         raise ValueError("inference calibration marker is malformed")
-    if type(value["version"]) is not int or value["version"] != 1:
+    marker_version = value["version"]
+    if type(marker_version) is not int or marker_version not in {1, 2}:
         raise ValueError("inference calibration marker version is unsupported")
+    if (marker_version == 1) != (set(value) == legacy_keys):
+        raise ValueError("inference calibration marker fields do not match its version")
     if value["kind"] not in {"text", "vision"}:
         raise ValueError("inference calibration kind is unsupported")
     identity: dict[str, str] = {"kind": str(value["kind"])}
-    for name in ("candidate_sha256", "configuration_sha256"):
+    digest_names = ["candidate_sha256", "configuration_sha256"]
+    if marker_version == 2:
+        if (
+            value["kind"] != "vision"
+            or value["response_contract_id"] != "character-analysis/v1"
+        ):
+            raise ValueError("inference response contract identity is unsupported")
+        identity["response_contract_id"] = str(value["response_contract_id"])
+        digest_names.append("response_contract_identity_sha256")
+    for name in digest_names:
         digest = value[name]
         if (
             not isinstance(digest, str)
@@ -2541,12 +2575,29 @@ END"""
         if not isinstance(request_value, dict) or not isinstance(configuration_value, dict):
             raise ValueError("inference request and adapter configuration must be objects")
         has_calibration_marker = "_calibration" in request_value
+        analysis_marker = None
+        if ANALYSIS_MARKER_KEY in request_value:
+            if has_calibration_marker:
+                raise ValueError("calibration and character analysis markers cannot be combined")
+            analysis_marker = validate_character_analysis_marker(
+                request_value[ANALYSIS_MARKER_KEY]
+            )
+            if (
+                request_value.get("kind") != "vision"
+                or request_value.get("response_contract")
+                != analysis_marker["response_contract"]
+                or not isinstance(analysis_marker.get("response_contract"), Mapping)
+                or analysis_marker["response_contract"].get("contract_id")
+                != "character-analysis/v1"
+            ):
+                raise ValueError("character analysis request contract is inconsistent")
         if has_calibration_marker:
             _inference_calibration_identity(request_value["_calibration"])
+        expected_attempts = 1 if has_calibration_marker or analysis_marker is not None else 2
         if (
             isinstance(max_attempts, bool)
             or not isinstance(max_attempts, int)
-            or max_attempts != (1 if has_calibration_marker else 2)
+            or max_attempts != expected_attempts
         ):
             raise ValueError("inference attempt budget does not match request kind")
         requested_privacy = json.loads(privacy_compliance_json)
@@ -2569,7 +2620,56 @@ END"""
         working_directory = str(
             Path(resolved_working_directory).expanduser().resolve()
         )
+        if analysis_marker is not None and idempotency_key != (
+            analysis_reference_idempotency_key(
+                str(analysis_marker["start_key_sha256"]),
+                str(analysis_marker["submitted_reference_id"]),
+            )
+        ):
+            raise ValueError("character analysis idempotency key is inconsistent")
         with self._connection(transaction=True) as connection:
+            if analysis_marker is not None:
+                operation_prefix = analysis_idempotency_prefix(
+                    str(analysis_marker["start_key_sha256"])
+                )
+                prior_rows = connection.execute(
+                    """SELECT request_json FROM inference_requests
+                       WHERE idempotency_key LIKE ?""",
+                    (f"{operation_prefix}%",),
+                ).fetchall()
+                for prior_row in prior_rows:
+                    try:
+                        prior_request = json.loads(str(prior_row["request_json"]))
+                    except (TypeError, ValueError, json.JSONDecodeError) as error:
+                        raise BackendEvidenceError(
+                            "stored character analysis request is malformed"
+                        ) from error
+                    if not isinstance(prior_request, Mapping):
+                        raise BackendEvidenceError(
+                            "stored character analysis request is malformed"
+                        )
+                    prior_marker_value = prior_request.get(ANALYSIS_MARKER_KEY)
+                    if prior_marker_value is None:
+                        raise BackendEvidenceError(
+                            "character analysis idempotency prefix is already in use"
+                        )
+                    try:
+                        prior_marker = validate_character_analysis_marker(
+                            prior_marker_value
+                        )
+                    except (TypeError, ValueError) as error:
+                        raise BackendEvidenceError(
+                            "stored character analysis identity is malformed"
+                        ) from error
+                    if (
+                        prior_marker["start_key_sha256"]
+                        == analysis_marker["start_key_sha256"]
+                        and prior_marker["intent_sha256"]
+                        != analysis_marker["intent_sha256"]
+                    ):
+                        raise IdempotencyConflictError(
+                            "analysis start key already binds a different complete intent"
+                        )
             existing = connection.execute(
                 """SELECT requests.*, execution.status AS execution_status,
                           execution.max_attempts AS execution_max_attempts,
@@ -3204,6 +3304,60 @@ END"""
             ):
                 raise RuntimeError("exhausted inference admission could not be released")
 
+    def fail_queued_inference_request(
+        self, job_id: str, timestamp: str, reason_code: str
+    ) -> bool:
+        """Settle a known request-local rejection before any attempt is claimed."""
+        request_local_reasons = {
+            "request_deadline_expired",
+            "request_image_changed",
+            "request_image_unavailable",
+            "request_image_invalid",
+            "request_context_exceeded",
+            "character_analysis_configuration_changed",
+        }
+        if reason_code not in request_local_reasons:
+            raise ValueError("request-local failure reason is unsupported")
+        with self._connection(transaction=True) as connection:
+            row = connection.execute(
+                """SELECT execution.status, execution.workload_kind,
+                          admission.decision,
+                          (SELECT count(*) FROM execution_attempts AS attempts
+                           WHERE attempts.job_id = execution.job_id) AS attempt_count
+                   FROM execution_jobs AS execution
+                   LEFT JOIN execution_admissions AS admission
+                     ON admission.job_id = execution.job_id
+                   WHERE execution.job_id = ?""",
+                (job_id,),
+            ).fetchone()
+            if (
+                row is None
+                or row["status"] != "queued"
+                or row["workload_kind"] != "inference"
+                or row["decision"] != "queued"
+                or int(row["attempt_count"]) != 0
+            ):
+                return False
+            failure_message = f"request preflight failed: {reason_code}"
+            updated = connection.execute(
+                """UPDATE execution_jobs
+                   SET status = 'failed', retry_eligible = 0,
+                       failure_message = ?, updated_at = ?
+                   WHERE job_id = ? AND status = 'queued'""",
+                (failure_message, timestamp, job_id),
+            )
+            if updated.rowcount != 1:
+                return False
+            if not AdmissionPersistence.finish(
+                connection,
+                job_id,
+                decision="released",
+                reason=failure_message,
+                timestamp=timestamp,
+            ):
+                raise RuntimeError("request-local inference admission could not be released")
+            return True
+
     def peek_next_inference_request(
         self,
         *,
@@ -3647,6 +3801,46 @@ END"""
             if row is None:
                 raise RuntimeError("execution resource reservation row is missing")
             return row
+
+    def claimed_workload_kind(
+        self, resource: Mapping[str, object]
+    ) -> str | None:
+        """Return the workload recorded for the matching resource attempt."""
+        if resource.get("state") not in {"claimed", "quarantined"}:
+            return None
+        resource_state = resource.get("state")
+        job_id = resource.get("job_id")
+        attempt_id = resource.get("attempt_id")
+        owner_id = resource.get("owner_id")
+        claim_epoch = resource.get("claim_epoch")
+        if (
+            not isinstance(job_id, str)
+            or not isinstance(attempt_id, str)
+            or not isinstance(owner_id, str)
+            or isinstance(claim_epoch, bool)
+            or not isinstance(claim_epoch, int)
+        ):
+            return None
+        attempt_state_sql = (
+            ""
+            if resource_state == "quarantined"
+            else "AND attempts.status = 'running'"
+        )
+        with self._connection(read_transaction=True) as connection:
+            row = connection.execute(
+                f"""SELECT jobs.workload_kind FROM execution_jobs AS jobs
+                   JOIN execution_attempts AS attempts
+                     ON attempts.job_id = jobs.job_id
+                    AND attempts.attempt_id = jobs.current_attempt_id
+                   WHERE jobs.job_id = ? AND attempts.attempt_id = ?
+                     {attempt_state_sql} AND attempts.owner_id = ?
+                     AND attempts.claim_epoch = ?""",
+                (job_id, attempt_id, owner_id, claim_epoch),
+            ).fetchone()
+        if row is None:
+            return None
+        workload_kind = str(row["workload_kind"])
+        return workload_kind if workload_kind in {"generation", "inference"} else None
 
     def inspect_admission(self, job_id: str) -> AdmissionInspection | None:
         """Read admission and its owned reservation from one transaction."""
@@ -6620,12 +6814,33 @@ resource.reason AS resource_reason
         """Return evidence from the newest request matching this runtime identity."""
         if not isinstance(adapter_id, str) or not adapter_id:
             raise ValueError("adapter_id must be a non-empty string")
-        if not isinstance(identity, dict) or set(identity) != {
+        legacy_identity_keys = {
             "kind",
             "candidate_sha256",
             "configuration_sha256",
-        }:
+        }
+        contract_identity_keys = legacy_identity_keys | {
+            "response_contract_id",
+            "response_contract_identity_sha256",
+        }
+        if not isinstance(identity, dict) or set(identity) not in (
+            legacy_identity_keys,
+            contract_identity_keys,
+        ):
             raise ValueError("calibration identity is malformed")
+        if set(identity) == contract_identity_keys and (
+            identity.get("kind") != "vision"
+            or identity.get("response_contract_id") != "character-analysis/v1"
+        ):
+            raise ValueError("calibration response contract identity is unsupported")
+        for name in ("candidate_sha256", "configuration_sha256"):
+            digest = identity.get(name)
+            if not _is_sha256_digest(digest):
+                raise ValueError("calibration identity is malformed")
+        if "response_contract_identity_sha256" in identity and not _is_sha256_digest(
+            identity["response_contract_identity_sha256"]
+        ):
+            raise ValueError("calibration response contract digest is malformed")
         selected_job_id: str | None = None
         selected_rows: list[sqlite3.Row] = []
         with self._connection() as connection:
@@ -6679,6 +6894,20 @@ resource.reason AS resource_reason
                 ) from error
             if marker != identity:
                 continue
+            if "response_contract_id" in identity:
+                response_contract = request.get("response_contract")
+                if (
+                    not isinstance(response_contract, Mapping)
+                    or response_contract.get("contract_id")
+                    != identity["response_contract_id"]
+                    or hashlib.sha256(
+                        backend_canonical_json(response_contract).encode("utf-8")
+                    ).hexdigest()
+                    != identity["response_contract_identity_sha256"]
+                ):
+                    raise BackendEvidenceError(
+                        "stored calibration response contract does not match its identity"
+                    )
             if selected_job_id is None:
                 selected_job_id = row_job_id
             selected_rows.append(row)
@@ -6734,6 +6963,15 @@ resource.reason AS resource_reason
             or observation.get("stream_state_unknown") is not False
         ):
             raise BackendEvidenceError("stored calibration evidence does not match its attempt")
+        if "response_contract_id" in identity and (
+            evidence.get("response_contract_id")
+            != identity["response_contract_id"]
+            or evidence.get("response_contract_identity_sha256")
+            != identity["response_contract_identity_sha256"]
+        ):
+            raise BackendEvidenceError(
+                "stored calibration evidence does not match its response contract"
+            )
         resource = observation.get("darwin_process_resource")
         if not isinstance(resource, dict) or resource.get("status") != "complete":
             return None
@@ -6764,6 +7002,186 @@ resource.reason AS resource_reason
             self.get_inference_provenance(job_id)
         )
         return result if isinstance(result, dict) else {"job_id": job_id}
+
+    def get_character_analysis_request(
+        self, job_id: str
+    ) -> dict[str, object] | None:
+        """Return the private identity for one durable analysis request."""
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT requests.request_json, jobs.status, jobs.max_attempts
+                   FROM inference_requests AS requests
+                   JOIN execution_jobs AS jobs ON jobs.job_id = requests.job_id
+                   WHERE requests.job_id = ? AND jobs.workload_kind = 'inference'""",
+                (job_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            request = json.loads(str(row["request_json"]))
+        except (TypeError, ValueError, json.JSONDecodeError) as error:
+            raise BackendEvidenceError(
+                "stored character analysis request is malformed"
+            ) from error
+        if not isinstance(request, Mapping) or ANALYSIS_MARKER_KEY not in request:
+            return None
+        try:
+            marker = validate_character_analysis_marker(request[ANALYSIS_MARKER_KEY])
+        except (TypeError, ValueError) as error:
+            raise BackendEvidenceError(
+                "stored character analysis identity is malformed"
+            ) from error
+        if int(row["max_attempts"]) != 1:
+            raise BackendEvidenceError(
+                "stored character analysis request has an invalid attempt budget"
+            )
+        return {
+            "job_id": job_id,
+            "status": str(row["status"]),
+            "max_attempts": int(row["max_attempts"]),
+            "marker": marker,
+            "request": request,
+        }
+
+    def list_character_analysis_requests(
+        self, start_key_sha256: str
+    ) -> list[dict[str, object]]:
+        """Find requests bound to one analysis start key without a new table."""
+        prefix = analysis_idempotency_prefix(start_key_sha256)
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT requests.job_id, requests.idempotency_key,
+                          requests.request_json, jobs.status, jobs.max_attempts
+                   FROM inference_requests AS requests
+                   JOIN execution_jobs AS jobs ON jobs.job_id = requests.job_id
+                   WHERE requests.idempotency_key LIKE ?
+                     AND jobs.workload_kind = 'inference'
+                   ORDER BY requests.idempotency_key""",
+                (f"{prefix}%",),
+            ).fetchall()
+        records: list[dict[str, object]] = []
+        for row in rows:
+            try:
+                request = json.loads(str(row["request_json"]))
+            except (TypeError, ValueError, json.JSONDecodeError) as error:
+                raise BackendEvidenceError(
+                    "stored character analysis request is malformed"
+                ) from error
+            if not isinstance(request, Mapping):
+                raise BackendEvidenceError(
+                    "stored character analysis request is malformed"
+                )
+            try:
+                marker = validate_character_analysis_marker(
+                    request.get(ANALYSIS_MARKER_KEY)
+                )
+            except (TypeError, ValueError) as error:
+                raise BackendEvidenceError(
+                    "stored character analysis identity is malformed"
+                ) from error
+            if (
+                marker["start_key_sha256"] != start_key_sha256
+                or int(row["max_attempts"]) != 1
+                or str(row["idempotency_key"])
+                != analysis_reference_idempotency_key(
+                    start_key_sha256,
+                    str(marker["submitted_reference_id"]),
+                )
+            ):
+                raise BackendEvidenceError(
+                    "stored character analysis request identity is inconsistent"
+                )
+            records.append(
+                {
+                    "job_id": str(row["job_id"]),
+                    "status": str(row["status"]),
+                    "max_attempts": int(row["max_attempts"]),
+                    "marker": marker,
+                    "request": request,
+                }
+            )
+        return records
+
+    def list_character_analysis_session_requests(
+        self, session_id: str, project_id: str
+    ) -> list[dict[str, object]]:
+        """Recover analysis results from durable inference requests in one session."""
+        if (
+            not isinstance(session_id, str)
+            or not session_id
+            or not isinstance(project_id, str)
+            or not project_id
+        ):
+            raise ValueError("character analysis session identity is invalid")
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT requests.job_id, requests.request_json,
+                          jobs.status, jobs.max_attempts, jobs.created_at,
+                          attempts.status AS attempt_status,
+                          attempts.termination_proven,
+                          resource.state AS resource_state,
+                          resource.job_id AS resource_job_id
+                   FROM inference_requests AS requests
+                   JOIN execution_jobs AS jobs ON jobs.job_id = requests.job_id
+                   LEFT JOIN execution_attempts AS attempts
+                     ON attempts.attempt_id = jobs.current_attempt_id
+                   LEFT JOIN execution_resource AS resource ON resource.id = 1
+                   WHERE jobs.workload_kind = 'inference'
+                     AND json_extract(requests.request_json,
+                         '$._character_analysis.session_id') = ?
+                     AND json_extract(requests.request_json,
+                         '$._character_analysis.project_id') = ?
+                   ORDER BY jobs.created_at, requests.job_id""",
+                (session_id, project_id),
+            ).fetchall()
+        records: list[dict[str, object]] = []
+        for row in rows:
+            try:
+                request = json.loads(str(row["request_json"]))
+                marker = validate_character_analysis_marker(
+                    request.get(ANALYSIS_MARKER_KEY)
+                    if isinstance(request, Mapping)
+                    else None
+                )
+            except (TypeError, ValueError, json.JSONDecodeError) as error:
+                raise BackendEvidenceError(
+                    "stored character analysis identity is malformed"
+                ) from error
+            if (
+                marker["session_id"] != session_id
+                or marker["project_id"] != project_id
+                or int(row["max_attempts"]) != 1
+            ):
+                raise BackendEvidenceError(
+                    "stored character analysis session identity is inconsistent"
+                )
+            records.append(
+                {
+                    "job_id": str(row["job_id"]),
+                    "status": str(row["status"]),
+                    "max_attempts": int(row["max_attempts"]),
+                    "created_at": str(row["created_at"]),
+                    "attempt_status": (
+                        None
+                        if row["attempt_status"] is None
+                        else str(row["attempt_status"])
+                    ),
+                    "termination_proven": bool(row["termination_proven"]),
+                    "resource_state": (
+                        None
+                        if row["resource_state"] is None
+                        else str(row["resource_state"])
+                    ),
+                    "resource_job_id": (
+                        None
+                        if row["resource_job_id"] is None
+                        else str(row["resource_job_id"])
+                    ),
+                    "marker": marker,
+                    "request": request,
+                }
+            )
+        return records
 
     def get_inference_provenance(self, job_id: str) -> dict[str, object]:
         """Return internal inference provenance, including validated response values."""

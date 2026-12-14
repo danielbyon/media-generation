@@ -27,7 +27,7 @@ from media_generation.admission import (
     parse_workload_demand,
 )
 from media_generation.admission_store import PendingAdmission
-from media_generation.inference import InferenceKind
+from media_generation.inference import CHARACTER_ANALYSIS_CONTRACT_ID, InferenceKind
 from media_generation.inference_service import InferenceService
 from media_generation.llama_cpp import (
     LlamaCppComponent,
@@ -36,22 +36,25 @@ from media_generation.llama_cpp import (
     prepare_invocation,
     private_workspace,
 )
-from media_generation.privacy import PrivacyComplianceResult
-from media_generation.service import GenerationService
+from media_generation.privacy import PrivacyComplianceResult, PrivacyComplianceStatus
+from media_generation.service import ExecutionClaimControl, GenerationService
 from media_generation.store import SQLiteStore
 from test_llama_cpp import _qualification
 from test_resource_admission import GIB, inventory_report, workload_demand
 
 
 def _demand(
-    kind: InferenceKind, *, system_ram_bytes: int = 64 * GIB
+    kind: InferenceKind,
+    *,
+    system_ram_bytes: int = 64 * GIB,
+    context_tokens: int = 4096,
 ):
     payload = workload_demand(
         kind=kind.value,
         system_ram_bytes=system_ram_bytes,
         accelerator_memory_bytes=0,
     )
-    payload["context"] = {"status": "known", "tokens": 4096}
+    payload["context"] = {"status": "known", "tokens": context_tokens}
     return parse_workload_demand(payload)
 
 
@@ -128,6 +131,8 @@ def _service(
     responses: list[dict[str, object]],
     *,
     image_path: Path | None = None,
+    contract_id: str | None = None,
+    qwen_vision: bool = False,
     raw_stdout_by_index: dict[int, bytes] | None = None,
     delay_seconds: float = 0.0,
     started_marker: Path | None = None,
@@ -166,14 +171,26 @@ def _service(
             sha256=hashlib.sha256(projector.read_bytes()).hexdigest(),
         ),
         max_tokens=64,
+        **(
+            {
+                "context_tokens": 8192,
+                "image_min_tokens": 1024,
+                "image_max_tokens": 4096,
+                "coordinate_convention": "processed-image-pixels",
+            }
+            if qwen_vision
+            else {}
+        ),
         hardware_fingerprint_sha256=profile.environment_fingerprint.removeprefix(
             "sha256:"
         ),
     )
-    request = LlamaCppRequest(kind, prompt, image_path)
+    request = LlamaCppRequest(kind, prompt, image_path, contract_id=contract_id)
     with private_workspace(root) as workspace:
         prepared = prepare_invocation(configuration, request, workspace=workspace)
-        qualification = _qualification(configuration, prepared)
+        qualification = _qualification(
+            configuration, prepared, contract_id=contract_id
+        )
     candidate_path = root / "candidate.json"
     candidate_path.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(
@@ -192,7 +209,9 @@ def _service(
         "_candidate_matches_configuration",
         lambda self, *_: True,
     )
-    demand = _demand(kind)
+    demand = _demand(
+        kind, context_tokens=8192 if qwen_vision else 4096
+    )
     service = InferenceService(
         database_path=root / "inference.sqlite3",
         output_directory=root / "private-output",
@@ -505,6 +524,14 @@ def test_claim_rejects_admission_different_from_worker_preflight(
         "job_id": queued["job_id"],
         "status": "preflight_blocked",
         "reason": "admission_evidence_mismatch",
+        "jobs": [
+            {
+                "job_id": queued["job_id"],
+                "status": "preflight_blocked",
+                "reason": "admission_evidence_mismatch",
+                "failure_scope": "authority",
+            }
+        ],
     }
     assert not counter_file.exists()
     with service._store._connection() as connection:
@@ -776,8 +803,8 @@ def test_deadline_expiring_during_preflight_prevents_claim_and_spawn(
     service._preflight = expire_after_preflight
     report = service.work(job_id=str(queued["job_id"]))
 
-    assert report["status"] == "preflight_blocked"
-    assert report["reason"] == "request_deadline_expired"
+    assert report["status"] == "request_failed"
+    assert report["jobs"][0]["reason"] == "request_deadline_expired"
     assert not started_marker.exists()
     assert not counter_file.exists()
     provenance = service.provenance(str(queued["job_id"]))
@@ -791,6 +818,7 @@ def test_timeout_after_launch_releases_only_after_confirmed_termination(
 ) -> None:
     root = tmp_path / "timeout"
     root.mkdir()
+    started_marker = root / "started"
     service, request, counter_file = _service(
         root,
         monkeypatch,
@@ -798,14 +826,25 @@ def test_timeout_after_launch_releases_only_after_confirmed_termination(
         "A short source.",
         [{"status": "ok", "answer": "short", "evidence_spans": ["short"]}],
         delay_seconds=5.0,
+        started_marker=started_marker,
     )
-    queued = service.enqueue("timeout-after-launch", request, deadline_seconds=0.1)
+    queued = service.enqueue("timeout-after-launch", request, deadline_seconds=30.0)
+    before_launch = inference_service_module._utc_now()
+
+    def expire_after_runtime_start():
+        if started_marker.exists():
+            return before_launch + timedelta(seconds=31)
+        return before_launch
+
+    monkeypatch.setattr(inference_service_module, "_utc_now", expire_after_runtime_start)
 
     report = service.work(job_id=str(queued["job_id"]))
 
+    assert started_marker.is_file()
     assert counter_file.read_text(encoding="utf-8") == "1"
     assert report["status"] == "complete"
     provenance = service.provenance(str(queued["job_id"]))
+    assert provenance["attempts"][0]["result"]["outcome"] == "timeout"
     assert provenance["attempts"][0]["termination_proven"] is True
     assert provenance["execution"]["resource_state"] == "available"
 
@@ -856,6 +895,74 @@ def test_cancellation_releases_after_supervisor_confirms_group_termination(
     assert provenance["execution"]["resource_state"] == "available"
 
 
+def test_inference_claim_cancellation_uses_attempt_identity_and_settles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image_path = tmp_path / "cancellation-reference.png"
+    with Image.new("RGB", (4, 3), color="blue") as image:
+        image.save(image_path, format="PNG")
+    started_marker = tmp_path / "runtime-started"
+    response = {
+        "status": "ok",
+        "traits": [
+            {
+                "key": "Eye color",
+                "value": "amber",
+                "observation": "Warm amber pixels are visible near the pupil.",
+                "uncertainty_note": "Lighting may shift the apparent shade.",
+            }
+        ],
+    }
+    service, request, counter_file = _service(
+        tmp_path,
+        monkeypatch,
+        InferenceKind.VISION,
+        "Describe visible character traits in this reference image.",
+        [response],
+        image_path=image_path,
+        contract_id=CHARACTER_ANALYSIS_CONTRACT_ID,
+        delay_seconds=3.0,
+        started_marker=started_marker,
+    )
+    queued = service.enqueue("inference-claim-cancellation", request)
+    job_id = str(queued["job_id"])
+    claim_control = ExecutionClaimControl()
+    results: list[dict[str, object]] = []
+    worker = threading.Thread(
+        target=lambda: results.append(
+            service.work(job_id=job_id, claim_control=claim_control)
+        )
+    )
+    worker.start()
+
+    try:
+        deadline = time.monotonic() + 2.0
+        while not started_marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert started_marker.exists()
+        settled, claim = claim_control.stop_claims(timeout=1.0)
+        assert settled is True
+        assert claim is not None
+
+        canceled = service.cancel_claim(claim)
+
+        assert canceled == {"job_id": job_id, "outcome": "requested"}
+        worker.join(timeout=5.0)
+    finally:
+        if worker.is_alive():
+            worker.join(timeout=5.0)
+
+    assert not worker.is_alive()
+    assert claim_control.has_unsettled_claim is False
+    assert results[0]["status"] == "complete"
+    provenance = service.provenance(job_id)
+    assert provenance["status"] == "canceled"
+    assert provenance["attempts"][0]["termination_proven"] is True
+    assert counter_file.read_text(encoding="utf-8") == "1"
+    assert service._store.resource_snapshot()["state"] == "available"
+
+
 def test_recover_fails_interrupted_inference_after_proven_termination(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -894,6 +1001,57 @@ def test_recover_fails_interrupted_inference_after_proven_termination(
     assert provenance["attempts"][0]["termination_proven"] is True
     assert provenance["attempts"][0]["result"]["outcome"] == "runtime_failure"
     assert counter_file.read_text(encoding="utf-8") == "1"
+
+
+def test_recovery_preserves_claimed_resource_when_attempt_identity_changes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, _, _ = _service(
+        tmp_path,
+        monkeypatch,
+        InferenceKind.TEXT,
+        "A short source.",
+        [{"status": "ok", "answer": "short", "evidence_spans": ["short"]}],
+    )
+
+    class ResourceLock:
+        def __enter__(self):
+            return True
+
+        def __exit__(self, *_args):
+            return False
+
+    class MismatchedAttemptStore:
+        def resource_lock(self):
+            return ResourceLock()
+
+        def resource_snapshot(self):
+            return {
+                "state": "claimed",
+                "job_id": "job-1",
+                "attempt_id": "attempt-old",
+            }
+
+        def claimed_workload_kind(self, _resource):
+            return "inference"
+
+        def current_attempt(self, _job_id):
+            return {
+                "attempt_id": "attempt-new",
+                "status": "running",
+                "owner_id": "owner-1",
+            }
+
+    service._store = MismatchedAttemptStore()  # type: ignore[assignment]
+
+    result = service.recover(expected_workload_kind="inference")
+
+    assert result == {
+        "status": "attention_required",
+        "resource_state": "claimed",
+        "reason": "claimed_attempt_identity_mismatch",
+    }
 
 
 def test_recover_quarantines_interrupted_inference_without_termination_proof(
@@ -1201,6 +1359,64 @@ def test_reenqueuing_inference_keeps_original_deadline_and_digest(
     assert not counter_file.exists()
 
 
+@pytest.mark.parametrize(
+    ("failure_scope", "expected_status"),
+    [("request", "request_failed"), ("authority", "preflight_blocked")],
+)
+def test_preflight_failure_scope_controls_persistence_and_worker_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_scope: str,
+    expected_status: str,
+) -> None:
+    root = tmp_path / f"preflight-{failure_scope}"
+    root.mkdir()
+    image_path = root / "reference.png"
+    with Image.new("RGB", (4, 3), "blue") as image:
+        image.save(image_path, format="PNG")
+    service, request, counter_file = _service(
+        root,
+        monkeypatch,
+        InferenceKind.VISION,
+        "Describe the visible image.",
+        [{"status": "ok", "observations": []}],
+        image_path=image_path,
+    )
+    queued = service.enqueue("preflight-scope", request)
+    assert queued["status"] == "queued"
+
+    monkeypatch.setattr(
+        service,
+        "_run_job",
+        lambda *_args, **_kwargs: {
+            "job_id": queued["job_id"],
+            "status": "preflight_blocked",
+            "reason": "request_image_changed",
+            "failure_scope": failure_scope,
+        },
+    )
+
+    result = service.work()
+
+    assert result["status"] == expected_status
+    provenance = service._store.get_inference_provenance(queued["job_id"])
+    if failure_scope == "request":
+        assert result["jobs"] == [
+            {
+                "job_id": queued["job_id"],
+                "status": "failed",
+                "reason": "request_image_changed",
+            }
+        ]
+        assert provenance["status"] == "failed"
+        assert provenance["admission"]["decision"] == "released"
+    else:
+        assert provenance["status"] == "queued"
+        assert provenance["admission"]["decision"] == "queued"
+    assert provenance["attempts"] == []
+    assert not counter_file.exists()
+
+
 def test_expired_queued_inference_releases_admission_without_attempt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1223,18 +1439,7 @@ def test_expired_queued_inference_releases_admission_without_attempt(
 
     report = service.work()
 
-    assert report == {
-        "status": "preflight_blocked",
-        "job_id": queued["job_id"],
-        "reason": "inference deadline expired before dispatch",
-        "jobs": [
-            {
-                "job_id": queued["job_id"],
-                "status": "preflight_blocked",
-                "reason": "inference deadline expired before dispatch",
-            }
-        ],
-    }
+    assert report == {"status": "idle", "jobs": []}
     provenance = service._store.get_inference_provenance(queued["job_id"])
     assert provenance["status"] == "failed"
     assert provenance["admission"]["decision"] == "released"
@@ -1278,3 +1483,279 @@ def test_reenqueuing_inference_reports_persisted_admission_decision(
     assert repeated["job_id"] == first["job_id"]
     assert repeated["created"] is False
     assert repeated["status"] == "queued"
+
+
+def test_fresh_character_analysis_runs_and_aggregates_multiple_references(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    references: list[dict[str, object]] = []
+    for artifact_id, color in (("reference-a", "blue"), ("reference-b", "gold")):
+        image_path = tmp_path / f"{artifact_id}.png"
+        with Image.new("RGB", (4, 3), color=color) as image:
+            image.save(image_path, format="PNG")
+        image_path = image_path.resolve()
+        references.append(
+            {
+                "artifact_id": artifact_id,
+                "content_sha256": hashlib.sha256(image_path.read_bytes()).hexdigest(),
+                "image_path": image_path,
+            }
+        )
+
+    response_a = {
+        "status": "ok",
+        "traits": [
+            {
+                "key": "Eye color",
+                "value": "amber",
+                "observation": "Warm amber pixels are visible near the pupil.",
+                "uncertainty_note": "Lighting may shift the apparent shade.",
+            }
+        ],
+    }
+    response_b = {
+        "status": "ok",
+        "traits": [
+            {
+                "key": "Eye color",
+                "value": "hazel",
+                "observation": "A hazel ring is visible around the pupil.",
+                "uncertainty_note": "Resolution limits the color detail.",
+            }
+        ],
+    }
+    service, _, counter_file = _service(
+        tmp_path,
+        monkeypatch,
+        InferenceKind.VISION,
+        "Describe visible character traits in this reference image.",
+        [response_a, response_b],
+        image_path=Path(references[0]["image_path"]),
+        contract_id=CHARACTER_ANALYSIS_CONTRACT_ID,
+    )
+
+    assert service._store.list_character_analysis_session_requests(
+        "fresh-session", "fresh-project"
+    ) == []
+    started = service.start_character_analysis(
+        "fresh-multi-reference-operation",
+        session_id="fresh-session",
+        project_id="fresh-project",
+        character_id=None,
+        expected_current_revision_id=None,
+        references=references,
+    )
+    assert started["status"] == "queued"
+    assert len(started["new_job_ids"]) == 2
+    stored = service._store.list_character_analysis_session_requests(
+        "fresh-session", "fresh-project"
+    )
+    assert len(stored) == 2
+    assert all(record["max_attempts"] == 1 for record in stored)
+
+    worked = service.work(limit=2)
+
+    assert worked["status"] == "complete"
+    assert counter_file.read_text(encoding="utf-8") == "2"
+    assert all(len(service.provenance(str(record["job_id"]))["attempts"]) == 1 for record in stored)
+    context = service.character_analysis_context(
+        Path(references[0]["image_path"]), str(references[0]["content_sha256"])
+    )
+    session = service.character_analysis_session(
+        "fresh-session",
+        "fresh-project",
+        str(context["configuration_sha256"]),
+        operation_key="fresh-multi-reference-operation",
+        current_references={
+            str(item["artifact_id"]): str(item["content_sha256"])
+            for item in references
+        },
+    )
+
+    assert session["status"] == "complete"
+    assert [item["status"] for item in session["references"]] == [
+        "succeeded",
+        "succeeded",
+    ]
+    assert len(session["suggestions"]) == 1
+    suggestion = session["suggestions"][0]
+    assert suggestion["conflict"] is True
+    assert [item["value"] for item in suggestion["alternatives"]] == [
+        "amber",
+        "hazel",
+    ]
+    observation_ids = {
+        observation["reference_id"]
+        for alternative in suggestion["alternatives"]
+        for observation in alternative["observations"]
+    }
+    assert observation_ids == {"reference-a", "reference-b"}
+
+    evaluate_privacy = service._privacy_result
+    monkeypatch.setattr(
+        service,
+        "_privacy_result",
+        lambda prepared: replace(
+            evaluate_privacy(prepared), status=PrivacyComplianceStatus.FAIL
+        ),
+    )
+    blocked_context = service.character_analysis_context(
+        Path(references[0]["image_path"]), str(references[0]["content_sha256"])
+    )
+    assert blocked_context["admission_ready"] is False
+
+
+def test_character_analysis_requires_its_own_response_contract_qualification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image_path = tmp_path / "legacy-vision-reference.png"
+    with Image.new("RGB", (4, 3), color="blue") as image:
+        image.save(image_path, format="PNG")
+    digest = hashlib.sha256(image_path.read_bytes()).hexdigest()
+    service, _, _ = _service(
+        tmp_path,
+        monkeypatch,
+        InferenceKind.VISION,
+        "Describe visible character traits in this reference image.",
+        [{"status": "ok", "traits": []}],
+        image_path=image_path,
+        contract_id=CHARACTER_ANALYSIS_CONTRACT_ID,
+        qwen_vision=True,
+    )
+    legacy_request = LlamaCppRequest(
+        InferenceKind.VISION,
+        "Describe visible character traits in this reference image.",
+        image_path,
+    )
+    with private_workspace(service.output_directory) as workspace:
+        legacy_prepared = prepare_invocation(
+            service.configuration, legacy_request, workspace=workspace
+        )
+    service.runtime_qualifications[InferenceKind.VISION] = _qualification(
+        service.configuration, legacy_prepared
+    )
+
+    with pytest.raises(
+        inference_service_module._PreflightBlocked,
+        match="runtime_qualification_mismatch",
+    ):
+        service.character_analysis_context(image_path, digest)
+
+    character_request = LlamaCppRequest(
+        InferenceKind.VISION,
+        "Describe visible character traits in this reference image.",
+        image_path,
+        contract_id=CHARACTER_ANALYSIS_CONTRACT_ID,
+    )
+    with private_workspace(service.output_directory) as workspace:
+        character_prepared = prepare_invocation(
+            service.configuration, character_request, workspace=workspace
+        )
+    service.runtime_qualifications[InferenceKind.VISION] = _qualification(
+        service.configuration,
+        character_prepared,
+        contract_id=CHARACTER_ANALYSIS_CONTRACT_ID,
+    )
+    assert service.character_analysis_context(image_path, digest)["admission_ready"]
+
+
+def test_queued_character_analysis_blocks_when_configuration_changes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image_path = tmp_path / "configuration-drift-reference.png"
+    with Image.new("RGB", (4, 3), color="gold") as image:
+        image.save(image_path, format="PNG")
+    digest = hashlib.sha256(image_path.read_bytes()).hexdigest()
+    service, _, counter_file = _service(
+        tmp_path,
+        monkeypatch,
+        InferenceKind.VISION,
+        "Describe visible character traits in this reference image.",
+        [{"status": "ok", "traits": []}],
+        image_path=image_path,
+        contract_id=CHARACTER_ANALYSIS_CONTRACT_ID,
+    )
+
+    started = service.start_character_analysis(
+        "configuration-drift-operation",
+        session_id="configuration-drift-session",
+        project_id="configuration-drift-project",
+        character_id=None,
+        expected_current_revision_id=None,
+        references=[
+            {
+                "artifact_id": "configuration-drift-reference",
+                "content_sha256": digest,
+                "image_path": image_path.resolve(),
+            }
+        ],
+    )
+    assert started["status"] == "queued"
+    job_id = str(started["new_job_ids"][0])
+    service.configuration = replace(
+        service.configuration, max_tokens=service.configuration.max_tokens + 1
+    )
+
+    result = service.work(job_id=job_id)
+
+    assert result["status"] == "request_failed"
+    assert result["jobs"][0]["reason"] == "character_analysis_configuration_changed"
+    assert service._store.get_inference_provenance(job_id)["status"] == "failed"
+    assert not counter_file.exists()
+    assert service._store.resource_snapshot()["state"] == "available"
+
+
+def test_invalid_character_analysis_output_uses_one_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image_path = tmp_path / "invalid-reference.png"
+    with Image.new("RGB", (4, 3), color="blue") as image:
+        image.save(image_path, format="PNG")
+    digest = hashlib.sha256(image_path.read_bytes()).hexdigest()
+    invalid_response = {
+        "status": "ok",
+        "traits": [
+            {
+                "key": "Eye color",
+                "value": "amber",
+                "observation": "",
+                "uncertainty_note": "",
+            }
+        ],
+    }
+    service, _, counter_file = _service(
+        tmp_path,
+        monkeypatch,
+        InferenceKind.VISION,
+        "Describe visible character traits in this reference image.",
+        [invalid_response],
+        image_path=image_path,
+        contract_id=CHARACTER_ANALYSIS_CONTRACT_ID,
+    )
+    started = service.start_character_analysis(
+        "invalid-character-analysis-operation",
+        session_id="invalid-session",
+        project_id="invalid-project",
+        character_id=None,
+        expected_current_revision_id=None,
+        references=[
+            {
+                "artifact_id": "invalid-reference",
+                "content_sha256": digest,
+                "image_path": image_path,
+            }
+        ],
+    )
+    assert started["status"] == "queued"
+    job_id = str(started["job_ids"][0])
+
+    service.work(job_id=job_id)
+
+    provenance = service.provenance(job_id)
+    assert len(provenance["attempts"]) == 1
+    assert provenance["attempts"][0]["result"]["outcome"] == "invalid_output"
+    assert counter_file.read_text(encoding="utf-8") == "1"

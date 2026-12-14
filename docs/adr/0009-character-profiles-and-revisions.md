@@ -21,6 +21,34 @@ membership, digest, and expected head before committing. Cross-Project image
 access requires membership in the requested revision and verification through
 the original publication Project.
 
+## Character analysis
+
+Character analysis uses a separate, versioned VISION response contract. It
+returns structured trait suggestions with an observation, uncertainty, and
+reference provenance for each supported value. Existing TEXT and default
+VISION contracts keep their current schemas and qualification identities.
+Production uses the `character-analysis-prompt/v2` template. Qualification binds
+the contract's schema, template version, and validator identity so a changed
+prompt cannot reuse incompatible response-stream evidence.
+
+The analysis reference set is separate from the ordered references saved on a
+CharacterRevision. Each explicit start operation binds its complete reference
+intent, Character revision, content digests, and applicable configuration. A
+later start in the same analysis session may add or replace that intent.
+Reused results are eligible only while their reference content and
+configuration still match. Aggregation keeps reference-specific provenance and
+handles conflicts deterministically; it does not choose a conflicting value
+for the creator.
+
+Only an explicit creator action applies suggestions to a new immutable
+CharacterRevision. Failed references contribute no observations. The creator
+may accept available suggestions or discard the analysis, while retaining
+valid saved references and the option to save attributes manually.
+
+Character analysis uses the existing inference request records, admission
+checks, execution resource, and qualification mechanisms. It adds no database
+migration, separate analysis table, or persistent inference cache.
+
 Schema version 16 is current-schema-only. Startup rejects incompatible databases
 without changing them. An operator must explicitly select or provision a
 compatible database after deciding how to preserve older data. Preprocessing

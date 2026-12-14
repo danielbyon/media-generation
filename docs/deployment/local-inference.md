@@ -106,6 +106,23 @@ The text profile invokes `--ctx-size 4096`. Qwen vision invokes
 profiles retain the 512-token output cap; Qwen image-token arguments apply to
 vision requests.
 
+### Character analysis response contract
+
+Character analysis uses the VISION execution path with its own versioned
+response contract, `character-analysis/v1`. The contract returns structured
+trait suggestions, visible observations tied to their references, and explicit
+uncertainty. It is separate from the default VISION response contract. Existing
+TEXT and VISION requests retain their schemas and qualification identities.
+The application preserves each reference's provenance and leaves conflicting
+values for the creator to resolve before saving a new CharacterRevision.
+
+The current character-analysis prompt template is
+`character-analysis-prompt/v2`. Qualification binds the full
+`character-analysis/v1` response-contract identity, including its schema digest,
+template version, validator, and validator package version. Restoration requires
+an exact identity match. A qualification with no contract identity continues
+to apply only to the existing TEXT or default VISION contract.
+
 Mac admission uses one physical unified-memory pool. T02 records installed
 memory as `system_ram` and marks Metal's `unified_memory` pool as a shared
 alias. The profile applies one 8 GiB configurable reserve, and each workload

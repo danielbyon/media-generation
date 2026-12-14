@@ -38,7 +38,7 @@ try {
   command(python, ["-I", "-m", "pip", "wheel", projectRoot, "--no-deps", "--wheel-dir", wheelRoot]);
   const wheels = readdirSync(wheelRoot).filter((name) => name.endsWith(".whl"));
   if (wheels.length !== 1) throw new Error("expected exactly one built wheel");
-  command(python, ["-I", "-m", "pip", "install", "--no-deps", "--no-compile", "--target", installedRoot, join(wheelRoot, wheels[0])]);
+  command(python, ["-I", "-m", "pip", "install", "--no-compile", "--target", installedRoot, join(wheelRoot, wheels[0])]);
 
   const reservation = createServer();
   await new Promise((resolve, reject) => {

@@ -23,7 +23,11 @@ from media_generation.admission import (
     parse_workload_demand,
 )
 from media_generation.errors import BackendPreparationError
-from media_generation.inference import InferenceKind
+from media_generation.inference import (
+    CHARACTER_ANALYSIS_CONTRACT_ID,
+    InferenceKind,
+    response_contract,
+)
 from media_generation.llama_cpp import (
     LlamaCppComponent,
     LlamaCppConfiguration,
@@ -418,6 +422,8 @@ def _run_inference_enqueue_cli(
     request_document = {"kind": request.kind.value, "prompt": request.prompt}
     if request.image_path is not None:
         request_document["image_path"] = str(request.image_path)
+    if request.contract_id is not None:
+        request_document["contract_id"] = request.contract_id
     request_file.write_text(json.dumps(request_document), encoding="utf-8")
 
     monkeypatch.setattr(
@@ -485,16 +491,23 @@ def _run_inference_enqueue_cli(
 
 
 @pytest.mark.parametrize(
-    ("kind", "qwen_vision"),
+    ("kind", "qwen_vision", "calibration_reply", "contract_id"),
     [
-        (InferenceKind.TEXT, False),
-        (InferenceKind.VISION, True),
-        (InferenceKind.VISION, False),
-    ],
-)
-@pytest.mark.parametrize(
-    "calibration_reply",
-    ["valid", "refusal", "invalid", "pending", "evidence_failure"],
+        (kind, qwen_vision, calibration_reply, None)
+        for kind, qwen_vision in (
+            (InferenceKind.TEXT, False),
+            (InferenceKind.VISION, True),
+            (InferenceKind.VISION, False),
+        )
+        for calibration_reply in (
+            "valid",
+            "refusal",
+            "invalid",
+            "pending",
+            "evidence_failure",
+        )
+    ]
+    + [(InferenceKind.VISION, False, "valid", CHARACTER_ANALYSIS_CONTRACT_ID)],
 )
 def test_calibration_transition_persists_restores_and_executes_with_shared_memory_alias(
     tmp_path: Path,
@@ -503,6 +516,7 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     kind: InferenceKind,
     qwen_vision: bool,
     calibration_reply: str,
+    contract_id: str | None,
 ) -> None:
     """Exercise calibration and ordinary dispatch through durable SQLite state."""
     if calibration_reply == "evidence_failure" and not qwen_vision:
@@ -553,9 +567,21 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             "Return the count for each item and include evidence_spans copied exactly "
             "from these sentences."
         )
-    request = LlamaCppRequest(kind, prompt, image_path)
-    expected_result = (
-        {
+    request = LlamaCppRequest(kind, prompt, image_path, contract_id=contract_id)
+    if contract_id == CHARACTER_ANALYSIS_CONTRACT_ID:
+        expected_result = {
+            "status": "ok",
+            "traits": [
+                {
+                    "key": "Eye color",
+                    "value": "amber",
+                    "observation": "Warm amber pixels are visible near the pupil.",
+                    "uncertainty_note": "Lighting may shift the apparent shade.",
+                }
+            ],
+        }
+    elif kind is InferenceKind.VISION:
+        expected_result = {
             "status": "ok",
             "observations": [
                 {
@@ -572,8 +598,8 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
                 },
             ],
         }
-        if kind is InferenceKind.VISION
-        else {
+    else:
+        expected_result = {
             "status": "ok",
             "answer": "7 brass keys; 3 maps.",
             "evidence_spans": [
@@ -581,7 +607,6 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
                 "The blue folder contains 3 maps.",
             ],
         }
-    )
     configuration = replace(
         _configuration(tmp_path / f"{kind.value}-runtime", profile),
         metal_device="MTL0",
@@ -622,6 +647,8 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             f"capture_dir = Path({str(raw_capture_directory)!r})",
             f"evidence_failure = {calibration_reply == 'evidence_failure'!r}",
             f"qwen_vision = {qwen_vision!r}",
+            f"character_analysis = {contract_id == CHARACTER_ANALYSIS_CONTRACT_ID!r}",
+            f"character_analysis_result = {expected_result!r}",
             "previous = int(counter.read_text()) if counter.exists() else 0",
             "counter.write_text(str(previous + 1))",
             f"modes = {list(response_modes)!r}",
@@ -631,6 +658,8 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             "    response = {'status': 'unexpected'}",
             "elif mode == 'refusal':",
             "    response = {'status': 'refused', 'reason': 'Controlled refusal.'}",
+            "elif character_analysis:",
+            "    response = character_analysis_result",
             "elif vision and qwen_vision:",
             "    response = {'status': 'ok', 'observations': [",
             "        {'label': 'red rectangle', 'normalized_box': [252, 126, 756, 378]},",
@@ -760,7 +789,9 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
 
     with private_workspace(tmp_path) as workspace:
         prepared = prepare_invocation(configuration, request, workspace=workspace)
-        full_qualification = _qualification(configuration, prepared)
+        full_qualification = _qualification(
+            configuration, prepared, contract_id=contract_id
+        )
     full_qualification = replace(
         full_qualification,
         build=replace(full_qualification.build, metal_enabled=True),
@@ -815,7 +846,9 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
         "valid_output"
     )
 
-    identity = service._calibration_identity(kind, prepared.configuration)
+    identity = service._calibration_identity(
+        kind, prepared.configuration, contract_id
+    )
     first_persisted = service._store.get_completed_inference_calibration(
         adapter_id=inference_service_module.LLAMA_CPP_ADAPTER_ID,
         identity=identity,
@@ -858,7 +891,7 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
             identity=identity,
         ) is None
         pending_qualification = service._runtime_qualification_for(
-            kind, first_persisted["configuration"]
+            kind, first_persisted["configuration"], contract_id
         )
         assert pending_qualification is not None
         assert pending_qualification.response_stream is None
@@ -936,7 +969,7 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
                 workload_demand={kind: demand},
             )
             unqualified = blocked_service._runtime_qualification_for(
-                kind, first_persisted["configuration"]
+                kind, first_persisted["configuration"], contract_id
             )
             assert unqualified is not None
             assert unqualified.response_stream is None
@@ -991,7 +1024,10 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     assert len(service.provenance(final_job_id)["attempts"]) == 1
 
     conflicting_request = LlamaCppRequest(
-        kind, request.prompt + " Keep each requested item separate.", image_path
+        kind,
+        request.prompt + " Keep each requested item separate.",
+        image_path,
+        contract_id=contract_id,
     )
     conflicting_challenge = service.calibration_challenge(
         conflicting_request, idempotency_key=final_key, deadline_seconds=45
@@ -1082,13 +1118,64 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
         with pytest.raises(
             _PreflightBlocked, match="calibration_evidence_identity_invalid"
         ):
-            restarted._runtime_qualification_for(kind, persisted["configuration"])
+            restarted._runtime_qualification_for(
+                kind, persisted["configuration"], contract_id
+            )
 
-    restored = restarted._runtime_qualification_for(kind, persisted["configuration"])
+    restored = restarted._runtime_qualification_for(
+        kind, persisted["configuration"], contract_id
+    )
     assert restored is not None
     assert restored.response_stream is not None
     assert restored.hardware is not None
     assert restored.resources is not None
+    if contract_id == CHARACTER_ANALYSIS_CONTRACT_ID:
+        assert restored.response_stream.contract_id == CHARACTER_ANALYSIS_CONTRACT_ID
+        assert restored.response_stream.response_contract_identity_sha256 == (
+            persisted["validation"]["calibration_evidence"][
+                "response_contract_identity_sha256"
+            ]
+        )
+        assert restored.response_stream.schema_sha256 == response_contract(
+            InferenceKind.VISION, CHARACTER_ANALYSIS_CONTRACT_ID
+        )["schema_sha256"]
+        legacy_identity = restarted._calibration_identity(
+            kind, persisted["configuration"]
+        )
+        assert restarted._store.get_completed_inference_calibration(
+            adapter_id=inference_service_module.LLAMA_CPP_ADAPTER_ID,
+            identity=legacy_identity,
+        ) is None
+        legacy_qualification = restarted._runtime_qualification_for(
+            kind, persisted["configuration"]
+        )
+        assert legacy_qualification is not None
+        assert legacy_qualification.response_stream is None
+
+        mismatched_contract_evidence = dict(
+            persisted["validation"]["calibration_evidence"]
+        )
+        mismatched_contract_evidence["response_contract_identity_sha256"] = "f" * 64
+        mismatched_contract_validation = dict(persisted["validation"])
+        mismatched_contract_validation[
+            "calibration_evidence"
+        ] = mismatched_contract_evidence
+        mismatched_contract_calibration = dict(persisted)
+        mismatched_contract_calibration[
+            "validation"
+        ] = mismatched_contract_validation
+        with monkeypatch.context() as contract_evidence_override:
+            contract_evidence_override.setattr(
+                restarted._store,
+                "get_completed_inference_calibration",
+                lambda **_kwargs: mismatched_contract_calibration,
+            )
+            with pytest.raises(
+                _PreflightBlocked, match="calibration_evidence_identity_invalid"
+            ):
+                restarted._runtime_qualification_for(
+                    kind, persisted["configuration"], contract_id
+                )
 
     missing_code, missing_candidate, _, missing_output = _run_inference_enqueue_cli(
         monkeypatch=monkeypatch,
@@ -1674,6 +1761,96 @@ def test_admission_accepts_matching_runtime_evidence_without_profile_override(
     assert profile.apex_evidence is False
 
 
+def test_character_analysis_admission_rejects_stale_prompt_qualification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile, demand = _admission(
+        InferenceKind.VISION, inventory_mode="local"
+    )
+    configuration = _configuration(tmp_path, profile)
+    image_path = tmp_path / "character-reference.png"
+    Image.new("RGB", (64, 48), color=(70, 90, 110)).save(
+        image_path, format="PNG"
+    )
+    request = LlamaCppRequest(
+        kind=InferenceKind.VISION,
+        prompt="Describe visible character traits in this reference image.",
+        image_path=image_path,
+        contract_id=CHARACTER_ANALYSIS_CONTRACT_ID,
+    )
+    with private_workspace(tmp_path) as workspace:
+        prepared = prepare_invocation(configuration, request, workspace=workspace)
+    monkeypatch.setattr(
+        "media_generation.inference._CHARACTER_ANALYSIS_TEMPLATE_VERSION",
+        "character-analysis-prompt/v1",
+    )
+    qualification = _qualification(
+        configuration, prepared, contract_id=CHARACTER_ANALYSIS_CONTRACT_ID
+    )
+    monkeypatch.setattr(
+        "media_generation.inference._CHARACTER_ANALYSIS_TEMPLATE_VERSION",
+        "character-analysis-prompt/v2",
+    )
+    service = InferenceService(
+        database_path=tmp_path / "stale-prompt-qualification.sqlite3",
+        output_directory=tmp_path / "stale-prompt-qualification-output",
+        configuration=configuration,
+        runtime_qualification={
+            InferenceKind.VISION: qualification
+        },
+        admission_profile=profile,
+        workload_demand={InferenceKind.VISION: demand},
+    )
+
+    admission = service._admission_for(
+        InferenceKind.VISION,
+        service._privacy_result(prepared),
+        configuration_mapping=prepared.configuration,
+        contract_id=CHARACTER_ANALYSIS_CONTRACT_ID,
+    )
+
+    assert admission.decision == "blocked"
+    assert admission.reason == "runtime_qualification_mismatch"
+
+
+def test_matching_character_analysis_prompt_qualification_is_reused(
+    tmp_path: Path,
+) -> None:
+    profile, demand = _admission(InferenceKind.VISION, inventory_mode="local")
+    configuration = _configuration(tmp_path, profile)
+    image_path = tmp_path / "character-reference.png"
+    Image.new("RGB", (64, 48), color=(70, 90, 110)).save(
+        image_path, format="PNG"
+    )
+    request = LlamaCppRequest(
+        kind=InferenceKind.VISION,
+        prompt="Describe visible character traits in this reference image.",
+        image_path=image_path,
+        contract_id=CHARACTER_ANALYSIS_CONTRACT_ID,
+    )
+    with private_workspace(tmp_path) as workspace:
+        prepared = prepare_invocation(configuration, request, workspace=workspace)
+    qualification = _qualification(
+        configuration, prepared, contract_id=CHARACTER_ANALYSIS_CONTRACT_ID
+    )
+    service = InferenceService(
+        database_path=tmp_path / "matching-prompt-qualification.sqlite3",
+        output_directory=tmp_path / "matching-prompt-qualification-output",
+        configuration=configuration,
+        runtime_qualification={InferenceKind.VISION: qualification},
+        admission_profile=profile,
+        workload_demand={InferenceKind.VISION: demand},
+    )
+
+    restored = service._runtime_qualification_for(
+        InferenceKind.VISION,
+        prepared.configuration,
+        CHARACTER_ANALYSIS_CONTRACT_ID,
+    )
+
+    assert restored is qualification
+
+
 def test_admission_rejects_missing_runtime_evidence(tmp_path: Path) -> None:
     profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
     service = InferenceService(
@@ -1732,6 +1909,7 @@ def test_admission_rejects_runtime_evidence_for_another_kind(
         response_stream=replace(
             qualification.response_stream,
             inference_kind=InferenceKind.VISION,
+            schema_sha256=response_contract(InferenceKind.VISION)["schema_sha256"],
         ),
     )
     service = InferenceService(

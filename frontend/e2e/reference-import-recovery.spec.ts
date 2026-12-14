@@ -45,9 +45,23 @@ test("recovers a committed import after response loss and reload, then starts a 
   expect(JSON.stringify(stored)).toContain(posts[0].operationId);
   expect(JSON.stringify(stored)).not.toContain("sha256");
   expect(JSON.stringify(stored)).not.toContain(process.env.E2E_OWNER_PASSWORD!);
-  expect(await page.evaluate(() => Object.entries(sessionStorage))).toEqual([
-    ["media-generation.selected-project-id", posts[0].projectId],
-  ]);
+  const sessionState = await page.evaluate(() => Object.fromEntries(Object.entries(sessionStorage)));
+  const analysisMarkerKey = `media-generation.character-analysis.active.${encodeURIComponent(posts[0].projectId)}`;
+  expect(Object.keys(sessionState)).toContain(analysisMarkerKey);
+  expect(Object.keys(sessionState)).toContain("media-generation.selected-project-id");
+  expect(Object.keys(sessionState)).not.toContain("media-generation.character-analysis.active");
+  expect(sessionState["media-generation.selected-project-id"]).toBe(posts[0].projectId);
+  const analysisMarker = JSON.parse(sessionState[analysisMarkerKey]);
+  expect(analysisMarker).toMatchObject({
+    project_id: posts[0].projectId,
+    character_id: null,
+    expected_current_revision_id: null,
+    last_start_operation_key: null,
+    pending_start: null,
+  });
+  expect(analysisMarker.session_id).toMatch(/^[0-9a-f-]{36}$/);
+  expect(JSON.stringify(sessionState)).not.toContain("sha256");
+  expect(JSON.stringify(sessionState)).not.toContain(process.env.E2E_OWNER_PASSWORD!);
 
   await page.reload();
   await expect(page.getByRole("button", { name: "Check status", exact: true })).toHaveCount(0);

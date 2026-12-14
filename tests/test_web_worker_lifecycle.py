@@ -3,9 +3,11 @@ from __future__ import annotations
 from threading import Event, Thread
 from types import SimpleNamespace
 from datetime import datetime, timezone
+import os
 import time
 
 import pytest
+from fastapi.testclient import TestClient
 import media_generation.web as web
 from media_generation.admission import (
     build_admission_profile,
@@ -20,9 +22,12 @@ from media_generation.privacy import (
     PrivacyCompliancePolicy,
     PrivacyProfile,
 )
+from media_generation.inference_service import InferenceService
 from media_generation.service import ExecutionClaimControl, GenerationService
+from media_generation.store import InferenceExecutionClaim, SQLiteStore
+from media_generation.web_auth import OwnerAuthenticator
 from test_resource_admission import GIB, inventory_report, workload_demand
-from test_web_api import _client
+from test_web_api import ORIGIN, PASSWORD, _client, _protected_qualification_paths
 
 
 def _admission_profile(headroom_bytes: int):
@@ -48,6 +53,225 @@ def _queue_generation(service: GenerationService, key: str):
         GenerationRequest("A small test image", seed=1, width=8, height=8),
         workload_demand=_demand(),
     )
+
+
+def _inference_claim() -> InferenceExecutionClaim:
+    return InferenceExecutionClaim(
+        job_id="inference-job-1",
+        attempt_id="inference-attempt-1",
+        attempt_number=1,
+        owner_id="inference-owner-1",
+        claim_epoch=1,
+        max_attempts=1,
+        request_json="{}",
+        deadline_at="2026-12-12T00:00:00Z",
+        adapter_id="llama.cpp",
+        adapter_configuration_json="{}",
+        resolved_working_directory="/tmp/inference-work",
+        process_contained=True,
+        containment_contract="process-contained/v1",
+        lease_expires_at="2026-12-12T00:01:00Z",
+    )
+
+
+def _client_with_inference_service(tmp_path) -> TestClient:
+    application_directory = tmp_path / "application"
+    application_directory.mkdir(mode=0o700)
+    os.chmod(application_directory, 0o700)
+    database = application_directory / "studio.sqlite3"
+    store = SQLiteStore(database)
+    os.chmod(database, 0o600)
+    OwnerAuthenticator(store).set_password(PASSWORD)
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    (assets / "index.html").write_text("<!doctype html><title>Studio</title>")
+    staging = tmp_path / "staging"
+    staging.mkdir(mode=0o700)
+    inference_service = InferenceService(
+        database_path=database,
+        output_directory=staging,
+    )
+    app = web.create_app(
+        web.WebSettings(
+            database_path=database,
+            media_directory=tmp_path / "media",
+            staging_directory=staging,
+            protected_qualification_paths=_protected_qualification_paths(
+                tmp_path / "qualification"
+            ),
+            public_origin=ORIGIN,
+            assets_directory=assets,
+        ),
+        adapter=DeterministicCpuAdapter(),
+        inference_service=inference_service,
+    )
+    return TestClient(app, base_url=ORIGIN)
+
+
+def test_recovery_routes_one_service_from_durable_workload_identity() -> None:
+    for workload_kind in ("generation", "inference"):
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        class Store:
+            def resource_snapshot(self):
+                return {
+                    "state": "claimed",
+                    "job_id": "job-1",
+                    "attempt_id": "attempt-1",
+                }
+
+            def claimed_workload_kind(self, resource):
+                assert resource["job_id"] == "job-1"
+                return workload_kind
+
+        class Generation:
+            def recover(self, **options):
+                calls.append(("generation", options))
+                return {"status": "complete"}
+
+        class Inference:
+            def recover(self, **options):
+                calls.append(("inference", options))
+                return {"status": "recovered"}
+
+        result = web._recover_shared_execution_resource(
+            Store(), Generation(), Inference()
+        )
+
+        expected_options = (
+            {"after_host_restart": False, "expected_workload_kind": "generation"}
+            if workload_kind == "generation"
+            else {"expected_workload_kind": "inference"}
+        )
+        expected_status = "complete" if workload_kind == "generation" else "recovered"
+        assert result == {"status": expected_status, "workload_kind": workload_kind}
+        assert calls == [(workload_kind, expected_options)]
+
+
+def test_inference_owned_recovery_reconciles_incomplete_publication_before_ready(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(web, "WEB_WORKER_RESCAN_SECONDS", 10)
+    resource = {
+        "state": "claimed",
+        "job_id": "inference-job-1",
+        "attempt_id": "inference-attempt-1",
+    }
+    monkeypatch.setattr(SQLiteStore, "resource_snapshot", lambda _self: resource)
+    monkeypatch.setattr(
+        SQLiteStore,
+        "claimed_workload_kind",
+        lambda _self, _resource: "inference",
+    )
+    recovery_calls: list[str] = []
+
+    def recover(_service, *, expected_workload_kind: str):
+        recovery_calls.append(expected_workload_kind)
+        return {"status": "recovered", "workload_kind": expected_workload_kind}
+
+    monkeypatch.setattr(InferenceService, "recover", recover)
+    monkeypatch.setattr(
+        GenerationService,
+        "recover",
+        lambda *_args, **_kwargs: pytest.fail(
+            "generation recovery must not inspect an inference-owned attempt"
+        ),
+    )
+    client = _client_with_inference_service(tmp_path)
+    publication_reconciliations: list[object] = []
+
+    def incomplete_publication_reconciliation():
+        publication_reconciliations.append(True)
+        return {"status": "incomplete", "pending_publications": 1}
+
+    monkeypatch.setattr(
+        client.app.state.service._publication,
+        "reconcile",
+        incomplete_publication_reconciliation,
+    )
+
+    with client:
+        deadline = time.monotonic() + 2
+        snapshot = {}
+        while time.monotonic() < deadline:
+            snapshot = dict(client.app.state.reconciliation)
+            if snapshot.get("reason_code") == "reconciliation_incomplete":
+                break
+            time.sleep(0.005)
+
+        assert recovery_calls == ["inference"]
+        assert publication_reconciliations == [True]
+        assert snapshot.get("status") == "attention_required"
+        assert snapshot.get("imports_blocked") is True
+        assert snapshot.get("reason_code") == "reconciliation_incomplete"
+        assert client.app.state.service._project_reference_imports_blocked.is_set()
+
+
+def test_generation_recovery_refuses_an_inference_owned_shared_attempt(
+    tmp_path, monkeypatch
+) -> None:
+    service = GenerationService(
+        tmp_path / "studio.sqlite3",
+        tmp_path / "media",
+        DeterministicCpuAdapter(),
+    )
+    resource = {
+        "state": "claimed",
+        "job_id": "inference-job-1",
+        "attempt_id": "inference-attempt-1",
+    }
+    monkeypatch.setattr(service._store, "resource_snapshot", lambda: resource)
+    monkeypatch.setattr(
+        service._store,
+        "claimed_workload_kind",
+        lambda current: "inference" if current is resource else None,
+    )
+    monkeypatch.setattr(
+        service,
+        "_recover_attempt",
+        lambda *_args: pytest.fail("generation recovery must not touch an inference attempt"),
+    )
+
+    result = service.recover(expected_workload_kind="generation")
+
+    assert result == {
+        "status": "resource_identity_changed",
+        "resource_state": "claimed",
+    }
+
+
+def test_shutdown_claim_gate_tracks_an_inference_claim_created_during_stop() -> None:
+    control = ExecutionClaimControl()
+    entered_claim = Event()
+    release_claim = Event()
+    claim = _inference_claim()
+    returned: list[object] = []
+    shutdown: list[tuple[bool, object | None]] = []
+
+    def claim_factory():
+        entered_claim.set()
+        assert release_claim.wait(timeout=2)
+        return claim
+
+    worker = Thread(target=lambda: returned.append(control.claim(claim_factory)))
+    worker.start()
+    assert entered_claim.wait(timeout=1)
+    stopper = Thread(target=lambda: shutdown.append(control.stop_claims(timeout=1)))
+    stopper.start()
+    deadline = time.monotonic() + 1
+    while not control.is_stopping and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert control.is_stopping
+    release_claim.set()
+    worker.join(timeout=2)
+    stopper.join(timeout=2)
+
+    assert not worker.is_alive()
+    assert not stopper.is_alive()
+    assert returned == [claim]
+    assert shutdown == [(True, claim)]
+    assert control.has_unsettled_claim
+    assert control.stop_claims(timeout=1) == (True, claim)
 
 
 def test_shutdown_observes_claim_that_was_already_inside_atomic_claim() -> None:

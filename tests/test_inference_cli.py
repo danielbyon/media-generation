@@ -13,7 +13,12 @@ from media_generation.cli import (
     main as cli_main,
 )
 from media_generation.errors import InputValidationError
-from media_generation.inference import InferenceKind, response_contract
+from media_generation.inference import (
+    CHARACTER_ANALYSIS_CONTRACT_ID,
+    InferenceKind,
+    response_contract,
+    response_contract_identity_sha256,
+)
 from media_generation.privacy import LLAMA_CPP_SOURCE_VERSION
 
 
@@ -468,7 +473,7 @@ def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
         },
     )
 
-    def qualification(kind):
+    def qualification(kind, contract_id=None):
         common = {
             "executable_sha256": executable_sha256,
             "model_sha256": model_sha256,
@@ -480,7 +485,10 @@ def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
             for key, value in common.items()
             if key != "hardware_fingerprint_sha256"
         }
-        schema_sha256 = response_contract(kind)["schema_sha256"]
+        schema_sha256 = response_contract(kind, contract_id)["schema_sha256"]
+        contract_identity_sha256 = response_contract_identity_sha256(
+            kind, contract_id
+        )
         result_path = tmp_path / f"{kind.value}-result.json"
         result_path.write_text('{"answer":"fixture"}\n', encoding="utf-8")
         result_sha256 = hashlib.sha256(result_path.read_bytes()).hexdigest()
@@ -497,6 +505,12 @@ def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
                 "schema_version": 1,
                 "kind": kind.value,
                 "schema_sha256": schema_sha256,
+                **({"contract_id": contract_id} if contract_id is not None else {}),
+                **(
+                    {"response_contract_identity_sha256": contract_identity_sha256}
+                    if contract_identity_sha256 is not None
+                    else {}
+                ),
                 "stdout_complete": True,
                 "response_category": "valid_output",
                 "result_sha256": result_sha256,
@@ -580,6 +594,12 @@ def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
                 "source_version": LLAMA_CPP_SOURCE_VERSION,
                 "inference_kind": kind.value,
                 "schema_sha256": schema_sha256,
+                **({"contract_id": contract_id} if contract_id is not None else {}),
+                **(
+                    {"response_contract_identity_sha256": contract_identity_sha256}
+                    if contract_identity_sha256 is not None
+                    else {}
+                ),
                 "stdout_contract": "single-json-document",
                 "stderr_contract": "diagnostics-only",
                 "evidence_path": stream_evidence_path.name,
@@ -743,6 +763,48 @@ def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
         _load_runtime_qualifications(qualification_file)
     resource_path.write_bytes(original_resource)
     qualification_file.write_bytes(original_qualification)
+
+    character_qualification_file = tmp_path / "character-qualification.json"
+    character_qualification_file.write_text(
+        json.dumps(
+            {
+                InferenceKind.VISION.value: qualification(
+                    InferenceKind.VISION, CHARACTER_ANALYSIS_CONTRACT_ID
+                )
+            }
+        ),
+        encoding="utf-8",
+    )
+    character_qualification = _load_runtime_qualifications(
+        character_qualification_file
+    )[InferenceKind.VISION].response_stream
+    assert character_qualification.contract_id == CHARACTER_ANALYSIS_CONTRACT_ID
+    assert character_qualification.response_contract_identity_sha256 == (
+        response_contract_identity_sha256(
+            InferenceKind.VISION, CHARACTER_ANALYSIS_CONTRACT_ID
+        )
+    )
+    assert character_qualification.schema_sha256 == response_contract(
+        InferenceKind.VISION, CHARACTER_ANALYSIS_CONTRACT_ID
+    )["schema_sha256"]
+    character_payload = json.loads(character_qualification_file.read_text())
+    character_stream = character_payload[InferenceKind.VISION.value][
+        "response_stream"
+    ]
+    stream_evidence_path = tmp_path / character_stream["evidence_path"]
+    stream_evidence = json.loads(stream_evidence_path.read_text())
+    stream_evidence["response_contract_identity_sha256"] = "f" * 64
+    stream_evidence_bytes = json.dumps(
+        stream_evidence, sort_keys=True
+    ).encode("utf-8")
+    stream_evidence_path.write_bytes(stream_evidence_bytes)
+    character_stream["response_contract_identity_sha256"] = "f" * 64
+    character_stream["evidence_sha256"] = hashlib.sha256(
+        stream_evidence_bytes
+    ).hexdigest()
+    character_qualification_file.write_text(json.dumps(character_payload))
+    with pytest.raises(InputValidationError, match="response stream evidence"):
+        _load_runtime_qualifications(character_qualification_file)
 
 
 def test_runtime_qualification_loader_allows_all_execution_evidence_to_be_deferred(
