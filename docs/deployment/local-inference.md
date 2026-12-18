@@ -83,6 +83,16 @@ that maintenance constraint and keeps the same executable contract on both
 platforms. Qualify the exact built binary against the deployed response and
 privacy contracts before physical dispatch.
 
+Scene planning uses a separate TEXT-only runner profile. It is pinned to the
+same upstream commit, patch SHA-256
+`9d6361f57398cad1dbe6473d083f6aca1d7b0a775e380bcf1ea1c598e7b0c54a`, and
+binary SHA-256
+`b0c8292461cf4d39d2cd610a45ce10ca80a99f63c74f4238d76f6a5a1ac7fcd6`. The
+adapter passes `--single-turn` only for `TEXT` requests using
+`scene-planning/v1`. Existing TEXT and VISION contracts keep their current
+runtime pins and argument vectors. Calibration and dispatch require the
+planning contract to match this exact runner identity.
+
 Standard `llama-cli` is not part of this adapter. Its console output has not
 been shown to meet the one-document stdout contract. Selecting it would require
 a parser tied to upstream transcript formatting. If calibration shows that the
@@ -122,6 +132,91 @@ The current character-analysis prompt template is
 template version, validator, and validator package version. Restoration requires
 an exact identity match. A qualification with no contract identity continues
 to apply only to the existing TEXT or default VISION contract.
+
+### Scene planning response contract
+
+Scene planning uses the TEXT execution path with its own versioned response
+contract, `scene-planning/v1`. Its identity is qualified and restored through the
+existing inference lifecycle. The default TEXT, default VISION, and
+`character-analysis/v1` contract identities remain unchanged.
+
+Calibration authorization, durable enqueue, request validation, execution,
+captured-response validation, qualification evidence, receipt restoration,
+admission, and dispatch use the existing services. A planning response cannot
+dispatch image generation. Accepted proposals are stored as ordinary
+`Scene` and `SceneRevision` records. Theme labels remain proposal display
+metadata; the existing scene fields and prompt compiler determine generation
+intent. The compiled prompt and exact generation-level prompt override continue
+to use the existing scene workflow.
+
+Refinements carry the source operation key and selected proposal index. The
+server checks that identity and the allowed scene-field set before enqueue.
+Fields omitted from a refinement keep their current values. A `null` value
+clears a field. When both the creator and planner changed the same field, the
+creator's edit is kept.
+
+### Scene-planning context counter
+
+The runtime configuration names the native counter with
+`token_counter_executable_path`. Relative paths resolve from the runtime
+configuration file, and the resolved file must be executable. The
+scene-planning configuration identity records the counter path and SHA-256, the
+pinned llama.cpp source commit, the model SHA-256, and the
+`nul-delimited-rendered-prompts/v1` input protocol. The counter identity is
+scoped to scene-planning requests, so the default TEXT configuration identity
+stays unchanged.
+
+The runtime configuration pins the counter's SHA-256 when it is created. Each
+count checks that the executable still matches the pinned digest before launch.
+After replacing the helper, create a new configuration and qualify its digest.
+
+Build the counter from a clean llama.cpp checkout at
+[`1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e`](https://github.com/ggml-org/llama.cpp/tree/1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e).
+It reads rendered prompt bytes from stdin and receives the model path as its
+only argument. It loads vocabulary data without model weights or generation.
+The counter and `llama-mtmd-cli --no-escape` use the same model-selected chat
+template, `common_chat_format_single` formatter, special-token parsing, and BOS
+and EOS rules. Prompt content stays out of process arguments and counter
+diagnostics; the helper does not call an external tokenizer service.
+
+The native CTest exercises the fixture's chat formatting, special-token parsing,
+and BOS and EOS counting with a vocabulary-only GGUF. It generates no model
+response. Physical qualification binds the counter to the selected
+production runtime and verifies the authenticated planning workflow.
+
+Each request budgets the complete rendered invocation against the 4,096-token
+context and 512-token output allowance. That includes runtime wrappers, JSON
+escaping, pinned character context, conversation turns, the active proposal,
+creator edits, repair instructions, prior malformed responses, and output
+allowance. Trimming removes the oldest complete turn pairs first and keeps the
+pinned revision, original brief, active proposal, edits, and latest turn. The
+UTF-8 byte limit is checked before rendering each candidate. If protected
+content cannot fit, the API returns recoverable overflow.
+
+Scene-planning requests require a runtime context of at most 4,096 tokens. The
+Qwen vision profile's 8,192-token context is not accepted for planning. The
+native counter must return a positive integer for every rendered prompt. A
+missing, malformed, or zero count blocks initial enqueue or fails the durable
+request before dispatch.
+
+Initial overflow prevents enqueue. A repair request receives its own budget
+check; repair overflow ends the durable job with a truthful failure so the
+existing resource reconciliation can run. The browser keeps conversation and
+proposal state in project-scoped `sessionStorage`; the server persists
+inference operations and accepted scenes through existing durable records.
+Closing a tab does not preserve the conversation.
+
+When a planning operation ends without a response, its creator instruction
+remains visible for reference. The next request uses the valid conversation
+history and a new creator turn, so the server can validate each assistant
+response against its durable operation. If the character head advances, the
+proposal stays pinned to its original CharacterRevision and the creator's
+edits remain available. Select the current revision and request a new plan
+before accepting it.
+
+A physical planning qualification must restore evidence for this exact response
+contract and counter identity before ordinary planning dispatch. Record latency
+and resource observations; the campaign has no performance pass threshold.
 
 Mac admission uses one physical unified-memory pool. T02 records installed
 memory as `system_ram` and marks Metal's `unified_memory` pool as a shared

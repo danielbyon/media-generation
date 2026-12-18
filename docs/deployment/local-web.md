@@ -143,6 +143,27 @@ matching schema digest. The candidate and trusted-evidence files use the
 existing inference checks. Keep these inputs owner-controlled and preserve the
 existing model configuration and memory demand.
 
+Scene planning has its own optional TEXT bindings. Add all five options below
+to enable the authenticated planning endpoint; omit all five to leave planning
+disabled:
+
+```text
+--scene-planning-runtime-config /etc/media-generation/scene-planning-runtime.json
+--scene-planning-runtime-qualification /etc/media-generation/scene-planning-qualification.json
+--scene-planning-candidate /etc/media-generation/scene-planning-candidate.json
+--scene-planning-trusted-evidence /etc/media-generation/scene-planning-trusted-evidence.json
+--scene-planning-workload-demands /etc/media-generation/scene-planning-workload-demands.json
+```
+
+The runtime and workload demand must select TEXT. Before a planning operation is
+admitted, the inference service restores an exact `scene-planning/v1`
+calibration receipt and checks its contract identity. A default TEXT receipt or
+a VISION receipt does not qualify. When character analysis is enabled too, the
+web process uses the TEXT and VISION bindings in one inference service.
+
+Planning starts only after an authenticated creator request. Accepting a
+proposal saves a SceneRevision; it does not start image generation.
+
 ## 2. Put an HTTPS proxy in front for LAN access
 
 The app listens on loopback. Run the owner-managed reverse proxy on the same

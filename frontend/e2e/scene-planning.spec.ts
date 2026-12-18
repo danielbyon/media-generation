@@ -1,0 +1,1579 @@
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, test } from "@playwright/test";
+
+type PlanningRequest = {
+  key: string;
+  body: Record<string, unknown>;
+};
+
+type AcceptanceRequest = PlanningRequest;
+type AcceptedEnvelope = {
+  scene: {
+    scene_id: string;
+    project_id: string;
+    created_at: string;
+    current_revision_id: string;
+  };
+  revision: Record<string, unknown>;
+  compiled_prompt: string;
+  preview_digest: string | null;
+  effective_scene_snapshot: unknown | null;
+  preview_error: string | null;
+};
+
+test("installed wheel recovers planning turns and accepts a refined structured proposal", async ({
+  page,
+  baseURL,
+}) => {
+  const origin = new URL(baseURL!).origin;
+  await page.route("**/*", async (route) => {
+    if (new URL(route.request().url()).origin !== origin) {
+      await route.abort("blockedbyclient");
+      return;
+    }
+    await route.continue();
+  });
+
+  const planningRequests: PlanningRequest[] = [];
+  const generationRequests: string[] = [];
+  let retryOperationKey: string | null = null;
+  let retryAttempts = 0;
+  let projectId = "";
+  let lostRequestStarted!: () => void;
+  let releaseLostRequest!: () => void;
+  let lateRequestStarted!: () => void;
+  let releaseLateRequest!: () => void;
+  let firstSceneRefreshStarted!: () => void;
+  let releaseFirstSceneRefresh!: () => void;
+  let firstAcceptanceResponseStarted!: () => void;
+  let releaseFirstAcceptanceResponse!: () => void;
+  let projectBAcceptanceStarted!: () => void;
+  let releaseProjectBAcceptance!: () => void;
+  let replacementProposalStarted!: () => void;
+  let releaseReplacementProposal!: () => void;
+  const lostRequestReady = new Promise<void>((resolve) => {
+    lostRequestStarted = resolve;
+  });
+  const lateRequestReady = new Promise<void>((resolve) => {
+    lateRequestStarted = resolve;
+  });
+  const lostRequestGate = new Promise<void>((resolve) => {
+    releaseLostRequest = resolve;
+  });
+  const lateRequestGate = new Promise<void>((resolve) => {
+    releaseLateRequest = resolve;
+  });
+  const firstSceneRefreshReady = new Promise<void>((resolve) => {
+    firstSceneRefreshStarted = resolve;
+  });
+  const firstSceneRefreshGate = new Promise<void>((resolve) => {
+    releaseFirstSceneRefresh = resolve;
+  });
+  const firstAcceptanceResponseReady = new Promise<void>((resolve) => {
+    firstAcceptanceResponseStarted = resolve;
+  });
+  const firstAcceptanceResponseGate = new Promise<void>((resolve) => {
+    releaseFirstAcceptanceResponse = resolve;
+  });
+  const projectBAcceptanceReady = new Promise<void>((resolve) => {
+    projectBAcceptanceStarted = resolve;
+  });
+  const projectBAcceptanceGate = new Promise<void>((resolve) => {
+    releaseProjectBAcceptance = resolve;
+  });
+  const replacementProposalReady = new Promise<void>((resolve) => {
+    replacementProposalStarted = resolve;
+  });
+  const replacementProposalGate = new Promise<void>((resolve) => {
+    releaseReplacementProposal = resolve;
+  });
+  let holdFirstSceneRefresh = false;
+  let holdFirstAcceptanceResponse = false;
+  const acceptedSceneIds = ["accepted-scene", "recovered-scene"];
+  const acceptedEnvelopes = new Map<string, AcceptedEnvelope>();
+  const acceptanceReceipts = new Map<string, { status: "committed"; scene: { scene_id: string } }>();
+  const acceptances: AcceptanceRequest[] = [];
+  const initialProposal = {
+    title: "Dawn lookout",
+    summary: "The character pauses above the trees at first light.",
+    theme: "Patient anticipation",
+    fields: {
+      activity: "watching the sunrise",
+      location: "a quiet ridge",
+      camera: "wide view",
+      lighting: "soft dawn light",
+      mood: "calm anticipation",
+    },
+  };
+  const secondProposal = {
+    title: "Moonlit path",
+    summary: "The character follows fireflies along a quiet trail.",
+    theme: "Curious calm",
+    fields: {
+      activity: "following fireflies",
+      location: "a quiet forest trail",
+      camera: "medium side view",
+      lighting: "soft moonlight",
+      mood: "curious calm",
+    },
+  };
+  const recoveredRefinement = {
+    status: "refinement",
+    message: "The proposal reflects the new direction.",
+    changes: { camera: "planner framing", location: "a misty ridge" },
+  };
+  const lateRefinement = {
+    status: "refinement",
+    message: "The project-scoped result was recovered.",
+    changes: { camera: "late planner framing", location: "a foggy ridge" },
+  };
+  const replacementProposalResponse = {
+    status: "proposals",
+    message: "New proposal set recovered.",
+    proposals: [
+      {
+        title: "Canopy clearing",
+        summary: "A quiet clearing under the trees.",
+        theme: null,
+        fields: {
+          activity: "standing quietly",
+          location: "a forest clearing",
+          camera: "replacement camera zero",
+          lighting: "soft daylight",
+          mood: "calm",
+        },
+      },
+      {
+        title: "Fern path",
+        summary: "A narrow path between ferns.",
+        theme: null,
+        fields: {
+          activity: "walking slowly",
+          location: "a fern path",
+          camera: "replacement camera one",
+          lighting: "dappled shade",
+          mood: "reflective",
+        },
+      },
+    ],
+  };
+
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "POST" && /\/scenes\/[^/]+\/generations$/.test(path)) {
+      generationRequests.push(path);
+    }
+  });
+
+  await page.goto("/");
+  await page.getByLabel("Owner password").fill(process.env.E2E_OWNER_PASSWORD!);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("heading", { name: "Your Projects" })).toBeVisible();
+
+  const firstProjectName = `Planning ${randomUUID()}`;
+  await page.getByLabel("Project name").fill(firstProjectName);
+  await page.getByRole("button", { name: "Create Project" }).click();
+  await expect(page.getByRole("heading", { name: firstProjectName })).toBeVisible();
+
+  const characterName = `Planner ${randomUUID().slice(0, 8)}`;
+  await page.getByLabel("Character name").fill(characterName);
+  await page.getByRole("button", { name: "Add attribute" }).click();
+  await page.getByLabel("Attribute key 1").fill("Species");
+  await page.getByLabel("Attribute value 1").fill("Fox");
+  await page.getByLabel("Choose image").setInputFiles({
+    name: "planning-reference.png",
+    mimeType: "image/png",
+    buffer: readFileSync(join(process.env.E2E_DATA_ROOT!, "reference.png")),
+  });
+  await page.getByRole("button", { name: "Upload reference" }).click();
+  await expect(page.getByRole("status")).toContainText("Imported planning-reference.png.");
+  await page.locator('input[aria-label^="Use reference "]').first().check();
+  await page.getByRole("button", { name: "Create character" }).click();
+
+  const secondProjectName = `Other project ${randomUUID()}`;
+  await page.getByLabel("Project name").fill(secondProjectName);
+  const secondProjectResponse = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return response.request().method() === "POST" && url.pathname === "/api/projects";
+  });
+  await page.getByRole("button", { name: "Create Project" }).click();
+  const secondProjectId = (await secondProjectResponse).json().then(
+    (created: { project_id: string }) => created.project_id,
+  );
+  await expect(page.getByRole("heading", { name: secondProjectName })).toBeVisible();
+  await page.locator(".project-choice").filter({ hasText: firstProjectName }).click();
+
+  await page.getByRole("textbox", { name: "Activity" }).fill(
+    "standing beside the trail",
+  );
+  await page.getByRole("button", { name: "Save Revision" }).click();
+  await expect(page.getByRole("heading", { name: "Scene · revision 1" })).toBeVisible();
+  await page.locator("#scene-prompt-override").fill(
+    "Previous Scene exact prompt override.",
+  );
+
+  await page.route("**/api/projects/*/characters/*/scene-planning", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (request.method() !== "POST" || path.endsWith("/accept")) {
+      await route.continue();
+      return;
+    }
+    projectId = path.split("/")[3];
+    planningRequests.push({
+      key: request.headers()["idempotency-key"] ?? "",
+      body: request.postDataJSON() as Record<string, unknown>,
+    });
+    if (planningRequests.length === 1) {
+      await route.fulfill({
+        status: 202,
+        json: {
+          accepted: true,
+          operation: {
+            job_id: "planning-job-1",
+            status: "succeeded",
+            response: {
+              status: "proposals",
+              message: "Choose a direction.",
+              proposals: [initialProposal, secondProposal],
+            },
+          },
+        },
+      });
+    } else if (
+      planningRequests.length === 2 &&
+      planningRequests[1].key === planningRequests[0].key
+    ) {
+      await route.fulfill({
+        status: 200,
+        json: {
+          operation: {
+            job_id: "planning-job-1",
+            status: "succeeded",
+            response: {
+              status: "proposals",
+              message: "Choose a direction.",
+              proposals: [initialProposal, secondProposal],
+            },
+          },
+        },
+      });
+  } else if (planningRequests.length === 3) {
+      lostRequestStarted();
+      await lostRequestGate;
+      await route.fulfill({ status: 503, json: { detail: "Enqueue response was lost." } });
+  } else if (planningRequests.length === 4) {
+      await route.fulfill({
+        status: 200,
+        json: { operation: { job_id: "planning-job-2", status: "succeeded", response: recoveredRefinement } },
+      });
+  } else if (planningRequests.length === 5) {
+      lateRequestStarted();
+      await lateRequestGate;
+      await route.fulfill({
+        status: 200,
+        json: { operation: { job_id: "planning-job-3", status: "succeeded", response: lateRefinement } },
+      });
+  } else if (planningRequests.length === 6) {
+      await route.fulfill({
+        status: 200,
+        json: { operation: { job_id: "planning-job-3", status: "succeeded", response: lateRefinement } },
+      });
+  } else if (planningRequests.length === 7) {
+      await route.fulfill({
+        status: 422,
+        json: {
+          accepted: false,
+          reason: "scene_planning_context_exceeded",
+          input_tokens: 4096,
+          input_limit: 3584,
+        },
+      });
+  } else if (planningRequests.length === 8) {
+      await route.fulfill({
+        status: 200,
+        json: {
+          operation: {
+            job_id: "planning-job-4",
+            status: "failed",
+            retry_eligible: false,
+            response: null,
+          },
+        },
+      });
+  } else if (planningRequests.length === 9) {
+      await route.fulfill({
+        status: 200,
+        json: {
+          operation: {
+            job_id: "planning-job-5",
+            status: "succeeded",
+            response: {
+              status: "refused",
+              reason: "Please revise the request before planning.",
+            },
+          },
+        },
+      });
+  } else if (planningRequests.length === 10) {
+      replacementProposalStarted();
+      await replacementProposalGate;
+      await route.fulfill({
+        status: 200,
+        json: {
+          operation: {
+            job_id: "planning-job-6",
+            status: "succeeded",
+            response: replacementProposalResponse,
+          },
+        },
+      });
+        } else if (planningRequests.length === 11) {
+          await route.fulfill({
+            status: 503,
+            json: { detail: "The enqueue response was lost." },
+          });
+        } else if (planningRequests.length === 12) {
+      await route.fulfill({
+        status: 200,
+        json: {
+          operation: {
+            job_id: "planning-job-7",
+            status: "failed",
+            retry_eligible: true,
+            response: null,
+          },
+        },
+      });
+    } else {
+      await route.fulfill({ status: 500, json: { detail: "Unexpected planning replay." } });
+    }
+  });
+
+  await page.route("**/api/projects/*/characters/*/scene-planning/operations/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    const segments = path.split("/");
+    if (
+      route.request().method() === "GET" &&
+      segments.at(-1) === planningRequests[9]?.key
+    ) {
+      await route.fulfill({
+        json: {
+          operation: {
+            job_id: "planning-job-6",
+            status: "succeeded",
+            response: replacementProposalResponse,
+          },
+        },
+      });
+    } else if (route.request().method() === "GET" && segments.at(-1) === retryOperationKey) {
+      await route.fulfill({
+        json: {
+          operation: {
+            job_id: "planning-job-7",
+            status: "queued",
+            retry_eligible: false,
+            response: null,
+          },
+        },
+      });
+    } else if (route.request().method() === "GET") {
+      await route.fulfill({ status: 404, json: { detail: "No operation is visible." } });
+    } else if (route.request().method() === "POST" && path.endsWith("/retry")) {
+      retryAttempts += 1;
+      retryOperationKey = segments.at(-2) ?? null;
+      await route.fulfill({ status: 503, json: { detail: "Retry response was lost." } });
+    } else {
+      await route.continue();
+    }
+  });
+  await page.route("**/api/projects/*/scene-operations/*", async (route) => {
+  const key = new URL(route.request().url()).pathname.split("/").at(-1) ?? "";
+  await route.fulfill({ json: acceptanceReceipts.get(key) ?? { status: "absent" } });
+});
+  for (const sceneId of acceptedSceneIds) {
+    await page.route(`**/api/projects/*/scenes/${sceneId}`, async (route) => {
+      const envelope = acceptedEnvelopes.get(sceneId);
+      if (route.request().method() === "GET" && envelope) {
+        if (sceneId === acceptedSceneIds[0] && holdFirstSceneRefresh) {
+          firstSceneRefreshStarted();
+          await firstSceneRefreshGate;
+        }
+        await route.fulfill({ json: envelope });
+      } else {
+        await route.continue();
+      }
+    });
+    await page.route(`**/api/projects/*/scenes/${sceneId}/revisions`, async (route) => {
+      const envelope = acceptedEnvelopes.get(sceneId);
+      await route.fulfill({ json: envelope ? [envelope.revision] : [] });
+    });
+    await page.route(`**/api/projects/*/scenes/${sceneId}/generations`, async (route) => {
+      await route.fulfill({ json: [] });
+    });
+  }
+  await page.route("**/api/projects/*/scene-planning/accept", async (route) => {
+    const request = route.request();
+    if (request.method() === "POST") {
+    const acceptanceProjectId = new URL(request.url()).pathname.split("/")[3];
+    if (acceptanceProjectId !== projectId) {
+      projectBAcceptanceStarted();
+      await projectBAcceptanceGate;
+      await route.fulfill({ status: 503, json: { detail: "Project B acceptance response was lost." } });
+      return;
+    }
+    const acceptance: AcceptanceRequest = {
+        key: request.headers()["idempotency-key"] ?? "",
+        body: request.postDataJSON() as Record<string, unknown>,
+      };
+    acceptances.push(acceptance);
+    const acceptanceIndex = acceptances.length - 1;
+    const sceneId = acceptedSceneIds[acceptanceIndex];
+    if (!sceneId) throw new Error("unexpected extra scene acceptance");
+    const revisionId = `accepted-revision-${acceptanceIndex + 1}`;
+    const body = acceptance.body;
+      const createdAt = "2026-12-15T12:00:00Z";
+      const revision = {
+      revision_id: revisionId,
+      scene_id: sceneId,
+        project_id: projectId,
+        revision_number: 1,
+        created_at: createdAt,
+        snapshot_digest: "a".repeat(64),
+        character_binding: {
+          project_id: projectId,
+          character_id: body.character_id,
+          revision_id: body.character_revision_id,
+          revision_digest: "b".repeat(64),
+        },
+        activity: body.activity,
+        location: body.location,
+        camera: body.camera,
+        lighting: body.lighting,
+        mood: body.mood,
+      };
+    const envelope: AcceptedEnvelope = {
+        scene: {
+        scene_id: sceneId,
+          project_id: projectId,
+          created_at: createdAt,
+        current_revision_id: revisionId,
+        },
+        revision,
+        compiled_prompt: "A quiet fox scene.",
+        preview_digest: null,
+        effective_scene_snapshot: null,
+        preview_error: null,
+      };
+    acceptedEnvelopes.set(sceneId, envelope);
+    acceptanceReceipts.set(acceptance.key, { status: "committed", scene: { scene_id: sceneId } });
+    if (acceptanceIndex === 0 && holdFirstAcceptanceResponse) {
+      firstAcceptanceResponseStarted();
+      await firstAcceptanceResponseGate;
+    }
+    if (acceptanceIndex === 1) {
+      await route.abort("connectionreset");
+    } else {
+      await route.fulfill({ status: 201, json: { accepted: true, ...envelope } });
+    }
+    } else {
+      await route.continue();
+    }
+  });
+
+  const planner = page.getByRole("region", { name: "Plan a scene" });
+  const characterSelect = planner.getByRole("combobox").nth(0);
+  await expect(characterSelect.locator("option")).toHaveCount(2);
+  await characterSelect.selectOption({ index: 1 });
+  const revisions = planner.getByRole("combobox").nth(1);
+  await expect(revisions.locator("option")).toHaveCount(2);
+  await revisions.selectOption({ index: 1 });
+  await planner.getByLabel("Planning mode").selectOption("director");
+  await planner.getByLabel("Creative brief").fill("Plan a gentle first-light scene.");
+  await planner.getByRole("button", { name: "Start planning" }).click();
+  await expect(planner.getByLabel("Scenario proposal")).toHaveValue("0");
+  await expect(planner.locator("p").filter({ hasText: "Planner:" }).first()).toHaveText(
+    "Planner: Choose a direction.",
+  );
+  await expect(planner.locator("p").filter({ hasText: '"status":"proposals"' })).toHaveCount(0);
+  expect(planningRequests[0].body).toMatchObject({
+    mode: "director",
+    original_brief: "Plan a gentle first-light scene.",
+    turns: [],
+    active_proposal: null,
+  });
+
+  await planner.getByLabel("Scenario proposal").selectOption("1");
+  await planner.getByRole("textbox", { name: "Camera" }).fill("creator framing on the second proposal");
+  await page.evaluate((planningProjectId) => {
+    const key = `scene-planning:v1:${planningProjectId}`;
+    const saved = sessionStorage.getItem(key);
+    if (!saved) throw new Error("Planning state was not saved before recovery.");
+    const state = JSON.parse(saved);
+    state.submittedResolved = false;
+    sessionStorage.setItem(key, JSON.stringify(state));
+  }, projectId);
+  await page.reload();
+  const restoredProposalPlanner = page.getByRole("region", { name: "Plan a scene" });
+  await expect(restoredProposalPlanner.getByLabel("Scenario proposal")).toHaveValue("1");
+  await expect(restoredProposalPlanner.getByRole("textbox", { name: "Camera" })).toHaveValue(
+    "creator framing on the second proposal",
+  );
+  await expect.poll(() => planningRequests.length).toBe(2);
+  expect(planningRequests[1].key).toBe(planningRequests[0].key);
+  expect(planningRequests[1].body).toEqual(planningRequests[0].body);
+
+  await restoredProposalPlanner.getByRole("textbox", { name: "Camera" }).fill("creator framing before the next turn");
+  await restoredProposalPlanner.getByLabel("Your next instruction or answer").fill("Make the light feel golden.");
+  await restoredProposalPlanner.getByRole("button", { name: "Send creator turn" }).click();
+  const serializedPlanningHistory = planningRequests[2].body.turns as Array<{
+    role: string;
+    content: string;
+  }>;
+  expect(serializedPlanningHistory.some((turn) => {
+    if (turn.role !== "assistant") return false;
+    const response = JSON.parse(turn.content) as Record<string, unknown>;
+    return response.status === "proposals" && response.message === "Choose a direction.";
+  })).toBe(true);
+  await lostRequestReady;
+  await restoredProposalPlanner.getByRole("textbox", { name: "Camera" }).fill("creator framing after submission");
+  await expect.poll(() => page.evaluate((id) => {
+    const saved = sessionStorage.getItem(`scene-planning:v1:${id}`);
+    return saved ? JSON.parse(saved).edits.camera : null;
+  }, projectId)).toBe("creator framing after submission");
+  releaseLostRequest();
+  await expect(restoredProposalPlanner.getByRole("alert")).toContainText("Enqueue response was lost.");
+
+  await page.reload();
+  const recoveredPlanner = page.getByRole("region", { name: "Plan a scene" });
+  await expect(recoveredPlanner.getByText("The proposal reflects the new direction.", { exact: true })).toBeVisible();
+  await expect(recoveredPlanner.getByRole("textbox", { name: "Camera" })).toHaveValue("creator framing after submission");
+  await expect(recoveredPlanner.getByRole("textbox", { name: "Location" })).toHaveValue("a misty ridge");
+  expect(planningRequests[3].key).toBe(planningRequests[2].key);
+  expect(planningRequests[3].body).toEqual(planningRequests[2].body);
+  expect(planningRequests[2].body).toMatchObject({
+    active_proposal: {
+      title: "Moonlit path",
+      camera: "medium side view",
+    },
+    creator_edits: { camera: "creator framing before the next turn" },
+  });
+
+  await recoveredPlanner.getByLabel("Your next instruction or answer").fill("Add a softer background.");
+  await recoveredPlanner.getByRole("button", { name: "Send creator turn" }).click();
+  await lateRequestReady;
+  expect(planningRequests[4].body).toMatchObject({
+    active_proposal: { camera: "creator framing before the next turn" },
+    creator_edits: { camera: "creator framing after submission" },
+  });
+  await page.locator(".project-choice").filter({ hasText: secondProjectName }).click();
+  const otherPlanner = page.getByRole("region", { name: "Plan a scene" });
+  await expect(otherPlanner).toBeVisible();
+  releaseLateRequest();
+  await expect(otherPlanner).not.toContainText("The project-scoped result was recovered.");
+
+  await page.locator(".project-choice").filter({ hasText: firstProjectName }).click();
+  const returnedPlanner = page.getByRole("region", { name: "Plan a scene" });
+  await expect(returnedPlanner.getByText("The project-scoped result was recovered.", { exact: true })).toBeVisible();
+  expect(planningRequests[5].key).toBe(planningRequests[4].key);
+  expect(planningRequests[5].body).toEqual(planningRequests[4].body);
+  await expect(returnedPlanner.getByRole("textbox", { name: "Camera" })).toHaveValue("creator framing after submission");
+  await expect(returnedPlanner.getByRole("textbox", { name: "Location" })).toHaveValue("a foggy ridge");
+
+  const projectBId = await secondProjectId;
+  await page.evaluate((otherProjectId) => {
+    sessionStorage.setItem(`scene-planning:v1:${otherProjectId}`, JSON.stringify({
+      mode: "assisted",
+      characterId: "",
+      revisionId: "",
+      brief: "",
+      draftTurn: "",
+      turns: [],
+      response: null,
+      proposals: [],
+      selectedProposalIndex: null,
+      proposalSourceOperationKey: null,
+      edits: {},
+      refinementFields: ["activity", "location", "camera", "lighting", "mood"],
+      submitted: null,
+      submittedResolved: false,
+      pendingAcceptance: {
+        key: "project-b-pending-acceptance",
+        body: {
+          character_id: "project-b-character",
+          character_revision_id: "project-b-revision",
+          source_operation_key: "project-b-proposal",
+          proposal_index: 0,
+          activity: null,
+          location: null,
+          camera: null,
+          lighting: null,
+          mood: null,
+        },
+      },
+      operation: null,
+      proposalRevisionId: null,
+      acceptedProposalKeys: [],
+    }));
+  }, projectBId);
+  holdFirstSceneRefresh = true;
+  holdFirstAcceptanceResponse = true;
+  const firstAcceptanceButton = returnedPlanner.getByRole("button", {
+    name: "Accept proposal",
+  });
+  await firstAcceptanceButton.evaluate((button) => {
+    button.click();
+    button.click();
+  });
+  await firstAcceptanceResponseReady;
+  expect(acceptances).toHaveLength(1);
+  expect(acceptedEnvelopes.size).toBe(1);
+  releaseFirstAcceptanceResponse();
+  holdFirstAcceptanceResponse = false;
+  await firstSceneRefreshReady;
+  await page.locator(".project-choice").filter({ hasText: secondProjectName }).click();
+  const projectBAcceptancePlanner = page.getByRole("region", { name: "Plan a scene" });
+  await expect(projectBAcceptancePlanner).toBeVisible();
+  await projectBAcceptanceReady;
+  releaseFirstSceneRefresh();
+  holdFirstSceneRefresh = false;
+  await expect.poll(() => page.evaluate((otherProjectId) => {
+    const saved = sessionStorage.getItem(`scene-planning:v1:${otherProjectId}`);
+    if (!saved) return null;
+    const state = JSON.parse(saved);
+    return {
+      pendingKey: state.pendingAcceptance?.key ?? null,
+      acceptedProposalKeys: state.acceptedProposalKeys,
+    };
+  }, projectBId)).toEqual({
+    pendingKey: "project-b-pending-acceptance",
+    acceptedProposalKeys: [],
+  });
+  releaseProjectBAcceptance();
+  await expect(projectBAcceptancePlanner.getByRole("alert")).toContainText(
+    "Project B acceptance response was lost.",
+  );
+  await page.locator(".project-choice").filter({ hasText: firstProjectName }).click();
+  const acceptedPlanner = page.getByRole("region", { name: "Plan a scene" });
+  await expect(acceptedPlanner.getByRole("button", { name: "Scene accepted" })).toBeVisible();
+  await expect(returnedPlanner.getByRole("button", { name: "Scene accepted" })).toBeVisible();
+  await expect(page.getByRole("complementary", { name: "Saved Scenes" }).getByLabel("Saved Scenes")).toHaveValue(acceptedSceneIds[0]);
+  await expect(page.getByRole("heading", { name: "Scene · revision 1" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Scenes" }).getByRole("textbox", { name: "Camera" }).last())
+    .toHaveValue(String(acceptances[0].body.camera));
+  await expect(page.locator("#scene-prompt-override")).toHaveValue("");
+  await expect(page.getByTestId("scene-effective-prompt")).toContainText("A quiet fox scene.");
+  expect(acceptances).toHaveLength(1);
+  expect(acceptances[0].key).toBeTruthy();
+  expect(acceptances[0].body).toMatchObject({
+    source_operation_key: planningRequests[0].key,
+    proposal_index: 1,
+    camera: "creator framing after submission",
+    location: "a foggy ridge",
+    mood: "curious calm",
+  });
+
+  await returnedPlanner.getByLabel("Scenario proposal").selectOption("0");
+  const acceptDistinctProposal = returnedPlanner.getByRole("button", { name: "Accept proposal" });
+  await expect(acceptDistinctProposal).toBeEnabled();
+  await acceptDistinctProposal.click();
+  await expect.poll(() => acceptances.length).toBe(2);
+  await expect(returnedPlanner.getByRole("button", { name: "Reconcile acceptance" })).toBeVisible();
+  await expect(returnedPlanner.getByRole("button", { name: "Reconcile acceptance" })).toBeEnabled();
+  expect(acceptances).toHaveLength(2);
+  expect(acceptances[1].key).not.toBe(acceptances[0].key);
+  expect(acceptances[1].body).toMatchObject({
+    source_operation_key: planningRequests[0].key,
+    proposal_index: 0,
+  });
+
+  const planningRequestsBeforeAcceptanceRecovery = planningRequests.length;
+  await page.evaluate((id) => {
+    const key = `scene-planning:v1:${id}`;
+    const saved = sessionStorage.getItem(key);
+    if (!saved) throw new Error("Pending acceptance state was not saved.");
+    const state = JSON.parse(saved);
+    state.submittedResolved = false;
+    sessionStorage.setItem(key, JSON.stringify(state));
+  }, projectId);
+  await page.reload();
+  const recoveredAcceptancePlanner = page.getByRole("region", { name: "Plan a scene" });
+  await expect(recoveredAcceptancePlanner.getByRole("button", { name: "Scene accepted" })).toBeVisible();
+  await expect(page.getByRole("complementary", { name: "Saved Scenes" }).getByLabel("Saved Scenes"))
+    .toHaveValue(acceptedSceneIds[1]);
+  await expect(page.getByRole("heading", { name: "Scene · revision 1" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Scenes" }).getByRole("textbox", { name: "Camera" }).last())
+    .toHaveValue(String(acceptances[1].body.camera));
+  await expect(page.getByTestId("scene-effective-prompt")).toContainText("A quiet fox scene.");
+  expect(acceptances).toHaveLength(2);
+  await expect.poll(() => planningRequests.length).toBe(planningRequestsBeforeAcceptanceRecovery);
+  await recoveredAcceptancePlanner.getByLabel("Scenario proposal").selectOption("1");
+  await expect(recoveredAcceptancePlanner.getByRole("button", { name: "Scene accepted" })).toBeVisible();
+  await recoveredAcceptancePlanner.getByLabel("Scenario proposal").selectOption("0");
+  await expect(recoveredAcceptancePlanner.getByRole("button", { name: "Scene accepted" })).toBeVisible();
+  expect(generationRequests).toEqual([]);
+
+  const rejectedInstruction = "Add every detail from the full novel.";
+  await returnedPlanner.getByLabel("Your next instruction or answer").fill(rejectedInstruction);
+  await returnedPlanner.getByRole("button", { name: "Send creator turn" }).click();
+  await expect(returnedPlanner.getByRole("alert")).toContainText("planning context limit");
+  await expect(returnedPlanner.getByLabel("Your next instruction or answer")).toHaveValue(
+    rejectedInstruction,
+  );
+
+  const correctedInstruction = "Keep the scene quiet and simple.";
+  await returnedPlanner.getByLabel("Your next instruction or answer").fill(correctedInstruction);
+  await returnedPlanner.getByRole("button", { name: "Send creator turn" }).click();
+  await expect(returnedPlanner.getByRole("status")).toContainText("Planning failed.");
+  await expect(returnedPlanner.getByLabel("Your next instruction or answer")).toHaveValue(
+    correctedInstruction,
+  );
+  const correctedTurns = planningRequests[7].body.turns as Array<{ role: string; content: string }>;
+  expect(correctedTurns.at(-1)).toEqual({ role: "creator", content: correctedInstruction });
+  expect(correctedTurns).not.toContainEqual({ role: "creator", content: rejectedInstruction });
+
+  await returnedPlanner.getByLabel("Your next instruction or answer").fill("Try a different direction.");
+  await returnedPlanner.getByRole("button", { name: "Send creator turn" }).click();
+  await expect(returnedPlanner.getByRole("alert")).toContainText(
+    "Please revise the request before planning.",
+  );
+  const nextTurns = planningRequests[8].body.turns as Array<{ role: string; content: string }>;
+  expect(nextTurns.at(-1)).toEqual({ role: "creator", content: "Try a different direction." });
+  expect(nextTurns).not.toContainEqual({ role: "creator", content: correctedInstruction });
+  expect(nextTurns.length % 2).toBe(0);
+
+  await returnedPlanner.getByLabel("Scenario proposal").selectOption("1");
+  await returnedPlanner.getByRole("textbox", { name: "Camera" }).fill(
+    "Creator edit before replacement.",
+  );
+  await returnedPlanner.getByLabel("Your next instruction or answer").fill("Create one more proposal.");
+  await returnedPlanner.getByRole("button", { name: "Send creator turn" }).click();
+  await replacementProposalReady;
+  expect(planningRequests[9].body).toMatchObject({
+    proposal_index: 1,
+    creator_edits: { camera: "Creator edit before replacement." },
+  });
+  await returnedPlanner.getByRole("textbox", { name: "Camera" }).fill(
+    "Creator edit while response pending.",
+  );
+  releaseReplacementProposal();
+  await expect(returnedPlanner.getByLabel("Scenario proposal")).toHaveValue("0");
+  await expect(returnedPlanner.getByText(
+    "Saved edits belong to a different proposal and are not applied to this one.",
+  )).toBeVisible();
+  await expect(returnedPlanner.getByRole("textbox", { name: "Camera" })).toHaveValue(
+    "replacement camera zero",
+  );
+  await expect(returnedPlanner.getByRole("button", { name: "Accept proposal" })).toBeDisabled();
+  await returnedPlanner.getByLabel("Scenario proposal").selectOption("1");
+  await expect(returnedPlanner.getByRole("textbox", { name: "Camera" })).toHaveValue(
+    "replacement camera one",
+  );
+  await page.evaluate((id) => {
+    const key = `scene-planning:v1:${id}`;
+    const saved = sessionStorage.getItem(key);
+    if (!saved) throw new Error("Replacement proposal state was not saved before recovery.");
+    const state = JSON.parse(saved);
+    state.submittedResolved = false;
+    sessionStorage.setItem(key, JSON.stringify(state));
+  }, projectId);
+  await page.reload();
+  const replacementPlanner = page.getByRole("region", { name: "Plan a scene" });
+  await expect(replacementPlanner.getByText("Planner: New proposal set recovered.")).toBeVisible();
+  await expect(replacementPlanner.getByLabel("Scenario proposal")).toHaveValue("1");
+  await expect(replacementPlanner.getByRole("textbox", { name: "Camera" })).toHaveValue(
+    "replacement camera one",
+  );
+  await expect(replacementPlanner.getByText(
+    "Saved edits belong to a different proposal and are not applied to this one.",
+  )).toBeVisible();
+  await expect(replacementPlanner.getByText("Camera: Creator edit while response pending.")).toBeVisible();
+  await expect(replacementPlanner.getByRole("button", { name: "Accept proposal" })).toBeDisabled();
+  await replacementPlanner.getByRole("button", { name: "Apply saved edits to selected proposal" }).click();
+  await expect(replacementPlanner.getByRole("textbox", { name: "Camera" })).toHaveValue(
+    "Creator edit while response pending.",
+  );
+  await expect(replacementPlanner.getByRole("button", { name: "Accept proposal" })).toBeEnabled();
+  await replacementPlanner.getByLabel("Scenario proposal").selectOption("0");
+  await returnedPlanner.getByLabel("Your next instruction or answer").fill("Try retry recovery.");
+  await returnedPlanner.getByRole("button", { name: "Send creator turn" }).click();
+  await expect(returnedPlanner.getByRole("status")).toContainText("Planning failed.");
+  await returnedPlanner.getByRole("button", { name: "Retry planning" }).click();
+  await expect(returnedPlanner.getByRole("button", { name: "Reconcile planning" })).toBeVisible();
+  await expect(returnedPlanner.getByRole("button", { name: "Retry planning" })).toHaveCount(0);
+  await expect(returnedPlanner.getByRole("button", { name: "Send creator turn" })).toBeDisabled();
+  await expect(returnedPlanner.getByLabel("Your next instruction or answer")).toHaveValue(
+    "Try retry recovery.",
+  );
+  await expect(returnedPlanner.getByLabel("Your next instruction or answer")).toBeDisabled();
+  const retryState = await page.evaluate((id) => {
+    const saved = sessionStorage.getItem(`scene-planning:v1:${id}`);
+    return saved ? JSON.parse(saved) : null;
+  }, projectId);
+  expect(retryState.submitted.key).toBe(retryOperationKey);
+  expect(retryState.submitted.body.turns.at(-1)).toEqual({
+    role: "creator",
+    content: "Try retry recovery.",
+  });
+  expect(retryState.draftTurn).toBe("Try retry recovery.");
+  expect(retryAttempts).toBe(1);
+  expect(retryOperationKey).toBe(planningRequests[11].key);
+  expect(planningRequests).toHaveLength(12);
+
+  expect(generationRequests).toEqual([]);
+
+  await page.evaluate((id) => {
+    sessionStorage.setItem(`scene-planning:v1:${id}`, JSON.stringify({
+      mode: "director",
+      characterId: "tampered-character",
+      revisionId: "tampered-revision",
+      brief: "stale state",
+      turns: "not a turn list",
+      proposals: [null],
+      selectedProposalIndex: 0,
+      submitted: { key: "incomplete" },
+    }));
+  }, projectId);
+  await page.reload();
+  const cleanPlanner = page.getByRole("region", { name: "Plan a scene" });
+  await expect(cleanPlanner.getByLabel("Planning character")).toHaveValue("");
+  await expect(cleanPlanner.getByLabel("Creative brief")).toHaveValue("");
+});
+
+const registerPlanningReloadRecoveryTest = (
+  initialStatus: "queued" | "running",
+) => test(`installed wheel recovers a ${initialStatus} planning operation after reload`, async ({
+  page,
+  baseURL,
+}) => {
+  const origin = new URL(baseURL!).origin;
+  await page.route("**/*", async (route) => {
+    if (new URL(route.request().url()).origin !== origin) {
+      await route.abort("blockedbyclient");
+      return;
+    }
+    await route.continue();
+  });
+
+  const planningRequests: PlanningRequest[] = [];
+  const generationRequests: string[] = [];
+  let projectId = "";
+  let recoveryStarted!: () => void;
+  let releaseRecovery!: () => void;
+  const recoveryReady = new Promise<void>((resolve) => {
+    recoveryStarted = resolve;
+  });
+  const recoveryGate = new Promise<void>((resolve) => {
+    releaseRecovery = resolve;
+  });
+  const proposal = {
+    title: "Quiet lookout",
+    summary: "The character pauses on a ridge at dawn.",
+    theme: "Patient anticipation",
+    fields: {
+      activity: "watching the sunrise",
+      location: "a quiet ridge",
+      camera: "wide view",
+      lighting: "soft gold dawn",
+      mood: "calm anticipation",
+    },
+  };
+
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "POST" && /\/scenes\/[^/]+\/generations$/.test(path)) {
+      generationRequests.push(path);
+    }
+  });
+
+  await page.goto("/");
+  await page.getByLabel("Owner password").fill(process.env.E2E_OWNER_PASSWORD!);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("heading", { name: "Your Projects" })).toBeVisible();
+
+  const projectName = `Planning recovery ${randomUUID()}`;
+  await page.getByLabel("Project name").fill(projectName);
+  await page.getByRole("button", { name: "Create Project" }).click();
+  await expect(page.getByRole("heading", { name: projectName })).toBeVisible();
+
+  const characterName = `Recovery fox ${randomUUID().slice(0, 8)}`;
+  await page.getByLabel("Character name").fill(characterName);
+  await page.getByRole("button", { name: "Add attribute" }).click();
+  await page.getByLabel("Attribute key 1").fill("Species");
+  await page.getByLabel("Attribute value 1").fill("Fox");
+  await page.getByLabel("Choose image").setInputFiles({
+    name: "planning-recovery-reference.png",
+    mimeType: "image/png",
+    buffer: readFileSync(join(process.env.E2E_DATA_ROOT!, "reference.png")),
+  });
+  await page.getByRole("button", { name: "Upload reference" }).click();
+  await expect(page.getByRole("status")).toContainText(
+    "Imported planning-recovery-reference.png.",
+  );
+  await page.locator('input[aria-label^="Use reference "]').first().check();
+  await page.getByRole("button", { name: "Create character" }).click();
+
+  await page.route("**/api/projects/*/characters/*/scene-planning", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (request.method() !== "POST" || path.endsWith("/accept")) {
+      await route.continue();
+      return;
+    }
+    projectId = path.split("/")[3];
+    planningRequests.push({
+      key: request.headers()["idempotency-key"] ?? "",
+      body: request.postDataJSON() as Record<string, unknown>,
+    });
+    if (planningRequests.length === 1) {
+      await route.fulfill({
+        status: 202,
+        json: {
+          accepted: true,
+          operation: { job_id: "planning-recovery-job", status: initialStatus },
+        },
+      });
+      return;
+    }
+    if (
+      planningRequests.length === 2 &&
+      planningRequests[1].key === planningRequests[0].key
+    ) {
+      recoveryStarted();
+      await recoveryGate;
+      await route.fulfill({
+        status: 200,
+        json: {
+          operation: {
+            job_id: "planning-recovery-job",
+            status: "succeeded",
+            response: {
+              status: "proposals",
+              message: "The pending operation was recovered.",
+              proposals: [proposal],
+            },
+          },
+        },
+      });
+      return;
+    }
+    throw new Error("unexpected planning enqueue");
+  });
+
+  const planner = page.getByRole("region", { name: "Plan a scene" });
+  await planner.getByRole("combobox").nth(0).selectOption({ index: 1 });
+  await planner.getByRole("combobox").nth(1).selectOption({ index: 1 });
+  await planner.getByLabel("Planning mode").selectOption("director");
+  await planner.getByLabel("Creative brief").fill("Plan a synthetic first-light scene.");
+  await planner.getByRole("button", { name: "Start planning" }).click();
+  await expect.poll(() => planningRequests.length).toBe(1);
+  await expect.poll(() => page.evaluate((id) => {
+    const saved = sessionStorage.getItem(`scene-planning:v1:${id}`);
+    if (!saved) return null;
+    const state = JSON.parse(saved);
+    return {
+      key: state.submitted?.key ?? null,
+      status: state.operation?.status ?? null,
+      resolved: state.submittedResolved,
+    };
+  }, projectId)).toEqual({
+    key: planningRequests[0].key,
+    status: initialStatus,
+    resolved: false,
+  });
+
+  await page.reload();
+  await expect.poll(() => planningRequests.length).toBe(2);
+  await recoveryReady;
+  expect(planningRequests[1].key).toBe(planningRequests[0].key);
+  expect(planningRequests[1].body).toEqual(planningRequests[0].body);
+  releaseRecovery();
+
+  const recoveredPlanner = page.getByRole("region", { name: "Plan a scene" });
+  await expect(recoveredPlanner.getByText(
+    "Planner: The pending operation was recovered.",
+    { exact: true },
+  )).toBeVisible();
+  await expect(recoveredPlanner.getByLabel("Scenario proposal")).toHaveValue("0");
+  expect(planningRequests).toHaveLength(2);
+  expect(generationRequests).toEqual([]);
+});
+registerPlanningReloadRecoveryTest("queued");
+registerPlanningReloadRecoveryTest("running");
+
+test("installed wheel restores the draft after a definite planning-history rejection", async ({
+  page,
+  baseURL,
+}) => {
+  const origin = new URL(baseURL!).origin;
+  await page.route("**/*", async (route) => {
+    if (new URL(route.request().url()).origin !== origin) {
+      await route.abort("blockedbyclient");
+      return;
+    }
+    await route.continue();
+  });
+
+  const planningRequests: PlanningRequest[] = [];
+  const generationRequests: string[] = [];
+  let projectId = "";
+  const proposal = {
+    title: "Quiet lookout",
+    summary: "The character pauses on a ridge at dawn.",
+    theme: "Patient anticipation",
+    fields: {
+      activity: "watching the sunrise",
+      location: "a quiet ridge",
+      camera: "wide view",
+      lighting: "soft gold dawn",
+      mood: "calm anticipation",
+    },
+  };
+
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "POST" && /\/scenes\/[^/]+\/generations$/.test(path)) {
+      generationRequests.push(path);
+    }
+  });
+
+  await page.route("**/api/projects/*/characters/*/scene-planning", async (route) => {
+    const request = route.request();
+    if (request.method() !== "POST") {
+      await route.continue();
+      return;
+    }
+    projectId = new URL(request.url()).pathname.split("/")[3];
+    planningRequests.push({
+      key: request.headers()["idempotency-key"] ?? "",
+      body: request.postDataJSON() as Record<string, unknown>,
+    });
+    if (planningRequests.length === 1) {
+      await route.fulfill({
+        status: 202,
+        json: {
+          accepted: true,
+          operation: {
+            job_id: "history-recovery-job-1",
+            status: "succeeded",
+            response: {
+              status: "proposals",
+              message: "Choose a direction.",
+              proposals: [proposal],
+            },
+          },
+        },
+      });
+      return;
+    }
+    if (planningRequests.length === 2) {
+      await route.fulfill({
+        status: 409,
+        json: {
+          accepted: false,
+          reason: "scene_planning_history_rejected",
+          detail: "Planning history was rejected before enqueue.",
+        },
+      });
+      return;
+    }
+    if (planningRequests.length === 3) {
+      await route.fulfill({
+        status: 202,
+        json: {
+          accepted: true,
+          operation: {
+            job_id: "history-recovery-job-2",
+            status: "succeeded",
+            response: {
+              status: "refinement",
+              message: "The lighting is warmer.",
+              changes: { lighting: "warm dawn fill" },
+            },
+          },
+        },
+      });
+      return;
+    }
+    throw new Error("unexpected extra planning request");
+  });
+
+  await page.goto("/");
+  await page.getByLabel("Owner password").fill(process.env.E2E_OWNER_PASSWORD!);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("heading", { name: "Your Projects" })).toBeVisible();
+
+  const projectName = `Planning rejection ${randomUUID()}`;
+  await page.getByLabel("Project name").fill(projectName);
+  await page.getByRole("button", { name: "Create Project" }).click();
+  await expect(page.getByRole("heading", { name: projectName })).toBeVisible();
+
+  await page.getByLabel("Character name").fill(`Recovery fox ${randomUUID().slice(0, 8)}`);
+  await page.getByRole("button", { name: "Add attribute" }).click();
+  await page.getByLabel("Attribute key 1").fill("Species");
+  await page.getByLabel("Attribute value 1").fill("Fox");
+  await page.getByLabel("Choose image").setInputFiles({
+    name: "planning-rejection-reference.png",
+    mimeType: "image/png",
+    buffer: readFileSync(join(process.env.E2E_DATA_ROOT!, "reference.png")),
+  });
+  await page.getByRole("button", { name: "Upload reference" }).click();
+  await expect(page.getByRole("status")).toContainText(
+    "Imported planning-rejection-reference.png.",
+  );
+  await page.locator('input[aria-label^="Use reference "]').first().check();
+  await page.getByRole("button", { name: "Create character" }).click();
+
+  const planner = page.getByRole("region", { name: "Plan a scene" });
+  await planner.getByRole("combobox").nth(0).selectOption({ index: 1 });
+  await planner.getByRole("combobox").nth(1).selectOption({ index: 1 });
+  await planner.getByLabel("Planning mode").selectOption("director");
+  await planner.getByLabel("Creative brief").fill("Plan a synthetic first-light scene.");
+  await planner.getByRole("button", { name: "Start planning" }).click();
+  await expect(planner.getByLabel("Scenario proposal")).toHaveValue("0");
+
+  const savedCamera = "Creator-saved framing.";
+  await planner.getByRole("textbox", { name: "Camera" }).fill(savedCamera);
+  await planner.getByLabel("Your next instruction or answer").fill("Change the lighting.");
+  await planner.getByRole("button", { name: "Send creator turn" }).click();
+  await expect(planner.getByRole("alert")).toContainText("rejected before it was queued");
+  await expect(planner.getByLabel("Your next instruction or answer")).toHaveValue(
+    "Change the lighting.",
+  );
+  await expect(planner.getByRole("textbox", { name: "Camera" })).toHaveValue(savedCamera);
+
+  const recoveredDraft = await page.evaluate((id) => {
+    const saved = sessionStorage.getItem(`scene-planning:v1:${id}`);
+    if (!saved) return null;
+    const state = JSON.parse(saved);
+    return {
+      submitted: state.submitted,
+      draftTurn: state.draftTurn,
+      cameraEdit: state.edits.camera,
+    };
+  }, projectId);
+  expect(recoveredDraft).toEqual({
+    submitted: null,
+    draftTurn: "Change the lighting.",
+    cameraEdit: savedCamera,
+  });
+
+  await planner.getByLabel("Your next instruction or answer").fill(
+    "Use warm fill while keeping the composition calm.",
+  );
+  await planner.getByRole("button", { name: "Send creator turn" }).click();
+  await expect(planner.getByText("The lighting is warmer.", { exact: true })).toBeVisible();
+  expect(planningRequests).toHaveLength(3);
+  expect(planningRequests[2].key).not.toBe(planningRequests[1].key);
+  expect(planningRequests[2].body).toMatchObject({
+    active_proposal: { camera: "wide view" },
+    creator_edits: { camera: savedCamera },
+  });
+  expect(generationRequests).toEqual([]);
+});
+
+test("stale proposals keep creator edits and require an explicit replan", async ({ page, baseURL }) => {
+  const origin = new URL(baseURL!).origin;
+  await page.route("**/*", async (route) => {
+    if (new URL(route.request().url()).origin !== origin) {
+      await route.abort("blockedbyclient");
+      return;
+    }
+    await route.continue();
+  });
+
+  await page.goto("/");
+  await page.getByLabel("Owner password").fill(process.env.E2E_OWNER_PASSWORD!);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  const projectName = `Stale proposal ${randomUUID()}`;
+  await page.getByLabel("Project name").fill(projectName);
+  await page.getByRole("button", { name: "Create Project" }).click();
+  await expect(page.getByRole("heading", { name: projectName })).toBeVisible();
+
+  const characterName = `Revision fox ${randomUUID().slice(0, 8)}`;
+  await page.getByLabel("Character name").fill(characterName);
+  await page.getByRole("button", { name: "Add attribute" }).click();
+  await page.getByLabel("Attribute key 1").fill("Species");
+  await page.getByLabel("Attribute value 1").fill("Fox");
+  await page.getByLabel("Choose image").setInputFiles({
+    name: "stale-proposal-reference.png",
+    mimeType: "image/png",
+    buffer: readFileSync(join(process.env.E2E_DATA_ROOT!, "reference.png")),
+  });
+  await page.getByRole("button", { name: "Upload reference" }).click();
+  await expect(page.getByRole("status")).toContainText("Imported stale-proposal-reference.png.");
+  await page.locator('input[aria-label^="Use reference "]').first().check();
+  await page.getByRole("button", { name: "Create character" }).click();
+
+  const characterPanel = page.getByRole("region", { name: characterName });
+  await expect(characterPanel.getByRole("button", { name: "Save new revision" })).toBeVisible();
+  const planningRequests: PlanningRequest[] = [];
+  let planningProjectId = "";
+  await page.route("**/api/projects/*/characters/*/scene-planning", async (route) => {
+    if (route.request().method() !== "POST") {
+      await route.continue();
+      return;
+    }
+    planningProjectId = new URL(route.request().url()).pathname.split("/")[3];
+    planningRequests.push({
+      key: route.request().headers()["idempotency-key"] ?? "",
+      body: route.request().postDataJSON() as Record<string, unknown>,
+    });
+    if (planningRequests.length === 4) {
+      await route.fulfill({
+        status: 202,
+        json: {
+          accepted: true,
+          operation: {
+            job_id: "stale-planning-cancel",
+            status: "queued",
+            response: null,
+          },
+        },
+      });
+      return;
+    }
+    if (planningRequests.length === 5) {
+      await route.fulfill({
+        status: 202,
+        json: {
+          accepted: true,
+          operation: {
+            job_id: "stale-planning-failed-without-response",
+            status: "failed",
+            response: null,
+            reason: "runtime_failed",
+          },
+        },
+      });
+      return;
+    }
+    if (planningRequests.length === 2) {
+      await route.fulfill({
+        status: 202,
+        json: {
+          accepted: true,
+          operation: {
+            job_id: "stale-planning-clarification",
+            status: "succeeded",
+            response: {
+              status: "clarification",
+              message: "I need one detail before planning for the current revision.",
+              question: "Should the fox stand beside the trail or on it?",
+            },
+          },
+        },
+      });
+      return;
+    }
+    const proposal = {
+      title: planningRequests.length === 1 ? "Pine clearing" : "New revision clearing",
+      summary: "A quiet scene planned from the selected character revision.",
+      theme: "Quiet focus",
+      fields: {
+        activity: "watching the trail",
+        location: "a pine clearing",
+        camera: "wide view",
+        lighting: "soft afternoon light",
+        mood: "calm",
+      },
+    };
+    await route.fulfill({
+      status: 202,
+      json: {
+        accepted: true,
+        operation: {
+          job_id: `stale-planning-${planningRequests.length}`,
+          status: "succeeded",
+          response: {
+            status: "proposals",
+            message: planningRequests.length === 1
+              ? "The pinned proposal is ready."
+              : "The updated character revision has a fresh proposal.",
+            proposals: [proposal],
+          },
+        },
+      },
+    });
+  });
+  await page.route(
+    "**/api/projects/*/characters/*/scene-planning/operations/*/cancel",
+    async (route) => {
+      expect(route.request().method()).toBe("POST");
+      await route.fulfill({
+        json: {
+          operation: {
+            job_id: "stale-planning-cancel",
+            status: "canceled",
+            response: null,
+          },
+        },
+      });
+    },
+  );
+
+  const planner = page.getByRole("region", { name: "Plan a scene" });
+  const characterSelector = planner.getByLabel("Planning character");
+  await expect(characterSelector.locator("option")).toHaveCount(2);
+  await characterSelector.selectOption({ index: 1 });
+  const revisionSelector = planner.getByLabel("Character revision");
+  await expect(revisionSelector.locator("option")).toHaveCount(2);
+  await revisionSelector.selectOption({ index: 1 });
+  await planner.getByLabel("Creative brief").fill("Plan a quiet scene near the trail.");
+  await planner.getByRole("button", { name: "Start planning" }).click();
+  await expect(planner.getByLabel("Scenario proposal")).toHaveValue("0");
+  await planner.getByLabel("Scenario proposal").selectOption("0");
+  await planner.getByRole("textbox", { name: "Camera" }).fill("creator framing to keep");
+
+  await characterPanel.getByLabel("Attribute value 1").fill("Silver fox");
+  await characterPanel.getByRole("button", { name: "Save new revision" }).click();
+  await expect(revisionSelector.locator("option")).toHaveCount(3);
+  await expect(planner.getByLabel("Scenario proposal")).toHaveValue("0");
+  await expect(planner.getByRole("textbox", { name: "Camera" })).toHaveValue("creator framing to keep");
+  await expect(planner.getByText(/Choose the current revision and send a new creator instruction/)).toBeVisible();
+  await expect(planner.getByRole("button", { name: "Accept proposal" })).toBeDisabled();
+
+  const staleState = await page.evaluate((id) => {
+    const saved = sessionStorage.getItem(`scene-planning:v1:${id}`);
+    if (!saved) throw new Error("Scene planning state was not persisted.");
+    const state = JSON.parse(saved);
+    return {
+      brief: state.brief,
+      turns: state.turns,
+      proposalTitle: state.proposals[0]?.title,
+      proposalRevisionId: state.proposalRevisionId,
+      cameraEdit: state.edits.camera,
+    };
+  }, planningProjectId);
+  expect(staleState).toMatchObject({
+    brief: "Plan a quiet scene near the trail.",
+    proposalTitle: "Pine clearing",
+    proposalRevisionId: planningRequests[0].body.character_revision_id,
+    cameraEdit: "creator framing to keep",
+  });
+  expect(staleState.turns).toHaveLength(1);
+  await page.reload();
+  await expect(planner.getByRole("textbox", { name: "Camera" })).toHaveValue("creator framing to keep");
+  await expect(planner.getByText(/Choose the current revision and send a new creator instruction/)).toBeVisible();
+  const staleStateAfterReload = await page.evaluate((id) => {
+    const saved = sessionStorage.getItem(`scene-planning:v1:${id}`);
+    if (!saved) throw new Error("Scene planning state was not restored.");
+    const state = JSON.parse(saved);
+    return {
+      brief: state.brief,
+      turns: state.turns,
+      proposalTitle: state.proposals[0]?.title,
+      proposalRevisionId: state.proposalRevisionId,
+      cameraEdit: state.edits.camera,
+    };
+  }, planningProjectId);
+  expect(staleStateAfterReload).toEqual(staleState);
+
+  const currentRevisionId = await revisionSelector.locator("option")
+    .filter({ hasText: "current" })
+    .last()
+    .getAttribute("value");
+  expect(currentRevisionId).toBeTruthy();
+  await revisionSelector.selectOption(currentRevisionId!);
+  await planner.getByLabel("Your next instruction or answer").fill("Re-plan for the silver fox.");
+  await planner.getByRole("button", { name: "Send creator turn" }).click();
+  await expect(planner.getByText("I need one detail before planning for the current revision.")).toBeVisible();
+  await expect(planner.getByLabel("Scenario proposal").locator("option").nth(0))
+    .toHaveText("Pine clearing");
+  await expect(planner.getByRole("button", { name: "Accept proposal" })).toBeDisabled();
+  await planner.getByLabel("Your next instruction or answer").fill("Keep the fox beside the trail.");
+  await planner.getByRole("button", { name: "Send creator turn" }).click();
+  await expect(planner.getByLabel("Scenario proposal").locator("option").nth(0))
+    .toHaveText("New revision clearing");
+  expect(planningRequests).toHaveLength(3);
+  expect(planningRequests[1].body).toMatchObject({
+    original_brief: "Plan a quiet scene near the trail.",
+    character_revision_id: currentRevisionId,
+    active_proposal: null,
+    proposal_source_operation_key: null,
+    proposal_index: null,
+    allowed_fields: [],
+    creator_edits: { camera: "creator framing to keep" },
+  });
+  const firstReplanTurns = planningRequests[1].body.turns as Array<{ role: string; content: string }>;
+  expect(firstReplanTurns[0].role).toBe("assistant");
+  expect(firstReplanTurns.at(-1)).toEqual({
+    role: "creator",
+    content: "Re-plan for the silver fox.",
+  });
+  expect(planningRequests[2].body).toMatchObject({
+    original_brief: "Plan a quiet scene near the trail.",
+    character_revision_id: currentRevisionId,
+    active_proposal: null,
+    proposal_source_operation_key: null,
+    proposal_index: null,
+    allowed_fields: [],
+    creator_edits: { camera: "creator framing to keep" },
+  });
+  await expect(planner.getByText(/Saved edits belong/)).toBeVisible();
+  await expect(planner.getByText("Camera: creator framing to keep")).toBeVisible();
+  await expect(planner.getByRole("textbox", { name: "Camera" })).toHaveValue("wide view");
+  await expect(planner.getByRole("button", { name: "Accept proposal" })).toBeDisabled();
+  await planner.getByRole("button", { name: /Apply saved edits/ }).click();
+  await expect(planner.getByRole("textbox", { name: "Camera" })).toHaveValue("creator framing to keep");
+  await expect(planner.getByRole("button", { name: "Accept proposal" })).toBeEnabled();
+
+  const failedTurn = "Keep the fox alert beside the trail.";
+  await planner.getByLabel("Your next instruction or answer").fill(failedTurn);
+  await planner.getByRole("button", { name: "Send creator turn" }).click();
+  expect(planningRequests).toHaveLength(4);
+  expect(planningRequests[3].body.turns).toContainEqual({
+    role: "creator",
+    content: failedTurn,
+  });
+  await expect(planner.getByRole("button", { name: "Cancel planning" })).toBeEnabled();
+  await planner.getByRole("button", { name: "Cancel planning" }).click();
+
+  await expect(planner.getByLabel("Your next instruction or answer")).toHaveValue(failedTurn);
+  await expect(planner.getByLabel("Scenario proposal").locator("option").nth(0))
+    .toHaveText("New revision clearing");
+  await expect(planner.getByRole("textbox", { name: "Camera" }))
+    .toHaveValue("creator framing to keep");
+  await expect(planner.getByRole("button", { name: "Cancel planning" })).toHaveCount(0);
+  await expect(planner.getByRole("status")).toContainText("Planning was canceled.");
+
+  const unansweredInstruction = "Keep the fox alert beside the old marker.";
+  const unansweredInstructionNote = () =>
+    planner.getByTestId("failed-planning-instruction").filter({
+      hasText: unansweredInstruction,
+    });
+  await planner.getByLabel("Your next instruction or answer").fill(unansweredInstruction);
+  await planner.getByRole("button", { name: "Send creator turn" }).click();
+  await expect(planner.getByRole("status")).toContainText("Planning failed.");
+  await expect(planner.getByLabel("Your next instruction or answer")).toHaveValue(
+    unansweredInstruction,
+  );
+  await expect(unansweredInstructionNote()).toContainText(unansweredInstruction);
+  await expect(planner.getByLabel("Scenario proposal").locator("option").nth(0))
+    .toHaveText("New revision clearing");
+  await expect(planner.getByRole("textbox", { name: "Camera" }))
+    .toHaveValue("creator framing to keep");
+  await page.reload();
+  await expect(unansweredInstructionNote()).toContainText(unansweredInstruction);
+  await expect(planner.getByLabel("Your next instruction or answer")).toHaveValue(
+    unansweredInstruction,
+  );
+  await expect(planner.getByLabel("Scenario proposal").locator("option").nth(0))
+    .toHaveText("New revision clearing");
+  await expect(planner.getByRole("textbox", { name: "Camera" }))
+    .toHaveValue("creator framing to keep");
+
+  const nextInstruction = "Keep the scene quiet beside the marker.";
+  await planner.getByLabel("Your next instruction or answer").fill(nextInstruction);
+  await planner.getByRole("button", { name: "Send creator turn" }).click();
+  await expect.poll(() => planningRequests.length).toBe(6);
+  const nextTurnBody = planningRequests[5].body;
+  const nextTurns = nextTurnBody.turns as Array<{ role: string; content: string }>;
+  expect(nextTurns.at(-1)).toEqual({ role: "creator", content: nextInstruction });
+  expect(nextTurns).not.toContainEqual({ role: "creator", content: unansweredInstruction });
+  expect(nextTurnBody).toMatchObject({
+    active_proposal: { title: "New revision clearing" },
+    creator_edits: { camera: "creator framing to keep" },
+  });
+  await expect(unansweredInstructionNote()).toContainText(unansweredInstruction);
+  await expect(planner.getByText(/Saved edits belong/)).toBeVisible();
+  await expect(planner.getByText("Camera: creator framing to keep")).toBeVisible();
+  await expect(planner.getByRole("button", { name: "Accept proposal" })).toBeDisabled();
+  await planner.getByRole("button", { name: /Apply saved edits/ }).click();
+  await expect(planner.getByRole("textbox", { name: "Camera" })).toHaveValue("creator framing to keep");
+  await expect(planner.getByRole("button", { name: "Accept proposal" })).toBeEnabled();
+
+  const acceptedSceneId = `replanned-scene-${randomUUID()}`;
+  let acceptedEnvelope: AcceptedEnvelope | null = null;
+  let releaseAcceptedSceneRefresh!: () => void;
+  let acceptedSceneRefreshStarted!: () => void;
+  const acceptedSceneRefreshReady = new Promise<void>((resolve) => {
+    acceptedSceneRefreshStarted = resolve;
+  });
+  const acceptedSceneRefreshGate = new Promise<void>((resolve) => {
+    releaseAcceptedSceneRefresh = resolve;
+  });
+  await page.route("**/api/projects/*/scene-planning/accept", async (route) => {
+    if (route.request().method() !== "POST") {
+      await route.continue();
+      return;
+    }
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    const acceptedRevisionId = `accepted-revision-${randomUUID()}`;
+    const createdAt = "2026-12-15T12:00:00Z";
+    const revision = {
+      revision_id: acceptedRevisionId,
+      scene_id: acceptedSceneId,
+      project_id: planningProjectId,
+      revision_number: 1,
+      created_at: createdAt,
+      snapshot_digest: "a".repeat(64),
+      character_binding: {
+        project_id: planningProjectId,
+        character_id: body.character_id,
+        revision_id: body.character_revision_id,
+        revision_digest: "b".repeat(64),
+      },
+      activity: body.activity,
+      location: body.location,
+      camera: body.camera,
+      lighting: body.lighting,
+      mood: body.mood,
+    };
+    acceptedEnvelope = {
+      scene: {
+        scene_id: acceptedSceneId,
+        project_id: planningProjectId,
+        created_at: createdAt,
+        current_revision_id: acceptedRevisionId,
+      },
+      revision,
+      compiled_prompt: "A quiet fox scene.",
+      preview_digest: null,
+      effective_scene_snapshot: null,
+      preview_error: null,
+    };
+    await route.fulfill({ status: 201, json: { accepted: true, ...acceptedEnvelope } });
+  });
+  await page.route(`**/api/projects/*/scenes/${acceptedSceneId}`, async (route) => {
+    if (route.request().method() === "GET" && acceptedEnvelope) {
+      acceptedSceneRefreshStarted();
+      await acceptedSceneRefreshGate;
+      await route.fulfill({ json: acceptedEnvelope });
+    } else {
+      await route.continue();
+    }
+  });
+  await page.route(`**/api/projects/*/scenes/${acceptedSceneId}/revisions`, async (route) => {
+    await route.fulfill({ json: acceptedEnvelope ? [acceptedEnvelope.revision] : [] });
+  });
+  await page.route(`**/api/projects/*/scenes/${acceptedSceneId}/generations`, async (route) => {
+    await route.fulfill({ json: [] });
+  });
+  await planner.getByRole("button", { name: "Accept proposal" }).click();
+  await acceptedSceneRefreshReady;
+  await page.getByRole("button", { name: "New Scene" }).click();
+  const sceneWorkspace = page.getByRole("region", { name: "Scenes" });
+  await sceneWorkspace.getByRole("textbox", { name: "Camera" }).last().fill(
+    "Keep this draft while acceptance finishes.",
+  );
+  await page.locator("#scene-prompt-override").fill("Keep this exact prompt.");
+  await sceneWorkspace.getByLabel("Seed").fill("42");
+  releaseAcceptedSceneRefresh();
+  await expect(planner.getByRole("button", { name: "Scene accepted" })).toBeVisible();
+  const savedScenes = page.getByRole("complementary", { name: "Saved Scenes" }).getByLabel("Saved Scenes");
+  await expect(savedScenes).toHaveValue("");
+  await expect(savedScenes.locator(`option[value="${acceptedSceneId}"]`)).toHaveCount(1);
+  await expect(sceneWorkspace.getByRole("textbox", { name: "Camera" }).last()).toHaveValue(
+    "Keep this draft while acceptance finishes.",
+  );
+  await expect(page.locator("#scene-prompt-override")).toHaveValue("Keep this exact prompt.");
+  await expect(sceneWorkspace.getByLabel("Seed")).toHaveValue("42");
+  await savedScenes.selectOption(acceptedSceneId);
+  await expect(page.getByRole("heading", { name: "Scene · revision 1" })).toBeVisible();
+  await expect(sceneWorkspace.getByRole("textbox", { name: "Camera" }).last())
+    .toHaveValue(String(acceptedEnvelope?.revision.camera));
+  await expect(page.getByTestId("scene-effective-prompt")).toContainText("A quiet fox scene.");
+});

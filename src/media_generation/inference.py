@@ -12,6 +12,7 @@ from enum import StrEnum
 from importlib.metadata import PackageNotFoundError, version
 
 from jsonschema import Draft202012Validator
+from jsonschema.exceptions import ValidationError
 
 
 class ResponseCategory(StrEnum):
@@ -30,6 +31,53 @@ class ResponseCategory(StrEnum):
     TIMEOUT = "timeout"
 
 
+class ScenePlanningSchemaFailureCode(StrEnum):
+    """Classify a planning schema failure without retaining validator text."""
+
+    REQUIRED = "required"
+    TYPE = "type"
+    CONST = "const"
+    ADDITIONAL_PROPERTIES = "additional_properties"
+    MIN_LENGTH = "min_length"
+    MAX_LENGTH = "max_length"
+    MIN_ITEMS = "min_items"
+    MAX_ITEMS = "max_items"
+    MIN_PROPERTIES = "min_properties"
+    ONE_OF_MISMATCH = "one_of_mismatch"
+    UNKNOWN = "unknown"
+
+
+class ScenePlanningSchemaPathId(StrEnum):
+    """Name a fixed location in the scene-planning response schema."""
+
+    UNKNOWN = "unknown"
+    CLARIFICATION = "clarification"
+    CLARIFICATION_MESSAGE = "clarification.message"
+    CLARIFICATION_QUESTION = "clarification.question"
+    PROPOSALS = "proposals"
+    PROPOSAL = "proposal"
+    PROPOSAL_MESSAGE = "proposals.message"
+    PROPOSAL_TITLE = "proposal.title"
+    PROPOSAL_SUMMARY = "proposal.summary"
+    PROPOSAL_THEME = "proposal.theme"
+    PROPOSAL_FIELDS = "proposal.fields"
+    PROPOSAL_ACTIVITY = "proposal.fields.activity"
+    PROPOSAL_LOCATION = "proposal.fields.location"
+    PROPOSAL_CAMERA = "proposal.fields.camera"
+    PROPOSAL_LIGHTING = "proposal.fields.lighting"
+    PROPOSAL_MOOD = "proposal.fields.mood"
+    REFINEMENT = "refinement"
+    REFINEMENT_MESSAGE = "refinement.message"
+    REFINEMENT_CHANGES = "refinement.changes"
+    REFINEMENT_ACTIVITY = "refinement.changes.activity"
+    REFINEMENT_LOCATION = "refinement.changes.location"
+    REFINEMENT_CAMERA = "refinement.changes.camera"
+    REFINEMENT_LIGHTING = "refinement.changes.lighting"
+    REFINEMENT_MOOD = "refinement.changes.mood"
+    REFUSED = "refused"
+    REFUSED_REASON = "refused.reason"
+
+
 class InferenceKind(StrEnum):
     """Select one of the fixed text or image response contracts."""
 
@@ -38,15 +86,18 @@ class InferenceKind(StrEnum):
 
 
 CHARACTER_ANALYSIS_CONTRACT_ID = "character-analysis/v1"
+SCENE_PLANNING_CONTRACT_ID = "scene-planning/v1"
 
 
 @dataclass(frozen=True, slots=True)
 class ResponseResult:
-    """Hold a validation category, parsed value, and optional explanation."""
+    """Hold a response outcome and its optional validation details."""
 
     category: ResponseCategory
     value: object | None = None
     detail: str | None = None
+    schema_failure_code: ScenePlanningSchemaFailureCode | None = None
+    schema_path_id: ScenePlanningSchemaPathId | None = None
 
     @property
     def repair_eligible(self) -> bool:
@@ -177,6 +228,97 @@ _CHARACTER_ANALYSIS_RESPONSE_SCHEMA = {
     ],
 }
 
+_SCENE_PLANNING_RESPONSE_SCHEMA = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "oneOf": [
+        {
+            "type": "object",
+            "properties": {
+                "status": {"const": "clarification"},
+                "message": {"type": "string", "minLength": 1, "maxLength": 1200},
+                "question": {"type": "string", "minLength": 1, "maxLength": 600},
+            },
+            "required": ["status", "message", "question"],
+            "additionalProperties": False,
+        },
+        {
+            "type": "object",
+            "properties": {
+                "status": {"const": "proposals"},
+                "message": {"type": "string", "minLength": 1, "maxLength": 1200},
+                "proposals": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string", "minLength": 1, "maxLength": 160},
+                            "summary": {"type": "string", "minLength": 1, "maxLength": 1200},
+                            "theme": {
+                                "oneOf": [
+                                    {"type": "string", "minLength": 1, "maxLength": 200},
+                                    {"type": "null"},
+                                ]
+                            },
+                            "fields": {
+                                "type": "object",
+                                "properties": {
+                                    name: {
+                                        "oneOf": [
+                                            {"type": "string", "minLength": 1, "maxLength": 1000},
+                                            {"type": "null"},
+                                        ]
+                                    }
+                                    for name in ("activity", "location", "camera", "lighting", "mood")
+                                },
+                                "required": ["activity", "location", "camera", "lighting", "mood"],
+                                "additionalProperties": False,
+                            },
+                        },
+                        "required": ["title", "summary", "theme", "fields"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["status", "message", "proposals"],
+            "additionalProperties": False,
+        },
+        {
+            "type": "object",
+            "properties": {
+                "status": {"const": "refinement"},
+                "message": {"type": "string", "minLength": 1, "maxLength": 1200},
+                "changes": {
+                    "type": "object",
+                    "properties": {
+                        name: {
+                            "oneOf": [
+                                {"type": "string", "minLength": 1, "maxLength": 1000},
+                                {"type": "null"},
+                            ]
+                        }
+                        for name in ("activity", "location", "camera", "lighting", "mood")
+                    },
+                    "minProperties": 1,
+                    "additionalProperties": False,
+                },
+            },
+            "required": ["status", "message", "changes"],
+            "additionalProperties": False,
+        },
+        {
+            "type": "object",
+            "properties": {
+                "status": {"const": "refused"},
+                "reason": {"type": "string", "minLength": 1, "maxLength": 300},
+            },
+            "required": ["status", "reason"],
+            "additionalProperties": False,
+        },
+    ],
+}
+
 _SCHEMA_VERSIONS = {
     InferenceKind.TEXT: "local-inference-text-response/v1",
     InferenceKind.VISION: "local-inference-vision-response/v1",
@@ -189,6 +331,143 @@ _CHARACTER_ANALYSIS_TEMPLATE_VERSION = "character-analysis-prompt/v2"
 _VALIDATOR_ID = "jsonschema-draft2020-12"
 MAX_INFERENCE_TEXT_BYTES = 65_536
 MAX_REPAIR_RESPONSE_BYTES = 16_384
+
+Draft202012Validator.check_schema(_SCENE_PLANNING_RESPONSE_SCHEMA)
+_SCENE_PLANNING_VALIDATOR = Draft202012Validator(_SCENE_PLANNING_RESPONSE_SCHEMA)
+
+_SCENE_PLANNING_SCHEMA_FAILURE_CODES = {
+    "required": ScenePlanningSchemaFailureCode.REQUIRED,
+    "type": ScenePlanningSchemaFailureCode.TYPE,
+    "const": ScenePlanningSchemaFailureCode.CONST,
+    "additionalProperties": ScenePlanningSchemaFailureCode.ADDITIONAL_PROPERTIES,
+    "minLength": ScenePlanningSchemaFailureCode.MIN_LENGTH,
+    "maxLength": ScenePlanningSchemaFailureCode.MAX_LENGTH,
+    "minItems": ScenePlanningSchemaFailureCode.MIN_ITEMS,
+    "maxItems": ScenePlanningSchemaFailureCode.MAX_ITEMS,
+    "minProperties": ScenePlanningSchemaFailureCode.MIN_PROPERTIES,
+    "oneOf": ScenePlanningSchemaFailureCode.ONE_OF_MISMATCH,
+}
+_SCENE_PLANNING_FIELD_PATHS = {
+    "activity": (
+        ScenePlanningSchemaPathId.PROPOSAL_ACTIVITY,
+        ScenePlanningSchemaPathId.REFINEMENT_ACTIVITY,
+    ),
+    "location": (
+        ScenePlanningSchemaPathId.PROPOSAL_LOCATION,
+        ScenePlanningSchemaPathId.REFINEMENT_LOCATION,
+    ),
+    "camera": (
+        ScenePlanningSchemaPathId.PROPOSAL_CAMERA,
+        ScenePlanningSchemaPathId.REFINEMENT_CAMERA,
+    ),
+    "lighting": (
+        ScenePlanningSchemaPathId.PROPOSAL_LIGHTING,
+        ScenePlanningSchemaPathId.REFINEMENT_LIGHTING,
+    ),
+    "mood": (
+        ScenePlanningSchemaPathId.PROPOSAL_MOOD,
+        ScenePlanningSchemaPathId.REFINEMENT_MOOD,
+    ),
+}
+
+
+def _leaf_schema_errors(error: ValidationError) -> tuple[ValidationError, ...]:
+    """Return leaf errors so composite schema messages stay out of telemetry."""
+    if not error.context:
+        return (error,)
+    return tuple(
+        leaf
+        for nested in error.context
+        for leaf in _leaf_schema_errors(nested)
+    )
+
+
+def _scene_planning_schema_path_id(
+    error: ValidationError, branch_status: str | None
+) -> ScenePlanningSchemaPathId:
+    """Map a schema error to a fixed path ID without retaining a raw path."""
+    if branch_status is None:
+        return ScenePlanningSchemaPathId.UNKNOWN
+    tokens = tuple(
+        token for token in error.absolute_schema_path if isinstance(token, str)
+    )
+    if branch_status == "clarification":
+        if "question" in tokens:
+            return ScenePlanningSchemaPathId.CLARIFICATION_QUESTION
+        if "message" in tokens:
+            return ScenePlanningSchemaPathId.CLARIFICATION_MESSAGE
+        return ScenePlanningSchemaPathId.CLARIFICATION
+    if branch_status == "proposals":
+        if "fields" in tokens:
+            for field_name, paths in _SCENE_PLANNING_FIELD_PATHS.items():
+                if field_name in tokens:
+                    return paths[0]
+            return ScenePlanningSchemaPathId.PROPOSAL_FIELDS
+        if "title" in tokens:
+            return ScenePlanningSchemaPathId.PROPOSAL_TITLE
+        if "summary" in tokens:
+            return ScenePlanningSchemaPathId.PROPOSAL_SUMMARY
+        if "theme" in tokens:
+            return ScenePlanningSchemaPathId.PROPOSAL_THEME
+        if "message" in tokens:
+            return ScenePlanningSchemaPathId.PROPOSAL_MESSAGE
+        if "items" in tokens:
+            return ScenePlanningSchemaPathId.PROPOSAL
+        return ScenePlanningSchemaPathId.PROPOSALS
+    if branch_status == "refinement":
+        if "changes" in tokens:
+            for field_name, paths in _SCENE_PLANNING_FIELD_PATHS.items():
+                if field_name in tokens:
+                    return paths[1]
+            return ScenePlanningSchemaPathId.REFINEMENT_CHANGES
+        if "message" in tokens:
+            return ScenePlanningSchemaPathId.REFINEMENT_MESSAGE
+        return ScenePlanningSchemaPathId.REFINEMENT
+    if branch_status == "refused":
+        if "reason" in tokens:
+            return ScenePlanningSchemaPathId.REFUSED_REASON
+        return ScenePlanningSchemaPathId.REFUSED
+    return ScenePlanningSchemaPathId.UNKNOWN
+
+
+def _scene_planning_schema_diagnostic(
+    value: object, error: ValidationError
+) -> tuple[ScenePlanningSchemaFailureCode, ScenePlanningSchemaPathId]:
+    """Map a planning schema rejection to fixed, safe diagnostic values."""
+    branch_index = None
+    branch_status = None
+    if isinstance(value, dict):
+        status = value.get("status")
+        branch_index = next(
+            (
+                index
+                for index, branch in enumerate(_SCENE_PLANNING_RESPONSE_SCHEMA["oneOf"])
+                if status == branch["properties"]["status"].get("const")
+            ),
+            None,
+        )
+        if branch_index is not None:
+            branch_status = _SCENE_PLANNING_RESPONSE_SCHEMA["oneOf"][branch_index][
+                "properties"
+            ]["status"]["const"]
+
+    selected_error = error
+    if error.validator == "oneOf" and branch_index is not None:
+        branch_errors = tuple(
+            leaf
+            for leaf in _leaf_schema_errors(error)
+            if tuple(leaf.absolute_schema_path)[:2] == ("oneOf", branch_index)
+        )
+        if branch_errors:
+            selected_error = min(
+                branch_errors,
+                key=lambda item: tuple(map(str, item.absolute_schema_path)),
+            )
+
+    code = _SCENE_PLANNING_SCHEMA_FAILURE_CODES.get(
+        selected_error.validator, ScenePlanningSchemaFailureCode.UNKNOWN
+    )
+    return code, _scene_planning_schema_path_id(selected_error, branch_status)
 
 Draft202012Validator.check_schema(_TEXT_RESPONSE_SCHEMA)
 Draft202012Validator.check_schema(_VISION_RESPONSE_SCHEMA)
@@ -216,6 +495,8 @@ def response_schema(
     selected_contract = _normalize_contract_id(normalized, contract_id)
     if selected_contract == CHARACTER_ANALYSIS_CONTRACT_ID:
         schema = _CHARACTER_ANALYSIS_RESPONSE_SCHEMA
+    elif selected_contract == SCENE_PLANNING_CONTRACT_ID:
+        schema = _SCENE_PLANNING_RESPONSE_SCHEMA
     elif normalized is InferenceKind.TEXT:
         schema = _TEXT_RESPONSE_SCHEMA
     else:
@@ -245,12 +526,16 @@ def response_contract(
         "schema_version": (
             "character-analysis-response/v1"
             if selected_contract == CHARACTER_ANALYSIS_CONTRACT_ID
+            else "scene-planning-response/v1"
+            if selected_contract == SCENE_PLANNING_CONTRACT_ID
             else _SCHEMA_VERSIONS[normalized]
         ),
         "schema_sha256": hashlib.sha256(schema_json.encode("utf-8")).hexdigest(),
         "template_version": (
             _CHARACTER_ANALYSIS_TEMPLATE_VERSION
             if selected_contract == CHARACTER_ANALYSIS_CONTRACT_ID
+            else "scene-planning-prompt/v1"
+            if selected_contract == SCENE_PLANNING_CONTRACT_ID
             else _TEMPLATE_VERSIONS[normalized]
         ),
         "validator_id": _VALIDATOR_ID,
@@ -319,7 +604,33 @@ def render_prompt(
         ):
             raise ValueError("processed image dimensions must be positive integers")
 
-    if selected_contract == CHARACTER_ANALYSIS_CONTRACT_ID:
+    if selected_contract == SCENE_PLANNING_CONTRACT_ID:
+        try:
+            planning_input = json.loads(prompt)
+        except json.JSONDecodeError:
+            planning_input = None
+        mode = (
+            planning_input.get("mode")
+            if isinstance(planning_input, dict)
+            else None
+        )
+        mode_instructions = (
+            "Assisted mode: make focused changes requested by the creator, preserve every unrelated field, and ask a concise clarification only when needed."
+            if mode == "assisted"
+            else "Director mode: develop a coherent theme and scenario from the broad brief, and ask a useful clarification when it would improve the proposal."
+        )
+        task = (
+            "Plan scenes from the supplied character context and creator conversation. "
+            "Return a clarification when the creator must answer a question, complete "
+            "structured proposals when ready, or a targeted refinement when an active "
+            "proposal is being changed. Proposals contain the five structured scene "
+            "fields activity, location, camera, lighting, and mood. For a refinement, "
+            "include only fields to modify. Omit fields that should remain unchanged "
+            "and use null to clear a field. Keep theme as display metadata; express any "
+            "theme detail that should affect an image in the five scene fields. "
+            + mode_instructions
+        )
+    elif selected_contract == CHARACTER_ANALYSIS_CONTRACT_ID:
         task = (
             "Inspect only the attached reference image for concrete visible character "
             "attributes a creator can review and correct. Examine hair or fur, "
@@ -439,6 +750,47 @@ def validate_text_response(raw_json: str, original_text: str) -> ResponseResult:
     return ResponseResult(category, value=value)
 
 
+def validate_scene_planning_response(raw_json: str) -> ResponseResult:
+    """Validate one structured scene planning, clarification, or refinement result."""
+    if not isinstance(raw_json, str):
+        raise TypeError("raw_json must be a string")
+    try:
+        value = json.loads(raw_json)
+    except json.JSONDecodeError as error:
+        category = (
+            ResponseCategory.INCOMPLETE_JSON_AT_EOF
+            if _is_incomplete_json_at_eof(raw_json, error)
+            else ResponseCategory.MALFORMED_JSON_UNKNOWN_TERMINATION
+        )
+        return ResponseResult(category, detail=error.msg)
+
+    schema_error = next(_SCENE_PLANNING_VALIDATOR.iter_errors(value), None)
+    if schema_error is not None:
+        failure_code, path_id = _scene_planning_schema_diagnostic(
+            value, schema_error
+        )
+        return ResponseResult(
+            ResponseCategory.SCHEMA_REJECTION,
+            value=value,
+            detail=schema_error.message,
+            schema_failure_code=failure_code,
+            schema_path_id=path_id,
+        )
+    semantic_error = _scene_planning_semantic_error(value)
+    if semantic_error is not None:
+        return ResponseResult(
+            ResponseCategory.SEMANTIC_REJECTION,
+            value=value,
+            detail=semantic_error,
+        )
+    category = (
+        ResponseCategory.REFUSAL
+        if value["status"] == "refused"
+        else ResponseCategory.VALID_OUTPUT
+    )
+    return ResponseResult(category, value=value)
+
+
 def validate_vision_response(
     raw_json: str, contract_id: str | None = None
 ) -> ResponseResult:
@@ -493,12 +845,74 @@ def validate_vision_response(
 def _normalize_contract_id(
     kind: InferenceKind, contract_id: str | None
 ) -> str | None:
-    """Accept the added character contract only for image requests."""
+    """Accept each named contract only for its supported inference kind."""
     if contract_id is None:
         return None
     if kind is InferenceKind.VISION and contract_id == CHARACTER_ANALYSIS_CONTRACT_ID:
         return contract_id
+    if kind is InferenceKind.TEXT and contract_id == SCENE_PLANNING_CONTRACT_ID:
+        return contract_id
     raise ValueError("response contract is unsupported for this inference kind")
+
+
+def _scene_planning_semantic_error(value: object) -> str | None:
+    if not isinstance(value, dict):
+        return "response must be an object"
+    status = value.get("status")
+    if status == "refused":
+        reason = value.get("reason")
+        return (
+            None
+            if isinstance(reason, str) and reason.strip() and "\x00" not in reason
+            else "refusal reason must contain non-whitespace text without NUL"
+        )
+    message = value.get("message")
+    if not isinstance(message, str) or not message.strip() or "\x00" in message:
+        return "message must contain non-whitespace text"
+    if status == "clarification":
+        question = value.get("question")
+        return (
+            None
+            if isinstance(question, str) and question.strip() and "\x00" not in question
+            else "clarification question is empty"
+        )
+    if status == "proposals":
+        proposals = value.get("proposals")
+        if not isinstance(proposals, list) or not proposals:
+            return "at least one scene proposal is required"
+        for proposal in proposals:
+            if not isinstance(proposal, dict):
+                return "scene proposal must be an object"
+            for name in ("title", "summary"):
+                item = proposal.get(name)
+                if not isinstance(item, str) or not item.strip() or "\x00" in item:
+                    return f"proposal {name} must contain non-whitespace text without NUL"
+            theme = proposal.get("theme")
+            if theme is not None and (
+                not isinstance(theme, str) or not theme.strip() or "\x00" in theme
+            ):
+                return "proposal theme must be nonempty text or null"
+            fields = proposal.get("fields")
+            if not isinstance(fields, dict):
+                return "proposal fields must be an object"
+            for name in ("activity", "location", "camera", "lighting", "mood"):
+                item = fields.get(name)
+                if item is not None and (
+                    not isinstance(item, str) or not item.strip() or "\x00" in item
+                ):
+                    return f"proposal field {name} must be nonempty text or null"
+        return None
+    if status == "refinement":
+        changes = value.get("changes")
+        if not isinstance(changes, dict) or not changes:
+            return "refinement must change at least one scene field"
+        for name, item in changes.items():
+            if item is not None and (
+                not isinstance(item, str) or not item.strip() or "\x00" in item
+            ):
+                return f"refinement field {name} must be nonempty text or null"
+        return None
+    return "response status is unsupported"
 
 
 def _character_analysis_semantic_error(value: object) -> str | None:

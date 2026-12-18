@@ -1,0 +1,1260 @@
+import { useEffect, useRef, useState } from "react";
+import type { CharacterRevision, CharacterSummary } from "./characterApi";
+import type { SceneFields } from "./sceneApi";
+
+type Turn =
+  | { role: "assistant"; content: string; operation_key?: string }
+  | { role: "creator"; content: string };
+type SceneValues = Record<keyof SceneFields, string | null>;
+type Proposal = {
+  title: string;
+  summary: string;
+  theme: string | null;
+  fields: SceneValues;
+};
+type PlanningResponse =
+  | { status: "clarification"; message: string; question: string }
+  | { status: "proposals"; message: string; proposals: Proposal[] }
+  | { status: "refinement"; message: string; changes: Partial<SceneValues> }
+  | { status: "refused"; reason: string };
+type ActiveProposal = {
+  title: string;
+  summary: string;
+  theme: string | null;
+} & SceneValues;
+type CreatorEdits = Partial<Record<keyof SceneFields, string | null>>;
+type PlanningStartBody = {
+  character_revision_id: string;
+  mode: "assisted" | "director";
+  original_brief: string;
+  turns: Turn[];
+  active_proposal: ActiveProposal | null;
+  proposal_source_operation_key: string | null;
+  proposal_index: number | null;
+  allowed_fields: (keyof SceneFields)[];
+  creator_edits: CreatorEdits;
+};
+type SubmittedTurn = {
+  key: string;
+  characterId: string;
+  proposalIndex: number | null;
+  body: PlanningStartBody;
+};
+type AcceptanceBody = {
+  character_id: string;
+  character_revision_id: string;
+  source_operation_key: string;
+  proposal_index: number;
+} & SceneValues;
+type PendingAcceptance = { key: string; body: AcceptanceBody };
+type FailedInstruction = { operationKey: string; content: string };
+type PlanningOperation = {
+  status?: string;
+  response?: unknown;
+  retry_eligible?: boolean;
+  [key: string]: unknown;
+};
+type PlanningState = {
+  mode: "assisted" | "director";
+  characterId: string;
+  revisionId: string;
+  brief: string;
+  draftTurn: string;
+  turns: Turn[];
+  response: PlanningResponse | null;
+  proposals: Proposal[];
+  selectedProposalIndex: number | null;
+  proposalSourceOperationKey: string | null;
+  edits: CreatorEdits;
+  // A replacement proposal needs an explicit transfer before it can use these edits.
+  editProposalIdentity: string | null;
+  refinementFields: (keyof SceneFields)[];
+  submitted: SubmittedTurn | null;
+  submittedResolved: boolean;
+  pendingAcceptance: PendingAcceptance | null;
+  operation: PlanningOperation | null;
+  proposalRevisionId: string | null;
+  acceptedProposalKeys: string[];
+  failedInstructions: FailedInstruction[];
+};
+
+const FIELD_KEYS: (keyof SceneFields)[] = [
+  "activity",
+  "location",
+  "camera",
+  "lighting",
+  "mood",
+];
+const EMPTY: PlanningState = {
+  mode: "assisted",
+  characterId: "",
+  revisionId: "",
+  brief: "",
+  draftTurn: "",
+  turns: [],
+  response: null,
+  proposals: [],
+  selectedProposalIndex: null,
+  proposalSourceOperationKey: null,
+  edits: {},
+  editProposalIdentity: null,
+  refinementFields: [...FIELD_KEYS],
+  submitted: null,
+  submittedResolved: false,
+  pendingAcceptance: null,
+  operation: null,
+  proposalRevisionId: null,
+  acceptedProposalKeys: [],
+  failedInstructions: [],
+};
+
+const storageKey = (projectId: string) => `scene-planning:v1:${projectId}`;
+const terminalStatuses = new Set([
+  "succeeded",
+  "failed",
+  "canceled",
+  "cancelled",
+  "blocked",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readState(projectId: string): PlanningState {
+  try {
+    const saved = sessionStorage.getItem(storageKey(projectId));
+    if (!saved) return { ...EMPTY };
+    const value: unknown = JSON.parse(saved);
+    if (!isRecord(value)) return { ...EMPTY };
+    const submitted = isRecord(value.submitted) && isRecord(value.submitted.body)
+      ? {
+        ...value.submitted,
+        body: {
+          ...value.submitted.body,
+          proposal_source_operation_key:
+            Object.hasOwn(value.submitted.body, "proposal_source_operation_key")
+              ? value.submitted.body.proposal_source_operation_key
+              : typeof value.proposalSourceOperationKey === "string"
+                ? value.proposalSourceOperationKey
+                : null,
+          proposal_index:
+            Object.hasOwn(value.submitted.body, "proposal_index")
+              ? value.submitted.body.proposal_index
+              : value.submitted.proposalIndex ?? null,
+          allowed_fields:
+            value.submitted.body.allowed_fields ?? value.refinementFields ?? FIELD_KEYS,
+        },
+      }
+      : value.submitted;
+    const candidate = {
+      ...EMPTY,
+      ...value,
+      draftTurn: typeof value.draftTurn === "string" ? value.draftTurn : "",
+      editProposalIdentity: typeof value.editProposalIdentity === "string"
+        ? value.editProposalIdentity
+        : null,
+      refinementFields: Array.isArray(value.refinementFields)
+        ? value.refinementFields
+        : [...FIELD_KEYS],
+      submitted,
+      submittedResolved: typeof value.submittedResolved === "boolean"
+        ? value.submittedResolved
+        : Boolean(value.response) || (
+          isRecord(value.operation) &&
+          typeof value.operation.status === "string" &&
+          terminalStatuses.has(value.operation.status)
+        ),
+      proposalRevisionId: typeof value.proposalRevisionId === "string"
+        ? value.proposalRevisionId
+        : Array.isArray(value.proposals) && value.proposals.length > 0
+          ? String(value.revisionId ?? "") || null
+          : null,
+      acceptedProposalKeys: Array.isArray(value.acceptedProposalKeys)
+        ? value.acceptedProposalKeys
+        : [],
+    };
+    return isPlanningState(candidate) ? candidate : { ...EMPTY };
+  } catch {
+    return { ...EMPTY };
+  }
+}
+
+function parsePlanningResponse(value: unknown): PlanningResponse | null {
+  if (!isRecord(value) || typeof value.status !== "string") return null;
+  if (
+    value.status === "clarification" &&
+    typeof value.message === "string" &&
+    typeof value.question === "string"
+  ) {
+    return value as PlanningResponse;
+  }
+  if (
+    value.status === "proposals" &&
+    typeof value.message === "string" &&
+    Array.isArray(value.proposals) &&
+    value.proposals.every(isProposal)
+  ) {
+    return value as PlanningResponse;
+  }
+  if (
+    value.status === "refinement" &&
+    typeof value.message === "string" &&
+    isSceneEdits(value.changes)
+  ) {
+    return value as PlanningResponse;
+  }
+  if (value.status === "refused" && typeof value.reason === "string") {
+    return value as PlanningResponse;
+  }
+  return null;
+}
+
+function transcriptContent(turn: Turn): string {
+  if (turn.role === "creator") return turn.content;
+  try {
+    const response = parsePlanningResponse(JSON.parse(turn.content));
+    if (response) {
+      return response.status === "refused" ? response.reason : response.message;
+    }
+  } catch {
+    return "Planner response recorded.";
+  }
+  return "Planner response recorded.";
+}
+
+function isSceneValue(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function isSceneValues(value: unknown): value is SceneValues {
+  return isRecord(value) &&
+    Object.keys(value).length === FIELD_KEYS.length &&
+    FIELD_KEYS.every((key) => Object.hasOwn(value, key) && isSceneValue(value[key]));
+}
+
+function isSceneEdits(value: unknown): value is CreatorEdits {
+  return isRecord(value) && Object.entries(value).every(([key, item]) =>
+    FIELD_KEYS.includes(key as keyof SceneFields) && isSceneValue(item),
+  );
+}
+
+function isProposal(value: unknown): value is Proposal {
+  return isRecord(value) &&
+    typeof value.title === "string" &&
+    typeof value.summary === "string" &&
+    (value.theme === null || typeof value.theme === "string") &&
+    isSceneValues(value.fields);
+}
+
+function isPlanningTurn(value: unknown, index: number): value is Turn {
+  if (!isRecord(value) || typeof value.content !== "string") return false;
+  if (index % 2 === 0) {
+    return value.role === "assistant" &&
+      Object.keys(value).every((key) =>
+        key === "role" || key === "content" || key === "operation_key",
+      ) &&
+      (value.operation_key === undefined ||
+        (typeof value.operation_key === "string" && value.operation_key.length > 0));
+  }
+  return value.role === "creator" &&
+    Object.keys(value).length === 2 &&
+    Object.hasOwn(value, "role") &&
+    Object.hasOwn(value, "content");
+}
+
+function isPlanningTurns(value: unknown): value is Turn[] {
+  return Array.isArray(value) && value.every(isPlanningTurn);
+}
+
+function isActiveProposal(value: unknown): value is ActiveProposal {
+  if (
+    !isRecord(value) ||
+    typeof value.title !== "string" ||
+    typeof value.summary !== "string" ||
+    !(value.theme === null || typeof value.theme === "string") ||
+    !FIELD_KEYS.every((key) => Object.hasOwn(value, key))
+  ) {
+    return false;
+  }
+  const fields = Object.fromEntries(FIELD_KEYS.map((key) => [key, value[key]]));
+  return isSceneValues(fields);
+}
+
+function isPlanningStartBody(value: unknown): value is PlanningStartBody {
+  return isRecord(value) &&
+    typeof value.character_revision_id === "string" &&
+    (value.mode === "assisted" || value.mode === "director") &&
+    typeof value.original_brief === "string" &&
+    isPlanningTurns(value.turns) &&
+    (value.active_proposal === null || isActiveProposal(value.active_proposal)) &&
+    (value.proposal_source_operation_key === null ||
+      typeof value.proposal_source_operation_key === "string") &&
+    (value.proposal_index === null ||
+      (Number.isInteger(value.proposal_index) && Number(value.proposal_index) >= 0)) &&
+    Array.isArray(value.allowed_fields) &&
+    value.allowed_fields.every((field) => FIELD_KEYS.includes(field as keyof SceneFields)) &&
+    isSceneEdits(value.creator_edits);
+}
+
+function isSubmittedTurn(value: unknown): value is SubmittedTurn {
+  return isRecord(value) &&
+    typeof value.key === "string" &&
+    typeof value.characterId === "string" &&
+    (value.proposalIndex === null ||
+      (Number.isInteger(value.proposalIndex) && Number(value.proposalIndex) >= 0)) &&
+    isPlanningStartBody(value.body);
+}
+
+function isAcceptanceBody(value: unknown): value is AcceptanceBody {
+  if (
+    !isRecord(value) ||
+    typeof value.character_id !== "string" ||
+    typeof value.character_revision_id !== "string" ||
+    typeof value.source_operation_key !== "string" ||
+    !Number.isInteger(value.proposal_index) ||
+    Number(value.proposal_index) < 0 ||
+    !FIELD_KEYS.every((key) => Object.hasOwn(value, key))
+  ) {
+    return false;
+  }
+  const fields = Object.fromEntries(FIELD_KEYS.map((key) => [key, value[key]]));
+  return isSceneValues(fields);
+}
+
+function isPendingAcceptance(value: unknown): value is PendingAcceptance {
+  return isRecord(value) &&
+    typeof value.key === "string" &&
+    isAcceptanceBody(value.body);
+}
+
+function isPlanningOperation(value: unknown): value is PlanningOperation {
+  return isRecord(value) &&
+    (value.status === undefined || typeof value.status === "string") &&
+    (value.retry_eligible === undefined || typeof value.retry_eligible === "boolean") &&
+    (value.response === undefined ||
+      value.response === null ||
+      parsePlanningResponse(value.response) !== null);
+}
+
+/** Validate a saved session before the panel restores it. */
+function isPlanningState(value: unknown): value is PlanningState {
+  return isRecord(value) &&
+    (value.mode === "assisted" || value.mode === "director") &&
+    typeof value.characterId === "string" &&
+    typeof value.revisionId === "string" &&
+    typeof value.brief === "string" &&
+    typeof value.draftTurn === "string" &&
+    isPlanningTurns(value.turns) &&
+    (value.response === null || parsePlanningResponse(value.response) !== null) &&
+    Array.isArray(value.proposals) &&
+    value.proposals.every(isProposal) &&
+    (value.selectedProposalIndex === null ||
+      (Number.isInteger(value.selectedProposalIndex) &&
+        Number(value.selectedProposalIndex) >= 0 &&
+        Number(value.selectedProposalIndex) < value.proposals.length)) &&
+    (value.proposalSourceOperationKey === null ||
+      typeof value.proposalSourceOperationKey === "string") &&
+    isSceneEdits(value.edits) &&
+    (value.editProposalIdentity === null ||
+      typeof value.editProposalIdentity === "string") &&
+    Array.isArray(value.refinementFields) &&
+    value.refinementFields.every((field) => FIELD_KEYS.includes(field as keyof SceneFields)) &&
+    (value.submitted === null || isSubmittedTurn(value.submitted)) &&
+    typeof value.submittedResolved === "boolean" &&
+    (value.pendingAcceptance === null || isPendingAcceptance(value.pendingAcceptance)) &&
+    (value.operation === null || isPlanningOperation(value.operation)) &&
+    (value.proposalRevisionId === null || typeof value.proposalRevisionId === "string") &&
+    Array.isArray(value.acceptedProposalKeys) &&
+    value.acceptedProposalKeys.every((key) => typeof key === "string") &&
+    Array.isArray(value.failedInstructions) &&
+    value.failedInstructions.every((item) =>
+      isRecord(item) &&
+      typeof item.operationKey === "string" &&
+      typeof item.content === "string",
+    );
+}
+
+function proposalForPrompt(proposal: Proposal | undefined): ActiveProposal | null {
+  return proposal ? { ...proposal.fields, title: proposal.title, summary: proposal.summary, theme: proposal.theme } : null;
+}
+
+function normalizedEdits(edits: CreatorEdits): CreatorEdits {
+  return Object.fromEntries(
+    Object.entries(edits).map(([key, value]) => [key, value === "" ? null : value]),
+  ) as CreatorEdits;
+}
+
+function acceptedProposalIdentity(sourceOperationKey: string, proposalIndex: number): string {
+  return JSON.stringify([sourceOperationKey, proposalIndex]);
+}
+
+function mergeRefinement(
+  proposal: Proposal,
+  changes: Partial<SceneValues>,
+  creatorEdits: CreatorEdits,
+): Proposal {
+  const fields = { ...proposal.fields };
+  for (const key of FIELD_KEYS) {
+    if (Object.hasOwn(changes, key) && !Object.hasOwn(creatorEdits, key)) {
+      fields[key] = changes[key] ?? null;
+    }
+    if (Object.hasOwn(creatorEdits, key)) {
+      fields[key] = creatorEdits[key] ?? null;
+    }
+  }
+  return { ...proposal, fields };
+}
+
+async function call(
+  path: string,
+  csrf: string,
+  method = "GET",
+  key?: string,
+  body?: unknown,
+): Promise<any> {
+  const response = await fetch(path, {
+    method,
+    credentials: "same-origin",
+    headers: {
+      ...(method === "GET"
+        ? {}
+        : { "Content-Type": "application/json", "X-CSRF-Token": csrf }),
+      ...(key ? { "Idempotency-Key": key } : {}),
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const data = response.status === 204 ? null : await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new ApiError(
+      data?.detail ?? `Request failed (${response.status})`,
+      response.status,
+      data,
+    );
+  }
+  return data;
+}
+
+class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly payload: unknown,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+function planningOperationMessage(operation: PlanningOperation): string | null {
+  const status = operation.status;
+  if (typeof status !== "string") return null;
+  if (!terminalStatuses.has(status)) return `Planning operation: ${status}`;
+  if (status === "failed") {
+    return operation.retry_eligible === true
+      ? "Planning failed. You can retry this request."
+      : "Planning failed. Revise the request or send another creator turn.";
+  }
+  if (status === "canceled" || status === "cancelled") return "Planning was canceled.";
+  if (status === "blocked") return "Planning is blocked and needs attention.";
+  return operation.response == null ? "Planning finished without a usable response." : null;
+}
+
+/** Shows structured proposals and keeps each submitted turn available for recovery. */
+export function ScenePlanningPanel({
+  projectId,
+  csrfToken,
+  characters,
+  revisions,
+  onSceneAccepted,
+}: {
+  projectId: string;
+  csrfToken: string;
+  characters: CharacterSummary[];
+  revisions: Record<string, CharacterRevision[]>;
+  onSceneAccepted: (sceneId: string) => Promise<void>;
+}) {
+  const [state, setState] = useState(() => readState(projectId));
+  const [stateProjectId, setStateProjectId] = useState(projectId);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const activeProject = useRef(projectId);
+  const stateRef = useRef(state);
+  const inFlight = useRef<symbol | null>(null);
+  const lastPlanRecovery = useRef("");
+  const lastAcceptanceRecovery = useRef("");
+  const skipPersist = useRef(false);
+  activeProject.current = projectId;
+  stateRef.current = state;
+
+  useEffect(() => {
+    skipPersist.current = true;
+    inFlight.current = null;
+    setBusy(false);
+    const restored = readState(projectId);
+    setState(restored);
+    setStateProjectId(projectId);
+    setError("");
+  }, [projectId]);
+
+  useEffect(() => {
+    if (skipPersist.current) {
+      skipPersist.current = false;
+      return;
+    }
+    try {
+      sessionStorage.setItem(storageKey(projectId), JSON.stringify(state));
+    } catch {
+      setError("Planning state could not be saved in this tab session.");
+    }
+  }, [projectId, state]);
+
+  function replaceState(next: PlanningState) {
+    stateRef.current = next;
+    setState(next);
+  }
+
+  function update(patch: Partial<PlanningState>) {
+    replaceState({ ...stateRef.current, ...patch });
+  }
+
+  function saveOperationSnapshot(next: PlanningState): boolean {
+    try {
+      sessionStorage.setItem(storageKey(projectId), JSON.stringify(next));
+      replaceState(next);
+      return true;
+    } catch {
+      setError("The request could not be saved for recovery. No operation was sent.");
+      return false;
+    }
+  }
+
+  const selectedCharacter = characters.find(
+    (item) => item.character_id === state.characterId,
+  );
+  const selectedRevision = (revisions[state.characterId] ?? []).find(
+    (item) => item.revision_id === state.revisionId,
+  );
+  const selectedProposal = state.selectedProposalIndex === null
+    ? undefined
+    : state.proposals[state.selectedProposalIndex];
+  const selectedProposalKey = state.proposalSourceOperationKey && state.selectedProposalIndex !== null
+    ? acceptedProposalIdentity(state.proposalSourceOperationKey, state.selectedProposalIndex)
+    : null;
+  const editsMatchSelectedProposal = Boolean(
+    selectedProposalKey && state.editProposalIdentity === selectedProposalKey,
+  );
+  const hasDetachedEdits = Object.keys(state.edits).length > 0 && !editsMatchSelectedProposal;
+  const selectedProposalEdits = editsMatchSelectedProposal ? state.edits : {};
+  const selectedProposalAccepted = Boolean(
+    selectedProposalKey && state.acceptedProposalKeys.includes(selectedProposalKey),
+  );
+  const proposalNeedsReplan = Boolean(
+    selectedProposal && selectedCharacter && (
+      state.proposalRevisionId !== state.revisionId ||
+      state.revisionId !== selectedCharacter.current_revision_id
+    ),
+  );
+  const planningPending = Boolean(
+    state.submitted &&
+    !state.submittedResolved &&
+    !state.response &&
+    (!state.operation?.status || !terminalStatuses.has(state.operation.status)),
+  );
+  const acceptancePending = Boolean(state.pendingAcceptance);
+
+  function operationPath(exact: SubmittedTurn) {
+    return `/api/projects/${encodeURIComponent(projectId)}/characters/${encodeURIComponent(exact.characterId)}/scene-planning/operations/${encodeURIComponent(exact.key)}`;
+  }
+
+  function applyOperation(exact: SubmittedTurn, operation: PlanningOperation) {
+    if (activeProject.current !== projectId) return;
+    const current = stateRef.current;
+    if (current.submitted?.key !== exact.key) return;
+    const response = parsePlanningResponse(operation.response);
+    const terminal = typeof operation.status === "string" &&
+      terminalStatuses.has(operation.status);
+    const next: PlanningState = {
+      ...current,
+      operation,
+      submittedResolved: response !== null || terminal,
+    };
+    if (response) {
+      next.response = response;
+      next.draftTurn = "";
+      next.turns = [
+        ...exact.body.turns,
+        {
+          role: "assistant",
+          content: JSON.stringify(response),
+          operation_key: exact.key,
+        },
+      ];
+      if (response.status === "proposals") {
+        if (current.proposalSourceOperationKey !== exact.key) {
+          next.proposalRevisionId = exact.body.character_revision_id;
+          next.proposals = response.proposals;
+          next.selectedProposalIndex = response.proposals.length > 0 ? 0 : null;
+          next.proposalSourceOperationKey = response.proposals.length > 0 ? exact.key : null;
+        }
+        // A replay reconciles the operation while preserving the creator's selected proposal and edits.
+      } else if (response.status === "refinement") {
+        const targetIndex = exact.proposalIndex;
+        const target = targetIndex === null ? undefined : current.proposals[targetIndex];
+        if (target && targetIndex !== null) {
+        // Apply the submitted snapshot to the proposal; newer edits remain in local state.
+        const submittedEdits = normalizedEdits(exact.body.creator_edits);
+          next.proposals = current.proposals.map((proposal, index) =>
+            index === targetIndex
+            ? mergeRefinement(target, response.changes, submittedEdits)
+              : proposal,
+          );
+          next.selectedProposalIndex = targetIndex;
+        }
+      }
+      next.edits = current.edits;
+    } else if (terminal) {
+      const latestTurn = exact.body.turns.at(-1);
+      const failedContent = latestTurn?.role === "creator"
+        ? latestTurn.content
+        : exact.body.turns.length === 0
+          ? exact.body.original_brief
+          : null;
+      if (failedContent) {
+        next.failedInstructions = [
+          ...current.failedInstructions.filter((item) => item.operationKey !== exact.key),
+          { operationKey: exact.key, content: failedContent },
+        ];
+      }
+      if (latestTurn?.role === "creator") {
+        next.turns = exact.body.turns.slice(0, -1);
+        next.draftTurn = latestTurn.content;
+      } else {
+        next.turns = exact.body.turns;
+      }
+    }
+    replaceState(next);
+  }
+
+  function beginOperation(): symbol | null {
+    if (inFlight.current !== null) return null;
+    const operationToken = Symbol("scene-planning-operation");
+    inFlight.current = operationToken;
+    setBusy(true);
+    setError("");
+    return operationToken;
+  }
+
+  function finishOperation(operationToken: symbol) {
+    // A late completion must not release a newer operation after a Project switch.
+    if (inFlight.current !== operationToken) return;
+    inFlight.current = null;
+    setBusy(false);
+  }
+
+  async function submit(exact: SubmittedTurn | null = stateRef.current.submitted) {
+    if (!exact) return;
+    const operationToken = beginOperation();
+    if (!operationToken) return;
+    try {
+      let result: any;
+      try {
+        result = await call(
+          `/api/projects/${encodeURIComponent(projectId)}/characters/${encodeURIComponent(exact.characterId)}/scene-planning`,
+          csrfToken,
+          "POST",
+          exact.key,
+          exact.body,
+        );
+      } catch (cause) {
+        try {
+          result = await call(operationPath(exact), csrfToken);
+        } catch {
+          throw cause;
+        }
+      }
+      const operation = result?.operation ?? result;
+      if (isRecord(operation)) applyOperation(exact, operation as PlanningOperation);
+    } catch (cause) {
+      if (activeProject.current === projectId) {
+      const payload = cause instanceof ApiError ? cause.payload : null;
+      const current = stateRef.current;
+      if (
+        isRecord(payload) &&
+        payload.accepted === false &&
+        current.submitted?.key === exact.key
+      ) {
+        const submittedTurns = exact.body.turns;
+        const latestTurn = submittedTurns[submittedTurns.length - 1];
+        const rejectedCreatorTurn = latestTurn?.role === "creator";
+        const failedContent = rejectedCreatorTurn
+          ? latestTurn.content
+          : submittedTurns.length === 0
+            ? exact.body.original_brief
+            : null;
+        const next = {
+          ...current,
+          turns: rejectedCreatorTurn ? submittedTurns.slice(0, -1) : submittedTurns,
+          draftTurn: rejectedCreatorTurn ? latestTurn.content : current.draftTurn,
+          failedInstructions: failedContent
+            ? [
+              ...current.failedInstructions.filter((item) => item.operationKey !== exact.key),
+              { operationKey: exact.key, content: failedContent },
+            ]
+            : current.failedInstructions,
+          submitted: null,
+          submittedResolved: true,
+          operation: null,
+        };
+        if (saveOperationSnapshot(next)) {
+          setError(
+            payload.reason === "scene_planning_context_exceeded"
+              ? "This request exceeds the planning context limit. The instruction was restored so you can shorten it and try again."
+              : payload.reason === "scene_planning_history_rejected"
+                ? "Planning history was rejected before it was queued. Your draft and edits are ready for correction."
+                : cause instanceof Error
+                  ? cause.message
+                  : "The planning request was rejected before it was queued.",
+          );
+        }
+      } else {
+        setError(cause instanceof Error ? cause.message : "Planning request failed.");
+      }
+      }
+    } finally {
+      finishOperation(operationToken);
+    }
+  }
+
+  async function acceptSnapshot(snapshot: PendingAcceptance) {
+    const operationToken = beginOperation();
+    if (!operationToken) return;
+    const endpoint = `/api/projects/${encodeURIComponent(projectId)}/scene-planning/accept`;
+    try {
+      const receiptPath = `/api/projects/${encodeURIComponent(projectId)}/scene-operations/${encodeURIComponent(snapshot.key)}`;
+      let accepted: any = null;
+      try {
+        const receipt = await call(receiptPath, csrfToken);
+        if (receipt?.status === "committed") accepted = receipt;
+      } catch {
+        accepted = null;
+      }
+      if (typeof accepted?.scene?.scene_id !== "string") {
+        accepted = await call(endpoint, csrfToken, "POST", snapshot.key, snapshot.body);
+      }
+      const sceneId = accepted?.scene?.scene_id;
+      if (typeof sceneId !== "string" || !sceneId) {
+        throw new Error("The saved scene could not be identified for refresh.");
+      }
+      if (activeProject.current === projectId) {
+        await onSceneAccepted(sceneId);
+        if (activeProject.current !== projectId) return;
+        const identity = acceptedProposalIdentity(
+          snapshot.body.source_operation_key,
+          snapshot.body.proposal_index,
+        );
+        update({
+          pendingAcceptance: null,
+        submittedResolved: true,
+          acceptedProposalKeys: stateRef.current.acceptedProposalKeys.includes(identity)
+            ? stateRef.current.acceptedProposalKeys
+            : [...stateRef.current.acceptedProposalKeys, identity],
+        });
+      }
+    } catch (cause) {
+      if (activeProject.current === projectId) {
+        if (cause instanceof ApiError && cause.status === 409) {
+          update({ pendingAcceptance: null });
+          setError(
+            "This proposal could not be accepted because its pinned revision is stale or the request conflicts with a saved operation. The proposal and edits remain available. Select the current revision and send a creator instruction to request a fresh proposal.",
+          );
+        } else {
+          setError(
+            cause instanceof Error
+              ? cause.message
+              : "Acceptance outcome is unknown. Retry to reconcile the saved operation.",
+          );
+        }
+      }
+    } finally {
+      finishOperation(operationToken);
+    }
+  }
+
+  function startTurn() {
+    const current = stateRef.current;
+    const content = current.turns.length === 0 ? current.brief : current.draftTurn;
+    const sourceIsCurrent = current.proposalRevisionId === current.revisionId;
+    const activeProposal = sourceIsCurrent ? proposalForPrompt(selectedProposal) : null;
+    if (
+      !content.trim() ||
+      !selectedCharacter ||
+      !selectedRevision ||
+      selectedRevision.revision_id !== selectedCharacter.current_revision_id ||
+      busy ||
+      planningPending ||
+      acceptancePending
+    ) return;
+
+    const nextTurns = current.turns.length === 0
+      ? []
+      : [...current.turns, { role: "creator" as const, content: content.trim() }];
+    const selectedIdentity = current.proposalSourceOperationKey &&
+      current.selectedProposalIndex !== null
+      ? acceptedProposalIdentity(
+        current.proposalSourceOperationKey,
+        current.selectedProposalIndex,
+      )
+      : null;
+    const creatorEdits = selectedIdentity && current.editProposalIdentity === selectedIdentity
+      ? normalizedEdits(current.edits)
+      : {};
+    const body: PlanningStartBody = {
+      character_revision_id: current.revisionId,
+      mode: current.mode,
+      original_brief: current.brief || content.trim(),
+      turns: nextTurns,
+      active_proposal: activeProposal,
+      proposal_source_operation_key: activeProposal && selectedProposal
+        ? current.proposalSourceOperationKey
+        : null,
+      proposal_index: activeProposal ? current.selectedProposalIndex : null,
+      allowed_fields: activeProposal ? [...current.refinementFields] : [],
+      creator_edits: creatorEdits,
+    };
+    const snapshot: SubmittedTurn = {
+      key: crypto.randomUUID(),
+      characterId: current.characterId,
+      proposalIndex: activeProposal ? current.selectedProposalIndex : null,
+      body,
+    };
+    const next: PlanningState = {
+      ...current,
+      brief: current.brief || content.trim(),
+      draftTurn: "",
+      turns: nextTurns,
+      response: null,
+      submitted: snapshot,
+      submittedResolved: false,
+      operation: null,
+    };
+    if (!saveOperationSnapshot(next)) return;
+    void submit(snapshot);
+  }
+
+  function accept() {
+    const current = stateRef.current;
+    if (current.pendingAcceptance) {
+      void acceptSnapshot(current.pendingAcceptance);
+      return;
+    }
+    const proposal = selectedProposal;
+    const proposalSourceOperationKey = current.proposalSourceOperationKey;
+    const proposalIndex = current.selectedProposalIndex;
+    if (
+      !proposal ||
+      !proposalSourceOperationKey ||
+      current.proposals.length === 0 ||
+      proposalIndex === null ||
+      current.proposalRevisionId !== current.revisionId ||
+      current.revisionId !== selectedCharacter?.current_revision_id ||
+      selectedProposalAccepted ||
+      planningPending ||
+      acceptancePending
+    ) return;
+
+    const edits = selectedProposalKey && current.editProposalIdentity === selectedProposalKey
+      ? normalizedEdits(current.edits)
+      : {};
+    const fields = Object.fromEntries(
+      FIELD_KEYS.map((key) => [
+        key,
+        Object.hasOwn(edits, key) ? edits[key] ?? null : proposal.fields[key],
+      ]),
+    ) as SceneValues;
+    const snapshot: PendingAcceptance = {
+      key: crypto.randomUUID(),
+      body: {
+        character_id: current.characterId,
+        character_revision_id: current.revisionId,
+        source_operation_key: proposalSourceOperationKey,
+        proposal_index: proposalIndex,
+        ...fields,
+      },
+    };
+    const next = { ...current, pendingAcceptance: snapshot };
+    if (!saveOperationSnapshot(next)) return;
+    void acceptSnapshot(snapshot);
+  }
+
+  function changeCharacter(characterId: string) {
+    const current = stateRef.current;
+    if (!confirmDiscardPlan(current)) return;
+    update({
+      ...EMPTY,
+      mode: current.mode,
+      characterId,
+      brief: current.brief,
+    });
+  }
+
+  function changeRevision(revisionId: string) {
+    update({ revisionId });
+  }
+
+  function confirmDiscardPlan(current: PlanningState): boolean {
+    const hasPlan = Boolean(
+      current.submitted ||
+      current.turns.length ||
+      current.proposals.length ||
+      Object.keys(current.edits).length,
+    );
+    return !hasPlan || window.confirm(
+      "Changing the planning character clears this conversation, proposals, and edits. Continue?",
+    );
+  }
+
+  function editField(key: keyof SceneFields, value: string) {
+    const current = stateRef.current;
+    if (!current.proposalSourceOperationKey || current.selectedProposalIndex === null) return;
+    update({
+      edits: { ...current.edits, [key]: value.trim() ? value : null },
+      editProposalIdentity: acceptedProposalIdentity(
+        current.proposalSourceOperationKey,
+        current.selectedProposalIndex,
+      ),
+    });
+  }
+
+  async function retryPlanning() {
+    const exact = stateRef.current.submitted;
+    if (!exact) return;
+    const operationToken = beginOperation();
+    if (!operationToken) return;
+    try {
+      const result = await call(`${operationPath(exact)}/retry`, csrfToken, "POST");
+      const operation = result?.operation ?? result;
+      if (isRecord(operation)) applyOperation(exact, operation as PlanningOperation);
+    } catch (cause) {
+      if (activeProject.current !== projectId) return;
+      try {
+        const result = await call(operationPath(exact), csrfToken);
+        const operation = result?.operation ?? result;
+        if (!isPlanningOperation(operation)) {
+          throw new Error("The server returned an invalid planning receipt.");
+        }
+        applyOperation(exact, operation);
+        if (activeProject.current === projectId) setError("");
+      } catch (receiptCause) {
+        const current = stateRef.current;
+        if (current.submitted?.key === exact.key) {
+          replaceState({ ...current, operation: null, submittedResolved: false });
+        }
+        if (activeProject.current === projectId) {
+          const retryMessage = cause instanceof Error
+            ? cause.message
+            : "The retry response was lost.";
+          const receiptMessage = receiptCause instanceof Error
+            ? receiptCause.message
+            : "The operation receipt could not be read.";
+          setError(
+            `Retry outcome is unknown. ${retryMessage} ${receiptMessage} Reconcile planning before continuing.`,
+          );
+        }
+      }
+    } finally {
+      finishOperation(operationToken);
+    }
+  }
+
+  async function cancelPlanning() {
+    const exact = stateRef.current.submitted;
+    if (!exact) return;
+    const operationToken = beginOperation();
+    if (!operationToken) return;
+    try {
+      const result = await call(`${operationPath(exact)}/cancel`, csrfToken, "POST");
+      const operation = result?.operation ?? result;
+      if (isRecord(operation)) applyOperation(exact, operation as PlanningOperation);
+    } catch (cause) {
+      if (activeProject.current === projectId) {
+        setError(cause instanceof Error ? cause.message : "Planning cancellation failed.");
+      }
+    } finally {
+      finishOperation(operationToken);
+    }
+  }
+
+  useEffect(() => {
+    if (
+      stateProjectId !== projectId ||
+      !state.submitted ||
+      state.submittedResolved ||
+      state.pendingAcceptance
+    ) return;
+    const recoveryKey = `${projectId}:plan:${state.submitted.key}`;
+    if (lastPlanRecovery.current === recoveryKey) return;
+    lastPlanRecovery.current = recoveryKey;
+    void submit(state.submitted);
+    // A recovered request always reuses its saved operation key and body.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId, stateProjectId, state.submitted?.key]);
+
+  useEffect(() => {
+    if (
+      stateProjectId !== projectId ||
+      !state.pendingAcceptance
+    ) return;
+    const recoveryKey = `${projectId}:accept:${state.pendingAcceptance.key}`;
+    if (lastAcceptanceRecovery.current === recoveryKey) return;
+    lastAcceptanceRecovery.current = recoveryKey;
+    void acceptSnapshot(state.pendingAcceptance);
+    // Acceptance recovery reuses the saved mutation key and immutable payload.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId, stateProjectId, state.pendingAcceptance?.key]);
+
+  return (
+    <section className="scene-planning" aria-labelledby="scene-planning-title">
+      <h3 id="scene-planning-title">Plan a scene</h3>
+      <p className="muted">
+        Planning creates proposals. Accept one to save a Scene; image generation remains a separate action.
+      </p>
+      <label>
+        Planning character
+        <select
+          value={state.characterId}
+          disabled={busy || planningPending || acceptancePending}
+          onChange={(event) => changeCharacter(event.target.value)}
+        >
+          <option value="">Choose a character</option>
+          {characters.map((item) => (
+            <option key={item.character_id} value={item.character_id}>{item.name}</option>
+          ))}
+        </select>
+      </label>
+      {selectedCharacter && (
+        <label>
+          Character revision
+          <select
+            value={state.revisionId}
+            disabled={busy || planningPending || acceptancePending}
+            onChange={(event) => changeRevision(event.target.value)}
+          >
+            <option value="">Choose a revision</option>
+            {(revisions[state.characterId] ?? []).map((item) => (
+              <option key={item.revision_id} value={item.revision_id}>
+                Revision {item.revision_number}
+                {item.revision_id === selectedCharacter.current_revision_id ? " · current" : " · historical"}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <label>
+        Planning mode
+        <select
+          value={state.mode}
+          disabled={busy || planningPending || acceptancePending}
+          onChange={(event) => update({ mode: event.target.value as PlanningState["mode"] })}
+        >
+          <option value="assisted">Assisted · focused field suggestions</option>
+          <option value="director">Director · develop a creative direction</option>
+        </select>
+      </label>
+      {!state.turns.length && (
+        <label>
+          Creative brief
+          <textarea
+            value={state.brief}
+            disabled={busy || planningPending || acceptancePending}
+            onChange={(event) => update({ brief: event.target.value })}
+          />
+        </label>
+      )}
+      {state.turns.map((item, index) => (
+        <p key={`${item.role}-${index}`}>
+          <strong>{item.role === "creator" ? "You" : "Planner"}:</strong> {transcriptContent(item)}
+        </p>
+      ))}
+      {state.failedInstructions.map((item) => (
+        <p key={item.operationKey} className="muted" data-testid="failed-planning-instruction">
+          <strong>Earlier instruction with no response:</strong> {item.content}
+        </p>
+      ))}
+      {state.response?.status === "clarification" && (
+        <p role="status">{state.response.question}</p>
+      )}
+      {state.response?.status === "refinement" && (
+        <p role="status">{state.response.message}</p>
+      )}
+      {state.response?.status === "refused" && (
+        <p role="alert">The planner declined this request: {state.response.reason}</p>
+      )}
+      {state.proposals.length > 0 && (
+        <>
+          <label>
+            Scenario proposal
+            <select
+              aria-label="Scenario proposal"
+              value={state.selectedProposalIndex ?? 0}
+              disabled={busy || planningPending || acceptancePending}
+              onChange={(event) => update(hasDetachedEdits
+                ? { selectedProposalIndex: Number(event.target.value) }
+                : {
+                  selectedProposalIndex: Number(event.target.value),
+                  edits: {},
+                  editProposalIdentity: null,
+                })}
+            >
+              {state.proposals.map((proposal, index) => (
+                <option key={`${proposal.title}-${index}`} value={index}>
+                  {proposal.title}
+                </option>
+              ))}
+            </select>
+          </label>
+          {hasDetachedEdits && (
+            <div role="status">
+              <p>Saved edits belong to a different proposal and are not applied to this one.</p>
+              <ul>
+                {FIELD_KEYS.filter((key) => Object.hasOwn(state.edits, key)).map((key) => (
+                  <li key={key}>
+                    {key[0].toUpperCase() + key.slice(1)}: {state.edits[key] === null
+                      ? "clear this field"
+                      : state.edits[key]}
+                  </li>
+                ))}
+              </ul>
+              <button
+                type="button"
+                onClick={() => {
+                  if (selectedProposalKey) {
+                    update({ editProposalIdentity: selectedProposalKey });
+                  }
+                }}
+                disabled={!selectedProposalKey || acceptancePending}
+              >
+                Apply saved edits to selected proposal
+              </button>
+              <button
+                type="button"
+                onClick={() => update({ edits: {}, editProposalIdentity: null })}
+                disabled={acceptancePending}
+              >
+                Discard saved edits
+              </button>
+            </div>
+          )}
+          {selectedProposal && (
+            <>
+              <p>{selectedProposal.summary}</p>
+              {selectedProposal.theme && <p><strong>Theme:</strong> {selectedProposal.theme}</p>}
+              <fieldset>
+                <legend>Structured proposal and creator edits</legend>
+                {FIELD_KEYS.map((key) => (
+                  <label key={key}>
+                    {key[0].toUpperCase() + key.slice(1)}
+                    <textarea
+                      value={Object.hasOwn(selectedProposalEdits, key)
+                        ? selectedProposalEdits[key] ?? ""
+                        : selectedProposal.fields[key] ?? ""}
+                      disabled={acceptancePending || hasDetachedEdits}
+                      onChange={(event) => editField(key, event.target.value)}
+                    />
+                  </label>
+                ))}
+              </fieldset>
+            </>
+          )}
+        </>
+      )}
+      {state.turns.length > 0 && (
+        <label>
+          Your next instruction or answer
+          <textarea
+            value={state.draftTurn}
+            disabled={busy || planningPending || acceptancePending}
+            onChange={(event) => update({ draftTurn: event.target.value })}
+          />
+        </label>
+      )}
+      {state.turns.length > 0 && selectedProposal && (
+        <fieldset>
+          <legend>Fields the planner may change</legend>
+          {FIELD_KEYS.map((key) => (
+            <label key={key}>
+              <input
+                type="checkbox"
+                checked={state.refinementFields.includes(key)}
+                disabled={busy || planningPending || acceptancePending}
+                onChange={(event) => update({
+                  refinementFields: event.target.checked
+                    ? [...new Set([...stateRef.current.refinementFields, key])]
+                    : stateRef.current.refinementFields.filter((field) => field !== key),
+                })}
+              />
+              {key[0].toUpperCase() + key.slice(1)}
+            </label>
+          ))}
+        </fieldset>
+      )}
+      {selectedRevision && selectedCharacter &&
+        selectedRevision.revision_id !== selectedCharacter.current_revision_id && (
+          <p role="status">Planning requires the current character revision. Select the current revision to start a new plan.</p>
+        )}
+      {proposalNeedsReplan && (
+        <p role="status">
+          This proposal is tied to Revision {state.proposalRevisionId ?? "unknown"}. Choose the current revision and send a new creator instruction to re-plan before accepting it.
+        </p>
+      )}
+      {state.operation && planningOperationMessage(state.operation) && (
+        <p role="status">{planningOperationMessage(state.operation)}</p>
+      )}
+      <button
+        type="button"
+        onClick={startTurn}
+        disabled={
+          busy || planningPending || acceptancePending ||
+          Boolean(state.submitted && !state.submittedResolved && !state.response) ||
+          !selectedRevision ||
+          selectedRevision.revision_id !== selectedCharacter?.current_revision_id ||
+        (state.turns.length ? !state.draftTurn.trim() : !state.brief.trim())
+        }
+      >
+        {busy ? "Working…" : state.turns.length ? "Send creator turn" : "Start planning"}
+      </button>
+      {state.submitted && !state.submittedResolved && !state.response && (
+        <button type="button" className="secondary-button" onClick={() => void submit()} disabled={busy}>
+          Reconcile planning
+        </button>
+      )}
+      {state.submitted && state.submittedResolved && state.operation?.retry_eligible === true && (
+        <button type="button" className="secondary-button" onClick={() => void retryPlanning()} disabled={busy}>
+          Retry planning
+        </button>
+      )}
+      {state.submitted && planningPending && (
+        <button
+          type="button"
+          className="secondary-button"
+          onClick={() => void cancelPlanning()}
+          disabled={busy}
+        >
+          Cancel planning
+        </button>
+      )}
+      {selectedProposal && state.proposals.length > 0 && (
+        <button
+          type="button"
+          onClick={accept}
+        disabled={busy || planningPending || (!acceptancePending && (
+          selectedProposalAccepted || proposalNeedsReplan || hasDetachedEdits
+        ))}
+        >
+          {selectedProposalAccepted ? "Scene accepted" : acceptancePending ? "Reconcile acceptance" : "Accept proposal"}
+        </button>
+      )}
+      {error && <p role="alert" className="notice error">{error}</p>}
+    </section>
+  );
+}

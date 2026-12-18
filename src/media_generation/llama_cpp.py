@@ -9,8 +9,9 @@ import os
 import re
 import stat
 import struct
+import subprocess
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +19,7 @@ from types import MappingProxyType
 
 from .inference import (
     CHARACTER_ANALYSIS_CONTRACT_ID,
+    SCENE_PLANNING_CONTRACT_ID,
     InferenceKind,
     ResponseCategory,
     ResponseResult,
@@ -26,12 +28,15 @@ from .inference import (
     response_schema,
     validate_text_response,
     validate_vision_response,
+    validate_scene_planning_response,
 )
 from .images import validate_image
 from .privacy import (
     LLAMA_CPP_ADAPTER_ID,
     LLAMA_CPP_CACHE_DIRECTORY,
     LLAMA_CPP_CONFIGURATION_VERSION,
+    LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256,
+    LLAMA_CPP_SCENE_PLANNING_SOURCE_VERSION,
     LLAMA_CPP_SOURCE_VERSION,
     LLAMA_CPP_TOOL_ID,
     invocation_privacy_settings,
@@ -44,6 +49,7 @@ _PROMPT_VERSION = "llama.cpp-mtmd-prompt/v1"
 _SCHEMA_VERSION = "json-schema-draft-2020-12/v1"
 _MAX_GENERATION_TOKENS = 512
 MAX_CONTEXT_TOKENS = 4096
+SCENE_PLANNING_TOKEN_COUNTER_CONTRACT = "llama-vocab-counter/v1"
 _QWEN_MAX_CONTEXT_TOKENS = 8192
 MAX_INFERENCE_IMAGE_PIXELS = 8_388_608
 _QWEN_PATCH_SIZE = 14
@@ -89,6 +95,17 @@ _PRIVACY_SETTING_NAMES = frozenset(
 
 if LLAMA_CPP_SOURCE_VERSION != _EXPECTED_SOURCE_VERSION:
     raise RuntimeError("llama.cpp source version does not match the invocation patch")
+
+
+def _source_version_for(
+    kind: InferenceKind, contract_id: str | None
+) -> str:
+    """Select the qualified runner identity for one workload contract."""
+    if contract_id == SCENE_PLANNING_CONTRACT_ID:
+        if kind is not InferenceKind.TEXT:
+            raise ValueError("scene planning requires the TEXT inference kind")
+        return LLAMA_CPP_SCENE_PLANNING_SOURCE_VERSION
+    return LLAMA_CPP_SOURCE_VERSION
 
 
 class RuntimeQualificationError(RuntimeError):
@@ -334,7 +351,7 @@ class LlamaCppComponent:
 
 @dataclass(frozen=True, slots=True)
 class LlamaCppConfiguration:
-    """Bind runtime files to device, context, generation, and image limits."""
+    """Pin runtime files, the planning counter, and request limits."""
 
     executable_path: Path
     model_component: LlamaCppComponent
@@ -346,13 +363,31 @@ class LlamaCppConfiguration:
     image_min_tokens: int | None = None
     image_max_tokens: int | None = None
     coordinate_convention: str | None = None
+    token_counter_executable_path: Path | None = None
+    _token_counter_executable_sha256: str | None = field(
+        init=False, repr=False, default=None
+    )
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "_token_counter_executable_sha256", None)
         object.__setattr__(
             self,
             "executable_path",
             _local_file(self.executable_path, "runtime executable"),
         )
+        if self.token_counter_executable_path is not None:
+            token_counter_path = _local_file(
+                self.token_counter_executable_path,
+                "native token counter executable",
+            )
+            if not os.access(token_counter_path, os.X_OK):
+                raise ValueError("native token counter must be executable")
+            object.__setattr__(self, "token_counter_executable_path", token_counter_path)
+            object.__setattr__(
+                self,
+                "_token_counter_executable_sha256",
+                _sha256_file(token_counter_path),
+            )
         if not isinstance(self.model_component, LlamaCppComponent):
             raise TypeError("model_component must be a LlamaCppComponent")
         if self.model_component.role != "checkpoint":
@@ -446,10 +481,14 @@ class LlamaCppRequest:
     def __post_init__(self) -> None:
         if not isinstance(self.kind, InferenceKind):
             raise TypeError("kind must be an InferenceKind")
-        if self.contract_id is not None and (
-            self.kind is not InferenceKind.VISION
-            or self.contract_id != CHARACTER_ANALYSIS_CONTRACT_ID
-        ):
+        supported_contract = (
+            self.kind is InferenceKind.VISION
+            and self.contract_id == CHARACTER_ANALYSIS_CONTRACT_ID
+        ) or (
+            self.kind is InferenceKind.TEXT
+            and self.contract_id == SCENE_PLANNING_CONTRACT_ID
+        )
+        if self.contract_id is not None and not supported_contract:
             raise ValueError("response contract is unsupported for this request")
         if not isinstance(self.prompt, str) or not self.prompt:
             raise ValueError("prompt must be non-empty text")
@@ -602,6 +641,22 @@ def _invocation_configuration(
         "offline": True,
         "dispatch_readiness": "requires-evidence",
     }
+    if request.contract_id == SCENE_PLANNING_CONTRACT_ID:
+        counter_path = runtime_config.token_counter_executable_path
+        configuration["scene_planning_token_counter"] = {
+            "contract": SCENE_PLANNING_TOKEN_COUNTER_CONTRACT,
+            "executable_path": (
+                None if counter_path is None else str(counter_path)
+            ),
+            "executable_sha256": (
+                None
+                if counter_path is None
+                else runtime_config._token_counter_executable_sha256
+            ),
+            "llama_cpp_source_commit": LLAMA_CPP_SOURCE_COMMIT,
+            "model_sha256": runtime_config.model_component.sha256,
+            "input_protocol": "nul-delimited-rendered-prompts/v1",
+        }
     if (
         request.kind is InferenceKind.VISION
         and runtime_config.coordinate_convention is not None
@@ -616,6 +671,73 @@ def _invocation_configuration(
             "qwen-dynamic-size-patch14-merge2/v1"
         )
     return configuration
+
+
+def count_scene_planning_token_batch(
+    configuration: LlamaCppConfiguration,
+    rendered_prompts: Sequence[str],
+    *,
+    timeout_seconds: float | None = None,
+) -> tuple[int, ...]:
+    """Count rendered planner prompts with the vocabulary from the pinned model.
+
+    Prompt bytes travel only on stdin. The helper executable, model component,
+    and pinned llama.cpp source identity are recorded in the planning runtime
+    configuration used for qualification and durable admission.
+    """
+    if not isinstance(configuration, LlamaCppConfiguration):
+        raise TypeError("configuration must be a LlamaCppConfiguration")
+    counter_path = configuration.token_counter_executable_path
+    if counter_path is None:
+        raise ValueError("native scene-planning token counter is not configured")
+    prompts = tuple(rendered_prompts)
+    if not prompts or any(not isinstance(prompt, str) for prompt in prompts):
+        raise ValueError("rendered_prompts must contain at least one string")
+    if any("\x00" in prompt for prompt in prompts):
+        raise ValueError("rendered prompt contains a reserved protocol delimiter")
+    if not os.access(counter_path, os.X_OK):
+        raise ValueError("native scene-planning token counter is not executable")
+    if timeout_seconds is not None and (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(float(timeout_seconds))
+        or timeout_seconds <= 0
+    ):
+        raise ValueError("timeout_seconds must be positive or None")
+    _verify_component_hashes(configuration)
+    input_bytes = b"\x00".join(prompt.encode("utf-8") for prompt in prompts)
+    try:
+        expected_counter_sha256 = configuration._token_counter_executable_sha256
+        if (
+            expected_counter_sha256 is None
+            or _sha256_file(counter_path) != expected_counter_sha256
+        ):
+            raise ValueError(
+                "native token counter executable hash no longer matches its configuration pin"
+            )
+        completed = subprocess.run(
+            [str(counter_path), str(configuration.model_component.path)],
+            input=input_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            env=_owned_environment(metal=False),
+            timeout=None if timeout_seconds is None else float(timeout_seconds),
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("native scene-planning token count failed") from error
+    if completed.returncode != 0:
+        raise RuntimeError("native scene-planning token count failed")
+    try:
+        values = completed.stdout.decode("ascii").splitlines()
+    except UnicodeDecodeError as error:
+        raise RuntimeError("native scene-planning token count returned invalid output") from error
+    if len(values) != len(prompts) or any(not value.isdecimal() for value in values):
+        raise RuntimeError("native scene-planning token count returned invalid output")
+    counts = tuple(int(value) for value in values)
+    if any(count <= 0 for count in counts):
+        raise RuntimeError("native scene-planning token count returned invalid output")
+    return counts
 
 
 @dataclass(frozen=True, slots=True)
@@ -633,8 +755,16 @@ class RuntimeBuildEvidence:
         object.__setattr__(
             self, "executable_path", _local_file(self.executable_path, "build executable")
         )
-        if self.source_version != LLAMA_CPP_SOURCE_VERSION:
+        if self.source_version not in {
+            LLAMA_CPP_SOURCE_VERSION,
+            LLAMA_CPP_SCENE_PLANNING_SOURCE_VERSION,
+        }:
             raise ValueError("build source version does not match the configured source")
+        if (
+            self.source_version == LLAMA_CPP_SCENE_PLANNING_SOURCE_VERSION
+            and self.binary_sha256 != LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256
+        ):
+            raise ValueError("planning build binary does not match its pinned runner")
         _digest(self.binary_sha256, "binary sha256")
         _digest(self.evidence_sha256, "build evidence sha256")
         if not isinstance(self.build_id, str) or not self.build_id.strip():
@@ -660,7 +790,13 @@ class ResponseStreamVerification:
     response_contract_identity_sha256: str | None = None
 
     def __post_init__(self) -> None:
-        if self.source_version != LLAMA_CPP_SOURCE_VERSION:
+        try:
+            expected_source_version = _source_version_for(
+                self.inference_kind, self.contract_id
+            )
+        except ValueError as error:
+            raise ValueError("stream evidence workload identity does not match") from error
+        if self.source_version != expected_source_version:
             raise ValueError("stream evidence source version does not match")
         if not isinstance(self.inference_kind, InferenceKind):
             raise TypeError("stream evidence inference_kind must be an InferenceKind")
@@ -837,18 +973,31 @@ class RuntimeQualification:
         self,
         configuration: LlamaCppConfiguration,
         kind: InferenceKind,
+        contract_id: str | None = None,
     ) -> None:
         """Require exact build, component, host and Metal selection before calibration."""
         if not isinstance(configuration, LlamaCppConfiguration):
             raise TypeError("configuration must be a LlamaCppConfiguration")
         if not isinstance(kind, InferenceKind):
             raise TypeError("kind must be an InferenceKind")
+        if contract_id is not None and not isinstance(contract_id, str):
+            raise TypeError("contract_id must be text or None")
+        try:
+            expected_source_version = _source_version_for(kind, contract_id)
+        except ValueError as error:
+            raise RuntimeQualificationError(
+                "runtime contract does not match the inference kind"
+            ) from error
         _verify_component_hashes(configuration)
         binary_sha256 = _sha256_file(configuration.executable_path)
         if (
             self.build.executable_path != configuration.executable_path
-            or self.build.source_version != LLAMA_CPP_SOURCE_VERSION
+            or self.build.source_version != expected_source_version
             or self.build.binary_sha256 != binary_sha256
+            or (
+                expected_source_version == LLAMA_CPP_SCENE_PLANNING_SOURCE_VERSION
+                and binary_sha256 != LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256
+            )
         ):
             raise RuntimeQualificationError("runtime build evidence does not match binary")
         if configuration.hardware_fingerprint_sha256 is None:
@@ -936,16 +1085,28 @@ class RuntimeQualification:
             raise RuntimeQualificationError(
                 "stream, hardware, and resource evidence are required for ordinary dispatch"
             )
+        try:
+            expected_source_version = _source_version_for(
+                kind, expected_contract_id
+            )
+        except ValueError as error:
+            raise RuntimeQualificationError(
+                "runtime contract does not match the inference kind"
+            ) from error
         if (
             build.executable_path != configuration.executable_path
-            or build.source_version != LLAMA_CPP_SOURCE_VERSION
+            or build.source_version != expected_source_version
             or build.binary_sha256 != binary_sha256
+            or (
+                expected_source_version == LLAMA_CPP_SCENE_PLANNING_SOURCE_VERSION
+                and binary_sha256 != LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256
+            )
         ):
             raise RuntimeQualificationError("runtime build evidence does not match binary")
 
         if (
             stream.executable_sha256 != binary_sha256
-            or stream.source_version != LLAMA_CPP_SOURCE_VERSION
+            or stream.source_version != expected_source_version
             or stream.model_sha256 != model_sha256
             or stream.projector_sha256 != projector_sha256
             or stream.inference_kind is not kind
@@ -1111,6 +1272,11 @@ def prepare_invocation(
         raise TypeError("configuration must be a LlamaCppConfiguration")
     if not isinstance(request, LlamaCppRequest):
         raise TypeError("request must be a LlamaCppRequest")
+    if (
+        request.contract_id == SCENE_PLANNING_CONTRACT_ID
+        and configuration.context_tokens > MAX_CONTEXT_TOKENS
+    ):
+        raise ValueError("scene planning requires a runtime context of at most 4096 tokens")
     _verify_component_hashes(configuration)
     private_path = _private_directory(Path(workspace))
     image_path: Path | None = None
@@ -1202,7 +1368,9 @@ def execute_invocation(
     )
     if calibration:
         qualification.require_static_for(
-            prepared.runtime_config, prepared.request.kind
+            prepared.runtime_config,
+            prepared.request.kind,
+            prepared.request.contract_id,
         )
     _validate_prepared_invocation(prepared)
     captured = supervisor.run_capturing_streams(
@@ -1510,6 +1678,12 @@ def _build_argv(
         "--no-perf",
     ]
     if (
+        request.kind is InferenceKind.TEXT
+        and request.contract_id == SCENE_PLANNING_CONTRACT_ID
+    ):
+        # Keep JSON-escaped planning content identical to the counted prompt.
+        argv.extend(("--single-turn", "--no-escape"))
+    if (
         request.kind is InferenceKind.VISION
         and configuration.image_min_tokens is not None
         and configuration.image_max_tokens is not None
@@ -1689,6 +1863,8 @@ def _validate_captured(
             detail="response stream is not valid UTF-8",
         )
     if prepared.request.kind is InferenceKind.TEXT:
+        if prepared.request.contract_id == SCENE_PLANNING_CONTRACT_ID:
+            return validate_scene_planning_response(raw_response)
         source_text = prepared.request.source_text
         if source_text is None:
             source_text = prepared.request.prompt

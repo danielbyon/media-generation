@@ -22,6 +22,27 @@ from media_generation.inference import (
 from media_generation.privacy import LLAMA_CPP_SOURCE_VERSION
 
 
+def test_scene_planning_runner_pin_is_separate_from_legacy_runtime():
+    from media_generation import privacy
+
+    assert privacy.LLAMA_CPP_SOURCE_VERSION == (
+        "1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e+single-turn-v1"
+    )
+    assert privacy.LLAMA_CPP_PATCH_SHA256 == (
+        "4be84c1914029055c9a029b8c31dc6e6b3d769339e3ce6d813647413f5aedb77"
+    )
+    assert privacy.LLAMA_CPP_SCENE_PLANNING_SOURCE_VERSION == (
+        "1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e"
+        "+scene-planning-single-turn-v1"
+    )
+    assert privacy.LLAMA_CPP_SCENE_PLANNING_PATCH_SHA256 == (
+        "9d6361f57398cad1dbe6473d083f6aca1d7b0a775e380bcf1ea1c598e7b0c54a"
+    )
+    assert privacy.LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256 == (
+        "b0c8292461cf4d39d2cd610a45ce10ca80a99f63c74f4238d76f6a5a1ac7fcd6"
+    )
+
+
 @pytest.mark.parametrize(
     ("action", "arguments"),
     [
@@ -807,19 +828,46 @@ def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
         _load_runtime_qualifications(character_qualification_file)
 
 
+@pytest.mark.parametrize(
+    "planning_profile", [False, True], ids=["legacy", "scene-planning"]
+)
 def test_runtime_qualification_loader_allows_all_execution_evidence_to_be_deferred(
-    tmp_path,
+    tmp_path, monkeypatch, planning_profile
 ):
     import hashlib
     import json
+
+    import media_generation.cli as cli
+    import media_generation.llama_cpp as llama_cpp
 
     from media_generation.cli import _load_runtime_qualifications
 
     executable = tmp_path / "llama-mtmd-cli"
     executable.write_bytes(b"pinned Metal runtime")
     executable_sha256 = hashlib.sha256(executable.read_bytes()).hexdigest()
-    source_commit = LLAMA_CPP_SOURCE_VERSION.split("+", 1)[0]
+    source_version = LLAMA_CPP_SOURCE_VERSION
     patch_sha256 = "4be84c1914029055c9a029b8c31dc6e6b3d769339e3ce6d813647413f5aedb77"
+    if planning_profile:
+        source_version = (
+            "1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e"
+            "+scene-planning-single-turn-v1"
+        )
+        patch_sha256 = (
+            "9d6361f57398cad1dbe6473d083f6aca1d7b0a775e380bcf1ea1c598e7b0c54a"
+        )
+        monkeypatch.setattr(
+            cli,
+            "LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256",
+            executable_sha256,
+            raising=False,
+        )
+        monkeypatch.setattr(
+            llama_cpp,
+            "LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256",
+            executable_sha256,
+            raising=False,
+        )
+    source_commit = source_version.split("+", 1)[0]
     evidence = {
         "schema": "media-generation.t14-llama-cpp-build-evidence",
         "schema_version": 1,
@@ -837,7 +885,7 @@ def test_runtime_qualification_loader_allows_all_execution_evidence_to_be_deferr
                 "text": {
                     "build": {
                         "executable_path": executable.name,
-                        "source_version": LLAMA_CPP_SOURCE_VERSION,
+                        "source_version": source_version,
                         "binary_sha256": executable_sha256,
                         "build_id": f"{source_commit}-{patch_sha256[:12]}",
                         "evidence_path": evidence_path.name,
@@ -860,6 +908,66 @@ def test_runtime_qualification_loader_allows_all_execution_evidence_to_be_deferr
     assert qualification.response_stream is None
     assert qualification.hardware is None
     assert qualification.resources is None
+    assert qualification.build.source_version == source_version
+    if planning_profile:
+        qualification_payload = json.loads(
+            qualification_path.read_text(encoding="utf-8")
+        )
+        evidence["patch"]["sha256"] = "d" * 64
+        evidence_path.write_text(
+            json.dumps(evidence, sort_keys=True), encoding="utf-8"
+        )
+        qualification_payload["text"]["build"]["evidence_sha256"] = (
+            hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+        )
+        qualification_path.write_text(
+            json.dumps(qualification_payload, sort_keys=True), encoding="utf-8"
+        )
+        with pytest.raises(
+            InputValidationError, match="pinned scene-planning patch"
+        ):
+            _load_runtime_qualifications(qualification_path)
+
+        evidence["patch"]["sha256"] = patch_sha256
+        evidence_path.write_text(
+            json.dumps(evidence, sort_keys=True), encoding="utf-8"
+        )
+        qualification_payload["text"]["build"]["evidence_sha256"] = (
+            hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+        )
+        qualification_path.write_text(
+            json.dumps(qualification_payload, sort_keys=True), encoding="utf-8"
+        )
+
+        monkeypatch.setattr(
+            cli,
+            "LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256",
+            "0" * 64,
+        )
+        monkeypatch.setattr(
+            llama_cpp,
+            "LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256",
+            "0" * 64,
+        )
+        with pytest.raises(InputValidationError, match="pinned runner"):
+            _load_runtime_qualifications(qualification_path)
+
+        monkeypatch.setattr(
+            cli,
+            "LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256",
+            executable_sha256,
+        )
+        monkeypatch.setattr(
+            llama_cpp,
+            "LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256",
+            executable_sha256,
+        )
+        cross_kind = json.loads(qualification_path.read_text(encoding="utf-8"))
+        cross_kind["vision"] = cross_kind.pop("text")
+        cross_kind_path = tmp_path / "cross-kind-qualification.json"
+        cross_kind_path.write_text(json.dumps(cross_kind), encoding="utf-8")
+        with pytest.raises(InputValidationError, match="pinned patch"):
+            _load_runtime_qualifications(cross_kind_path)
 
 
 def test_runtime_qualification_rejects_changed_receipt_bytes(tmp_path):

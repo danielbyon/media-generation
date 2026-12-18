@@ -20,7 +20,7 @@ from .scenes import (
     compile_scene_prompt,
     scene_revision_digest,
 )
-from .store import SQLiteStore
+from .store import SQLiteStore, SceneCreateResult
 
 
 def _now() -> str:
@@ -60,6 +60,9 @@ def _mutation_digest(
     camera_state: SceneFieldState | str | None,
     lighting_state: SceneFieldState | str | None,
     mood_state: SceneFieldState | str | None,
+    expected_current_character_revision_id: str | None = None,
+    planning_operation_key: str | None = None,
+    planning_proposal_index: int | None = None,
 ) -> str:
     payload = {
         "operation_kind": operation_kind,
@@ -81,6 +84,23 @@ def _mutation_digest(
             "mood": _effective_state(mood_state, mood).value,
         },
     }
+    if expected_current_character_revision_id is not None:
+        payload["expected_current_character_revision_id"] = (
+            expected_current_character_revision_id
+        )
+    if planning_operation_key is not None:
+        payload["planning_operation_key"] = _validate_operation_key(
+            planning_operation_key
+        )
+        if (
+            isinstance(planning_proposal_index, bool)
+            or not isinstance(planning_proposal_index, int)
+            or planning_proposal_index < 0
+        ):
+            raise ValueError("planning acceptance requires a proposal index")
+        payload["planning_proposal_index"] = planning_proposal_index
+    elif planning_proposal_index is not None:
+        raise ValueError("proposal identity requires a planning operation")
     encoded = json.dumps(
         payload,
         ensure_ascii=False,
@@ -130,7 +150,7 @@ class SceneService:
     ) -> SceneRevision | None:
         return self._store.get_scene_operation(project_id, operation_key)
 
-    def create_scene(
+    def create_scene_with_replay(
         self,
         *,
         project_id: str,
@@ -148,8 +168,11 @@ class SceneService:
         camera_state: SceneFieldState | str | None = None,
         lighting_state: SceneFieldState | str | None = None,
         mood_state: SceneFieldState | str | None = None,
-    ) -> SceneRevision:
-        """Create a Scene with its first saved structured revision."""
+        expected_current_character_revision_id: str | None = None,
+        planning_operation_key: str | None = None,
+        planning_proposal_index: int | None = None,
+    ) -> SceneCreateResult:
+        """Create a Scene, optionally requiring a planning pin to remain current."""
         operation_key = _validate_operation_key(operation_key)
         activity, location, camera, lighting, mood = (
             _normalize_descriptor(value)
@@ -158,6 +181,19 @@ class SceneService:
         character_revision = self._store.get_character_revision(
             project_id, character_id, character_revision_id
         )
+        if (
+            expected_current_character_revision_id is not None
+            and expected_current_character_revision_id != character_revision_id
+        ):
+            raise ValueError(
+                "planning acceptance must pin its expected CharacterRevision"
+            )
+        if planning_operation_key is not None and (
+            expected_current_character_revision_id is None
+        ):
+            raise ValueError("planning operation identity requires a current-head precondition")
+        if planning_operation_key is None and planning_proposal_index is not None:
+            raise ValueError("proposal identity requires a planning operation")
         binding = CharacterRevisionBinding(
             project_id,
             character_revision.character_id,
@@ -169,6 +205,11 @@ class SceneService:
             project_id=project_id,
             scene_id=None,
             expected_current_revision_id=None,
+            expected_current_character_revision_id=(
+                expected_current_character_revision_id
+            ),
+            planning_operation_key=planning_operation_key,
+            planning_proposal_index=planning_proposal_index,
             character_binding=binding,
             activity=activity,
             location=location,
@@ -206,7 +247,63 @@ class SceneService:
             mood_state=mood_state,
         )
         scene = Scene(scene_id, project_id, revision.created_at, revision.revision_id)
-        return self._store.create_scene(project_id, scene, revision)
+        if expected_current_character_revision_id is not None:
+            snapshot = build_effective_scene_snapshot(project_id, (revision,))
+            self._validate_locked_scene_fields(snapshot, character_revision)
+        return self._store.create_scene_with_replay(
+            project_id,
+            scene,
+            revision,
+            expected_current_character_revision_id=(
+                expected_current_character_revision_id
+            ),
+        )
+
+    def create_scene(
+        self,
+        *,
+        project_id: str,
+        character_id: str,
+        character_revision_id: str,
+        operation_key: str,
+        activity: str | None = None,
+        location: str | None = None,
+        camera: str | None = None,
+        lighting: str | None = None,
+        mood: str | None = None,
+        parent_scene_id: str | None = None,
+        activity_state: SceneFieldState | str | None = None,
+        location_state: SceneFieldState | str | None = None,
+        camera_state: SceneFieldState | str | None = None,
+        lighting_state: SceneFieldState | str | None = None,
+        mood_state: SceneFieldState | str | None = None,
+        expected_current_character_revision_id: str | None = None,
+        planning_operation_key: str | None = None,
+        planning_proposal_index: int | None = None,
+    ) -> SceneRevision:
+        """Create a Scene and return its committed first revision."""
+        return self.create_scene_with_replay(
+            project_id=project_id,
+            character_id=character_id,
+            character_revision_id=character_revision_id,
+            operation_key=operation_key,
+            activity=activity,
+            location=location,
+            camera=camera,
+            lighting=lighting,
+            mood=mood,
+            parent_scene_id=parent_scene_id,
+            activity_state=activity_state,
+            location_state=location_state,
+            camera_state=camera_state,
+            lighting_state=lighting_state,
+            mood_state=mood_state,
+            expected_current_character_revision_id=(
+                expected_current_character_revision_id
+            ),
+            planning_operation_key=planning_operation_key,
+            planning_proposal_index=planning_proposal_index,
+        ).revision
 
     def save_revision(
         self,
