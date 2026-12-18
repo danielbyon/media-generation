@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import type { CharacterRevision, CharacterSummary } from "./characterApi";
+import { ScenePlanningPanel } from "./ScenePlanningPanel";
 import {
   getSceneRuntimeInfo,
   getScene,
@@ -181,6 +182,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
   const [message, setMessage] = useState("");
   const observedCharacterRevisionVersion = useRef(characterRevisionRefreshVersion);
   const currentProjectIdRef = useRef(projectId);
+  const workspaceIntentVersionRef = useRef(0);
   const sceneSelectionInitializedRef = useRef(false);
   const displayedSceneIdRef = useRef<string | null>(null);
   const selectedRevisionIdRef = useRef<string | null>(null);
@@ -211,6 +213,11 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     if (restoreInputs && receipt.scene_revision_id === selectedRevisionIdRef.current) {
       applyGenerationInputs(receipt);
     }
+  }
+
+  function markWorkspaceIntent(): void {
+    // Async acceptance refreshes must not replace Scene work changed by the creator.
+    workspaceIntentVersionRef.current += 1;
   }
 
   const recovery = useSceneRecovery({
@@ -288,22 +295,57 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     }
   }
 
-  async function refreshScene(sceneId: string): Promise<void> {
+  async function refreshScene(
+    sceneId: string,
+    options: { shouldApplyToWorkspace?: () => boolean } = {},
+  ): Promise<boolean> {
     const requestedProjectId = projectId;
     const [envelope, revisions, generations] = await Promise.all([
       getScene(projectId, sceneId),
       listSceneRevisions(projectId, sceneId),
       listSceneGenerations(projectId, sceneId),
     ]);
-    if (currentProjectIdRef.current !== requestedProjectId) return;
-    applySceneData(envelope, revisions, generations);
+    if (currentProjectIdRef.current !== requestedProjectId) return false;
+    const applyToWorkspace = options.shouldApplyToWorkspace?.() ?? true;
+    if (applyToWorkspace) applySceneData(envelope, revisions, generations);
     setScenes((current) => {
       const next = current.filter((item) => item.scene.scene_id !== sceneId);
       return [...next, envelope];
     });
+    return applyToWorkspace;
+  }
+
+  async function refreshAcceptedScene(sceneId: string): Promise<void> {
+    const previousSceneId = displayedSceneIdRef.current;
+    const requestedProjectId = projectId;
+    const intentVersion = workspaceIntentVersionRef.current;
+    const emptyNewDraft = sceneEnvelope === null && selectedRevision === null &&
+      Object.values(draft).every((value) => value === "") &&
+      Object.values(fieldStates).every((state) => state === "inherit") &&
+      parentSceneId === null && promptOverride === "" && seed === "";
+    const workspaceCanSelectAcceptedScene =
+      !busy && !recoveryBlocksEditing &&
+      ((!dirty && promptOverride === "" && seed === "") || emptyNewDraft);
+    const applied = await refreshScene(sceneId, {
+      shouldApplyToWorkspace: () =>
+        workspaceCanSelectAcceptedScene &&
+        workspaceIntentVersionRef.current === intentVersion,
+    });
+    if (
+      !applied ||
+      currentProjectIdRef.current !== requestedProjectId ||
+      displayedSceneIdRef.current !== sceneId ||
+      previousSceneId === sceneId
+    ) {
+      return;
+    }
+    setPromptOverride("");
+    setSeed("");
+    setMessage("");
   }
 
   function beginNewScene(): void {
+    markWorkspaceIntent();
     const firstCharacter = characters[0];
     const firstRevision = firstCharacter
       ? characterRevisions[firstCharacter.character_id]?.find(
@@ -430,6 +472,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
       beginNewScene();
       return;
     }
+    markWorkspaceIntent();
     const requestedProjectId = projectId;
     setBusy(true);
     setError("");
@@ -449,6 +492,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
 
   async function chooseRevision(revisionId: string): Promise<void> {
     if (!sceneEnvelope || !revisionId) return;
+    markWorkspaceIntent();
     const requestedProjectId = projectId;
     setBusy(true);
     setError("");
@@ -482,6 +526,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
   }
 
   function changeField(key: keyof SceneFields, value: string): void {
+    markWorkspaceIntent();
     setDraft((current) => ({ ...current, [key]: value }));
     setFieldStates((current) => {
       if (value.trim() === "" && current[key] === "clear") return current;
@@ -490,6 +535,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
   }
 
   function changeFieldState(key: keyof SceneFields, state: SceneFieldState): void {
+    markWorkspaceIntent();
     setFieldStates((current) => ({ ...current, [key]: state }));
     if (state !== "replace") {
       setDraft((current) => ({ ...current, [key]: "" }));
@@ -497,6 +543,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
   }
 
   function applySavedScene(envelope: SceneEnvelope): void {
+    markWorkspaceIntent();
     const sameScene = sceneEnvelope?.scene.scene_id === envelope.scene.scene_id;
     const revisions = sameScene
       ? [envelope.revision, ...sceneRevisions.filter((item) => item.revision_id !== envelope.revision.revision_id)]
@@ -578,6 +625,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
 
   async function saveOnly(): Promise<void> {
     if (recoveryBlocksEditing) return;
+    markWorkspaceIntent();
     setBusy(true);
     setError("");
     try {
@@ -595,6 +643,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
       setError("Save or discard structured changes before generating.");
       return;
     }
+    markWorkspaceIntent();
     setBusy(true);
     setError("");
     try {
@@ -609,6 +658,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
 
   async function saveAndGenerate(): Promise<void> {
     if (recoveryBlocksEditing) return;
+    markWorkspaceIntent();
     setBusy(true);
     setError("");
     try {
@@ -695,6 +745,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
       beginNewScene();
       return;
     }
+    markWorkspaceIntent();
     setDraft(fieldsFromRevision(selectedRevision));
     setFieldStates(fieldStatesFromRevision(selectedRevision));
     setParentSceneId(selectedRevision.parent_scene_id);
@@ -709,7 +760,10 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     event: ChangeEvent<HTMLInputElement>,
   ): void {
     const parsed = Number(event.target.value);
-    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 8192) setter(parsed);
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 8192) {
+      markWorkspaceIntent();
+      setter(parsed);
+    }
   }
 
   if (loading) {
@@ -754,6 +808,14 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
 
       {error && <p className="notice error" role="alert">{error}</p>}
       {message && <p className="notice success" role="status">{message}</p>}
+
+      <ScenePlanningPanel
+        projectId={projectId}
+        csrfToken={csrfToken}
+        characters={characters}
+        revisions={characterRevisions}
+        onSceneAccepted={refreshAcceptedScene}
+      />
 
       {sceneMutationMarker && sceneMutationRecoveryState && (
         <section className="scene-recovery" aria-label="Scene save recovery">
@@ -908,7 +970,10 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
                 <select
                   id="scene-parent-selection"
                   value={parentSceneId ?? ""}
-                  onChange={(event) => setParentSceneId(event.target.value || null)}
+                  onChange={(event) => {
+                    markWorkspaceIntent();
+                    setParentSceneId(event.target.value || null);
+                  }}
                   disabled={busy || recoveryBlocksEditing}
                 >
                   <option value="">No parent</option>
@@ -926,6 +991,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
                 <select
                   value={characterId}
                   onChange={(event) => {
+                    markWorkspaceIntent();
                     const nextId = event.target.value;
                     setCharacterId(nextId);
                     const profile = characters.find((item) => item.character_id === nextId);
@@ -946,7 +1012,10 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
                 Character revision
                 <select
                   value={characterRevisionId}
-                  onChange={(event) => setCharacterRevisionId(event.target.value)}
+                  onChange={(event) => {
+                    markWorkspaceIntent();
+                    setCharacterRevisionId(event.target.value);
+                  }}
                   disabled={busy || recoveryBlocksEditing}
                 >
                   {currentCharacterRevisions.map((revision) => (
@@ -1024,7 +1093,10 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
             <textarea
               id="scene-prompt-override"
               value={promptOverride}
-              onChange={(event) => setPromptOverride(event.target.value)}
+              onChange={(event) => {
+                markWorkspaceIntent();
+                setPromptOverride(event.target.value);
+              }}
               rows={5}
               maxLength={48_000}
               disabled={busy || recoveryBlocksEditing}
@@ -1062,7 +1134,10 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
                   max="4294967295"
                   step="1"
                   value={seed}
-                  onChange={(event) => setSeed(event.target.value)}
+                  onChange={(event) => {
+                    markWorkspaceIntent();
+                    setSeed(event.target.value);
+                  }}
                   disabled={busy || recoveryBlocksEditing}
                 />
               </label>

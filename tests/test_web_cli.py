@@ -1,5 +1,6 @@
 """CLI setup keeps web passwords off arguments and binds the server locally."""
 
+import hashlib
 import json
 from pathlib import Path
 import pytest
@@ -277,6 +278,11 @@ def test_run_web_verifies_the_adapter_before_starting_uvicorn(
         character_analysis_candidate=None,
         character_analysis_trusted_evidence=None,
         character_analysis_workload_demands=None,
+        scene_planning_runtime_config=None,
+        scene_planning_runtime_qualification=None,
+        scene_planning_candidate=None,
+        scene_planning_trusted_evidence=None,
+        scene_planning_workload_demands=None,
         db=tmp_path / "studio.sqlite3",
         media_dir=tmp_path / "media",
         staging_dir=tmp_path / "staging",
@@ -313,6 +319,11 @@ def _configured_analysis_options(tmp_path: Path) -> SimpleNamespace:
         character_analysis_candidate=tmp_path / "candidate.json",
         character_analysis_trusted_evidence=tmp_path / "trusted-evidence.json",
         character_analysis_workload_demands=tmp_path / "demands.json",
+        scene_planning_runtime_config=None,
+        scene_planning_runtime_qualification=None,
+        scene_planning_candidate=None,
+        scene_planning_trusted_evidence=None,
+        scene_planning_workload_demands=None,
         db=application / "studio.sqlite3",
         media_dir=application / "media",
         staging_dir=application / "staging",
@@ -320,6 +331,24 @@ def _configured_analysis_options(tmp_path: Path) -> SimpleNamespace:
         protected_qualification_media_dir=qualification / "qualification-media",
         protected_qualification_evidence_dir=qualification / "qualification-evidence",
     )
+
+
+def _configured_planning_options(tmp_path: Path) -> SimpleNamespace:
+    options = _configured_analysis_options(tmp_path)
+    for name in (
+        "character_analysis_runtime_config",
+        "character_analysis_runtime_qualification",
+        "character_analysis_candidate",
+        "character_analysis_trusted_evidence",
+        "character_analysis_workload_demands",
+    ):
+        setattr(options, name, None)
+    options.scene_planning_runtime_config = tmp_path / "planning-runtime.json"
+    options.scene_planning_runtime_qualification = tmp_path / "planning-qualification.json"
+    options.scene_planning_candidate = tmp_path / "planning-candidate.json"
+    options.scene_planning_trusted_evidence = tmp_path / "planning-trusted-evidence.json"
+    options.scene_planning_workload_demands = tmp_path / "planning-demands.json"
+    return options
 
 
 def _stub_configured_analysis_startup(
@@ -361,8 +390,10 @@ def _stub_configured_analysis_startup(
 def test_configured_analysis_prepares_fresh_private_storage_before_service_creation(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    from media_generation.inference import InferenceKind
+
     options = _configured_analysis_options(tmp_path)
-    created: list[object] = []
+    created: list[dict[str, object]] = []
 
     def create_inference_service(**values: object) -> SimpleNamespace:
         database = Path(values["database_path"])
@@ -384,6 +415,9 @@ def test_configured_analysis_prepares_fresh_private_storage_before_service_creat
     assert len(created) == 1
     assert options.media_dir.is_dir()
     assert options.media_dir.stat().st_mode & 0o777 == 0o700
+    assert set(created[0]["configurations_by_kind"]) == {InferenceKind.VISION}
+    assert set(created[0]["runtime_qualification"]) == {InferenceKind.VISION}
+    assert set(created[0]["workload_demand"]) == {InferenceKind.VISION}
 
 
 @pytest.mark.parametrize("conflict", ["protected", "application-overlap"])
@@ -406,3 +440,399 @@ def test_configured_analysis_rejects_unsafe_paths_before_storage_mutation(
         cli._run_web(options)
     assert created == []
     assert not (tmp_path / "application").exists()
+
+
+def test_scene_planning_cli_options_default_to_disabled(tmp_path: Path) -> None:
+    options = build_parser().parse_args(
+        [
+            "web",
+            "--db",
+            str(tmp_path / "db.sqlite3"),
+            "--media-dir",
+            str(tmp_path / "media"),
+            "--staging-dir",
+            str(tmp_path / "staging"),
+            *_protected_args(tmp_path),
+            *_qualified_runtime_args(tmp_path),
+        ]
+    )
+
+    assert options.scene_planning_runtime_config is None
+    assert options.scene_planning_runtime_qualification is None
+    assert options.scene_planning_candidate is None
+    assert options.scene_planning_trusted_evidence is None
+    assert options.scene_planning_workload_demands is None
+
+
+def test_runtime_configuration_resolves_token_counter_helper_from_its_file(
+    tmp_path: Path,
+) -> None:
+    configuration_directory = tmp_path / "runtime-config"
+    binary_directory = configuration_directory / "bin"
+    binary_directory.mkdir(parents=True)
+    runtime = binary_directory / "llama-cli"
+    runtime.write_bytes(b"synthetic runtime")
+    runtime.chmod(0o700)
+    token_counter = binary_directory / "token-counter"
+    token_counter.write_bytes(b"synthetic token counter")
+    token_counter.chmod(0o700)
+    model = binary_directory / "model.gguf"
+    model.write_bytes(b"synthetic model component")
+    projector = binary_directory / "projector.gguf"
+    projector.write_bytes(b"synthetic projector component")
+    source = configuration_directory / "runtime.json"
+    source.write_text(
+        json.dumps(
+            {
+                "executable_path": "bin/llama-cli",
+                "model_component": {
+                    "role": "checkpoint",
+                    "path": "bin/model.gguf",
+                    "sha256": hashlib.sha256(model.read_bytes()).hexdigest(),
+                },
+                "projector_component": {
+                    "role": "projector",
+                    "path": "bin/projector.gguf",
+                    "sha256": hashlib.sha256(projector.read_bytes()).hexdigest(),
+                },
+                "token_counter_executable_path": "bin/token-counter",
+                "context_tokens": 4096,
+                "max_tokens": 512,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    configuration = cli._load_llama_cpp_configuration(source)
+
+    assert configuration.token_counter_executable_path == token_counter.resolve()
+
+
+def test_web_without_optional_inference_features_keeps_planning_disabled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    options = _configured_analysis_options(tmp_path)
+    for name in (
+        "character_analysis_runtime_config",
+        "character_analysis_runtime_qualification",
+        "character_analysis_candidate",
+        "character_analysis_trusted_evidence",
+        "character_analysis_workload_demands",
+    ):
+        setattr(options, name, None)
+    service_creations: list[dict[str, object]] = []
+    captured_apps: list[tuple[object, dict[str, object]]] = []
+
+    def create_inference_service(**values: object) -> SimpleNamespace:
+        service_creations.append(values)
+        return SimpleNamespace(
+            database_path=Path(values["database_path"]).resolve(),
+            output_directory=Path(values["output_directory"]).resolve(),
+        )
+
+    _stub_configured_analysis_startup(
+        monkeypatch, service_factory=create_inference_service
+    )
+    monkeypatch.setattr(
+        web,
+        "create_app",
+        lambda settings, **values: captured_apps.append((settings, values)) or object(),
+    )
+
+    assert cli._run_web(options) == 0
+
+    assert service_creations == []
+    assert len(captured_apps) == 1
+    assert captured_apps[0][1]["inference_service"] is None
+
+
+def test_scene_planning_startup_uses_only_its_text_bindings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from media_generation import candidate
+    from media_generation.inference import InferenceKind
+
+    options = _configured_planning_options(tmp_path)
+    planning_configuration = object()
+    planning_qualification = object()
+    planning_demand = object()
+    unused_vision_qualification = object()
+    unused_vision_demand = object()
+    planning_evidence = object()
+    captured: list[dict[str, object]] = []
+
+    def create_inference_service(**values: object) -> SimpleNamespace:
+        captured.append(values)
+        return SimpleNamespace(
+            database_path=Path(values["database_path"]).resolve(),
+            output_directory=Path(values["output_directory"]).resolve(),
+        )
+
+    _stub_configured_analysis_startup(
+        monkeypatch, service_factory=create_inference_service
+    )
+    monkeypatch.setattr(
+        cli,
+        "_load_llama_cpp_configuration",
+        lambda path: planning_configuration
+        if path == options.scene_planning_runtime_config
+        else pytest.fail("unexpected runtime configuration source"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_load_runtime_qualifications",
+        lambda _path: {
+            InferenceKind.TEXT: planning_qualification,
+            InferenceKind.VISION: unused_vision_qualification,
+        },
+    )
+    monkeypatch.setattr(
+        cli,
+        "_load_inference_workload_demands",
+        lambda _path: {
+            InferenceKind.TEXT: planning_demand,
+            InferenceKind.VISION: unused_vision_demand,
+        },
+    )
+    monkeypatch.setattr(
+        candidate, "parse_trusted_evidence", lambda _path: planning_evidence
+    )
+
+    assert cli._run_web(options) == 0
+
+    assert len(captured) == 1
+    values = captured[0]
+    assert values["database_path"] == options.db
+    assert values["output_directory"] == options.staging_dir
+    assert values["configurations_by_kind"] == {
+        InferenceKind.TEXT: planning_configuration
+    }
+    assert values["runtime_qualification"] == {
+        InferenceKind.TEXT: planning_qualification
+    }
+    assert values["workload_demand"] == {InferenceKind.TEXT: planning_demand}
+    assert values["candidate_declarations_by_kind"] == {
+        InferenceKind.TEXT: options.scene_planning_candidate
+    }
+    assert values["candidate_trusted_evidence_by_kind"] == {
+        InferenceKind.TEXT: planning_evidence
+    }
+
+
+def test_web_combines_text_planning_and_vision_analysis_in_one_service(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from media_generation import candidate
+    from media_generation.inference import InferenceKind
+
+    options = _configured_analysis_options(tmp_path)
+    options.scene_planning_runtime_config = tmp_path / "planning-runtime.json"
+    options.scene_planning_runtime_qualification = tmp_path / "planning-qualification.json"
+    options.scene_planning_candidate = tmp_path / "planning-candidate.json"
+    options.scene_planning_trusted_evidence = tmp_path / "planning-trusted-evidence.json"
+    options.scene_planning_workload_demands = tmp_path / "planning-demands.json"
+    analysis_configuration = object()
+    planning_configuration = object()
+    analysis_qualification = object()
+    planning_qualification = object()
+    analysis_demand = object()
+    planning_demand = object()
+    analysis_evidence = object()
+    planning_evidence = object()
+    captured: list[dict[str, object]] = []
+
+    def create_inference_service(**values: object) -> SimpleNamespace:
+        captured.append(values)
+        return SimpleNamespace(
+            database_path=Path(values["database_path"]).resolve(),
+            output_directory=Path(values["output_directory"]).resolve(),
+        )
+
+    _stub_configured_analysis_startup(
+        monkeypatch, service_factory=create_inference_service
+    )
+    configurations = {
+        options.character_analysis_runtime_config: analysis_configuration,
+        options.scene_planning_runtime_config: planning_configuration,
+    }
+    qualifications = {
+        options.character_analysis_runtime_qualification: {
+            InferenceKind.VISION: analysis_qualification,
+            InferenceKind.TEXT: object(),
+        },
+        options.scene_planning_runtime_qualification: {
+            InferenceKind.TEXT: planning_qualification,
+            InferenceKind.VISION: object(),
+        },
+    }
+    demands = {
+        options.character_analysis_workload_demands: {
+            InferenceKind.VISION: analysis_demand,
+            InferenceKind.TEXT: object(),
+        },
+        options.scene_planning_workload_demands: {
+            InferenceKind.TEXT: planning_demand,
+            InferenceKind.VISION: object(),
+        },
+    }
+    evidence = {
+        options.character_analysis_trusted_evidence: analysis_evidence,
+        options.scene_planning_trusted_evidence: planning_evidence,
+    }
+    monkeypatch.setattr(
+        cli, "_load_llama_cpp_configuration", lambda path: configurations[path]
+    )
+    monkeypatch.setattr(
+        cli, "_load_runtime_qualifications", lambda path: qualifications[path]
+    )
+    monkeypatch.setattr(
+        cli, "_load_inference_workload_demands", lambda path: demands[path]
+    )
+    monkeypatch.setattr(candidate, "parse_trusted_evidence", lambda path: evidence[path])
+
+    assert cli._run_web(options) == 0
+
+    assert len(captured) == 1
+    values = captured[0]
+    assert values["database_path"] == options.db
+    assert values["output_directory"] == options.staging_dir
+    assert values["configurations_by_kind"] == {
+        InferenceKind.VISION: analysis_configuration,
+        InferenceKind.TEXT: planning_configuration,
+    }
+    assert values["runtime_qualification"] == {
+        InferenceKind.VISION: analysis_qualification,
+        InferenceKind.TEXT: planning_qualification,
+    }
+    assert values["workload_demand"] == {
+        InferenceKind.VISION: analysis_demand,
+        InferenceKind.TEXT: planning_demand,
+    }
+    assert values["candidate_declarations_by_kind"] == {
+        InferenceKind.VISION: options.character_analysis_candidate,
+        InferenceKind.TEXT: options.scene_planning_candidate,
+    }
+    assert values["candidate_trusted_evidence_by_kind"] == {
+        InferenceKind.VISION: analysis_evidence,
+        InferenceKind.TEXT: planning_evidence,
+    }
+
+
+@pytest.mark.parametrize(
+    ("missing_kind", "message"),
+    [
+        ("qualification", "scene planning requires the TEXT runtime qualification"),
+        ("demand", "scene planning requires the TEXT workload demand"),
+    ],
+)
+def test_scene_planning_rejects_missing_text_bindings_before_service_creation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    missing_kind: str,
+    message: str,
+) -> None:
+    from media_generation.inference import InferenceKind
+
+    options = _configured_planning_options(tmp_path)
+    service_creations: list[dict[str, object]] = []
+
+    def create_inference_service(**values: object) -> SimpleNamespace:
+        service_creations.append(values)
+        return SimpleNamespace(
+            database_path=Path(values["database_path"]).resolve(),
+            output_directory=Path(values["output_directory"]).resolve(),
+        )
+
+    _stub_configured_analysis_startup(
+        monkeypatch, service_factory=create_inference_service
+    )
+    monkeypatch.setattr(
+        cli,
+        "_load_runtime_qualifications",
+        lambda _path: (
+            {InferenceKind.VISION: object()}
+            if missing_kind == "qualification"
+            else {InferenceKind.TEXT: object()}
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_load_inference_workload_demands",
+        lambda _path: (
+            {InferenceKind.TEXT: object()}
+            if missing_kind == "qualification"
+            else {InferenceKind.VISION: object()}
+        ),
+    )
+
+    with pytest.raises(InputValidationError, match=message):
+        cli._run_web(options)
+
+    assert service_creations == []
+
+
+def test_partial_scene_planning_configuration_fails_before_service_creation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    options = _configured_planning_options(tmp_path)
+    options.scene_planning_candidate = None
+    service_creations: list[dict[str, object]] = []
+
+    def create_inference_service(**values: object) -> SimpleNamespace:
+        service_creations.append(values)
+        return SimpleNamespace(
+            database_path=Path(values["database_path"]).resolve(),
+            output_directory=Path(values["output_directory"]).resolve(),
+        )
+
+    _stub_configured_analysis_startup(
+        monkeypatch, service_factory=create_inference_service
+    )
+
+    with pytest.raises(InputValidationError, match="scene planning requires runtime"):
+        cli._run_web(options)
+
+    assert service_creations == []
+
+
+def test_invalid_scene_planning_evidence_fails_before_service_creation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from media_generation import candidate
+    from media_generation.inference import InferenceKind
+
+    options = _configured_planning_options(tmp_path)
+    service_creations: list[dict[str, object]] = []
+
+    def create_inference_service(**values: object) -> SimpleNamespace:
+        service_creations.append(values)
+        return SimpleNamespace(
+            database_path=Path(values["database_path"]).resolve(),
+            output_directory=Path(values["output_directory"]).resolve(),
+        )
+
+    _stub_configured_analysis_startup(
+        monkeypatch, service_factory=create_inference_service
+    )
+    monkeypatch.setattr(
+        cli,
+        "_load_runtime_qualifications",
+        lambda _path: {InferenceKind.TEXT: object()},
+    )
+    monkeypatch.setattr(
+        cli,
+        "_load_inference_workload_demands",
+        lambda _path: {InferenceKind.TEXT: object()},
+    )
+
+    def reject_evidence(_path: Path) -> object:
+        raise ValueError("invalid fixture")
+
+    monkeypatch.setattr(candidate, "parse_trusted_evidence", reject_evidence)
+
+    with pytest.raises(
+        InputValidationError, match="scene-planning trusted evidence is invalid"
+    ):
+        cli._run_web(options)
+
+    assert service_creations == []

@@ -70,6 +70,58 @@ def test_reusing_scene_operation_key_for_changed_intent_conflicts(tmp_path) -> N
         scenes.create_scene(**base, activity="running")
 
 
+def test_planning_precondition_is_bound_to_scene_operation_identity(tmp_path) -> None:
+    store, character = _store(tmp_path)
+    scenes = SceneService(store)
+    command = {
+        "project_id": PROJECT_ID,
+        "character_id": character.character_id,
+        "character_revision_id": character.revision_id,
+        "operation_key": "planned-scene-precondition",
+        "activity": "walking",
+        "expected_current_character_revision_id": character.revision_id,
+    }
+
+    scenes.create_scene(**command)
+
+    with pytest.raises(SceneOperationConflictError):
+        scenes.create_scene(**{**command, "expected_current_character_revision_id": None})
+
+
+def test_planning_locked_field_conflict_is_rejected_before_scene_publication(tmp_path) -> None:
+    store, character = _store(tmp_path)
+    characters = CharacterProfileService(
+        store,
+        project_reference_artifacts=lambda _project_id: (),
+        get_project_reference_image=lambda _project_id, _artifact_id: None,
+    )
+    locked = characters.revise_character(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        expected_current_revision_id=character.revision_id,
+        attributes=(
+            CharacterAttribute("species", "fox"),
+            CharacterAttribute("location", "Forest", locked=True),
+        ),
+        references=(),
+        operation_key="planning-lock-location",
+    )
+    scenes = SceneService(store)
+
+    with pytest.raises(SceneLockedFieldConflictError, match="location"):
+        scenes.create_scene(
+            project_id=PROJECT_ID,
+            character_id=character.character_id,
+            character_revision_id=locked.revision_id,
+            expected_current_character_revision_id=locked.revision_id,
+            operation_key="planning-conflicting-location",
+            location="Beach",
+        )
+
+    assert store.list_project_scenes(PROJECT_ID) == ()
+    assert scenes.get_operation(PROJECT_ID, "planning-conflicting-location") is None
+
+
 def test_save_revision_uses_explicit_head_and_character_revision(tmp_path) -> None:
     store, character = _store(tmp_path)
     scenes = SceneService(store)

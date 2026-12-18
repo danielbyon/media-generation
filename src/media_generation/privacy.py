@@ -1088,6 +1088,17 @@ LLAMA_CPP_SOURCE_VERSION = (
 LLAMA_CPP_PATCH_SHA256 = (
     "4be84c1914029055c9a029b8c31dc6e6b3d769339e3ce6d813647413f5aedb77"
 )
+# Planning uses a separately qualified text-only runner. Keep the legacy source
+# and patch pins above for existing TEXT and VISION workloads.
+LLAMA_CPP_SCENE_PLANNING_SOURCE_VERSION = (
+    "1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e+scene-planning-single-turn-v1"
+)
+LLAMA_CPP_SCENE_PLANNING_PATCH_SHA256 = (
+    "9d6361f57398cad1dbe6473d083f6aca1d7b0a775e380bcf1ea1c598e7b0c54a"
+)
+LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256 = (
+    "b0c8292461cf4d39d2cd610a45ce10ca80a99f63c74f4238d76f6a5a1ac7fcd6"
+)
 LLAMA_CPP_CONFIGURATION_VERSION = "llama-mtmd-local/v1"
 COMFYUI_ADAPTER_ID = "comfyui-local-v1"
 COMFYUI_CONFIGURATION_VERSION = "comfyui-local/v3"
@@ -1247,7 +1258,9 @@ _SAFE_INVOCATION_FLAGS = frozenset(
         "--predict",
         "--n-predict",
         "--offline",
+        "--single-turn",
         "--no-perf",
+        "--no-escape",
         "--mmproj-offload",
         "--n-gpu-layers",
         "-lv",

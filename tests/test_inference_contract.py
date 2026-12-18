@@ -3,12 +3,14 @@ import json
 import pytest
 
 from media_generation.inference import (
+    SCENE_PLANNING_CONTRACT_ID,
     InferenceKind,
     ResponseCategory,
     is_repair_eligible,
     render_prompt,
     response_contract,
     response_schema,
+    validate_scene_planning_response,
     validate_text_response,
     validate_vision_response,
 )
@@ -36,6 +38,260 @@ def test_response_contract_exposes_versioned_schema_copy(kind: InferenceKind) ->
 def test_response_schema_rejects_unrecognized_inference_kind() -> None:
     with pytest.raises(ValueError, match="unsupported inference kind"):
         response_schema("arbitrary")  # type: ignore[arg-type]
+
+
+def test_scene_planning_contract_is_versioned_and_text_only() -> None:
+    contract = response_contract(InferenceKind.TEXT, SCENE_PLANNING_CONTRACT_ID)
+    schema = response_schema(InferenceKind.TEXT, SCENE_PLANNING_CONTRACT_ID)
+
+    assert contract["contract_id"] == "scene-planning/v1"
+    assert contract["schema_version"] == "scene-planning-response/v1"
+    assert contract["template_version"] == "scene-planning-prompt/v1"
+    assert len(contract["schema_sha256"]) == 64
+    assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    with pytest.raises(ValueError, match="response contract is unsupported"):
+        response_schema(InferenceKind.VISION, SCENE_PLANNING_CONTRACT_ID)
+
+
+def test_scene_planning_prompt_sets_mode_and_keeps_input_json_escaped() -> None:
+    source = '{"mode":"assisted","latest_turn":"Use a \\"wide\\" shot\\nplease"}'
+
+    rendered = render_prompt(
+        InferenceKind.TEXT,
+        source,
+        contract_id=SCENE_PLANNING_CONTRACT_ID,
+    )
+
+    assert "Assisted mode" in rendered
+    assert "five structured scene fields" in rendered
+    assert "JSON string" in rendered
+    assert "wide" in rendered
+
+
+def test_scene_planning_accepts_clarifications_and_complete_proposals() -> None:
+    clarification = {
+        "status": "clarification",
+        "message": "I can shape the scene around the character's goal.",
+        "question": "Should the scene feel calm or tense?",
+    }
+    proposals = {
+        "status": "proposals",
+        "message": "Here are two directions.",
+        "proposals": [
+            {
+                "title": "A quiet arrival",
+                "summary": "The character reaches a sheltered harbor.",
+                "theme": "quiet resolve",
+                "fields": {
+                    "activity": "watching the tide",
+                    "location": "a sheltered harbor",
+                    "camera": "wide view from behind",
+                    "lighting": "soft dawn light",
+                    "mood": "quiet anticipation",
+                },
+            }
+        ],
+    }
+
+    clarification_result = validate_scene_planning_response(_encode(clarification))
+    assert clarification_result.category is ResponseCategory.VALID_OUTPUT
+    assert clarification_result.schema_failure_code is None
+    assert clarification_result.schema_path_id is None
+    result = validate_scene_planning_response(_encode(proposals))
+    assert result.category is ResponseCategory.VALID_OUTPUT
+    assert result.value == proposals
+    assert result.schema_failure_code is None
+    assert result.schema_path_id is None
+
+
+def test_scene_planning_schema_failure_uses_fixed_diagnostic_ids() -> None:
+    fields = {
+        "activity": "watching the tide",
+        "location": "a sheltered harbor",
+        "camera": "wide view from behind",
+        "lighting": "soft dawn light",
+        "mood": "quiet anticipation",
+    }
+
+    def response_with_fields(scene_fields: dict[str, str]) -> dict[str, object]:
+        return {
+            "status": "proposals",
+            "message": "Here is a direction.",
+            "proposals": [
+                {
+                    "title": "A quiet arrival",
+                    "summary": "The character reaches a sheltered harbor.",
+                    "theme": "quiet resolve",
+                    "fields": scene_fields,
+                }
+            ],
+        }
+
+    blank_activity = response_with_fields({**fields, "activity": ""})
+    invalid_field = validate_scene_planning_response(_encode(blank_activity))
+    assert invalid_field.category is ResponseCategory.SCHEMA_REJECTION
+    assert invalid_field.schema_failure_code is not None
+    assert invalid_field.schema_failure_code.value == "min_length"
+    assert invalid_field.schema_path_id is not None
+    assert invalid_field.schema_path_id.value == "proposal.fields.activity"
+
+    malformed_status = response_with_fields(fields)
+    malformed_status["status"] = "unrecognized"
+    invalid_status = validate_scene_planning_response(_encode(malformed_status))
+    assert invalid_status.category is ResponseCategory.SCHEMA_REJECTION
+    assert invalid_status.schema_failure_code is not None
+    assert invalid_status.schema_failure_code.value == "one_of_mismatch"
+    assert invalid_status.schema_path_id is not None
+    assert invalid_status.schema_path_id.value == "unknown"
+
+    sensitive_key = "private_extra_probe"
+    hostile_fields = {**fields, sensitive_key: "synthetic value"}
+    invalid_extra = validate_scene_planning_response(
+        _encode(response_with_fields(hostile_fields))
+    )
+    assert invalid_extra.category is ResponseCategory.SCHEMA_REJECTION
+    assert invalid_extra.schema_failure_code is not None
+    assert invalid_extra.schema_failure_code.value == "additional_properties"
+    assert invalid_extra.schema_path_id is not None
+    assert invalid_extra.schema_path_id.value == "proposal.fields"
+    safe_diagnostic = json.dumps(
+        {
+            "schema_failure_code": invalid_extra.schema_failure_code.value,
+            "schema_path_id": invalid_extra.schema_path_id.value,
+        }
+    )
+    assert sensitive_key not in safe_diagnostic
+
+
+@pytest.mark.parametrize("branch", ("proposals", "refinement"))
+@pytest.mark.parametrize(
+    ("field_length", "expected_category"),
+    (
+        (1000, ResponseCategory.VALID_OUTPUT),
+        (1001, ResponseCategory.SCHEMA_REJECTION),
+    ),
+)
+def test_scene_planning_response_field_length_boundary(
+    branch: str, field_length: int, expected_category: ResponseCategory
+) -> None:
+    fields = {
+        name: "x" * field_length
+        for name in ("activity", "location", "camera", "lighting", "mood")
+    }
+    if branch == "proposals":
+        response = {
+            "status": "proposals",
+            "message": "A bounded synthetic proposal.",
+            "proposals": [
+                {
+                    "title": "A scene",
+                    "summary": "A synthetic scene summary.",
+                    "theme": None,
+                    "fields": fields,
+                }
+            ],
+        }
+    else:
+        response = {
+            "status": "refinement",
+            "message": "A bounded synthetic refinement.",
+            "changes": fields,
+        }
+
+    result = validate_scene_planning_response(_encode(response))
+
+    assert result.category is expected_category
+    if expected_category is ResponseCategory.SCHEMA_REJECTION:
+        assert result.schema_failure_code is not None
+        assert result.schema_failure_code.value == "max_length"
+
+
+def test_scene_planning_refinement_distinguishes_omission_from_clear() -> None:
+    response = {
+        "status": "refinement",
+        "message": "I changed the framing and removed the lighting choice.",
+        "changes": {"camera": "close view at eye level", "lighting": None},
+    }
+
+    result = validate_scene_planning_response(_encode(response))
+
+    assert result.category is ResponseCategory.VALID_OUTPUT
+    assert result.value == response
+    assert "activity" not in response["changes"]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"status": "refinement", "message": "No changes.", "changes": {}},
+        {
+            "status": "refinement",
+            "message": "Change one field.",
+            "changes": {"theme": "new theme"},
+        },
+        {
+            "status": "proposals",
+            "message": "One proposal.",
+            "proposals": [
+                {
+                    "title": "A scene",
+                    "summary": "A short summary.",
+                    "theme": None,
+                    "fields": {
+                        "activity": " ",
+                        "location": None,
+                        "camera": None,
+                        "lighting": None,
+                        "mood": None,
+                    },
+                }
+            ],
+        },
+    ],
+)
+def test_scene_planning_rejects_empty_or_non_scene_refinements(response: dict) -> None:
+    result = validate_scene_planning_response(_encode(response))
+
+    assert result.category in {
+        ResponseCategory.SCHEMA_REJECTION,
+        ResponseCategory.SEMANTIC_REJECTION,
+    }
+    assert result.repair_eligible
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {
+            "status": "proposals",
+            "message": "One proposal.",
+            "proposals": [
+                {
+                    "title": "A scene",
+                    "summary": "A short summary.",
+                    "theme": None,
+                    "fields": {
+                        "activity": "walk\x00ing",
+                        "location": None,
+                        "camera": None,
+                        "lighting": None,
+                        "mood": None,
+                    },
+                }
+            ],
+        },
+        {
+            "status": "refinement",
+            "message": "Change the activity.",
+            "changes": {"activity": "walk\x00ing"},
+        },
+    ],
+)
+def test_scene_planning_rejects_nul_in_fields_that_persist(response: dict) -> None:
+    result = validate_scene_planning_response(_encode(response))
+
+    assert result.category is ResponseCategory.SEMANTIC_REJECTION
+    assert result.repair_eligible
 
 
 def test_text_prompt_carries_input_as_a_json_string() -> None:

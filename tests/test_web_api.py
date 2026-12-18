@@ -69,7 +69,12 @@ def _protected_qualification_paths(root: Path) -> ProtectedQualificationPaths:
     return ProtectedQualificationPaths(database, media, evidence)
 
 
-def _client(tmp_path: Path, *, adapter=None) -> TestClient:
+def _client(
+    tmp_path: Path,
+    *,
+    adapter=None,
+    inference_service_factory=None,
+) -> TestClient:
     application_directory = tmp_path / "application"
     application_directory.mkdir(mode=0o700)
     os.chmod(application_directory, 0o700)
@@ -80,6 +85,11 @@ def _client(tmp_path: Path, *, adapter=None) -> TestClient:
     assets = tmp_path / "assets"
     assets.mkdir()
     (assets / "index.html").write_text("<!doctype html><title>Studio</title>")
+    inference_service = (
+        None
+        if inference_service_factory is None
+        else inference_service_factory(database, tmp_path)
+    )
     app = create_app(
         WebSettings(
             database_path=database,
@@ -92,6 +102,7 @@ def _client(tmp_path: Path, *, adapter=None) -> TestClient:
             assets_directory=assets,
         ),
         adapter=adapter or DeterministicCpuAdapter(),
+        inference_service=inference_service,
     )
     return TestClient(app, base_url=ORIGIN)
 

@@ -29,6 +29,23 @@ jobs:
         run: make check PYTHON=./.venv/bin/python
       - name: Inspect cleanup plan without changing files
         run: make clean-dry-run PYTHON=./.venv/bin/python
+      - name: Checkout pinned llama.cpp source for tokenizer fixtures
+        uses: actions/checkout@v7
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e
+          path: .ci/llama.cpp
+          persist-credentials: false
+      - name: Build and run native tokenizer fixtures
+        env:
+          LLAMA_CPP_SOURCE_DIR: ${{ github.workspace }}/.ci/llama.cpp
+          NATIVE_COUNTER_BUILD_DIR: ${{ runner.temp }}/native-token-counter
+        run: |
+          cmake -S native/llama-token-counter -B "$NATIVE_COUNTER_BUILD_DIR" \
+            -DLLAMA_CPP_SOURCE_DIR="$LLAMA_CPP_SOURCE_DIR" \
+            -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+          cmake --build "$NATIVE_COUNTER_BUILD_DIR"
+          ctest --test-dir "$NATIVE_COUNTER_BUILD_DIR" --output-on-failure
 
   web:
     runs-on: ubuntu-24.04

@@ -27,7 +27,10 @@ from media_generation.admission import (
     parse_workload_demand,
 )
 from media_generation.admission_store import PendingAdmission
-from media_generation.inference import CHARACTER_ANALYSIS_CONTRACT_ID, InferenceKind
+from media_generation.inference import (
+    CHARACTER_ANALYSIS_CONTRACT_ID,
+    InferenceKind,
+)
 from media_generation.inference_service import InferenceService
 from media_generation.llama_cpp import (
     LlamaCppComponent,
@@ -38,7 +41,7 @@ from media_generation.llama_cpp import (
 )
 from media_generation.privacy import PrivacyComplianceResult, PrivacyComplianceStatus
 from media_generation.service import ExecutionClaimControl, GenerationService
-from media_generation.store import SQLiteStore
+from media_generation.store import SQLiteStore, _public_inference_provenance
 from test_llama_cpp import _qualification
 from test_resource_admission import GIB, inventory_report, workload_demand
 
@@ -451,6 +454,63 @@ def test_both_provenance_cli_commands_redact_persisted_inference_results(
     ).hexdigest()
     assert "validation" in provenance["attempts"][0]["result"]
     assert "value" not in provenance["attempts"][0]["result"]
+
+
+def test_public_projection_hides_planning_diagnostics_and_creator_edits() -> None:
+    source = {
+        "result": {
+            "validation": {
+                "category": "schema_rejection",
+                "kind": "text",
+                "schema_failure_code": "min_length",
+                "schema_path_id": "proposal.fields.activity",
+            },
+            "schema_failure_code": "outside validation",
+            "schema_path_id": "outside validation",
+        },
+        "request": {
+            "scene_planning": {
+                "project_id": "project-synthetic",
+                "character_revision_id": "revision-synthetic",
+                "creator_edits": {
+                    "activity": "synthetic-private-field-value",
+                },
+            },
+        },
+        "other": {
+            "creator_edits": "unrelated value remains visible",
+            "scene_planning": {
+                "creator_edits": "unrelated planning data remains visible"
+            },
+        },
+        "legacy_result": {"validation": {"category": "valid_output"}},
+    }
+
+    public = _public_inference_provenance(source)
+
+    assert public["result"]["validation"] == {
+        "category": "schema_rejection",
+        "kind": "text",
+    }
+    assert public["result"]["schema_failure_code"] == "outside validation"
+    assert public["result"]["schema_path_id"] == "outside validation"
+    assert public["legacy_result"]["validation"] == {
+        "category": "valid_output"
+    }
+    assert public["request"]["scene_planning"] == {
+        "project_id": "project-synthetic",
+        "character_revision_id": "revision-synthetic",
+    }
+    assert public["other"]["creator_edits"] == "unrelated value remains visible"
+    assert (
+        public["other"]["scene_planning"]["creator_edits"]
+        == "unrelated planning data remains visible"
+    )
+    assert (
+        source["request"]["scene_planning"]["creator_edits"]["activity"]
+        == "synthetic-private-field-value"
+    )
+    assert "synthetic-private-field-value" not in json.dumps(public)
 
 
 def test_prelaunch_runtime_failure_persists_no_qualification_receipt(

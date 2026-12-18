@@ -1582,7 +1582,9 @@ test("does not mix a newly discovered other-Scene receipt into current history o
   );
   await page.goto("/");
   const scenes = page.getByRole("region", { name: "Scenes" });
-  await expect(scenes.locator("select").first()).toHaveValue("scene-a");
+await expect(
+  scenes.getByRole("combobox", { name: "Saved Scenes", exact: true }),
+).toHaveValue("scene-a");
   await scenes.getByRole("button", { name: "Replay exact request" }).click();
 
   await expect.poll(() => studio.operationLookupKeys).toContain("other-scene-b-operation");
@@ -1621,7 +1623,9 @@ test("does not restore a receipt over a new Scene draft after the user changes S
 
   await page.goto("/");
   const scenes = page.getByRole("region", { name: "Scenes" });
-  await expect(scenes.locator("select").first()).toHaveValue("scene-a");
+await expect(
+  scenes.getByRole("combobox", { name: "Saved Scenes", exact: true }),
+).toHaveValue("scene-a");
   await scenes.getByLabel(/Exact prompt override/).fill("Scene A request prompt");
   await scenes.getByLabel("Seed").fill("17");
   await scenes.getByLabel("Width").fill("128");
