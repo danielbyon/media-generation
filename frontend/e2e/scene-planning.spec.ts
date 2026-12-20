@@ -528,6 +528,7 @@ test("installed wheel recovers planning turns and accepts a refined structured p
   await restoredProposalPlanner.getByRole("textbox", { name: "Camera" }).fill("creator framing before the next turn");
   await restoredProposalPlanner.getByLabel("Your next instruction or answer").fill("Make the light feel golden.");
   await restoredProposalPlanner.getByRole("button", { name: "Send creator turn" }).click();
+  await lostRequestReady;
   const serializedPlanningHistory = planningRequests[2].body.turns as Array<{
     role: string;
     content: string;
@@ -537,7 +538,6 @@ test("installed wheel recovers planning turns and accepts a refined structured p
     const response = JSON.parse(turn.content) as Record<string, unknown>;
     return response.status === "proposals" && response.message === "Choose a direction.";
   })).toBe(true);
-  await lostRequestReady;
   await restoredProposalPlanner.getByRole("textbox", { name: "Camera" }).fill("creator framing after submission");
   await expect.poll(() => page.evaluate((id) => {
     const saved = sessionStorage.getItem(`scene-planning:v1:${id}`);
@@ -1430,12 +1430,12 @@ test("stale proposals keep creator edits and require an explicit replan", async 
   const failedTurn = "Keep the fox alert beside the trail.";
   await planner.getByLabel("Your next instruction or answer").fill(failedTurn);
   await planner.getByRole("button", { name: "Send creator turn" }).click();
+  await expect(planner.getByRole("button", { name: "Cancel planning" })).toBeEnabled();
   expect(planningRequests).toHaveLength(4);
   expect(planningRequests[3].body.turns).toContainEqual({
     role: "creator",
     content: failedTurn,
   });
-  await expect(planner.getByRole("button", { name: "Cancel planning" })).toBeEnabled();
   await planner.getByRole("button", { name: "Cancel planning" }).click();
 
   await expect(planner.getByLabel("Your next instruction or answer")).toHaveValue(failedTurn);
