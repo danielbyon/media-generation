@@ -43,6 +43,9 @@ test("installed wheel recovers planning turns and accepts a refined structured p
   let projectId = "";
   let lostRequestStarted!: () => void;
   let releaseLostRequest!: () => void;
+  let lostOperationLookupStarted!: () => void;
+  let releaseLostOperationLookup!: () => void;
+  let lostOperationLookupFinished!: () => void;
   let lateRequestStarted!: () => void;
   let releaseLateRequest!: () => void;
   let firstSceneRefreshStarted!: () => void;
@@ -61,6 +64,15 @@ test("installed wheel recovers planning turns and accepts a refined structured p
   });
   const lostRequestGate = new Promise<void>((resolve) => {
     releaseLostRequest = resolve;
+  });
+  const lostOperationLookupReady = new Promise<void>((resolve) => {
+    lostOperationLookupStarted = resolve;
+  });
+  const lostOperationLookupGate = new Promise<void>((resolve) => {
+    releaseLostOperationLookup = resolve;
+  });
+  const lostOperationLookupComplete = new Promise<void>((resolve) => {
+    lostOperationLookupFinished = resolve;
   });
   const lateRequestGate = new Promise<void>((resolve) => {
     releaseLateRequest = resolve;
@@ -335,7 +347,20 @@ test("installed wheel recovers planning turns and accepts a refined structured p
             status: 503,
             json: { detail: "The enqueue response was lost." },
           });
-        } else if (planningRequests.length === 12) {
+  } else if (planningRequests.length === 12) {
+    await route.fulfill({
+      status: 200,
+      json: {
+        accepted: true,
+        replayed: true,
+        operation: {
+          job_id: "planning-job-6",
+          status: "succeeded",
+          response: replacementProposalResponse,
+        },
+      },
+    });
+  } else if (planningRequests.length === 13) {
       await route.fulfill({
         status: 200,
         json: {
@@ -356,6 +381,22 @@ test("installed wheel recovers planning turns and accepts a refined structured p
     const path = new URL(route.request().url()).pathname;
     const segments = path.split("/");
     if (
+      route.request().method() === "GET" &&
+      segments.at(-1) === planningRequests[2]?.key
+    ) {
+      lostOperationLookupStarted();
+      await lostOperationLookupGate;
+      await route.fulfill({
+        json: {
+          operation: {
+            job_id: "planning-job-2",
+            status: "succeeded",
+            response: recoveredRefinement,
+          },
+        },
+      });
+      lostOperationLookupFinished();
+    } else if (
       route.request().method() === "GET" &&
       segments.at(-1) === planningRequests[9]?.key
     ) {
@@ -380,7 +421,7 @@ test("installed wheel recovers planning turns and accepts a refined structured p
         },
       });
     } else if (route.request().method() === "GET") {
-      await route.fulfill({ status: 404, json: { detail: "No operation is visible." } });
+      await route.fulfill({ status: 404, json: { detail: "scene planning operation not found" } });
     } else if (route.request().method() === "POST" && path.endsWith("/retry")) {
       retryAttempts += 1;
       retryOperationKey = segments.at(-2) ?? null;
@@ -544,9 +585,18 @@ test("installed wheel recovers planning turns and accepts a refined structured p
     return saved ? JSON.parse(saved).edits.camera : null;
   }, projectId)).toBe("creator framing after submission");
   releaseLostRequest();
-  await expect(restoredProposalPlanner.getByRole("alert")).toContainText("Enqueue response was lost.");
+  await lostOperationLookupReady;
+  await page.locator(".project-choice").filter({ hasText: secondProjectName }).click();
+  const otherPlanner = page.getByRole("region", { name: "Plan a scene" });
+  await expect(otherPlanner).toBeVisible();
+  releaseLostOperationLookup();
+  await lostOperationLookupComplete;
+  await page.waitForLoadState("networkidle");
+  expect(planningRequests).toHaveLength(3);
 
   await page.reload();
+  await expect(page.getByRole("heading", { name: secondProjectName })).toBeVisible();
+  await page.locator(".project-choice").filter({ hasText: firstProjectName }).click();
   const recoveredPlanner = page.getByRole("region", { name: "Plan a scene" });
   await expect(recoveredPlanner.getByText("The proposal reflects the new direction.", { exact: true })).toBeVisible();
   await expect(recoveredPlanner.getByRole("textbox", { name: "Camera" })).toHaveValue("creator framing after submission");
@@ -782,6 +832,10 @@ test("installed wheel recovers planning turns and accepts a refined structured p
   await page.reload();
   const replacementPlanner = page.getByRole("region", { name: "Plan a scene" });
   await expect(replacementPlanner.getByText("Planner: New proposal set recovered.")).toBeVisible();
+  expect(planningRequests[10].key).toBe(planningRequests[9].key);
+  expect(planningRequests[10].body).toEqual(planningRequests[9].body);
+  expect(planningRequests[11].key).toBe(planningRequests[10].key);
+  expect(planningRequests[11].body).toEqual(planningRequests[10].body);
   await expect(replacementPlanner.getByLabel("Scenario proposal")).toHaveValue("1");
   await expect(replacementPlanner.getByRole("textbox", { name: "Camera" })).toHaveValue(
     "replacement camera one",
@@ -819,8 +873,8 @@ test("installed wheel recovers planning turns and accepts a refined structured p
   });
   expect(retryState.draftTurn).toBe("Try retry recovery.");
   expect(retryAttempts).toBe(1);
-  expect(retryOperationKey).toBe(planningRequests[11].key);
-  expect(planningRequests).toHaveLength(12);
+  expect(retryOperationKey).toBe(planningRequests[12].key);
+  expect(planningRequests).toHaveLength(13);
 
   expect(generationRequests).toEqual([]);
 
@@ -1025,6 +1079,7 @@ test("installed wheel restores the draft after a definite planning-history rejec
 
   const planningRequests: PlanningRequest[] = [];
   const generationRequests: string[] = [];
+  const operationLookups: string[] = [];
   let projectId = "";
   const proposal = {
     title: "Quiet lookout",
@@ -1104,8 +1159,102 @@ test("installed wheel restores the draft after a definite planning-history rejec
       });
       return;
     }
+    if (planningRequests.length === 4) {
+      await route.fulfill({
+        status: 409,
+        json: {
+          accepted: false,
+          reason: "scene_planning_history_rejected",
+          detail: "Planning history rejected before enqueue.",
+        },
+      });
+      return;
+    }
+    if (planningRequests.length === 5) {
+      await route.fulfill({
+        status: 409,
+        json: {
+          accepted: false,
+          detail: "planning operation key already bound to different input",
+        },
+      });
+      return;
+    }
+    if (planningRequests.length === 6 || planningRequests.length === 7 || planningRequests.length === 8) {
+      await route.fulfill({
+        status: 409,
+        json: {
+          accepted: false,
+          detail: "planning operation key already bound to different input",
+        },
+      });
+      return;
+    }
     throw new Error("unexpected extra planning request");
   });
+
+  await page.route(
+    "**/api/projects/*/characters/*/scene-planning/operations/*",
+    async (route) => {
+      if (route.request().method() !== "GET") {
+        await route.continue();
+        return;
+      }
+      const operationKey = decodeURIComponent(
+        new URL(route.request().url()).pathname.split("/").at(-1) ?? "",
+      );
+      operationLookups.push(operationKey);
+      if (operationLookups.length === 1) {
+        await route.fulfill({
+          status: 404,
+          json: { detail: "scene planning operation not found" },
+        });
+        return;
+      }
+      if (operationLookups.length === 2) {
+        await route.fulfill({
+          status: 200,
+          json: {
+            operation: {
+              job_id: "history-recovery-job-3",
+              status: "succeeded",
+              response: {
+                status: "refinement",
+                message: "A different operation must not replace the submitted turn.",
+                changes: { mood: "quietly hopeful" },
+              },
+            },
+          },
+        });
+        return;
+      }
+      if (operationLookups.length === 3) {
+        await route.fulfill({ status: 503, json: { detail: "Operation lookup unavailable." } });
+        return;
+      }
+      if (operationLookups.length === 4) {
+        await route.fulfill({
+          status: 404,
+          json: { detail: "scene planning operation not found" },
+        });
+        return;
+      }
+      if (operationLookups.length === 5) {
+        await route.fulfill({
+          status: 200,
+          json: {
+            operation: {
+              job_id: "malformed-operation",
+              status: "running",
+              response: { status: "unknown" },
+            },
+          },
+        });
+        return;
+      }
+      throw new Error("unexpected planning operation lookup");
+    },
+  );
 
   await page.goto("/");
   await page.getByLabel("Owner password").fill(process.env.E2E_OWNER_PASSWORD!);
@@ -1145,7 +1294,7 @@ test("installed wheel restores the draft after a definite planning-history rejec
   await planner.getByRole("textbox", { name: "Camera" }).fill(savedCamera);
   await planner.getByLabel("Your next instruction or answer").fill("Change the lighting.");
   await planner.getByRole("button", { name: "Send creator turn" }).click();
-  await expect(planner.getByRole("alert")).toContainText("rejected before it was queued");
+  await expect(planner.getByRole("alert")).toContainText("rejected before enqueue");
   await expect(planner.getByLabel("Your next instruction or answer")).toHaveValue(
     "Change the lighting.",
   );
@@ -1166,6 +1315,7 @@ test("installed wheel restores the draft after a definite planning-history rejec
     draftTurn: "Change the lighting.",
     cameraEdit: savedCamera,
   });
+  expect(operationLookups).toEqual([planningRequests[1].key]);
 
   await planner.getByLabel("Your next instruction or answer").fill(
     "Use warm fill while keeping the composition calm.",
@@ -1177,6 +1327,105 @@ test("installed wheel restores the draft after a definite planning-history rejec
   expect(planningRequests[2].body).toMatchObject({
     active_proposal: { camera: "wide view" },
     creator_edits: { camera: savedCamera },
+  });
+
+  await planner.getByLabel("Your next instruction or answer").fill(
+    "Keep the same scene, with a hopeful mood.",
+  );
+  await planner.getByRole("button", { name: "Send creator turn" }).click();
+  await expect(
+    planner.getByText("A different operation must not replace the submitted turn.", { exact: true }),
+  ).not.toBeVisible();
+  await expect(planner.getByRole("alert")).toContainText(
+    "Planning outcome could not be confirmed. Use Reconcile planning before continuing.",
+  );
+  expect(operationLookups[1]).toBe(planningRequests[3].key);
+  expect(planningRequests[4].key).toBe(planningRequests[3].key);
+  expect(planningRequests[4].body).toEqual(planningRequests[3].body);
+  const foundOperationState = await page.evaluate((id) => {
+    const saved = sessionStorage.getItem(`scene-planning:v1:${id}`);
+    if (!saved) return null;
+    const state = JSON.parse(saved);
+    return {
+      key: state.submitted?.key,
+      body: state.submitted?.body,
+      resolved: state.submittedResolved,
+    };
+  }, projectId);
+  expect(foundOperationState).toEqual({
+    key: planningRequests[3].key,
+    body: planningRequests[3].body,
+    resolved: false,
+  });
+
+  await planner.getByRole("button", { name: "Reconcile planning" }).click();
+  await expect(planner.getByRole("alert")).toContainText(
+    "Planning outcome could not be confirmed. Use Reconcile planning before continuing.",
+  );
+  await expect(planner.getByRole("button", { name: "Reconcile planning" })).toBeVisible();
+  expect(planningRequests[5].key).toBe(planningRequests[3].key);
+  expect(planningRequests[5].body).toEqual(planningRequests[3].body);
+  expect(operationLookups[2]).toBe(planningRequests[5].key);
+  const uncertainState = await page.evaluate((id) => {
+    const saved = sessionStorage.getItem(`scene-planning:v1:${id}`);
+    if (!saved) return null;
+    const state = JSON.parse(saved);
+    return {
+      key: state.submitted?.key,
+      body: state.submitted?.body,
+      resolved: state.submittedResolved,
+    };
+  }, projectId);
+  expect(uncertainState).toEqual({
+    key: planningRequests[3].key,
+    body: planningRequests[3].body,
+    resolved: false,
+  });
+
+  await planner.getByRole("button", { name: "Reconcile planning" }).click();
+  await expect(planner.getByRole("alert")).toContainText(
+    "Planning outcome could not be confirmed. Use Reconcile planning before continuing.",
+  );
+  expect(planningRequests[6].key).toBe(planningRequests[3].key);
+  expect(planningRequests[6].body).toEqual(planningRequests[3].body);
+  expect(operationLookups[3]).toBe(planningRequests[6].key);
+  const absentAfterAmbiguousState = await page.evaluate((id) => {
+    const saved = sessionStorage.getItem(`scene-planning:v1:${id}`);
+    if (!saved) return null;
+    const state = JSON.parse(saved);
+    return {
+      key: state.submitted?.key,
+      body: state.submitted?.body,
+      resolved: state.submittedResolved,
+    };
+  }, projectId);
+  expect(absentAfterAmbiguousState).toEqual({
+    key: planningRequests[3].key,
+    body: planningRequests[3].body,
+    resolved: false,
+  });
+
+  await planner.getByRole("button", { name: "Reconcile planning" }).click();
+  await expect(planner.getByRole("alert")).toContainText(
+    "Planning outcome could not be confirmed. Use Reconcile planning before continuing.",
+  );
+  expect(planningRequests[7].key).toBe(planningRequests[3].key);
+  expect(planningRequests[7].body).toEqual(planningRequests[3].body);
+  expect(operationLookups[4]).toBe(planningRequests[7].key);
+  const malformedState = await page.evaluate((id) => {
+    const saved = sessionStorage.getItem(`scene-planning:v1:${id}`);
+    if (!saved) return null;
+    const state = JSON.parse(saved);
+    return {
+      key: state.submitted?.key,
+      body: state.submitted?.body,
+      resolved: state.submittedResolved,
+    };
+  }, projectId);
+  expect(malformedState).toEqual({
+    key: planningRequests[3].key,
+    body: planningRequests[3].body,
+    resolved: false,
   });
   expect(generationRequests).toEqual([]);
 });

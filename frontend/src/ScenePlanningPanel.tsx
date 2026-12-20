@@ -446,6 +446,36 @@ class ApiError extends Error {
   }
 }
 
+// These exact status and reason pairs identify failures returned before enqueue.
+function isDefinitivePlanningPreAdmissionRejection(cause: unknown): cause is ApiError {
+  if (
+    !(cause instanceof ApiError) ||
+    !isRecord(cause.payload) ||
+    cause.payload.accepted !== false
+  ) return false;
+  return (
+    (cause.status === 409 && cause.payload.reason === "scene_planning_history_rejected") ||
+    (cause.status === 422 && cause.payload.reason === "scene_planning_context_exceeded")
+  );
+}
+
+function isPlanningOperationNotFound(cause: unknown): cause is ApiError {
+  return (
+    cause instanceof ApiError &&
+    cause.status === 404 &&
+    isRecord(cause.payload) &&
+    cause.payload.detail === "scene planning operation not found"
+  );
+}
+
+function planningOperationFrom(value: unknown): PlanningOperation | null {
+  if (!isRecord(value)) return null;
+  const candidate = Object.hasOwn(value, "operation") ? value.operation : value;
+  return isPlanningOperation(candidate) && typeof candidate.status === "string"
+    ? candidate
+    : null;
+}
+
 function planningOperationMessage(operation: PlanningOperation): string | null {
   const status = operation.status;
   if (typeof status !== "string") return null;
@@ -518,13 +548,16 @@ export function ScenePlanningPanel({
     replaceState({ ...stateRef.current, ...patch });
   }
 
-  function saveOperationSnapshot(next: PlanningState): boolean {
+  function saveOperationSnapshot(
+    next: PlanningState,
+    failureMessage = "The request could not be saved for recovery. No operation was sent.",
+  ): boolean {
     try {
       sessionStorage.setItem(storageKey(projectId), JSON.stringify(next));
       replaceState(next);
       return true;
     } catch {
-      setError("The request could not be saved for recovery. No operation was sent.");
+      setError(failureMessage);
       return false;
     }
   }
@@ -563,6 +596,10 @@ export function ScenePlanningPanel({
   );
   const acceptancePending = Boolean(state.pendingAcceptance);
 
+  function submissionPath(exact: SubmittedTurn) {
+    return `/api/projects/${encodeURIComponent(projectId)}/characters/${encodeURIComponent(exact.characterId)}/scene-planning`;
+  }
+
   function operationPath(exact: SubmittedTurn) {
     return `/api/projects/${encodeURIComponent(projectId)}/characters/${encodeURIComponent(exact.characterId)}/scene-planning/operations/${encodeURIComponent(exact.key)}`;
   }
@@ -570,7 +607,7 @@ export function ScenePlanningPanel({
   function applyOperation(exact: SubmittedTurn, operation: PlanningOperation) {
     if (activeProject.current !== projectId) return;
     const current = stateRef.current;
-    if (current.submitted?.key !== exact.key) return;
+    if (current.submitted !== exact) return;
     const response = parsePlanningResponse(operation.response);
     const terminal = typeof operation.status === "string" &&
       terminalStatuses.has(operation.status);
@@ -656,70 +693,155 @@ export function ScenePlanningPanel({
     if (!exact) return;
     const operationToken = beginOperation();
     if (!operationToken) return;
+    let rejectionConfirmedAbsent = false;
     try {
-      let result: any;
+      let result: unknown;
       try {
         result = await call(
-          `/api/projects/${encodeURIComponent(projectId)}/characters/${encodeURIComponent(exact.characterId)}/scene-planning`,
+          submissionPath(exact),
           csrfToken,
           "POST",
           exact.key,
           exact.body,
         );
-      } catch (cause) {
+      } catch (postCause) {
+        let lookupResult: unknown;
         try {
-          result = await call(operationPath(exact), csrfToken);
+          lookupResult = await call(operationPath(exact), csrfToken);
+        } catch (lookupCause) {
+          const current = stateRef.current;
+          const currentSubmission =
+            activeProject.current === projectId &&
+            current.submitted === exact &&
+            inFlight.current === operationToken;
+          if (
+            currentSubmission &&
+            isDefinitivePlanningPreAdmissionRejection(postCause) &&
+            isPlanningOperationNotFound(lookupCause)
+          ) {
+            rejectionConfirmedAbsent = true;
+            throw postCause;
+          }
+          if (currentSubmission) {
+            setError(
+              "Planning outcome could not be confirmed. Use Reconcile planning before continuing.",
+            );
+          }
+          return;
+        }
+        if (!planningOperationFrom(lookupResult)) {
+          const current = stateRef.current;
+          if (
+            activeProject.current === projectId &&
+            current.submitted === exact &&
+            inFlight.current === operationToken
+          ) {
+            setError(
+              "Planning outcome could not be confirmed. Use Reconcile planning before continuing.",
+            );
+          }
+          return;
+        }
+        const current = stateRef.current;
+        if (
+          activeProject.current !== projectId ||
+          current.submitted !== exact ||
+          inFlight.current !== operationToken
+        ) return;
+        try {
+          result = await call(
+            submissionPath(exact),
+            csrfToken,
+            "POST",
+            exact.key,
+            exact.body,
+          );
+          if (!isRecord(result) || result.accepted !== true) {
+            throw new Error("The planning replay was not accepted.");
+          }
         } catch {
-          throw cause;
+          const current = stateRef.current;
+          if (
+            activeProject.current === projectId &&
+            current.submitted === exact &&
+            inFlight.current === operationToken
+          ) {
+            setError(
+              "Planning outcome could not be confirmed. Use Reconcile planning before continuing.",
+            );
+          }
+          return;
         }
       }
-      const operation = result?.operation ?? result;
-      if (isRecord(operation)) applyOperation(exact, operation as PlanningOperation);
-    } catch (cause) {
-      if (activeProject.current === projectId) {
-      const payload = cause instanceof ApiError ? cause.payload : null;
       const current = stateRef.current;
       if (
-        isRecord(payload) &&
-        payload.accepted === false &&
-        current.submitted?.key === exact.key
-      ) {
-        const submittedTurns = exact.body.turns;
-        const latestTurn = submittedTurns[submittedTurns.length - 1];
-        const rejectedCreatorTurn = latestTurn?.role === "creator";
-        const failedContent = rejectedCreatorTurn
-          ? latestTurn.content
-          : submittedTurns.length === 0
-            ? exact.body.original_brief
-            : null;
-        const next = {
-          ...current,
-          turns: rejectedCreatorTurn ? submittedTurns.slice(0, -1) : submittedTurns,
-          draftTurn: rejectedCreatorTurn ? latestTurn.content : current.draftTurn,
-          failedInstructions: failedContent
-            ? [
-              ...current.failedInstructions.filter((item) => item.operationKey !== exact.key),
-              { operationKey: exact.key, content: failedContent },
-            ]
-            : current.failedInstructions,
-          submitted: null,
-          submittedResolved: true,
-          operation: null,
-        };
-        if (saveOperationSnapshot(next)) {
-          setError(
-            payload.reason === "scene_planning_context_exceeded"
-              ? "This request exceeds the planning context limit. The instruction was restored so you can shorten it and try again."
-              : payload.reason === "scene_planning_history_rejected"
-                ? "Planning history was rejected before it was queued. Your draft and edits are ready for correction."
-                : cause instanceof Error
-                  ? cause.message
-                  : "The planning request was rejected before it was queued.",
-          );
-        }
-      } else {
-        setError(cause instanceof Error ? cause.message : "Planning request failed.");
+        activeProject.current !== projectId ||
+        current.submitted !== exact ||
+        inFlight.current !== operationToken
+      ) return;
+      const operation = planningOperationFrom(result);
+      if (!operation) {
+        setError(
+          "Planning outcome could not be confirmed. Use Reconcile planning before continuing.",
+        );
+        return;
       }
+      applyOperation(exact, operation);
+    } catch (cause) {
+      if (activeProject.current === projectId) {
+        const payload = cause instanceof ApiError ? cause.payload : null;
+        const current = stateRef.current;
+        if (
+          rejectionConfirmedAbsent &&
+          isDefinitivePlanningPreAdmissionRejection(cause) &&
+          isRecord(payload) &&
+          current.submitted === exact &&
+          inFlight.current === operationToken
+        ) {
+          const submittedTurns = exact.body.turns;
+          const latestTurn = submittedTurns[submittedTurns.length - 1];
+          const rejectedCreatorTurn = latestTurn?.role === "creator";
+          const failedContent = rejectedCreatorTurn
+            ? latestTurn.content
+            : submittedTurns.length === 0
+              ? exact.body.original_brief
+              : null;
+          const next = {
+            ...current,
+            turns: rejectedCreatorTurn ? submittedTurns.slice(0, -1) : submittedTurns,
+            draftTurn: rejectedCreatorTurn ? latestTurn.content : current.draftTurn,
+            failedInstructions: failedContent
+              ? [
+                ...current.failedInstructions.filter((item) => item.operationKey !== exact.key),
+                { operationKey: exact.key, content: failedContent },
+              ]
+              : current.failedInstructions,
+            submitted: null,
+            submittedResolved: true,
+            operation: null,
+          };
+          if (
+            saveOperationSnapshot(
+              next,
+              "The rejection is confirmed, but the restored draft could not be saved. Reconcile before continuing.",
+            )
+          ) {
+            setError(
+              payload.reason === "scene_planning_context_exceeded"
+                ? "This request exceeds the planning context limit. The instruction was restored so you can shorten it and try again."
+                : payload.reason === "scene_planning_history_rejected"
+                  ? "Planning history was rejected before it was queued. Your draft and edits are ready for correction."
+                  : cause instanceof Error
+                    ? cause.message
+                    : "The planning request was rejected before it was queued.",
+            );
+          }
+        } else if (
+          current.submitted === exact &&
+          inFlight.current === operationToken
+        ) {
+          setError(cause instanceof Error ? cause.message : "Planning request failed.");
+        }
       }
     } finally {
       finishOperation(operationToken);
