@@ -842,9 +842,10 @@ test("installed wheel recovers planning turns and accepts a refined structured p
   await expect(cleanPlanner.getByLabel("Creative brief")).toHaveValue("");
 });
 
-const registerPlanningReloadRecoveryTest = (
+const registerPlanningRecoveryTest = (
   initialStatus: "queued" | "running",
-) => test(`installed wheel recovers a ${initialStatus} planning operation after reload`, async ({
+  recovery: "reload" | "manual reconciliation" = "reload",
+) => test(`installed wheel recovers a ${initialStatus} planning operation by ${recovery}`, async ({
   page,
   baseURL,
 }) => {
@@ -984,9 +985,14 @@ const registerPlanningReloadRecoveryTest = (
     resolved: false,
   });
 
-  await page.reload();
+  if (recovery === "reload") {
+    await page.reload();
+  } else {
+    await page.getByRole("button", { name: "Reconcile planning" }).click();
+  }
   await expect.poll(() => planningRequests.length).toBe(2);
   await recoveryReady;
+  expect(planningRequests[0].key).not.toBe("");
   expect(planningRequests[1].key).toBe(planningRequests[0].key);
   expect(planningRequests[1].body).toEqual(planningRequests[0].body);
   releaseRecovery();
@@ -1000,8 +1006,9 @@ const registerPlanningReloadRecoveryTest = (
   expect(planningRequests).toHaveLength(2);
   expect(generationRequests).toEqual([]);
 });
-registerPlanningReloadRecoveryTest("queued");
-registerPlanningReloadRecoveryTest("running");
+registerPlanningRecoveryTest("queued");
+registerPlanningRecoveryTest("running");
+registerPlanningRecoveryTest("queued", "manual reconciliation");
 
 test("installed wheel restores the draft after a definite planning-history rejection", async ({
   page,
