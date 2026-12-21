@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import sqlite3
 import threading
@@ -19,7 +20,9 @@ from media_generation.domain import (
     SceneRevisionBinding,
 )
 from media_generation.errors import BackendEvidenceError, GenerationError
+from media_generation.inference import InferenceKind
 from media_generation.inference_service import InferenceService
+from media_generation.llama_cpp import LlamaCppComponent, LlamaCppConfiguration
 from media_generation.scene_planning import (
     ScenePlanningContextOverflow,
     ScenePlanningPrompt,
@@ -59,7 +62,39 @@ def _project_and_character(client, csrf: str) -> tuple[dict, dict]:
     return project, character_response.json()
 
 
-def _planning_service_factory(operations: dict, enqueue_calls: list):
+def _synthetic_runtime_configuration(root, name: str) -> LlamaCppConfiguration:
+    runtime_root = root / f"{name}-runtime"
+    runtime_root.mkdir(mode=0o700, exist_ok=True)
+    executable = runtime_root / "llama-cli"
+    model = runtime_root / "model.gguf"
+    projector = runtime_root / "projector.gguf"
+    executable.write_bytes(b"synthetic runtime executable")
+    executable.chmod(0o700)
+    model.write_bytes(b"synthetic model component")
+    projector.write_bytes(b"synthetic projector component")
+    return LlamaCppConfiguration(
+        executable_path=executable,
+        model_component=LlamaCppComponent(
+            role="checkpoint",
+            path=model,
+            sha256=hashlib.sha256(model.read_bytes()).hexdigest(),
+        ),
+        projector_component=LlamaCppComponent(
+            role="vision_encoder",
+            path=projector,
+            sha256=hashlib.sha256(projector.read_bytes()).hexdigest(),
+        ),
+        max_tokens=32,
+    )
+
+
+def _planning_service_factory(
+    operations: dict,
+    enqueue_calls: list,
+    *,
+    runtime_kind: InferenceKind = InferenceKind.TEXT,
+    prompt_calls: list | None = None,
+):
     def factory(database_path, root):
         staging = root / "staging"
         staging.mkdir(mode=0o700, exist_ok=True)
@@ -67,9 +102,14 @@ def _planning_service_factory(operations: dict, enqueue_calls: list):
         inference = InferenceService(
             database_path=database_path,
             output_directory=staging,
+            configurations_by_kind={
+                runtime_kind: _synthetic_runtime_configuration(root, runtime_kind.value)
+            },
         )
 
         def build_prompt(**values):
+            if prompt_calls is not None:
+                prompt_calls.append(values)
             turns = tuple(dict(turn) for turn in values["turns"])
             validate_scene_planning_turns([dict(turn) for turn in turns])
             return ScenePlanningPrompt(
@@ -98,6 +138,56 @@ def _planning_service_factory(operations: dict, enqueue_calls: list):
         return inference
 
     return factory
+
+
+def test_scene_planning_without_text_binding_rejects_new_turn_without_enqueue(
+    tmp_path,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    prompt_calls: list[dict] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(
+            operations,
+            enqueue_calls,
+            runtime_kind=InferenceKind.VISION,
+            prompt_calls=prompt_calls,
+        ),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision = created_character["revision"]
+        inference = client.app.state.inference_service
+        assert InferenceKind.VISION in inference.configurations_by_kind
+        assert not inference.has_scene_planning_text_binding
+
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        body = {
+            "character_revision_id": revision["revision_id"],
+            "mode": "director",
+            "original_brief": "A quiet scene beside a mountain lake.",
+            "turns": [],
+            "active_proposal": None,
+            "creator_edits": {},
+        }
+
+        rejected = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": "no-text-binding"},
+            json=body,
+        )
+        assert rejected.status_code == 503
+        assert rejected.json() == {"detail": "scene planning is not configured"}
+        assert inference.scene_planning_operation("no-text-binding") is None
+        assert inference._store.get_scene_planning_operation("no-text-binding") is None
+        assert prompt_calls == []
+        assert enqueue_calls == []
 
 
 def _wait_for_generation_operation(
@@ -1028,7 +1118,7 @@ def test_scene_planning_persisted_blocked_enqueue_has_replayable_acceptance(
         assert len(enqueue_calls) == 1
 
 
-def test_scene_planning_denied_admission_stays_blocked_through_web_route(
+def test_scene_planning_denied_admission_replays_without_text_binding(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from media_generation.admission import evaluate_admission
@@ -1054,7 +1144,9 @@ def test_scene_planning_denied_admission_stays_blocked_through_web_route(
         service = InferenceService(
             database_path=database_path,
             output_directory=staging,
-            configuration=_configuration(root / "runtime", profile),
+            configurations_by_kind={
+                InferenceKind.TEXT: _configuration(root / "runtime", profile)
+            },
             admission_profile=profile,
             workload_demand={InferenceKind.TEXT: demand},
         )
@@ -1112,18 +1204,41 @@ def test_scene_planning_denied_admission_stays_blocked_through_web_route(
         }
 
         first = client.post(endpoint, headers=headers, json=body)
+        assert first.status_code == 202
+        assert first.json()["operation"]["status"] == "blocked"
+
+        inference.configurations_by_kind = {
+            InferenceKind.VISION: _synthetic_runtime_configuration(
+                tmp_path, "vision-only"
+            )
+        }
+        assert InferenceKind.VISION in inference.configurations_by_kind
+        assert not inference.has_scene_planning_text_binding
+
+        fresh_headers = {**headers, "Idempotency-Key": "new-turn-without-text"}
+        fresh = client.post(endpoint, headers=fresh_headers, json=body)
         replay = client.post(endpoint, headers=headers, json=body)
         status = client.get(
             f"{endpoint}/operations/{operation_key}",
         )
+        intent_conflict = client.post(
+            endpoint,
+            headers=headers,
+            json={**body, "original_brief": "A different synthetic brief."},
+        )
 
-        assert first.status_code == 202
-        assert first.json()["operation"]["status"] == "blocked"
+        assert fresh.status_code == 503
+        assert fresh.json() == {"detail": "scene planning is not configured"}
+        assert inference._store.get_scene_planning_operation(
+            "new-turn-without-text"
+        ) is None
         assert replay.status_code == 200
         assert replay.json()["replayed"] is True
         assert replay.json()["operation"]["status"] == "blocked"
         assert status.status_code == 200
         assert status.json()["operation"]["status"] == "blocked"
+        assert intent_conflict.status_code == 409
+        assert intent_conflict.json()["accepted"] is False
         stored = inference._store.get_scene_planning_operation(operation_key)
         assert stored is not None
         admission = inference._store.inspect_admission(stored["job_id"])
@@ -1160,7 +1275,9 @@ def test_scene_planning_cancel_route_returns_persisted_state_for_queued_operatio
         service = InferenceService(
             database_path=database_path,
             output_directory=staging,
-            configuration=_configuration(root / "runtime", profile),
+            configurations_by_kind={
+                InferenceKind.TEXT: _configuration(root / "runtime", profile)
+            },
             admission_profile=profile,
             workload_demand={InferenceKind.TEXT: demand},
         )

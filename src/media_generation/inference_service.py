@@ -663,6 +663,16 @@ class InferenceService:
         """Return the runtime selected for one inference kind."""
         return self.configurations_by_kind.get(kind, self.configuration)
 
+    @property
+    def has_scene_planning_text_binding(self) -> bool:
+        """Return whether scene planning has its own explicit TEXT runtime.
+
+        The web launcher binds planning inputs under the per-kind TEXT entry.
+        A VISION-only service or a shared default runtime does not enable new
+        scene-planning turns.
+        """
+        return InferenceKind.TEXT in self.configurations_by_kind
+
     def build_scene_planning_prompt(
         self,
         *,

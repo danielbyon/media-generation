@@ -2370,6 +2370,8 @@ def create_app(
                     "detail": "character revision changed; refresh before planning",
                 },
             )
+        if not inference_service.has_scene_planning_text_binding:
+            raise HTTPException(status_code=503, detail="scene planning is not configured")
         if body.active_proposal is not None:
             try:
                 validate_scene_planning_refinement_history(
