@@ -499,13 +499,15 @@ export function ScenePlanningPanel({
   csrfToken,
   characters,
   revisions,
+  onSceneAcceptanceStarted,
   onSceneAccepted,
 }: {
   projectId: string;
   csrfToken: string;
   characters: CharacterSummary[];
   revisions: Record<string, CharacterRevision[]>;
-  onSceneAccepted: (sceneId: string) => Promise<void>;
+  onSceneAcceptanceStarted: () => number;
+  onSceneAccepted: (sceneId: string, intentVersion: number) => Promise<void>;
 }) {
   const [state, setState] = useState(() => readState(projectId));
   const [stateProjectId, setStateProjectId] = useState(projectId);
@@ -864,6 +866,7 @@ export function ScenePlanningPanel({
   async function acceptSnapshot(snapshot: PendingAcceptance) {
     const operationToken = beginOperation();
     if (!operationToken) return;
+    const workspaceIntentVersion = onSceneAcceptanceStarted();
     // Restoring a saved acceptance can recreate its object, but its operation key stays fixed.
     const ownsAcceptance = () =>
       activeProject.current === projectId &&
@@ -888,7 +891,7 @@ export function ScenePlanningPanel({
         throw new Error("The saved scene could not be identified for refresh.");
       }
       if (ownsAcceptance()) {
-        await onSceneAccepted(sceneId);
+        await onSceneAccepted(sceneId, workspaceIntentVersion);
         if (!ownsAcceptance()) return;
         const identity = acceptedProposalIdentity(
           snapshot.body.source_operation_key,

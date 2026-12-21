@@ -7219,7 +7219,7 @@ resource.reason AS resource_reason
                 "status": (
                     "blocked"
                     if row["status"] == "queued"
-                    and row["admission_decision"] == "blocked"
+                    and row["admission_decision"] in {"blocked", "denied"}
                     else str(row["status"])
                 ),
                 "max_attempts": int(row["max_attempts"]),

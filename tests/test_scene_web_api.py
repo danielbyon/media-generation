@@ -1026,6 +1026,111 @@ def test_scene_planning_persisted_blocked_enqueue_has_replayable_acceptance(
         assert len(enqueue_calls) == 1
 
 
+def test_scene_planning_denied_admission_stays_blocked_through_web_route(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from media_generation.admission import evaluate_admission
+    from media_generation.admission_store import PendingAdmission
+    from media_generation.llama_cpp import InferenceKind
+    from media_generation import inference_service as inference_service_module
+    from test_inference_service import _admission, _configuration
+
+    profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
+    denied = PendingAdmission(
+        profile=profile,
+        demand=demand,
+        decision="denied",
+        reason="capacity_denied",
+        required_bytes=evaluate_admission(profile, demand).required_bytes,
+    )
+    dispatches: list[str] = []
+
+    def factory(database_path, root):
+        staging = root / "staging"
+        staging.mkdir(mode=0o700, exist_ok=True)
+        staging.chmod(0o700)
+        service = InferenceService(
+            database_path=database_path,
+            output_directory=staging,
+            configuration=_configuration(root / "runtime", profile),
+            admission_profile=profile,
+            workload_demand={InferenceKind.TEXT: demand},
+        )
+        monkeypatch.setattr(
+            service,
+            "build_scene_planning_prompt",
+            lambda **values: ScenePlanningPrompt(
+                prompt="synthetic planning input",
+                turns=tuple(dict(turn) for turn in values["turns"]),
+                trimmed_pairs=0,
+                input_tokens=1,
+            ),
+        )
+        monkeypatch.setattr(
+            service,
+            "_admission_for",
+            lambda *_args, **_kwargs: denied,
+        )
+        return service
+
+    monkeypatch.setattr(
+        inference_service_module,
+        "count_scene_planning_token_batch",
+        lambda *_args, **_kwargs: [1],
+    )
+    monkeypatch.setattr(
+        inference_service_module,
+        "execute_invocation",
+        lambda *_args, **_kwargs: dispatches.append("unexpected dispatch"),
+    )
+
+    with _client(tmp_path, inference_service_factory=factory) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision = created_character["revision"]
+        inference = client.app.state.inference_service
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        operation_key = "persisted-denied-planning-turn"
+        headers = {
+            "Origin": ORIGIN,
+            "X-CSRF-Token": csrf,
+            "Idempotency-Key": operation_key,
+        }
+        body = {
+            "character_revision_id": revision["revision_id"],
+            "mode": "assisted",
+            "original_brief": "Plan a quiet forest scene.",
+            "turns": [],
+            "active_proposal": None,
+            "creator_edits": {},
+        }
+
+        first = client.post(endpoint, headers=headers, json=body)
+        replay = client.post(endpoint, headers=headers, json=body)
+        status = client.get(
+            f"{endpoint}/operations/{operation_key}",
+        )
+
+        assert first.status_code == 202
+        assert first.json()["operation"]["status"] == "blocked"
+        assert replay.status_code == 200
+        assert replay.json()["replayed"] is True
+        assert replay.json()["operation"]["status"] == "blocked"
+        assert status.status_code == 200
+        assert status.json()["operation"]["status"] == "blocked"
+        stored = inference._store.get_scene_planning_operation(operation_key)
+        assert stored is not None
+        admission = inference._store.inspect_admission(stored["job_id"])
+        assert admission is not None
+        assert admission.admission.decision == "denied"
+
+    assert dispatches == []
+
+
 def test_scene_planning_context_overflow_prevents_enqueue(tmp_path, monkeypatch) -> None:
     operations: dict[str, dict] = {}
     enqueue_calls: list[tuple[str, str]] = []

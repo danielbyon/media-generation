@@ -183,6 +183,8 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
   const observedCharacterRevisionVersion = useRef(characterRevisionRefreshVersion);
   const currentProjectIdRef = useRef(projectId);
   const workspaceIntentVersionRef = useRef(0);
+  // Keep a blank draft when its Character binding has been deliberately changed.
+  const newSceneBindingSelectionTouchedRef = useRef(false);
   const sceneSelectionInitializedRef = useRef(false);
   const displayedSceneIdRef = useRef<string | null>(null);
   const selectedRevisionIdRef = useRef<string | null>(null);
@@ -266,6 +268,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     sceneSelectionInitializedRef.current = true;
     displayedSceneIdRef.current = envelope.scene.scene_id;
     selectedRevisionIdRef.current = envelope.revision.revision_id;
+    newSceneBindingSelectionTouchedRef.current = false;
     const recoveredReceipts = pendingGenerationReceiptsRef.current.filter(
       ({ receipt }) => receipt.project_id === projectId && receipt.scene_id === envelope.scene.scene_id,
     );
@@ -315,14 +318,21 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     return applyToWorkspace;
   }
 
-  async function refreshAcceptedScene(sceneId: string): Promise<void> {
+  function captureAcceptedSceneIntentVersion(): number {
+    return workspaceIntentVersionRef.current;
+  }
+
+  async function refreshAcceptedScene(
+    sceneId: string,
+    intentVersion: number,
+  ): Promise<void> {
     const previousSceneId = displayedSceneIdRef.current;
     const requestedProjectId = projectId;
-    const intentVersion = workspaceIntentVersionRef.current;
     const emptyNewDraft = sceneEnvelope === null && selectedRevision === null &&
       Object.values(draft).every((value) => value === "") &&
       Object.values(fieldStates).every((state) => state === "inherit") &&
-      parentSceneId === null && promptOverride === "" && seed === "";
+      parentSceneId === null && promptOverride === "" && seed === "" &&
+      !newSceneBindingSelectionTouchedRef.current;
     const workspaceCanSelectAcceptedScene =
       !busy && !recoveryBlocksEditing &&
       ((!dirty && promptOverride === "" && seed === "") || emptyNewDraft);
@@ -346,6 +356,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
 
   function beginNewScene(): void {
     markWorkspaceIntent();
+    newSceneBindingSelectionTouchedRef.current = false;
     const firstCharacter = characters[0];
     const firstRevision = firstCharacter
       ? characterRevisions[firstCharacter.character_id]?.find(
@@ -428,6 +439,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
           sceneSelectionInitializedRef.current = true;
           displayedSceneIdRef.current = null;
           selectedRevisionIdRef.current = null;
+          newSceneBindingSelectionTouchedRef.current = false;
           setSceneEnvelope(null);
           setCharacterId(firstCharacter?.character_id ?? "");
           setCharacterRevisionId(firstRevision?.revision_id ?? "");
@@ -814,6 +826,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
         csrfToken={csrfToken}
         characters={characters}
         revisions={characterRevisions}
+        onSceneAcceptanceStarted={captureAcceptedSceneIntentVersion}
         onSceneAccepted={refreshAcceptedScene}
       />
 
@@ -992,6 +1005,9 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
                   value={characterId}
                   onChange={(event) => {
                     markWorkspaceIntent();
+                    if (sceneEnvelope === null) {
+                      newSceneBindingSelectionTouchedRef.current = true;
+                    }
                     const nextId = event.target.value;
                     setCharacterId(nextId);
                     const profile = characters.find((item) => item.character_id === nextId);
@@ -1014,6 +1030,9 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
                   value={characterRevisionId}
                   onChange={(event) => {
                     markWorkspaceIntent();
+                    if (sceneEnvelope === null) {
+                      newSceneBindingSelectionTouchedRef.current = true;
+                    }
                     setCharacterRevisionId(event.target.value);
                   }}
                   disabled={busy || recoveryBlocksEditing}

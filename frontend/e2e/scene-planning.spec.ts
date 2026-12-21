@@ -1811,10 +1811,28 @@ test("stale proposals keep creator edits and require an explicit replan", async 
   await expect(planner.getByRole("textbox", { name: "Camera" })).toHaveValue("creator framing to keep");
   await expect(planner.getByRole("button", { name: "Accept proposal" })).toBeEnabled();
 
-  const acceptedSceneId = `replanned-scene-${randomUUID()}`;
-  let acceptedEnvelope: AcceptedEnvelope | null = null;
+  const acceptedSceneIds = [
+    `replanned-scene-${randomUUID()}`,
+    `revision-selection-scene-${randomUUID()}`,
+    `pending-post-scene-${randomUUID()}`,
+  ];
+  const acceptedEnvelopes = new Map<string, AcceptedEnvelope>();
+  let acceptanceCount = 0;
+  let holdThirdAcceptancePost = false;
+  let releaseThirdAcceptancePost!: () => void;
+  let thirdAcceptancePostStarted!: () => void;
+  let thirdAcceptedSceneRefreshStarted!: () => void;
   let releaseAcceptedSceneRefresh!: () => void;
   let acceptedSceneRefreshStarted!: () => void;
+  const thirdAcceptancePostReady = new Promise<void>((resolve) => {
+    thirdAcceptancePostStarted = resolve;
+  });
+  const thirdAcceptancePostGate = new Promise<void>((resolve) => {
+    releaseThirdAcceptancePost = resolve;
+  });
+  const thirdAcceptedSceneRefreshReady = new Promise<void>((resolve) => {
+    thirdAcceptedSceneRefreshStarted = resolve;
+  });
   const acceptedSceneRefreshReady = new Promise<void>((resolve) => {
     acceptedSceneRefreshStarted = resolve;
   });
@@ -1827,6 +1845,10 @@ test("stale proposals keep creator edits and require an explicit replan", async 
       return;
     }
     const body = route.request().postDataJSON() as Record<string, unknown>;
+    const acceptanceIndex = acceptanceCount;
+    const acceptedSceneId = acceptedSceneIds[acceptanceIndex];
+    if (!acceptedSceneId) throw new Error("unexpected extra scene acceptance");
+    acceptanceCount += 1;
     const acceptedRevisionId = `accepted-revision-${randomUUID()}`;
     const createdAt = "2026-12-15T12:00:00Z";
     const revision = {
@@ -1848,7 +1870,7 @@ test("stale proposals keep creator edits and require an explicit replan", async 
       lighting: body.lighting,
       mood: body.mood,
     };
-    acceptedEnvelope = {
+    const acceptedEnvelope: AcceptedEnvelope = {
       scene: {
         scene_id: acceptedSceneId,
         project_id: planningProjectId,
@@ -1861,23 +1883,38 @@ test("stale proposals keep creator edits and require an explicit replan", async 
       effective_scene_snapshot: null,
       preview_error: null,
     };
+    acceptedEnvelopes.set(acceptedSceneId, acceptedEnvelope);
+    if (acceptanceIndex === 2 && holdThirdAcceptancePost) {
+      holdThirdAcceptancePost = false;
+      thirdAcceptancePostStarted();
+      await thirdAcceptancePostGate;
+    }
     await route.fulfill({ status: 201, json: { accepted: true, ...acceptedEnvelope } });
   });
-  await page.route(`**/api/projects/*/scenes/${acceptedSceneId}`, async (route) => {
-    if (route.request().method() === "GET" && acceptedEnvelope) {
-      acceptedSceneRefreshStarted();
-      await acceptedSceneRefreshGate;
-      await route.fulfill({ json: acceptedEnvelope });
-    } else {
-      await route.continue();
-    }
-  });
-  await page.route(`**/api/projects/*/scenes/${acceptedSceneId}/revisions`, async (route) => {
-    await route.fulfill({ json: acceptedEnvelope ? [acceptedEnvelope.revision] : [] });
-  });
-  await page.route(`**/api/projects/*/scenes/${acceptedSceneId}/generations`, async (route) => {
-    await route.fulfill({ json: [] });
-  });
+  for (const acceptedSceneId of acceptedSceneIds) {
+    await page.route(`**/api/projects/*/scenes/${acceptedSceneId}`, async (route) => {
+      const acceptedEnvelope = acceptedEnvelopes.get(acceptedSceneId);
+      if (route.request().method() === "GET" && acceptedEnvelope) {
+        if (acceptedSceneId === acceptedSceneIds[0]) {
+          acceptedSceneRefreshStarted();
+          await acceptedSceneRefreshGate;
+        }
+        if (acceptedSceneId === acceptedSceneIds[2]) {
+          thirdAcceptedSceneRefreshStarted();
+        }
+        await route.fulfill({ json: acceptedEnvelope });
+      } else {
+        await route.continue();
+      }
+    });
+    await page.route(`**/api/projects/*/scenes/${acceptedSceneId}/revisions`, async (route) => {
+      const acceptedEnvelope = acceptedEnvelopes.get(acceptedSceneId);
+      await route.fulfill({ json: acceptedEnvelope ? [acceptedEnvelope.revision] : [] });
+    });
+    await page.route(`**/api/projects/*/scenes/${acceptedSceneId}/generations`, async (route) => {
+      await route.fulfill({ json: [] });
+    });
+  }
   await planner.getByRole("button", { name: "Accept proposal" }).click();
   await acceptedSceneRefreshReady;
   await page.getByRole("button", { name: "New Scene" }).click();
@@ -1891,15 +1928,67 @@ test("stale proposals keep creator edits and require an explicit replan", async 
   await expect(planner.getByRole("button", { name: "Scene accepted" })).toBeVisible();
   const savedScenes = page.getByRole("complementary", { name: "Saved Scenes" }).getByLabel("Saved Scenes");
   await expect(savedScenes).toHaveValue("");
-  await expect(savedScenes.locator(`option[value="${acceptedSceneId}"]`)).toHaveCount(1);
+  await expect(savedScenes.locator(`option[value="${acceptedSceneIds[0]}"]`)).toHaveCount(1);
   await expect(sceneWorkspace.getByRole("textbox", { name: "Camera" }).last()).toHaveValue(
     "Keep this draft while acceptance finishes.",
   );
   await expect(page.locator("#scene-prompt-override")).toHaveValue("Keep this exact prompt.");
   await expect(sceneWorkspace.getByLabel("Seed")).toHaveValue("42");
-  await savedScenes.selectOption(acceptedSceneId);
+  await savedScenes.selectOption(acceptedSceneIds[0]);
   await expect(page.getByRole("heading", { name: "Scene · revision 1" })).toBeVisible();
   await expect(sceneWorkspace.getByRole("textbox", { name: "Camera" }).last())
-    .toHaveValue(String(acceptedEnvelope?.revision.camera));
+    .toHaveValue(String(acceptedEnvelopes.get(acceptedSceneIds[0])?.revision.camera));
   await expect(page.getByTestId("scene-effective-prompt")).toContainText("A quiet fox scene.");
+
+  await page.getByRole("button", { name: "New Scene" }).click();
+  await expect(sceneWorkspace.getByRole("heading", { name: "New Scene draft" })).toBeVisible();
+  const sceneRevisionSelector = sceneWorkspace.getByLabel("Character revision").last();
+  const selectedWorkspaceRevision = await sceneRevisionSelector.inputValue();
+  const historicalRevisionId = await sceneRevisionSelector.locator("option").evaluateAll(
+    (options, currentRevision) => options
+      .map((option) => (option as HTMLOptionElement).value)
+      .find((revisionId) => revisionId !== currentRevision && revisionId !== "") ?? null,
+    selectedWorkspaceRevision,
+  );
+  expect(historicalRevisionId).toBeTruthy();
+  expect(historicalRevisionId).not.toBe(currentRevisionId);
+  await sceneRevisionSelector.selectOption(historicalRevisionId!);
+  await expect(sceneRevisionSelector).toHaveValue(historicalRevisionId!);
+  await planner.getByLabel("Your next instruction or answer").fill("Plan one more scene.");
+  await planner.getByRole("button", { name: "Send creator turn" }).click();
+  await expect.poll(() => planningRequests.length).toBe(7);
+  await planner.getByLabel("Scenario proposal").selectOption("0");
+  await planner.getByRole("button", { name: /Apply saved edits/ }).click();
+  await expect(planner.getByRole("button", { name: "Accept proposal" })).toBeEnabled();
+  await planner.getByRole("button", { name: "Accept proposal" }).click();
+  await expect(planner.getByRole("button", { name: "Scene accepted" })).toBeVisible();
+  await expect(savedScenes).toHaveValue("");
+  await expect(savedScenes.locator(`option[value="${acceptedSceneIds[1]}"]`)).toHaveCount(1);
+  await expect(sceneRevisionSelector).toHaveValue(historicalRevisionId!);
+
+  await page.getByRole("button", { name: "New Scene" }).click();
+  await planner.getByLabel("Your next instruction or answer").fill("Plan one final scene.");
+  await planner.getByRole("button", { name: "Send creator turn" }).click();
+  await expect.poll(() => planningRequests.length).toBe(8);
+  await planner.getByLabel("Scenario proposal").selectOption("0");
+  await planner.getByRole("button", { name: /Apply saved edits/ }).click();
+  await expect(planner.getByRole("button", { name: "Accept proposal" })).toBeEnabled();
+  holdThirdAcceptancePost = true;
+  await planner.getByRole("button", { name: "Accept proposal" }).click();
+  await thirdAcceptancePostReady;
+  await sceneWorkspace.getByRole("textbox", { name: "Camera" }).last().fill(
+    "Keep this draft while the acceptance POST is held.",
+  );
+  await page.locator("#scene-prompt-override").fill("Keep this prompt after the POST.");
+  await sceneWorkspace.getByLabel("Seed").fill("84");
+  releaseThirdAcceptancePost();
+  await thirdAcceptedSceneRefreshReady;
+  await expect(planner.getByRole("button", { name: "Scene accepted" })).toBeVisible();
+  await expect(savedScenes).toHaveValue("");
+  await expect(savedScenes.locator(`option[value="${acceptedSceneIds[2]}"]`)).toHaveCount(1);
+  await expect(sceneWorkspace.getByRole("textbox", { name: "Camera" }).last()).toHaveValue(
+    "Keep this draft while the acceptance POST is held.",
+  );
+  await expect(page.locator("#scene-prompt-override")).toHaveValue("Keep this prompt after the POST.");
+  await expect(sceneWorkspace.getByLabel("Seed")).toHaveValue("84");
 });
