@@ -50,6 +50,8 @@ test("installed wheel recovers planning turns and accepts a refined structured p
   let releaseLateRequest!: () => void;
   let firstSceneRefreshStarted!: () => void;
   let releaseFirstSceneRefresh!: () => void;
+  let firstAcceptanceReceiptStarted!: (key: string) => void;
+  let releaseFirstAcceptanceReceipt!: () => void;
   let firstAcceptanceResponseStarted!: () => void;
   let releaseFirstAcceptanceResponse!: () => void;
   let projectBAcceptanceStarted!: () => void;
@@ -83,6 +85,12 @@ test("installed wheel recovers planning turns and accepts a refined structured p
   const firstSceneRefreshGate = new Promise<void>((resolve) => {
     releaseFirstSceneRefresh = resolve;
   });
+  const firstAcceptanceReceiptReady = new Promise<string>((resolve) => {
+    firstAcceptanceReceiptStarted = resolve;
+  });
+  const firstAcceptanceReceiptGate = new Promise<void>((resolve) => {
+    releaseFirstAcceptanceReceipt = resolve;
+  });
   const firstAcceptanceResponseReady = new Promise<void>((resolve) => {
     firstAcceptanceResponseStarted = resolve;
   });
@@ -102,11 +110,13 @@ test("installed wheel recovers planning turns and accepts a refined structured p
     releaseReplacementProposal = resolve;
   });
   let holdFirstSceneRefresh = false;
+  let holdFirstAcceptanceReceipt = false;
   let holdFirstAcceptanceResponse = false;
   const acceptedSceneIds = ["accepted-scene", "recovered-scene"];
   const acceptedEnvelopes = new Map<string, AcceptedEnvelope>();
   const acceptanceReceipts = new Map<string, { status: "committed"; scene: { scene_id: string } }>();
   const acceptances: AcceptanceRequest[] = [];
+  const acceptanceTrace: Array<{ method: "GET" | "POST"; key: string }> = [];
   const initialProposal = {
     title: "Dawn lookout",
     summary: "The character pauses above the trees at first light.",
@@ -431,9 +441,18 @@ test("installed wheel recovers planning turns and accepts a refined structured p
     }
   });
   await page.route("**/api/projects/*/scene-operations/*", async (route) => {
-  const key = new URL(route.request().url()).pathname.split("/").at(-1) ?? "";
-  await route.fulfill({ json: acceptanceReceipts.get(key) ?? { status: "absent" } });
-});
+    const path = new URL(route.request().url()).pathname;
+    const key = path.split("/").at(-1) ?? "";
+    if (path.split("/")[3] === projectId) acceptanceTrace.push({ method: "GET", key });
+    if (holdFirstAcceptanceReceipt && path.split("/")[3] === projectId) {
+      holdFirstAcceptanceReceipt = false;
+      firstAcceptanceReceiptStarted(key);
+      await firstAcceptanceReceiptGate;
+      await route.fulfill({ status: 503, json: { detail: "Acceptance receipt was unavailable." } });
+      return;
+    }
+    await route.fulfill({ json: acceptanceReceipts.get(key) ?? { status: "absent" } });
+  });
   for (const sceneId of acceptedSceneIds) {
     await page.route(`**/api/projects/*/scenes/${sceneId}`, async (route) => {
       const envelope = acceptedEnvelopes.get(sceneId);
@@ -470,6 +489,7 @@ test("installed wheel recovers planning turns and accepts a refined structured p
         body: request.postDataJSON() as Record<string, unknown>,
       };
     acceptances.push(acceptance);
+    acceptanceTrace.push({ method: "POST", key: acceptance.key });
     const acceptanceIndex = acceptances.length - 1;
     const sceneId = acceptedSceneIds[acceptanceIndex];
     if (!sceneId) throw new Error("unexpected extra scene acceptance");
@@ -587,8 +607,8 @@ test("installed wheel recovers planning turns and accepts a refined structured p
   releaseLostRequest();
   await lostOperationLookupReady;
   await page.locator(".project-choice").filter({ hasText: secondProjectName }).click();
-  const otherPlanner = page.getByRole("region", { name: "Plan a scene" });
-  await expect(otherPlanner).toBeVisible();
+  const otherPlannerDuringLostLookup = page.getByRole("region", { name: "Plan a scene" });
+  await expect(otherPlannerDuringLostLookup).toBeVisible();
   releaseLostOperationLookup();
   await lostOperationLookupComplete;
   await page.waitForLoadState("networkidle");
@@ -632,6 +652,39 @@ test("installed wheel recovers planning turns and accepts a refined structured p
   await expect(returnedPlanner.getByRole("textbox", { name: "Camera" })).toHaveValue("creator framing after submission");
   await expect(returnedPlanner.getByRole("textbox", { name: "Location" })).toHaveValue("a foggy ridge");
 
+  holdFirstSceneRefresh = true;
+  holdFirstAcceptanceResponse = true;
+  holdFirstAcceptanceReceipt = true;
+  const firstAcceptanceButton = returnedPlanner.getByRole("button", {
+    name: "Accept proposal",
+  });
+  await firstAcceptanceButton.evaluate((button) => {
+    button.click();
+    button.click();
+  });
+  const heldAcceptanceKey = await firstAcceptanceReceiptReady;
+  const pendingAcceptance = await page.evaluate((id) => {
+    const saved = sessionStorage.getItem(`scene-planning:v1:${id}`);
+    if (!saved) throw new Error("Pending acceptance state was not saved.");
+    return JSON.parse(saved).pendingAcceptance as AcceptanceRequest;
+  }, projectId);
+  expect(pendingAcceptance.key).toBe(heldAcceptanceKey);
+  await page.locator(".project-choice").filter({ hasText: secondProjectName }).click();
+  await expect(page.getByRole("heading", { name: secondProjectName })).toBeVisible();
+  const offscreenReceipt = page.waitForResponse((response) =>
+    new URL(response.url()).pathname.endsWith(`/scene-operations/${heldAcceptanceKey}`) &&
+    response.status() === 503,
+  );
+  releaseFirstAcceptanceReceipt();
+  await (await offscreenReceipt).finished();
+  await page.waitForLoadState("networkidle");
+  expect(acceptances).toHaveLength(0);
+
+  await page.locator(".project-choice").filter({ hasText: firstProjectName }).click();
+  await firstAcceptanceResponseReady;
+  expect(acceptances[0]).toEqual(pendingAcceptance);
+  expect(acceptanceTrace.filter(({ key }) => key === heldAcceptanceKey).map(({ method }) => method))
+    .toEqual(["GET", "GET", "POST"]);
   const projectBId = await secondProjectId;
   await page.evaluate((otherProjectId) => {
     sessionStorage.setItem(`scene-planning:v1:${otherProjectId}`, JSON.stringify({
@@ -668,16 +721,6 @@ test("installed wheel recovers planning turns and accepts a refined structured p
       acceptedProposalKeys: [],
     }));
   }, projectBId);
-  holdFirstSceneRefresh = true;
-  holdFirstAcceptanceResponse = true;
-  const firstAcceptanceButton = returnedPlanner.getByRole("button", {
-    name: "Accept proposal",
-  });
-  await firstAcceptanceButton.evaluate((button) => {
-    button.click();
-    button.click();
-  });
-  await firstAcceptanceResponseReady;
   expect(acceptances).toHaveLength(1);
   expect(acceptedEnvelopes.size).toBe(1);
   releaseFirstAcceptanceResponse();

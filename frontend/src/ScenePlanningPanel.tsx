@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { CharacterRevision, CharacterSummary } from "./characterApi";
 import type { SceneFields } from "./sceneApi";
 
@@ -508,14 +508,21 @@ export function ScenePlanningPanel({
   const [stateProjectId, setStateProjectId] = useState(projectId);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const activeProject = useRef(projectId);
+  const activeProject = useRef<string | null>(null);
   const stateRef = useRef(state);
   const inFlight = useRef<symbol | null>(null);
   const lastPlanRecovery = useRef("");
   const lastAcceptanceRecovery = useRef("");
   const skipPersist = useRef(false);
-  activeProject.current = projectId;
   stateRef.current = state;
+
+  useLayoutEffect(() => {
+    activeProject.current = projectId;
+    return () => {
+      // Revoke pending recovery before a different project commits and can release an old response.
+      activeProject.current = null;
+    };
+  }, [projectId]);
 
   useEffect(() => {
     skipPersist.current = true;
@@ -607,7 +614,8 @@ export function ScenePlanningPanel({
   function applyOperation(exact: SubmittedTurn, operation: PlanningOperation) {
     if (activeProject.current !== projectId) return;
     const current = stateRef.current;
-    if (current.submitted !== exact) return;
+    // Mount recovery can deserialize the same saved submission more than once.
+    if (current.submitted?.key !== exact.key) return;
     const response = parsePlanningResponse(operation.response);
     const terminal = typeof operation.status === "string" &&
       terminalStatuses.has(operation.status);
@@ -712,7 +720,7 @@ export function ScenePlanningPanel({
           const current = stateRef.current;
           const currentSubmission =
             activeProject.current === projectId &&
-            current.submitted === exact &&
+            current.submitted?.key === exact.key &&
             inFlight.current === operationToken;
           if (
             currentSubmission &&
@@ -733,7 +741,7 @@ export function ScenePlanningPanel({
           const current = stateRef.current;
           if (
             activeProject.current === projectId &&
-            current.submitted === exact &&
+            current.submitted?.key === exact.key &&
             inFlight.current === operationToken
           ) {
             setError(
@@ -745,7 +753,7 @@ export function ScenePlanningPanel({
         const current = stateRef.current;
         if (
           activeProject.current !== projectId ||
-          current.submitted !== exact ||
+          current.submitted?.key !== exact.key ||
           inFlight.current !== operationToken
         ) return;
         try {
@@ -763,7 +771,7 @@ export function ScenePlanningPanel({
           const current = stateRef.current;
           if (
             activeProject.current === projectId &&
-            current.submitted === exact &&
+            current.submitted?.key === exact.key &&
             inFlight.current === operationToken
           ) {
             setError(
@@ -776,7 +784,7 @@ export function ScenePlanningPanel({
       const current = stateRef.current;
       if (
         activeProject.current !== projectId ||
-        current.submitted !== exact ||
+        current.submitted?.key !== exact.key ||
         inFlight.current !== operationToken
       ) return;
       const operation = planningOperationFrom(result);
@@ -795,7 +803,7 @@ export function ScenePlanningPanel({
           rejectionConfirmedAbsent &&
           isDefinitivePlanningPreAdmissionRejection(cause) &&
           isRecord(payload) &&
-          current.submitted === exact &&
+          current.submitted?.key === exact.key &&
           inFlight.current === operationToken
         ) {
           const submittedTurns = exact.body.turns;
@@ -837,7 +845,7 @@ export function ScenePlanningPanel({
             );
           }
         } else if (
-          current.submitted === exact &&
+          current.submitted?.key === exact.key &&
           inFlight.current === operationToken
         ) {
           setError(cause instanceof Error ? cause.message : "Planning request failed.");
@@ -851,6 +859,11 @@ export function ScenePlanningPanel({
   async function acceptSnapshot(snapshot: PendingAcceptance) {
     const operationToken = beginOperation();
     if (!operationToken) return;
+    // Restoring a saved acceptance can recreate its object, but its operation key stays fixed.
+    const ownsAcceptance = () =>
+      activeProject.current === projectId &&
+      stateRef.current.pendingAcceptance?.key === snapshot.key &&
+      inFlight.current === operationToken;
     const endpoint = `/api/projects/${encodeURIComponent(projectId)}/scene-planning/accept`;
     try {
       const receiptPath = `/api/projects/${encodeURIComponent(projectId)}/scene-operations/${encodeURIComponent(snapshot.key)}`;
@@ -861,6 +874,7 @@ export function ScenePlanningPanel({
       } catch {
         accepted = null;
       }
+      if (!ownsAcceptance()) return;
       if (typeof accepted?.scene?.scene_id !== "string") {
         accepted = await call(endpoint, csrfToken, "POST", snapshot.key, snapshot.body);
       }
@@ -868,23 +882,23 @@ export function ScenePlanningPanel({
       if (typeof sceneId !== "string" || !sceneId) {
         throw new Error("The saved scene could not be identified for refresh.");
       }
-      if (activeProject.current === projectId) {
+      if (ownsAcceptance()) {
         await onSceneAccepted(sceneId);
-        if (activeProject.current !== projectId) return;
+        if (!ownsAcceptance()) return;
         const identity = acceptedProposalIdentity(
           snapshot.body.source_operation_key,
           snapshot.body.proposal_index,
         );
         update({
           pendingAcceptance: null,
-        submittedResolved: true,
+          submittedResolved: true,
           acceptedProposalKeys: stateRef.current.acceptedProposalKeys.includes(identity)
             ? stateRef.current.acceptedProposalKeys
             : [...stateRef.current.acceptedProposalKeys, identity],
         });
       }
     } catch (cause) {
-      if (activeProject.current === projectId) {
+      if (ownsAcceptance()) {
         if (cause instanceof ApiError && cause.status === 409) {
           update({ pendingAcceptance: null });
           setError(
