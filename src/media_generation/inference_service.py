@@ -1745,7 +1745,10 @@ class InferenceService:
         confirmation: str,
         deadline_seconds: float = _MAX_DEADLINE_SECONDS,
     ) -> dict[str, object]:
-        """Queue and immediately execute one explicitly authorized calibration."""
+        """Run one confirmed calibration and return its settled outcome.
+
+        A durable request failure takes precedence over the worker summary.
+        """
         queued = self._enqueue_calibration(
             idempotency_key,
             request,
@@ -1768,7 +1771,12 @@ class InferenceService:
         )
         status = (
             item_status
-            if item_status in {"calibration_complete", "calibration_failed"}
+            if item_status
+            in {
+                "calibration_complete",
+                "calibration_failed",
+                "failed",
+            }
             else execution.get("status", "unknown")
         )
         return {"job_id": job_id, "status": status, "execution": execution}

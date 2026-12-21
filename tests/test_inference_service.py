@@ -509,6 +509,131 @@ def test_scene_planning_stream_requires_counter_bound_calibration(
     ).hexdigest()
 
 
+def test_calibration_surfaces_durable_scene_planning_preflight_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kind = InferenceKind.TEXT
+    profile, _ = _admission(kind, inventory_mode="local")
+    profile = replace(
+        profile,
+        topology="unified_shared",
+        pools=(
+            CapacityPool(
+                id="system_ram",
+                kind="system_ram",
+                total_bytes=128 * GIB,
+                headroom_bytes=8 * GIB,
+                available_bytes=120 * GIB,
+            ),
+        ),
+        shared_pool_ids=("metal:apple:unified_memory",),
+    )
+    profile_digest_material = profile.to_dict()
+    profile_digest_material.pop("fingerprint")
+    profile = replace(profile, fingerprint=digest_value(profile_digest_material))
+    demand_payload = workload_demand(
+        kind=kind.value,
+        system_ram_bytes=16 * GIB,
+        accelerator_memory_bytes=0,
+    )
+    demand_payload["context"] = {"status": "known", "tokens": 4096}
+    demand = parse_workload_demand(demand_payload)
+
+    counter = tmp_path / "token-counter"
+    counter.write_bytes(b"synthetic token-counter executable")
+    counter.chmod(0o700)
+    configuration = replace(
+        _configuration(tmp_path / "runtime", profile),
+        metal_device="MTL0",
+        context_tokens=4096,
+        max_tokens=512,
+        token_counter_executable_path=counter,
+    )
+    request = LlamaCppRequest(
+        kind=kind,
+        prompt="A deterministic scene-planning fixture.",
+        contract_id=SCENE_PLANNING_CONTRACT_ID,
+    )
+    workspace_root = tmp_path / "calibration-qualification-workspace"
+    workspace_root.mkdir(mode=0o700)
+    with private_workspace(workspace_root) as workspace:
+        prepared = prepare_invocation(configuration, request, workspace=workspace)
+    monkeypatch.setattr(
+        llama_cpp_module,
+        "LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256",
+        hashlib.sha256(configuration.executable_path.read_bytes()).hexdigest(),
+    )
+    qualification = _qualification(
+        configuration, prepared, contract_id=SCENE_PLANNING_CONTRACT_ID
+    )
+    # This test stops at request preflight and never dispatches a runtime.
+    monkeypatch.setattr(
+        RuntimeQualification,
+        "require_static_for",
+        lambda _self, *_args, **_kwargs: None,
+    )
+    candidate = tmp_path / "candidate.json"
+    candidate.write_text("{}", encoding="utf-8")
+    service = InferenceService(
+        database_path=tmp_path / "calibration.sqlite3",
+        output_directory=tmp_path / "calibration-output",
+        configuration=configuration,
+        runtime_qualification={kind: qualification},
+        candidate_declaration_path=candidate,
+        admission_profile=profile,
+        workload_demand={kind: demand},
+    )
+    monkeypatch.setattr(
+        inference_service_module, "sys", SimpleNamespace(platform="darwin")
+    )
+    monkeypatch.setattr(service, "_verified_candidate", lambda _kind: None)
+
+    idempotency_key = "scene-planning-calibration-preflight-failure"
+    challenge = service.calibration_challenge(
+        request, idempotency_key=idempotency_key, deadline_seconds=30
+    )
+    assert challenge["status"] == "confirmation_required"
+    counter_calls = 0
+
+    def count_once_then_fail(_configuration, _prompts, *, timeout_seconds):
+        nonlocal counter_calls
+        counter_calls += 1
+        if counter_calls == 1:
+            return (8,)
+        raise RuntimeError("synthetic worker preflight failure")
+
+    monkeypatch.setattr(
+        inference_service_module, "count_scene_planning_token_batch", count_once_then_fail
+    )
+    result = service.calibrate(
+        idempotency_key,
+        request,
+        confirmation=str(challenge["confirmation"]),
+        deadline_seconds=30,
+    )
+
+    assert counter_calls == 2, result
+    assert result["status"] == "failed"
+    assert result["execution"]["status"] == "complete"
+    assert result["execution"]["jobs"][0]["status"] == "failed"
+    assert result["execution"]["jobs"][0]["reason"] == (
+        "scene_planning_token_counter_failed"
+    )
+    assert result["execution"]["jobs"][0]["failure_scope"] == "request"
+    job_id = str(result["job_id"])
+    provenance = service.provenance(job_id)
+    assert provenance["status"] == "failed"
+    assert provenance["attempts"] == []
+    identity = service._calibration_identity(
+        kind, prepared.configuration, SCENE_PLANNING_CONTRACT_ID
+    )
+    assert service._store.get_completed_inference_calibration(
+        adapter_id=inference_service_module.LLAMA_CPP_ADAPTER_ID,
+        identity=identity,
+    ) is None
+
+
 def test_scene_planning_enqueue_rejects_runtime_context_above_4096(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
