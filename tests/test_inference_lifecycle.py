@@ -1492,11 +1492,196 @@ def test_preflight_failure_scope_controls_persistence_and_worker_status(
         ]
         assert provenance["status"] == "failed"
         assert provenance["admission"]["decision"] == "released"
+        assert provenance["attempts"] == []
+        assert not counter_file.exists()
     else:
         assert provenance["status"] == "queued"
         assert provenance["admission"]["decision"] == "queued"
         assert provenance["attempts"] == []
         assert not counter_file.exists()
+
+
+def _service_with_unconfigured_vision_before_text(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    contradictory_vision_contract: bool = False,
+) -> tuple[InferenceService, str, tuple[str, str], Path]:
+    """Queue mixed synthetic work, then reopen it with only TEXT configured."""
+    service, _, counter_file = _service(
+        root,
+        monkeypatch,
+        InferenceKind.TEXT,
+        "First synthetic source statement. Second synthetic source statement.",
+        [
+            {
+                "status": "ok",
+                "answer": "first",
+                "evidence_spans": ["First synthetic source statement."],
+            },
+            {
+                "status": "ok",
+                "answer": "second",
+                "evidence_spans": ["Second synthetic source statement."],
+            },
+        ],
+    )
+    service.workload_demands[InferenceKind.VISION] = _demand(InferenceKind.VISION)
+    image_path = root / "reference.png"
+    with Image.new("RGB", (4, 3), "blue") as image:
+        image.save(image_path, format="PNG")
+    vision_request = LlamaCppRequest(
+        InferenceKind.VISION,
+        "Describe the synthetic reference.",
+        image_path=image_path,
+    )
+    configuration = service.configuration
+    assert configuration is not None
+    with private_workspace(root) as workspace:
+        prepared_vision = prepare_invocation(
+            configuration, vision_request, workspace=workspace
+        )
+        service.runtime_qualifications[InferenceKind.VISION] = _qualification(
+            configuration, prepared_vision
+        )
+
+    origin = inference_service_module._utc_now()
+    ticks = iter(range(10_000))
+    monkeypatch.setattr(
+        inference_service_module,
+        "_utc_now",
+        lambda: origin + timedelta(milliseconds=next(ticks)),
+    )
+    with monkeypatch.context() as patched:
+        if contradictory_vision_contract:
+            response_contract = inference_service_module.response_contract
+
+            def contradictory_response_contract(kind, contract_id=None):
+                contract = response_contract(kind, contract_id)
+                if kind is InferenceKind.VISION:
+                    return {**contract, "unexpected": "synthetic contradiction"}
+                return contract
+
+            patched.setattr(
+                inference_service_module,
+                "response_contract",
+                contradictory_response_contract,
+            )
+        vision = service.enqueue("unconfigured-vision", vision_request)
+    first_text = service.enqueue(
+        "eligible-text-first",
+        LlamaCppRequest(InferenceKind.TEXT, "First synthetic source statement."),
+    )
+    second_text = service.enqueue(
+        "eligible-text-second",
+        LlamaCppRequest(InferenceKind.TEXT, "Second synthetic source statement."),
+    )
+    assert [vision["status"], first_text["status"], second_text["status"]] == [
+        "queued",
+        "queued",
+        "queued",
+    ]
+
+    candidate_path = service.candidate_declaration_path
+    assert candidate_path is not None
+    worker = InferenceService(
+        database_path=service.database_path,
+        output_directory=service.output_directory,
+        configurations_by_kind={InferenceKind.TEXT: configuration},
+        runtime_qualification=service.runtime_qualifications,
+        candidate_declarations_by_kind={InferenceKind.TEXT: candidate_path},
+        candidate_trusted_evidence_by_kind={
+            InferenceKind.TEXT: service.candidate_trusted_evidence
+        },
+        admission_profile=service.admission_profile,
+        workload_demand=service.workload_demands,
+    )
+    return (
+        worker,
+        str(vision["job_id"]),
+        (str(first_text["job_id"]), str(second_text["job_id"])),
+        counter_file,
+    )
+
+
+def test_worker_skips_unconfigured_vision_and_keeps_eligible_text_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, vision_job_id, text_job_ids, counter_file = (
+        _service_with_unconfigured_vision_before_text(tmp_path, monkeypatch)
+    )
+
+    targeted = service.work(job_id=vision_job_id)
+
+    assert targeted == {
+        "job_id": vision_job_id,
+        "status": "not_claimed",
+        "reason": "runtime_configuration_missing",
+    }
+    assert service.provenance(vision_job_id)["status"] == "queued"
+    assert service.provenance(vision_job_id)["attempts"] == []
+    assert not counter_file.exists()
+
+    result = service.work(limit=2)
+
+    assert result["status"] == "complete"
+    assert [job["job_id"] for job in result["jobs"]] == list(text_job_ids)
+    assert service.provenance(vision_job_id)["status"] == "queued"
+    assert service.provenance(vision_job_id)["attempts"] == []
+    assert all(service.provenance(job_id)["status"] == "succeeded" for job_id in text_job_ids)
+    assert counter_file.read_text(encoding="utf-8") == "2"
+
+
+def test_worker_fails_closed_on_contradictory_unconfigured_request_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, vision_job_id, text_job_ids, counter_file = (
+        _service_with_unconfigured_vision_before_text(
+            tmp_path, monkeypatch, contradictory_vision_contract=True
+        )
+    )
+
+    result = service.work(limit=2)
+
+    assert result["status"] == "preflight_blocked"
+    assert result["job_id"] == vision_job_id
+    assert result["reason"] == "response_contract_mismatch"
+    assert service.provenance(vision_job_id)["status"] == "queued"
+    assert all(service.provenance(job_id)["status"] == "queued" for job_id in text_job_ids)
+    assert not counter_file.exists()
+
+
+def test_worker_fails_stale_unconfigured_vision_image_and_keeps_text_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, vision_job_id, text_job_ids, counter_file = (
+        _service_with_unconfigured_vision_before_text(tmp_path, monkeypatch)
+    )
+    (tmp_path / "reference.png").unlink()
+
+    targeted = service.work(job_id=vision_job_id)
+
+    assert targeted == {
+        "status": "request_failed",
+        "jobs": [
+            {
+                "job_id": vision_job_id,
+                "status": "failed",
+                "reason": "request_image_unavailable",
+            }
+        ],
+    }
+    assert service.provenance(vision_job_id)["attempts"] == []
+    assert not counter_file.exists()
+
+    result = service.work(limit=2)
+
+    assert [job["job_id"] for job in result["jobs"]] == list(text_job_ids)
+    assert all(service.provenance(job_id)["status"] == "succeeded" for job_id in text_job_ids)
+    assert counter_file.read_text(encoding="utf-8") == "2"
 
 
 def test_scene_planning_repair_context_configuration_failure_settles_without_dispatch(

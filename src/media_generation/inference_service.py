@@ -2398,6 +2398,7 @@ class InferenceService:
         authorized_calibration_job_id: str | None,
         claim_control: _ExecutionClaimControl | None,
     ) -> dict[str, object]:
+        """Scan queued requests in order, leaving valid unconfigured kinds queued."""
         if (
             isinstance(limit, bool)
             or not isinstance(limit, int)
@@ -3212,6 +3213,12 @@ class InferenceService:
                         calibration=calibration,
                     )
                 except _PreflightBlocked as error:
+                    if error.reason == "runtime_configuration_missing" and not calibration:
+                        return {
+                            "job_id": peek.job_id,
+                            "status": "not_claimed",
+                            "reason": error.reason,
+                        }
                     if (
                         request.contract_id == SCENE_PLANNING_CONTRACT_ID
                         and error.reason
@@ -3470,8 +3477,14 @@ class InferenceService:
             if calibration
             else _request_image_pixel_count(document)
         )
+        if document.get("response_contract") != response_contract(
+            kind, request.contract_id
+        ):
+            raise _PreflightBlocked("response_contract_mismatch")
         configuration = self._configuration_for(kind)
         if configuration is None:
+            if kind is InferenceKind.VISION and not calibration:
+                self._revalidate_image(document, kind, workspace)
             raise _PreflightBlocked("runtime_configuration_missing")
         if (
             request.contract_id == SCENE_PLANNING_CONTRACT_ID
@@ -3485,10 +3498,6 @@ class InferenceService:
             raise _PreflightBlocked(
                 reason, scope="request"
             )
-        if document.get("response_contract") != response_contract(
-            kind, request.contract_id
-        ):
-            raise _PreflightBlocked("response_contract_mismatch")
         qualification = self.runtime_qualifications.get(kind)
         if qualification is None:
             raise _PreflightBlocked("runtime_qualification_missing")
