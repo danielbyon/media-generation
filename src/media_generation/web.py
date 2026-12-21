@@ -224,12 +224,30 @@ class _CharacterAnalysisStartBody(BaseModel):
     references: list[_CharacterAnalysisReferenceBody] = Field(min_length=1, max_length=32)
 
 
+def _validate_scene_planning_operation_key(value: str) -> str:
+    """Keep planning operation keys within durable storage's UTF-8 byte limit."""
+    if not isinstance(value, str):
+        raise ValueError("scene planning operation key is invalid")
+    try:
+        byte_length = len(value.encode("utf-8"))
+    except UnicodeEncodeError as error:
+        raise ValueError("scene planning operation key is invalid") from error
+    if not 1 <= byte_length <= 255:
+        raise ValueError("scene planning operation key is invalid")
+    return value
+
+
 class _ScenePlanningTurnBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     role: Literal["assistant", "creator"]
     content: str = Field(min_length=1)
     operation_key: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @field_validator("operation_key")
+    @classmethod
+    def _validate_operation_key(cls, value: str | None) -> str | None:
+        return None if value is None else _validate_scene_planning_operation_key(value)
 
 
 class _ScenePlanningStartBody(BaseModel):
@@ -248,6 +266,20 @@ class _ScenePlanningStartBody(BaseModel):
         Literal["activity", "location", "camera", "lighting", "mood"]
     ] = Field(default_factory=list)
     creator_edits: dict[str, str | None] = Field(default_factory=dict)
+
+    @field_validator("original_brief")
+    @classmethod
+    def _validate_original_brief(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("original brief must contain non-whitespace text")
+        return value
+
+    @field_validator("proposal_source_operation_key")
+    @classmethod
+    def _validate_proposal_source_operation_key(
+        cls, value: str | None
+    ) -> str | None:
+        return None if value is None else _validate_scene_planning_operation_key(value)
 
     @field_validator("creator_edits")
     @classmethod
@@ -293,6 +325,11 @@ class _ScenePlanningAcceptBody(BaseModel):
         if value is not None and not value.strip():
             return None
         return value
+
+    @field_validator("source_operation_key")
+    @classmethod
+    def _validate_source_operation_key(cls, value: str) -> str:
+        return _validate_scene_planning_operation_key(value)
 
 
 class _SceneFieldsBody(BaseModel):
@@ -2165,9 +2202,18 @@ def create_app(
             )
         return result
 
+    def require_scene_planning_operation_key(operation_key: str) -> str:
+        try:
+            return _validate_scene_planning_operation_key(operation_key)
+        except ValueError as error:
+            raise HTTPException(
+                status_code=422, detail="scene planning operation key is invalid"
+            ) from error
+
     def load_scene_planning_operation(
         project_id: str, character_id: str, operation_key: str
     ) -> tuple[dict[str, object], dict[str, object]] | None:
+        operation_key = require_scene_planning_operation_key(operation_key)
         if inference_service is None:
             raise HTTPException(status_code=503, detail="scene planning is not configured")
         operation = inference_service.scene_planning_operation(operation_key)
@@ -2239,6 +2285,7 @@ def create_app(
         ),
         _: dict[str, object] = Depends(mutation_session),
     ) -> Response:
+        operation_key = require_scene_planning_operation_key(operation_key)
         if inference_service is None:
             raise HTTPException(status_code=503, detail="scene planning is not configured")
         turns = tuple(turn.model_dump(exclude_none=True) for turn in body.turns)

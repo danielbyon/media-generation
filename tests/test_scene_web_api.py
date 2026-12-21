@@ -9,6 +9,8 @@ from dataclasses import replace
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
+
 import media_generation.web as web
 from media_generation.adapters import DeterministicCpuAdapter
 from media_generation.domain import (
@@ -1746,6 +1748,270 @@ def test_scene_planning_operation_routes_enforce_project_and_character_associati
         assert client.post(f"{path_b}/cancel", headers=headers).status_code == 404
         assert retry_calls == [operation_key]
         assert cancel_calls == [operations[operation_key]["job_id"]]
+
+
+def test_scene_planning_operation_key_body_fields_enforce_utf8_byte_limit() -> None:
+    valid_ascii_key = "k" * 200
+    invalid_ascii_key = "k" * 201
+    valid_multibyte_key = "é" * 127 + "a"
+    invalid_multibyte_key = "é" * 128
+    valid_untrimmed_key = " \tkey "
+    assert len(valid_multibyte_key.encode("utf-8")) == 255
+    assert len(invalid_multibyte_key.encode("utf-8")) == 256
+
+    model_inputs = (
+        (
+            web._ScenePlanningTurnBody,
+            {"role": "assistant", "content": "Synthetic proposal."},
+            "operation_key",
+        ),
+        (
+            web._ScenePlanningStartBody,
+            {
+                "character_revision_id": "revision-1",
+                "mode": "assisted",
+                "original_brief": "Synthetic brief.",
+            },
+            "proposal_source_operation_key",
+        ),
+        (
+            web._ScenePlanningAcceptBody,
+            {
+                "character_id": "character-1",
+                "character_revision_id": "revision-1",
+                "proposal_index": 0,
+                "activity": None,
+                "location": None,
+                "camera": None,
+                "lighting": None,
+                "mood": None,
+            },
+            "source_operation_key",
+        ),
+    )
+
+    for model, base, field_name in model_inputs:
+        for key in (valid_ascii_key, valid_multibyte_key, valid_untrimmed_key):
+            body = model.model_validate({**base, field_name: key})
+            assert getattr(body, field_name) == key
+        for key in (invalid_ascii_key, invalid_multibyte_key):
+            with pytest.raises(ValidationError):
+                model.model_validate({**base, field_name: key})
+
+
+def test_scene_planning_operation_routes_enforce_utf8_byte_limit(
+    tmp_path, monkeypatch,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    retry_calls: list[str] = []
+    cancel_calls: list[str] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision_id = created_character["revision"]["revision_id"]
+        base_headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        body = {
+            "character_revision_id": revision_id,
+            "mode": "assisted",
+            "original_brief": "A synthetic scene at dusk.",
+            "turns": [],
+            "active_proposal": None,
+            "creator_edits": {},
+        }
+        boundary_key = "k" * 200
+        invalid_header_key = "h" * 201
+        invalid_path_key = "k" * 256
+        invalid_multibyte_key = "é" * 128
+
+        created = client.post(
+            endpoint,
+            headers={**base_headers, "Idempotency-Key": boundary_key},
+            json=body,
+        )
+        assert created.status_code == 202
+        assert len(enqueue_calls) == 1
+
+        status_path = f"{endpoint}/operations/{boundary_key}"
+        assert client.get(status_path).status_code == 200
+        untrimmed_key = " planning-key "
+        operations[untrimmed_key] = {
+            "job_id": "planning-job-untrimmed-key",
+            "status": "queued",
+            "max_attempts": 2,
+            "retry_eligible": False,
+            "request_digest": "d" * 64,
+            "marker": make_scene_planning_marker(
+                project_id=project_id,
+                character_id=character_id,
+                character_revision_id=revision_id,
+                character_revision_digest=created_character["revision"][
+                    "snapshot_digest"
+                ],
+                mode="assisted",
+                idempotency_key=untrimmed_key,
+                intent_sha256="e" * 64,
+                creator_edits={},
+            ),
+            "response": None,
+        }
+        assert (
+            client.get(f"{endpoint}/operations/%20planning-key%20").status_code
+            == 200
+        )
+        response = client.post(
+            endpoint,
+            headers={**base_headers, "Idempotency-Key": invalid_header_key},
+            json=body,
+        )
+        assert response.status_code == 422
+        assert client.get(f"{endpoint}/operations/{'u' * 255}").status_code == 404
+        invalid_body_references = (
+            {
+                "turns": [
+                    {
+                        "role": "assistant",
+                        "content": "Synthetic prior proposal.",
+                        "operation_key": invalid_multibyte_key,
+                    }
+                ]
+            },
+            {"proposal_source_operation_key": invalid_multibyte_key},
+        )
+        for index, invalid_reference in enumerate(invalid_body_references):
+            operation_key = f"invalid-body-reference-{index}"
+            response = client.post(
+                endpoint,
+                headers={
+                    **base_headers,
+                    "Idempotency-Key": operation_key,
+                },
+                json={**body, **invalid_reference},
+            )
+            assert response.status_code == 422
+            assert operation_key not in operations
+
+        inference = client.app.state.inference_service
+
+        def retry(key: str) -> dict:
+            retry_calls.append(key)
+            return operations[key]
+
+        def cancel(job_id: str) -> dict:
+            cancel_calls.append(job_id)
+            return {"job_id": job_id, "status": "canceled"}
+
+        monkeypatch.setattr(inference, "retry_scene_planning_operation", retry)
+        monkeypatch.setattr(inference, "cancel", cancel)
+        for route in (
+            "",
+            "/retry",
+            "/cancel",
+        ):
+            for invalid_key in (invalid_path_key, invalid_multibyte_key):
+                path = f"{endpoint}/operations/{invalid_key}{route}"
+                response = (
+                    client.get(path)
+                    if not route
+                    else client.post(path, headers=base_headers)
+                )
+                assert response.status_code == 422
+        assert retry_calls == []
+        assert cancel_calls == []
+        assert len(enqueue_calls) == 1
+
+
+@pytest.mark.parametrize("brief", ["", " \t\n", "\u2003"])
+def test_scene_planning_rejects_blank_brief_before_enqueue(tmp_path, brief: str) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        response = client.post(
+            endpoint,
+            headers={
+                "Origin": ORIGIN,
+                "X-CSRF-Token": csrf,
+                "Idempotency-Key": "blank-brief",
+            },
+            json={
+                "character_revision_id": created_character["revision"]["revision_id"],
+                "mode": "assisted",
+                "original_brief": brief,
+            },
+        )
+        assert response.status_code == 422
+        assert enqueue_calls == []
+        assert operations == {}
+
+
+def test_scene_planning_preserves_nonblank_brief_for_replay_identity(
+    tmp_path, monkeypatch,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        headers = {
+            "Origin": ORIGIN,
+            "X-CSRF-Token": csrf,
+            "Idempotency-Key": "exact-brief-replay",
+        }
+        original_brief = "  A synthetic scene at dusk.  "
+        body = {
+            "character_revision_id": created_character["revision"]["revision_id"],
+            "mode": "director",
+            "original_brief": original_brief,
+        }
+        inference = client.app.state.inference_service
+        observed_briefs: list[str] = []
+        original_builder = inference.build_scene_planning_prompt
+
+        def record_brief(**values):
+            observed_briefs.append(values["original_brief"])
+            return original_builder(**values)
+
+        monkeypatch.setattr(inference, "build_scene_planning_prompt", record_brief)
+
+        first = client.post(endpoint, headers=headers, json=body)
+        replay = client.post(endpoint, headers=headers, json=body)
+        changed = client.post(
+            endpoint,
+            headers=headers,
+            json={**body, "original_brief": original_brief.strip()},
+        )
+
+        assert first.status_code == 202
+        assert replay.status_code == 200
+        assert changed.status_code == 409
+        assert observed_briefs == [original_brief]
+        assert len(enqueue_calls) == 1
 
 
 def test_scene_planning_acceptance_rejects_locked_field_conflict_before_publication(
