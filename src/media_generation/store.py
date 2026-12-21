@@ -7175,6 +7175,63 @@ resource.reason AS resource_reason
                 raise BackendEvidenceError(
                     "stored scene planning request is malformed"
                 )
+            if SCENE_PLANNING_MARKER_KEY not in request:
+                contract = request.get("response_contract")
+                if contract is not None and not isinstance(contract, Mapping):
+                    raise BackendEvidenceError(
+                        "stored inference response contract is malformed"
+                    )
+                contract_id = (
+                    contract.get("contract_id")
+                    if isinstance(contract, Mapping)
+                    else None
+                )
+                if "_calibration" in request:
+                    try:
+                        calibration = _inference_calibration_identity(
+                            request["_calibration"]
+                        )
+                    except (TypeError, ValueError) as error:
+                        raise BackendEvidenceError(
+                            "stored inference calibration identity is malformed"
+                        ) from error
+                    if (
+                        request.get("kind") != calibration["kind"]
+                        or int(row["max_attempts"]) != 1
+                        or ANALYSIS_MARKER_KEY in request
+                    ):
+                        raise BackendEvidenceError(
+                            "stored inference calibration identity is inconsistent"
+                        )
+                    calibration_contract_id = calibration.get(
+                        "response_contract_id"
+                    )
+                    if calibration_contract_id is None:
+                        if contract is not None:
+                            raise BackendEvidenceError(
+                                "stored calibration response contract is not identity-bound"
+                            )
+                    elif (
+                        not isinstance(contract, Mapping)
+                        or contract.get("contract_id") != calibration_contract_id
+                        or hashlib.sha256(
+                            backend_canonical_json(contract).encode("utf-8")
+                        ).hexdigest()
+                        != calibration["response_contract_identity_sha256"]
+                    ):
+                        raise BackendEvidenceError(
+                            "stored calibration response contract does not match its identity"
+                        )
+                    return None
+                if contract_id == "scene-planning/v1":
+                    raise BackendEvidenceError(
+                        "stored scene planning identity is missing"
+                    )
+                if request.get("kind") not in {"text", "vision"}:
+                    raise BackendEvidenceError(
+                        "stored inference request kind is malformed"
+                    )
+                return None
             try:
                 marker = validate_scene_planning_marker(
                     request.get(SCENE_PLANNING_MARKER_KEY)
