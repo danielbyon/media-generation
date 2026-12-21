@@ -114,7 +114,7 @@ test("installed wheel recovers planning turns and accepts a refined structured p
   let holdFirstAcceptanceResponse = false;
   const acceptedSceneIds = ["accepted-scene", "recovered-scene"];
   const acceptedEnvelopes = new Map<string, AcceptedEnvelope>();
-  const acceptanceReceipts = new Map<string, { status: "committed"; scene: { scene_id: string } }>();
+  const acceptanceReceipts = new Map<string, { status: "committed" } & AcceptedEnvelope>();
   const acceptances: AcceptanceRequest[] = [];
   const acceptanceTrace: Array<{ method: "GET" | "POST"; key: string }> = [];
   const initialProposal = {
@@ -453,6 +453,29 @@ test("installed wheel recovers planning turns and accepts a refined structured p
     }
     await route.fulfill({ json: acceptanceReceipts.get(key) ?? { status: "absent" } });
   });
+  await page.route("**/api/projects/*/scenes", async (route) => {
+    if (route.request().method() !== "GET") {
+      await route.continue();
+      return;
+    }
+    const requestedProjectId = new URL(route.request().url()).pathname.split("/")[3] ?? "";
+    const response = await route.fetch();
+    const projectScenes = await response.json();
+    if (!Array.isArray(projectScenes)) {
+      await route.fulfill({ response });
+      return;
+    }
+    const listedSceneIds = new Set(
+      projectScenes
+        .map((item) => item?.scene?.scene_id)
+        .filter((sceneId): sceneId is string => typeof sceneId === "string"),
+    );
+    const committedScenes = [...acceptedEnvelopes.values()].filter(
+      ({ scene }) =>
+        scene.project_id === requestedProjectId && !listedSceneIds.has(scene.scene_id),
+    );
+    await route.fulfill({ response, json: [...projectScenes, ...committedScenes] });
+  });
   for (const sceneId of acceptedSceneIds) {
     await page.route(`**/api/projects/*/scenes/${sceneId}`, async (route) => {
       const envelope = acceptedEnvelopes.get(sceneId);
@@ -529,7 +552,7 @@ test("installed wheel recovers planning turns and accepts a refined structured p
         preview_error: null,
       };
     acceptedEnvelopes.set(sceneId, envelope);
-    acceptanceReceipts.set(acceptance.key, { status: "committed", scene: { scene_id: sceneId } });
+    acceptanceReceipts.set(acceptance.key, { status: "committed", ...envelope });
     if (acceptanceIndex === 0 && holdFirstAcceptanceResponse) {
       firstAcceptanceResponseStarted();
       await firstAcceptanceResponseGate;
@@ -801,6 +824,11 @@ test("installed wheel recovers planning turns and accepts a refined structured p
     .toHaveValue(String(acceptances[1].body.camera));
   await expect(page.getByTestId("scene-effective-prompt")).toContainText("A quiet fox scene.");
   expect(acceptances).toHaveLength(2);
+  expect(
+    acceptanceTrace
+      .filter(({ key }) => key === acceptances[1].key)
+      .map(({ method }) => method),
+  ).toEqual(["GET", "POST", "GET"]);
   await expect.poll(() => planningRequests.length).toBe(planningRequestsBeforeAcceptanceRecovery);
   await recoveredAcceptancePlanner.getByLabel("Scenario proposal").selectOption("1");
   await expect(recoveredAcceptancePlanner.getByRole("button", { name: "Scene accepted" })).toBeVisible();
