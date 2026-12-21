@@ -340,6 +340,20 @@ def test_scene_planning_enqueue_replays_after_character_head_advances(
         )
         assert advanced.status_code == 201
 
+        rejected = client.post(
+            endpoint, headers={**headers, "Idempotency-Key": "stale-new-turn"}, json=body
+        )
+        assert rejected.status_code == 409
+        assert rejected.json() == {
+            "accepted": False,
+            "reason": "scene_planning_character_revision_stale",
+            "detail": "character revision changed; refresh before planning",
+        }
+        absent = client.get(f"{endpoint}/operations/stale-new-turn")
+        assert absent.status_code == 404
+        assert absent.json() == {"detail": "scene planning operation not found"}
+        assert "stale-new-turn" not in operations
+
         replay = client.post(endpoint, headers=headers, json=body)
         assert replay.status_code == 200
         assert replay.json()["replayed"] is True

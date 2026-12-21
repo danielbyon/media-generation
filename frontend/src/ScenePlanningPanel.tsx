@@ -454,7 +454,10 @@ function isDefinitivePlanningPreAdmissionRejection(cause: unknown): cause is Api
     cause.payload.accepted !== false
   ) return false;
   return (
-    (cause.status === 409 && cause.payload.reason === "scene_planning_history_rejected") ||
+    (cause.status === 409 && (
+      cause.payload.reason === "scene_planning_history_rejected" ||
+      cause.payload.reason === "scene_planning_character_revision_stale"
+    )) ||
     (cause.status === 422 && cause.payload.reason === "scene_planning_context_exceeded")
   );
 }
@@ -839,9 +842,11 @@ export function ScenePlanningPanel({
                 ? "This request exceeds the planning context limit. The instruction was restored so you can shorten it and try again."
                 : payload.reason === "scene_planning_history_rejected"
                   ? "Planning history was rejected before it was queued. Your draft and edits are ready for correction."
-                  : cause instanceof Error
-                    ? cause.message
-                    : "The planning request was rejected before it was queued.",
+                  : payload.reason === "scene_planning_character_revision_stale"
+                    ? "The character revision changed before planning was queued. Refresh or select the current revision before sending again. Your draft and edits were kept."
+                    : cause instanceof Error
+                      ? cause.message
+                      : "The planning request was rejected before it was queued.",
             );
           }
         } else if (

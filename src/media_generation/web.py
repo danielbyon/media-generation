@@ -2319,6 +2319,7 @@ def create_app(
                 status_code=409,
                 content={
                     "accepted": False,
+                    "reason": "scene_planning_character_revision_stale",
                     "detail": "character revision changed; refresh before planning",
                 },
             )

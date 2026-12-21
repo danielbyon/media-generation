@@ -874,6 +874,13 @@ test("installed wheel recovers planning turns and accepts a refined structured p
   }, projectId);
   await page.reload();
   const replacementPlanner = page.getByRole("region", { name: "Plan a scene" });
+  await expect.poll(() => planningRequests.length).toBe(12);
+  await expect.poll(() => page.evaluate((id) => {
+    const saved = sessionStorage.getItem(`scene-planning:v1:${id}`);
+    if (!saved) return null;
+    const state = JSON.parse(saved);
+    return { key: state.submitted?.key, resolved: state.submittedResolved };
+  }, projectId)).toEqual({ key: planningRequests[9].key, resolved: true });
   await expect(replacementPlanner.getByText("Planner: New proposal set recovered.")).toBeVisible();
   expect(planningRequests[10].key).toBe(planningRequests[9].key);
   expect(planningRequests[10].body).toEqual(planningRequests[9].body);
@@ -1107,7 +1114,20 @@ registerPlanningRecoveryTest("queued");
 registerPlanningRecoveryTest("running");
 registerPlanningRecoveryTest("queued", "manual reconciliation");
 
-test("installed wheel restores the draft after a definite planning-history rejection", async ({
+for (const rejection of [
+  {
+    title: "installed wheel restores the draft after a definite planning-history rejection",
+    reason: "scene_planning_history_rejected",
+    detail: "Planning history was rejected before enqueue.",
+    alert: "Planning history was rejected before it was queued. Your draft and edits are ready for correction.",
+  },
+  {
+    title: "installed wheel restores the draft after a definite stale-character-revision rejection",
+    reason: "scene_planning_character_revision_stale",
+    detail: "character revision changed; refresh before planning",
+    alert: "The character revision changed before planning was queued. Refresh or select the current revision before sending again. Your draft and edits were kept.",
+  },
+]) test(rejection.title, async ({
   page,
   baseURL,
 }) => {
@@ -1178,8 +1198,8 @@ test("installed wheel restores the draft after a definite planning-history rejec
         status: 409,
         json: {
           accepted: false,
-          reason: "scene_planning_history_rejected",
-          detail: "Planning history was rejected before enqueue.",
+          reason: rejection.reason,
+          detail: rejection.detail,
         },
       });
       return;
@@ -1207,8 +1227,8 @@ test("installed wheel restores the draft after a definite planning-history rejec
         status: 409,
         json: {
           accepted: false,
-          reason: "scene_planning_history_rejected",
-          detail: "Planning history rejected before enqueue.",
+          reason: rejection.reason,
+          detail: rejection.detail,
         },
       });
       return;
@@ -1220,6 +1240,13 @@ test("installed wheel restores the draft after a definite planning-history rejec
           accepted: false,
           detail: "planning operation key already bound to different input",
         },
+      });
+      return;
+    }
+    if (planningRequests.length === 6 && rejection.reason === "scene_planning_character_revision_stale") {
+      await route.fulfill({
+        status: 409,
+        json: { accepted: false, reason: rejection.reason, detail: rejection.detail },
       });
       return;
     }
@@ -1337,9 +1364,7 @@ test("installed wheel restores the draft after a definite planning-history rejec
   await planner.getByRole("textbox", { name: "Camera" }).fill(savedCamera);
   await planner.getByLabel("Your next instruction or answer").fill("Change the lighting.");
   await planner.getByRole("button", { name: "Send creator turn" }).click();
-  await expect(planner.getByRole("alert")).toContainText(
-    "Planning history was rejected before it was queued. Your draft and edits are ready for correction.",
-  );
+  await expect(planner.getByRole("alert")).toContainText(rejection.alert);
   await expect(planner.getByLabel("Your next instruction or answer")).toHaveValue(
     "Change the lighting.",
   );
