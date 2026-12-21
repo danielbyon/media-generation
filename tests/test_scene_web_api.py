@@ -1751,6 +1751,22 @@ def test_scene_planning_acceptance_replay_after_head_advance_and_no_dispatch(
         assert alternate_replay.json()["scene"]["scene_id"] == alternate_scene_id
         assert alternate_replay.json()["revision"]["revision_id"] == alternate_revision_id
 
+        inference = client.app.state.inference_service
+        inference.configurations_by_kind = {
+            InferenceKind.VISION: _synthetic_runtime_configuration(
+                tmp_path, "vision-only-acceptance"
+            )
+        }
+        assert not inference.has_scene_planning_text_binding
+        unavailable_headers = {**headers, "Idempotency-Key": "accept-without-text"}
+        unavailable = client.post(
+            endpoint, headers=unavailable_headers, json=body
+        )
+        assert unavailable.status_code == 503
+        assert unavailable.json() == {"detail": "scene planning is not configured"}
+        assert scene_profiles.get_operation(project_id, "accept-without-text") is None
+        assert len(scene_profiles.list_scenes(project_id)) == 2
+
         advanced = client.post(
             f"/api/projects/{project_id}/characters/{character_id}/revisions",
             headers={**headers, "Idempotency-Key": "character-revision-2"},

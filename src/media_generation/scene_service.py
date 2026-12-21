@@ -190,8 +190,12 @@ class SceneService:
         expected_current_character_revision_id: str | None = None,
         planning_operation_key: str | None = None,
         planning_proposal_index: int | None = None,
+        allow_new_scene: bool = True,
     ) -> SceneCreateResult:
-        """Create a Scene, optionally requiring a planning pin to remain current."""
+        """Create a Scene and its first revision.
+
+        Existing operation keys replay before the new-scene policy is checked.
+        """
         operation_key = _validate_operation_key(operation_key)
         activity, location, camera, lighting, mood = (
             _normalize_descriptor(value)
@@ -276,6 +280,7 @@ class SceneService:
             expected_current_character_revision_id=(
                 expected_current_character_revision_id
             ),
+            allow_new_scene=allow_new_scene,
         )
 
     def create_scene(

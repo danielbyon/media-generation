@@ -1544,6 +1544,10 @@ class SceneCreateResult:
     replayed: bool
 
 
+class SceneCreationNotAllowedError(RuntimeError):
+    """Raised when a transaction rejects a new Scene after receipt lookup."""
+
+
 class SQLiteStore:
     """Store generation records in a local SQLite database.
 
@@ -7974,8 +7978,12 @@ resource.reason AS resource_reason
         revision: SceneRevision,
         *,
         expected_current_character_revision_id: str | None = None,
+        allow_new_scene: bool = True,
     ) -> SceneCreateResult:
-        """Create a Project-owned Scene and its first revision atomically."""
+        """Create a Project-owned Scene and its first revision atomically.
+
+        Existing operation keys replay before ``allow_new_scene`` is checked.
+        """
         self._validate_scene_revision(scene, project_id, revision, first=True)
         if (
             expected_current_character_revision_id is not None
@@ -8003,6 +8011,10 @@ resource.reason AS resource_reason
                 revision.character_binding,
                 expected_current_revision_id=expected_current_character_revision_id,
             )
+            if not allow_new_scene:
+                raise SceneCreationNotAllowedError(
+                    "scene planning is not configured"
+                )
             connection.execute(
                 "INSERT INTO scenes (scene_id, project_id, created_at, current_revision_id) "
                 "VALUES (?, ?, ?, ?)",

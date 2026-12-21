@@ -86,7 +86,11 @@ from .adapters import GenerationAdapter
 from .admission import AdmissionProfile, WorkloadDemand
 from .scene_service import SceneService
 from .scenes import SceneConflictError, SceneNotFoundError
-from .store import InferenceExecutionClaim, SQLiteStore
+from .store import (
+    InferenceExecutionClaim,
+    SceneCreationNotAllowedError,
+    SQLiteStore,
+)
 from .web_auth import (
     AuthenticationRateLimited,
     AuthenticationRejected,
@@ -2660,6 +2664,7 @@ def create_app(
                 character_id=body.character_id,
                 character_revision_id=body.character_revision_id,
                 operation_key=operation_key,
+                allow_new_scene=inference_service.has_scene_planning_text_binding,
                 expected_current_character_revision_id=body.character_revision_id,
                 planning_operation_key=body.source_operation_key,
                 planning_proposal_index=body.proposal_index,
@@ -2669,6 +2674,8 @@ def create_app(
                     for name, value in field_values.items()
                 },
             )
+        except SceneCreationNotAllowedError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
         except (SceneConflictError, CharacterConflictError, IdempotencyConflictError) as error:
             return JSONResponse(
                 status_code=409,
