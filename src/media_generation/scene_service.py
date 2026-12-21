@@ -89,7 +89,7 @@ def _mutation_digest(
             expected_current_character_revision_id
         )
     if planning_operation_key is not None:
-        payload["planning_operation_key"] = _validate_operation_key(
+        payload["planning_operation_key"] = _validate_planning_operation_key(
             planning_operation_key
         )
         if (
@@ -119,6 +119,25 @@ def _validate_operation_key(operation_key: object) -> str:
         or any(ord(character) < 33 or ord(character) > 126 for character in operation_key)
     ):
         raise InputValidationError("operation_key must be 1-200 printable ASCII characters")
+    return operation_key
+
+
+def _validate_planning_operation_key(operation_key: object) -> str:
+    """Validate planning provenance keys under the planning request's limits."""
+    if not isinstance(operation_key, str) or not 1 <= len(operation_key) <= 200:
+        raise InputValidationError(
+            "planning operation key must be 1-200 characters and at most 255 UTF-8 bytes"
+        )
+    try:
+        byte_length = len(operation_key.encode("utf-8"))
+    except UnicodeEncodeError as error:
+        raise InputValidationError(
+            "planning operation key must be valid UTF-8"
+        ) from error
+    if byte_length > 255:
+        raise InputValidationError(
+            "planning operation key must be 1-200 characters and at most 255 UTF-8 bytes"
+        )
     return operation_key
 
 

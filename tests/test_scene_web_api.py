@@ -1512,8 +1512,12 @@ def test_refinement_output_cannot_change_fields_outside_submitted_allowlist(
         assert receipt.json()["operation"]["reason"] == "scene_planning_refinement_not_authorized"
 
 
+@pytest.mark.parametrize(
+    "source_key",
+    ["plan source", "plan-雪", "p" * 200, "é" * 127 + "a"],
+)
 def test_scene_planning_acceptance_replay_after_head_advance_and_no_dispatch(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, source_key,
 ) -> None:
     operations: dict[str, dict] = {}
     enqueue_calls: list[tuple[str, str]] = []
@@ -1527,7 +1531,6 @@ def test_scene_planning_acceptance_replay_after_head_advance_and_no_dispatch(
         character_id = created_character["character"]["character_id"]
         revision_id = created_character["revision"]["revision_id"]
         revision_digest = created_character["revision"]["snapshot_digest"]
-        source_key = "plan-source-1"
         operations[source_key] = {
             "job_id": "planning-job-source",
             "status": "succeeded",
@@ -1571,6 +1574,16 @@ def test_scene_planning_acceptance_replay_after_head_advance_and_no_dispatch(
         assert over_limit.status_code == 422
         assert scene_profiles.list_scenes(project_id) == ()
         assert scene_profiles.get_operation(project_id, "accept-1") is None
+        for invalid_source_key in ("p" * 201, "é" * 128):
+            invalid_source_key_header = f"reject-source-{len(invalid_source_key)}"
+            invalid_source_key_response = client.post(
+                endpoint,
+                headers={**headers, "Idempotency-Key": invalid_source_key_header},
+                json={**body, "source_operation_key": invalid_source_key},
+            )
+            assert invalid_source_key_response.status_code == 422
+            assert scene_profiles.get_operation(project_id, invalid_source_key_header) is None
+            assert scene_profiles.list_scenes(project_id) == ()
 
         create_scene = scene_profiles.create_scene_with_replay
         lose_acknowledgment = True
@@ -1653,7 +1666,6 @@ def test_scene_planning_acceptance_replay_after_head_advance_and_no_dispatch(
             json={**body, "proposal_index": 1},
         )
         assert changed_proposal_identity.status_code == 409
-
         stale_new = client.post(
             endpoint,
             headers={**headers, "Idempotency-Key": "accept-3"},
