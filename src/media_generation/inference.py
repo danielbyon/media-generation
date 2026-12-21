@@ -751,7 +751,7 @@ def validate_text_response(raw_json: str, original_text: str) -> ResponseResult:
 
 
 def validate_scene_planning_response(raw_json: str) -> ResponseResult:
-    """Validate one structured scene planning, clarification, or refinement result."""
+    """Validate a structured planning response and require UTF-8-encodable text."""
     if not isinstance(raw_json, str):
         raise TypeError("raw_json must be a string")
     try:
@@ -775,6 +775,13 @@ def validate_scene_planning_response(raw_json: str) -> ResponseResult:
             detail=schema_error.message,
             schema_failure_code=failure_code,
             schema_path_id=path_id,
+        )
+    try:
+        json.dumps(value, ensure_ascii=False).encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return ResponseResult(
+            ResponseCategory.SEMANTIC_REJECTION,
+            detail="response contains text that cannot be encoded as UTF-8",
         )
     semantic_error = _scene_planning_semantic_error(value)
     if semantic_error is not None:
