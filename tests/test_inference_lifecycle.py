@@ -17,6 +17,7 @@ from PIL import Image
 import pytest
 
 import media_generation.inference_service as inference_service_module
+import media_generation.llama_cpp as llama_cpp_module
 from media_generation.cli import main
 from media_generation.domain import GenerationRequest
 from media_generation.admission import (
@@ -29,6 +30,7 @@ from media_generation.admission import (
 from media_generation.admission_store import PendingAdmission
 from media_generation.inference import (
     CHARACTER_ANALYSIS_CONTRACT_ID,
+    SCENE_PLANNING_CONTRACT_ID,
     InferenceKind,
 )
 from media_generation.inference_service import InferenceService
@@ -40,6 +42,7 @@ from media_generation.llama_cpp import (
     private_workspace,
 )
 from media_generation.privacy import PrivacyComplianceResult, PrivacyComplianceStatus
+from media_generation.scene_planning import make_scene_planning_marker
 from media_generation.service import ExecutionClaimControl, GenerationService
 from media_generation.store import SQLiteStore, _public_inference_provenance
 from test_llama_cpp import _qualification
@@ -161,6 +164,11 @@ def _service(
     projector = root / "projector.gguf"
     model.write_bytes(b"synthetic model bytes")
     projector.write_bytes(b"synthetic projector bytes")
+    token_counter = None
+    if contract_id == SCENE_PLANNING_CONTRACT_ID:
+        token_counter = root / "token-counter"
+        token_counter.write_bytes(b"synthetic planning token counter")
+        token_counter.chmod(0o700)
     configuration = LlamaCppConfiguration(
         executable_path=executable,
         model_component=LlamaCppComponent(
@@ -173,7 +181,15 @@ def _service(
             path=projector,
             sha256=hashlib.sha256(projector.read_bytes()).hexdigest(),
         ),
-        max_tokens=64,
+        max_tokens=512 if contract_id == SCENE_PLANNING_CONTRACT_ID else 64,
+        **(
+            {
+                "context_tokens": 4096,
+                "token_counter_executable_path": token_counter,
+            }
+            if token_counter is not None
+            else {}
+        ),
         **(
             {
                 "context_tokens": 8192,
@@ -191,6 +207,12 @@ def _service(
     request = LlamaCppRequest(kind, prompt, image_path, contract_id=contract_id)
     with private_workspace(root) as workspace:
         prepared = prepare_invocation(configuration, request, workspace=workspace)
+        if contract_id == SCENE_PLANNING_CONTRACT_ID:
+            monkeypatch.setattr(
+                llama_cpp_module,
+                "LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256",
+                hashlib.sha256(executable.read_bytes()).hexdigest(),
+            )
         qualification = _qualification(
             configuration, prepared, contract_id=contract_id
         )
@@ -1473,8 +1495,125 @@ def test_preflight_failure_scope_controls_persistence_and_worker_status(
     else:
         assert provenance["status"] == "queued"
         assert provenance["admission"]["decision"] == "queued"
-    assert provenance["attempts"] == []
-    assert not counter_file.exists()
+        assert provenance["attempts"] == []
+        assert not counter_file.exists()
+
+
+def test_scene_planning_repair_context_configuration_failure_settles_without_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "scene-planning-repair-context-configuration"
+    root.mkdir()
+    token_count_calls: list[None] = []
+
+    def count_tokens(*_args: object, **_kwargs: object) -> list[int]:
+        token_count_calls.append(None)
+        return [8]
+
+    monkeypatch.setattr(
+        inference_service_module, "count_scene_planning_token_batch", count_tokens
+    )
+    service, request, counter_file = _service(
+        root,
+        monkeypatch,
+        InferenceKind.TEXT,
+        "A deterministic synthetic planning request.",
+        [
+            {
+                "status": "proposals",
+                "message": "One synthetic proposal.",
+                "proposals": [],
+            }
+        ],
+        contract_id=SCENE_PLANNING_CONTRACT_ID,
+    )
+    planning_qualification = service.runtime_qualifications[InferenceKind.TEXT]
+    monkeypatch.setattr(
+        service,
+        "_runtime_qualification_for",
+        lambda *_args, **_kwargs: planning_qualification,
+    )
+    queued = service.enqueue(
+        "scene-planning-repair-context-configuration",
+        request,
+        deadline_seconds=45,
+        scene_planning_marker=make_scene_planning_marker(
+            project_id="synthetic-project",
+            character_id="synthetic-character",
+            character_revision_id="synthetic-character-revision",
+            character_revision_digest="a" * 64,
+            mode="director",
+            idempotency_key="scene-planning-repair-context-configuration",
+            intent_sha256="b" * 64,
+        ),
+    )
+    assert queued["status"] == "queued", queued
+    job_id = str(queued["job_id"])
+
+    original_repair_context = service._store.get_inference_repair_context
+    repair_context_reads = 0
+
+    def defer_repair_context(request_job_id: str):
+        nonlocal repair_context_reads
+        repair_context_reads += 1
+        context = original_repair_context(request_job_id)
+        return None if context is not None else context
+
+    with monkeypatch.context() as stop_before_repair:
+        stop_before_repair.setattr(
+            service._store,
+            "get_inference_repair_context",
+            defer_repair_context,
+        )
+        service.work(job_id=job_id)
+
+    assert repair_context_reads == 2
+    first_attempt_provenance = service.provenance(job_id)
+    assert first_attempt_provenance["execution"]["status"] == "queued"
+    assert len(first_attempt_provenance["attempts"]) == 1
+    assert first_attempt_provenance["attempts"][0]["result"]["validation"][
+        "category"
+    ] == "schema_rejection"
+    repair_context = service._store.get_inference_repair_context(job_id)
+    assert repair_context is not None
+    assert repair_context.category == "schema_rejection"
+    assert counter_file.read_text(encoding="utf-8") == "1"
+
+    token_count_calls_before_restart = len(token_count_calls)
+    changed_configuration = replace(
+        service.configuration,
+        context_tokens=8192,
+        image_min_tokens=1024,
+        image_max_tokens=4096,
+        coordinate_convention="processed-image-pixels",
+    )
+    worker = InferenceService(
+        database_path=service.database_path,
+        output_directory=service.output_directory,
+        configuration=changed_configuration,
+        runtime_qualification=service.runtime_qualifications,
+        candidate_declaration_path=service.candidate_declaration_path,
+        admission_profile=service.admission_profile,
+        workload_demand=service.workload_demands,
+    )
+    repair_result = worker.work(job_id=job_id)
+
+    assert repair_result["status"] == "complete"
+    assert repair_result["jobs"] == [
+        {
+            "job_id": job_id,
+            "status": "failed",
+            "reason": "scene_planning_repair_context_configuration_invalid",
+            "failure_scope": "request",
+        }
+    ]
+    assert len(token_count_calls) == token_count_calls_before_restart
+    assert counter_file.read_text(encoding="utf-8") == "1"
+    failed_provenance = worker.provenance(job_id)
+    assert failed_provenance["status"] == "failed"
+    assert len(failed_provenance["attempts"]) == 1
+    assert failed_provenance["admission"]["decision"] == "released"
 
 
 def test_expired_queued_inference_releases_admission_without_attempt(

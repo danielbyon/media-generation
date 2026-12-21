@@ -3376,7 +3376,7 @@ END"""
     def fail_queued_inference_request(
         self, job_id: str, timestamp: str, reason_code: str
     ) -> bool:
-        """Settle a known request-local rejection before any attempt is claimed."""
+        """Settle a request-local failure without claiming its attempt."""
         request_local_reasons = {
             "request_deadline_expired",
             "request_image_changed",
@@ -3386,6 +3386,7 @@ END"""
             "character_analysis_configuration_changed",
             "scene_planning_context_exceeded",
             "scene_planning_context_configuration_invalid",
+            "scene_planning_repair_context_configuration_invalid",
             "scene_planning_token_counter_failed",
             "scene_planning_repair_context_exceeded",
             "scene_planning_repair_token_counter_failed",

@@ -3207,6 +3207,7 @@ class InferenceService:
                             "scene_planning_context_exceeded",
                             "scene_planning_token_counter_failed",
                             "scene_planning_context_configuration_invalid",
+                            "scene_planning_repair_context_configuration_invalid",
                             "scene_planning_repair_context_exceeded",
                             "scene_planning_repair_token_counter_failed",
                         }
@@ -3463,8 +3464,13 @@ class InferenceService:
             request.contract_id == SCENE_PLANNING_CONTRACT_ID
             and configuration.context_tokens > MAX_CONTEXT_TOKENS
         ):
+            reason = (
+                "scene_planning_repair_context_configuration_invalid"
+                if repair is not None
+                else "scene_planning_context_configuration_invalid"
+            )
             raise _PreflightBlocked(
-                "scene_planning_context_configuration_invalid", scope="request"
+                reason, scope="request"
             )
         if document.get("response_contract") != response_contract(
             kind, request.contract_id
