@@ -1337,7 +1337,9 @@ test("installed wheel restores the draft after a definite planning-history rejec
   await planner.getByRole("textbox", { name: "Camera" }).fill(savedCamera);
   await planner.getByLabel("Your next instruction or answer").fill("Change the lighting.");
   await planner.getByRole("button", { name: "Send creator turn" }).click();
-  await expect(planner.getByRole("alert")).toContainText("rejected before enqueue");
+  await expect(planner.getByRole("alert")).toContainText(
+    "Planning history was rejected before it was queued. Your draft and edits are ready for correction.",
+  );
   await expect(planner.getByLabel("Your next instruction or answer")).toHaveValue(
     "Change the lighting.",
   );
