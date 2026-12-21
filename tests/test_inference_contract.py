@@ -104,6 +104,59 @@ def test_scene_planning_accepts_clarifications_and_complete_proposals() -> None:
     assert result.schema_path_id is None
 
 
+def test_scene_planning_rejects_proposal_with_no_scene_fields() -> None:
+    response = {
+        "status": "proposals",
+        "message": "Here is a direction.",
+        "proposals": [
+            {
+                "title": "A quiet arrival",
+                "summary": "The character reaches a sheltered harbor.",
+                "theme": "quiet resolve",
+                "fields": {
+                    "activity": None,
+                    "location": None,
+                    "camera": None,
+                    "lighting": None,
+                    "mood": None,
+                },
+            }
+        ],
+    }
+
+    result = validate_scene_planning_response(_encode(response))
+
+    assert result.category is ResponseCategory.SEMANTIC_REJECTION
+    assert result.detail == "proposal must contain at least one scene field"
+    assert result.repair_eligible
+
+
+def test_scene_planning_accepts_proposal_with_nullable_scene_fields() -> None:
+    response = {
+        "status": "proposals",
+        "message": "Here is a direction.",
+        "proposals": [
+            {
+                "title": "A quiet arrival",
+                "summary": "The character reaches a sheltered harbor.",
+                "theme": None,
+                "fields": {
+                    "activity": "watching the tide",
+                    "location": None,
+                    "camera": None,
+                    "lighting": None,
+                    "mood": None,
+                },
+            }
+        ],
+    }
+
+    result = validate_scene_planning_response(_encode(response))
+
+    assert result.category is ResponseCategory.VALID_OUTPUT
+    assert result.value == response
+
+
 def test_scene_planning_schema_failure_uses_fixed_diagnostic_ids() -> None:
     fields = {
         "activity": "watching the tide",

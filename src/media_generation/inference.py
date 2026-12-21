@@ -863,6 +863,11 @@ def _normalize_contract_id(
 
 
 def _scene_planning_semantic_error(value: object) -> str | None:
+    """Return a fixed error when a planning response lacks semantic content.
+
+    A complete proposal must describe at least one scene field. Other fields
+    may be null.
+    """
     if not isinstance(value, dict):
         return "response must be an object"
     status = value.get("status")
@@ -908,6 +913,11 @@ def _scene_planning_semantic_error(value: object) -> str | None:
                     not isinstance(item, str) or not item.strip() or "\x00" in item
                 ):
                     return f"proposal field {name} must be nonempty text or null"
+            if all(
+                fields[name] is None
+                for name in ("activity", "location", "camera", "lighting", "mood")
+            ):
+                return "proposal must contain at least one scene field"
         return None
     if status == "refinement":
         changes = value.get("changes")
