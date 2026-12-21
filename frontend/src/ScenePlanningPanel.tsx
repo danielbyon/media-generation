@@ -53,8 +53,11 @@ type PlanningOperation = {
   status?: string;
   response?: unknown;
   retry_eligible?: boolean;
+  /** Stored cancellation state; a request remains pending until the store acknowledges it. */
+  cancellation_state?: unknown;
   [key: string]: unknown;
 };
+type CancellationState = "requested" | "acknowledged" | "too_late";
 type PlanningState = {
   mode: "assisted" | "director";
   characterId: string;
@@ -151,6 +154,49 @@ const terminalStatuses = new Set([
   "cancelled",
   "blocked",
 ]);
+const cancellationStates = new Set<CancellationState>([
+  "requested",
+  "acknowledged",
+  "too_late",
+]);
+
+function hasCancellationState(operation: PlanningOperation | null): boolean {
+  return operation !== null && Object.hasOwn(operation, "cancellation_state");
+}
+
+/** An older canceled state stays pending until the server confirms it. */
+function isLegacyCanceledOperation(operation: PlanningOperation | null): boolean {
+  return operation !== null &&
+    !hasCancellationState(operation) &&
+    (operation.status === "canceled" || operation.status === "cancelled");
+}
+
+function needsReadOnlyCancellationReconciliation(operation: PlanningOperation | null): boolean {
+  return hasCancellationState(operation) || isLegacyCanceledOperation(operation);
+}
+
+function canRequestPlanningCancellation(operation: PlanningOperation | null): boolean {
+  if (!operation) return true;
+  if (isLegacyCanceledOperation(operation)) return false;
+  if (!hasCancellationState(operation)) return true;
+  return operation.cancellation_state === "too_late";
+}
+
+function isCancellationState(value: unknown): value is CancellationState {
+  return typeof value === "string" && cancellationStates.has(value as CancellationState);
+}
+
+/** A saved cancellation settles only after a terminal operation and durable cancellation state. */
+function isPlanningOperationTerminal(operation: PlanningOperation | null): boolean {
+  if (
+    !operation ||
+    typeof operation.status !== "string" ||
+    !terminalStatuses.has(operation.status)
+  ) return false;
+  if (!hasCancellationState(operation)) return true;
+  return isCancellationState(operation.cancellation_state) &&
+    operation.cancellation_state !== "requested";
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -182,6 +228,16 @@ function readState(projectId: string): PlanningState {
         },
       }
       : value.submitted;
+    const operation: PlanningOperation | null = value.operation === undefined
+      ? null
+      : isPlanningOperation(value.operation)
+        ? value.operation
+        : isRecord(value.operation) && Object.hasOwn(value.operation, "cancellation_state")
+          ? { cancellation_state: value.operation.cancellation_state }
+          : null;
+    const hasCancellationRecord =
+      isPlanningOperation(operation) && hasCancellationState(operation);
+    const legacyCanceledOperation = isLegacyCanceledOperation(operation);
     const candidate = {
       ...EMPTY,
       ...value,
@@ -193,13 +249,18 @@ function readState(projectId: string): PlanningState {
         ? value.refinementFields
         : [...FIELD_KEYS],
       submitted,
-      submittedResolved: typeof value.submittedResolved === "boolean"
-        ? value.submittedResolved
-        : Boolean(value.response) || (
-          isRecord(value.operation) &&
-          typeof value.operation.status === "string" &&
-          terminalStatuses.has(value.operation.status)
-        ),
+      operation,
+      response: legacyCanceledOperation ||
+        (hasCancellationRecord && !isPlanningOperationTerminal(operation))
+        ? null
+        : value.response,
+      submittedResolved: hasCancellationRecord
+        ? isPlanningOperationTerminal(operation)
+        : legacyCanceledOperation
+          ? false
+        : typeof value.submittedResolved === "boolean"
+          ? value.submittedResolved
+          : Boolean(value.response) || isPlanningOperationTerminal(operation),
       proposalRevisionId: typeof value.proposalRevisionId === "string"
         ? value.proposalRevisionId
         : Array.isArray(value.proposals) && value.proposals.length > 0
@@ -509,12 +570,25 @@ function isPlanningOperationNotFound(cause: unknown): cause is ApiError {
 function planningOperationFrom(value: unknown): PlanningOperation | null {
   if (!isRecord(value)) return null;
   const candidate = Object.hasOwn(value, "operation") ? value.operation : value;
-  return isPlanningOperation(candidate) && typeof candidate.status === "string"
+  return isPlanningOperation(candidate) &&
+    typeof candidate.status === "string" &&
+    (!hasCancellationState(candidate) || isCancellationState(candidate.cancellation_state))
     ? candidate
     : null;
 }
 
 function planningOperationMessage(operation: PlanningOperation): string | null {
+  if (isLegacyCanceledOperation(operation)) {
+    return "Cancellation outcome could not be confirmed. Use Reconcile planning before continuing.";
+  }
+  if (hasCancellationState(operation)) {
+    if (!isCancellationState(operation.cancellation_state)) {
+      return "Cancellation status could not be confirmed. Use Reconcile planning before continuing.";
+    }
+    if (operation.cancellation_state === "requested") {
+      return "Cancellation is still being processed.";
+    }
+  }
   const status = operation.status;
   if (typeof status !== "string") return null;
   if (!terminalStatuses.has(status)) return `Planning operation: ${status}`;
@@ -638,8 +712,13 @@ export function ScenePlanningPanel({
   const planningPending = Boolean(
     state.submitted &&
     !state.submittedResolved &&
-    !state.response &&
-    (!state.operation?.status || !terminalStatuses.has(state.operation.status)),
+    (
+      isLegacyCanceledOperation(state.operation) ||
+      (hasCancellationState(state.operation) &&
+        !isPlanningOperationTerminal(state.operation)) ||
+      (!state.response &&
+        (!state.operation?.status || !terminalStatuses.has(state.operation.status)))
+    ),
   );
   const acceptancePending = Boolean(state.pendingAcceptance);
 
@@ -655,13 +734,20 @@ export function ScenePlanningPanel({
     if (activeProject.current !== projectId) return;
     const current = stateRef.current;
     // Mount recovery can deserialize the same saved submission more than once.
-    if (current.submitted?.key !== exact.key) return;
-    const response = parsePlanningResponse(operation.response);
-    const terminal = typeof operation.status === "string" &&
-      terminalStatuses.has(operation.status);
+    if (
+      current.submitted?.key !== exact.key ||
+      current.submitted.characterId !== exact.characterId ||
+      current.characterId !== exact.characterId
+    ) return;
+    const terminal = isPlanningOperationTerminal(operation);
+    const cancellationPending = hasCancellationState(operation) && !terminal;
+    const response = cancellationPending
+      ? null
+      : parsePlanningResponse(operation.response);
     const next: PlanningState = {
       ...current,
       operation,
+      response: cancellationPending ? null : current.response,
       submittedResolved: response !== null || terminal,
     };
     if (response) {
@@ -1163,11 +1249,74 @@ export function ScenePlanningPanel({
     if (!operationToken) return;
     try {
       const result = await call(`${operationPath(exact)}/cancel`, csrfToken, "POST");
-      const operation = result?.operation ?? result;
-      if (isRecord(operation)) applyOperation(exact, operation as PlanningOperation);
+      const operation = planningOperationFrom(result);
+      if (!operation || !hasCancellationState(operation)) {
+        const current = stateRef.current;
+        if (activeProject.current === projectId) {
+          if (
+            current.submitted?.key === exact.key &&
+            current.submitted.characterId === exact.characterId &&
+            current.characterId === exact.characterId &&
+            inFlight.current === operationToken
+          ) {
+            setError(
+              "Cancellation outcome could not be confirmed. Use Reconcile planning before continuing.",
+            );
+          }
+        }
+        return;
+      }
+      applyOperation(exact, operation);
     } catch (cause) {
-      if (activeProject.current === projectId) {
+      const current = stateRef.current;
+      if (
+        activeProject.current === projectId &&
+        current.submitted?.key === exact.key &&
+        current.submitted.characterId === exact.characterId &&
+        current.characterId === exact.characterId &&
+        inFlight.current === operationToken
+      ) {
         setError(cause instanceof Error ? cause.message : "Planning cancellation failed.");
+      }
+    } finally {
+      finishOperation(operationToken);
+    }
+  }
+
+  async function reconcileCancellation(exact: SubmittedTurn | null = stateRef.current.submitted) {
+    if (!exact) return;
+    const operationToken = beginOperation();
+    if (!operationToken) return;
+    try {
+      const result = await call(operationPath(exact), csrfToken);
+      const operation = planningOperationFrom(result);
+      const current = stateRef.current;
+      if (
+        activeProject.current !== projectId ||
+        current.submitted?.key !== exact.key ||
+        current.submitted.characterId !== exact.characterId ||
+        current.characterId !== exact.characterId ||
+        inFlight.current !== operationToken
+      ) return;
+      if (!operation || !hasCancellationState(operation)) {
+        setError(
+          "Cancellation outcome could not be confirmed. Use Reconcile planning before continuing.",
+        );
+        return;
+      }
+      applyOperation(exact, operation);
+    } catch {
+      const current = stateRef.current;
+      if (
+        activeProject.current === projectId &&
+        current.submitted?.key === exact.key &&
+        current.submitted.characterId === exact.characterId &&
+        current.characterId === exact.characterId &&
+        inFlight.current === operationToken
+      ) {
+        setError(
+          "Cancellation outcome could not be confirmed. Use Reconcile planning before continuing.",
+        );
       }
     } finally {
       finishOperation(operationToken);
@@ -1184,8 +1333,12 @@ export function ScenePlanningPanel({
     const recoveryKey = `${projectId}:plan:${state.submitted.key}`;
     if (lastPlanRecovery.current === recoveryKey) return;
     lastPlanRecovery.current = recoveryKey;
-    void submit(state.submitted);
-    // A recovered request always reuses its saved operation key and body.
+    if (needsReadOnlyCancellationReconciliation(state.operation)) {
+      void reconcileCancellation(state.submitted);
+    } else {
+      void submit(state.submitted);
+    }
+    // A cancellation is reconciled read-only; other requests retain their normal recovery.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, stateProjectId, state.submitted?.key]);
 
@@ -1412,8 +1565,16 @@ export function ScenePlanningPanel({
       >
         {busy ? "Working…" : state.turns.length ? "Send creator turn" : "Start planning"}
       </button>
-      {state.submitted && !state.submittedResolved && !state.response && (
-        <button type="button" className="secondary-button" onClick={() => void submit()} disabled={busy}>
+      {state.submitted && !state.submittedResolved &&
+        (!state.response || needsReadOnlyCancellationReconciliation(state.operation)) && (
+        <button
+          type="button"
+          className="secondary-button"
+          onClick={() => void (needsReadOnlyCancellationReconciliation(state.operation)
+            ? reconcileCancellation()
+            : submit())}
+          disabled={busy}
+        >
           Reconcile planning
         </button>
       )}
@@ -1422,7 +1583,7 @@ export function ScenePlanningPanel({
           Retry planning
         </button>
       )}
-      {state.submitted && planningPending && (
+      {state.submitted && planningPending && canRequestPlanningCancellation(state.operation) && (
         <button
           type="button"
           className="secondary-button"

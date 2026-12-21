@@ -7149,7 +7149,12 @@ resource.reason AS resource_reason
                 """SELECT requests.job_id, requests.request_digest,
                           requests.idempotency_key, requests.request_json,
                           jobs.status, jobs.max_attempts, jobs.retry_eligible,
-                          admission.decision AS admission_decision
+                          admission.decision AS admission_decision,
+                          (SELECT cancellations.state
+                           FROM execution_cancellations AS cancellations
+                           WHERE cancellations.job_id = jobs.job_id
+                           ORDER BY cancellations.claim_epoch DESC
+                           LIMIT 1) AS cancellation_state
                    FROM inference_requests AS requests
                    JOIN execution_jobs AS jobs ON jobs.job_id = requests.job_id
                    LEFT JOIN execution_admissions AS admission
@@ -7214,7 +7219,7 @@ resource.reason AS resource_reason
                 raise BackendEvidenceError(
                     "stored scene planning CharacterRevision association is invalid"
                 )
-            return {
+            operation = {
                 "job_id": str(row["job_id"]),
                 "status": (
                     "blocked"
@@ -7227,6 +7232,14 @@ resource.reason AS resource_reason
                 "request_digest": str(row["request_digest"]),
                 "marker": marker,
             }
+            cancellation_state = row["cancellation_state"]
+            if cancellation_state is not None:
+                if cancellation_state not in {"requested", "acknowledged", "too_late"}:
+                    raise BackendEvidenceError(
+                        "stored scene planning cancellation state is malformed"
+                    )
+                operation["cancellation_state"] = str(cancellation_state)
+            return operation
 
     def list_character_analysis_requests(
         self, start_key_sha256: str

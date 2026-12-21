@@ -2536,8 +2536,24 @@ def create_app(
             raise HTTPException(status_code=404, detail="scene planning operation not found")
         assert inference_service is not None
         operation, marker = loaded
-        outcome = inference_service.cancel(str(operation["job_id"]))
-        return {"operation": scene_planning_operation_for_client(outcome, marker)}
+        inference_service.cancel(str(operation["job_id"]))
+        persisted = load_scene_planning_operation(
+            project_id, character_id, operation_key
+        )
+        if persisted is None:
+            raise HTTPException(
+                status_code=404, detail="scene planning operation not found"
+            )
+        persisted_operation, persisted_marker = persisted
+        if persisted_operation.get("job_id") != operation.get("job_id"):
+            raise HTTPException(
+                status_code=409, detail="scene planning operation identity changed"
+            )
+        return {
+            "operation": scene_planning_operation_for_client(
+                persisted_operation, persisted_marker
+            )
+        }
 
     @app.post("/api/projects/{project_id}/scene-planning/accept", status_code=201)
     def accept_scene_planning(

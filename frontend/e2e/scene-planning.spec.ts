@@ -1631,8 +1631,9 @@ test("stale proposals keep creator edits and require an explicit replan", async 
       await route.fulfill({
         json: {
           operation: {
-            job_id: "stale-planning-cancel",
+            job_id: `stale-planning-${planningRequests.length}`,
             status: "canceled",
+            cancellation_state: "acknowledged",
             response: null,
           },
         },
@@ -2029,6 +2030,422 @@ test("stale proposals keep creator edits and require an explicit replan", async 
   await expect(planner.getByRole("button", { name: "Scene accepted" })).toBeVisible();
   expect(acceptanceCount).toBe(postsBeforeOverlength + 1);
   expect(acceptedBodies[3]?.activity === boundaryActivity).toBe(true);
+});
+
+test("reconciles planning cancellation without replaying a submitted turn", async ({
+  page,
+  baseURL,
+}) => {
+  const origin = new URL(baseURL!).origin;
+  await page.route("**/*", async (route) => {
+    if (new URL(route.request().url()).origin !== origin) {
+      await route.abort("blockedbyclient");
+      return;
+    }
+    await route.continue();
+  });
+
+  const planningRequests: PlanningRequest[] = [];
+  const canceledKeys: string[] = [];
+  const operationReadKeys: string[] = [];
+  const operationReadPaths: string[] = [];
+  const generationRequests: string[] = [];
+  let projectId = "";
+  let operationReads = 0;
+  let legacyReadMode: "acknowledged" | "requested" | "malformed" | "unavailable" | "stale" = "acknowledged";
+  let releaseLegacyRead!: () => void;
+  let markLegacyReadStarted!: () => void;
+  let markLegacyReadFinished!: () => void;
+  const legacyReadGate = new Promise<void>((resolve) => {
+    releaseLegacyRead = resolve;
+  });
+  const legacyReadReady = new Promise<void>((resolve) => {
+    markLegacyReadStarted = resolve;
+  });
+  const legacyReadFinished = new Promise<void>((resolve) => {
+    markLegacyReadFinished = resolve;
+  });
+  let releaseHeldRead!: () => void;
+  let finishHeldRead!: () => void;
+  let heldReadStarted!: () => void;
+  const heldReadGate = new Promise<void>((resolve) => {
+    releaseHeldRead = resolve;
+  });
+  const heldReadReady = new Promise<void>((resolve) => {
+    heldReadStarted = resolve;
+  });
+  const heldReadFinished = new Promise<void>((resolve) => {
+    finishHeldRead = resolve;
+  });
+
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "POST" && /\/scenes\/[^/]+\/generations$/.test(path)) {
+      generationRequests.push(path);
+    }
+  });
+  await page.goto("/");
+  await page.getByLabel("Owner password").fill(process.env.E2E_OWNER_PASSWORD!);
+  await page.getByRole("button", { name: "Sign in" }).click();
+
+  const projectName = `Cancellation ${randomUUID()}`;
+  await page.getByLabel("Project name").fill(projectName);
+  await page.getByRole("button", { name: "Create Project" }).click();
+  await expect(page.getByRole("heading", { name: projectName })).toBeVisible();
+
+  const characterName = `Cancellation fox ${randomUUID().slice(0, 8)}`;
+  await page.getByLabel("Character name").fill(characterName);
+  await page.getByRole("button", { name: "Add attribute" }).click();
+  await page.getByLabel("Attribute key 1").fill("Species");
+  await page.getByLabel("Attribute value 1").fill("Fox");
+  await page.getByLabel("Choose image").setInputFiles({
+    name: "cancellation-reference.png",
+    mimeType: "image/png",
+    buffer: readFileSync(join(process.env.E2E_DATA_ROOT!, "reference.png")),
+  });
+  await page.getByRole("button", { name: "Upload reference" }).click();
+  await expect(page.getByRole("status")).toContainText("Imported cancellation-reference.png.");
+  await page.locator('input[aria-label^="Use reference "]').first().check();
+  await page.getByRole("button", { name: "Create character" }).click();
+  await expect(page.getByRole("region", { name: characterName })).toBeVisible();
+
+  const otherProjectName = `Cancellation other ${randomUUID()}`;
+  await page.getByLabel("Project name").fill(otherProjectName);
+  const otherProjectResponse = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return response.request().method() === "POST" && url.pathname === "/api/projects";
+  });
+  await page.getByRole("button", { name: "Create Project" }).click();
+  await otherProjectResponse;
+  await page.locator(".project-choice").filter({ hasText: projectName }).click();
+
+  await page.route("**/api/projects/*/characters/*/scene-planning", async (route) => {
+    if (route.request().method() !== "POST") {
+      await route.continue();
+      return;
+    }
+    projectId = new URL(route.request().url()).pathname.split("/")[3];
+    planningRequests.push({
+      key: route.request().headers()["idempotency-key"] ?? "",
+      body: route.request().postDataJSON() as Record<string, unknown>,
+    });
+    const index = planningRequests.length;
+    await route.fulfill({
+      status: 202,
+      json: {
+        accepted: true,
+        operation: {
+          job_id: `cancellation-job-${index}`,
+          status: index === 1 ? "queued" : "running",
+          response: null,
+        },
+      },
+    });
+  });
+  await page.route(
+    "**/api/projects/*/characters/*/scene-planning/operations/**",
+    async (route) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      const segments = path.split("/");
+      const operationKey = path.endsWith("/cancel")
+        ? segments.at(-2) ?? ""
+        : segments.at(-1) ?? "";
+      if (request.method() === "POST" && path.endsWith("/cancel")) {
+        canceledKeys.push(operationKey);
+        const operationIndex = planningRequests.findIndex((item) => item.key === operationKey) + 1;
+        const cancellationCount = canceledKeys.filter((key) => key === operationKey).length;
+        await route.fulfill({
+          json: {
+            operation: {
+              job_id: `cancellation-job-${operationIndex}`,
+              status: "canceled",
+              cancellation_state:
+                operationIndex === 1 || cancellationCount > 1 ? "acknowledged" : "requested",
+              response: null,
+            },
+          },
+        });
+        return;
+      }
+      if (request.method() === "GET") {
+        operationReads += 1;
+        operationReadKeys.push(operationKey);
+        operationReadPaths.push(path);
+        if (operationReads === 1) {
+          await route.fulfill({
+            json: {
+              operation: {
+                job_id: "cancellation-job-2",
+                status: "canceled",
+                cancellation_state: "unrecognized",
+                response: null,
+              },
+            },
+          });
+          return;
+        }
+        if (operationReads === 2) {
+          heldReadStarted();
+          await heldReadGate;
+          await route.fulfill({
+            json: {
+              operation: {
+                job_id: "cancellation-job-2",
+                status: "canceled",
+                cancellation_state: "acknowledged",
+                response: null,
+              },
+            },
+          });
+          finishHeldRead();
+          return;
+        }
+        if (operationReads === 3) {
+          await route.fulfill({
+            json: {
+              operation: {
+                job_id: "cancellation-job-2",
+                status: "queued",
+                cancellation_state: "too_late",
+                response: null,
+              },
+            },
+          });
+          return;
+        }
+        if (legacyReadMode === "unavailable") {
+          await route.fulfill({ status: 503, json: { detail: "Operation unavailable." } });
+          return;
+        }
+        if (legacyReadMode === "stale") {
+          markLegacyReadStarted();
+          await legacyReadGate;
+          await route.fulfill({
+            json: {
+              operation: {
+                job_id: "cancellation-job-2",
+                status: "canceled",
+                cancellation_state: "acknowledged",
+                response: null,
+              },
+            },
+          });
+          markLegacyReadFinished();
+          return;
+        }
+        const legacyOperation = legacyReadMode === "requested"
+          ? { status: "running", cancellation_state: "requested" }
+          : legacyReadMode === "malformed"
+            ? { status: "canceled", cancellation_state: "unrecognized" }
+            : { status: "canceled", cancellation_state: "acknowledged" };
+        await route.fulfill({
+          json: {
+            operation: {
+              job_id: "cancellation-job-2",
+              ...legacyOperation,
+              response: null,
+            },
+          },
+        });
+        return;
+      }
+      await route.continue();
+    },
+  );
+
+  const planner = page.getByRole("region", { name: "Plan a scene" });
+  const planningCharacter = planner.getByLabel("Planning character");
+  await expect(planningCharacter.locator("option")).toHaveCount(2);
+  await planningCharacter.selectOption({ label: characterName });
+  const planningRevision = planner.getByLabel("Character revision");
+  await expect(planningRevision.locator("option")).toHaveCount(2);
+  await planningRevision.selectOption({ index: 1 });
+  await planner.getByLabel("Planning mode").selectOption("director");
+  await planner.getByLabel("Creative brief").fill("Plan a quiet synthetic forest scene.");
+  await planner.getByRole("button", { name: "Start planning" }).click();
+  await expect(planner.getByRole("button", { name: "Cancel planning" })).toBeEnabled();
+  await planner.getByRole("button", { name: "Cancel planning" }).click();
+  await expect(planner.getByRole("status")).toContainText("Planning was canceled.");
+  await expect(planner.getByRole("button", { name: "Reconcile planning" })).toHaveCount(0);
+
+  await planner.getByRole("button", { name: "Start planning" }).click();
+  await expect(planner.getByRole("button", { name: "Cancel planning" })).toBeEnabled();
+  await planner.getByRole("button", { name: "Cancel planning" }).click();
+  await expect(planner.getByRole("status")).toContainText("Cancellation is still being processed.");
+  await expect(planner.getByRole("button", { name: "Cancel planning" })).toHaveCount(0);
+  await expect(planner.getByRole("button", { name: "Reconcile planning" })).toBeVisible();
+  expect(planningRequests).toHaveLength(2);
+  const canceledOperationKey = planningRequests[1].key;
+  expect(canceledOperationKey).toBeTruthy();
+  expect(canceledKeys).toEqual([
+    planningRequests[0].key,
+    canceledOperationKey,
+  ]);
+
+  await page.reload();
+  const restoredPlanner = page.getByRole("region", { name: "Plan a scene" });
+  await expect(restoredPlanner.getByRole("button", { name: "Reconcile planning" })).toBeVisible();
+  await expect(restoredPlanner.getByRole("button", { name: "Cancel planning" })).toHaveCount(0);
+  await expect(restoredPlanner.getByRole("alert")).toContainText(
+    "Cancellation outcome could not be confirmed. Use Reconcile planning before continuing.",
+  );
+  expect(planningRequests).toHaveLength(2);
+  expect(canceledKeys).toHaveLength(2);
+
+  await restoredPlanner.getByRole("button", { name: "Reconcile planning" }).click();
+  await heldReadReady;
+  await page.locator(".project-choice").filter({ hasText: otherProjectName }).click();
+  await expect(page.getByRole("heading", { name: otherProjectName })).toBeVisible();
+  releaseHeldRead();
+  await heldReadFinished;
+  expect(planningRequests).toHaveLength(2);
+  expect(canceledKeys).toHaveLength(2);
+
+  await page.locator(".project-choice").filter({ hasText: projectName }).click();
+  const returnedPlanner = page.getByRole("region", { name: "Plan a scene" });
+  await expect(returnedPlanner.getByRole("status")).toContainText("Planning operation: queued");
+  await expect(returnedPlanner.getByRole("button", { name: "Cancel planning" })).toBeEnabled();
+  await returnedPlanner.getByRole("button", { name: "Cancel planning" }).click();
+  await expect(returnedPlanner.getByRole("status")).toContainText("Planning was canceled.");
+  await expect(returnedPlanner.getByRole("button", { name: "Reconcile planning" })).toHaveCount(0);
+  expect(canceledKeys).toEqual([
+    planningRequests[0].key,
+    canceledOperationKey,
+    canceledOperationKey,
+  ]);
+  expect(operationReadKeys).toEqual([
+    canceledOperationKey,
+    canceledOperationKey,
+    canceledOperationKey,
+  ]);
+  expect(planningRequests.map((request) => request.key)).toEqual([
+    planningRequests[0].key,
+    canceledOperationKey,
+  ]);
+  expect(generationRequests).toEqual([]);
+  const restoredState = await page.evaluate((selectedProjectId) => {
+    const saved = sessionStorage.getItem(`scene-planning:v1:${selectedProjectId}`);
+    if (!saved) return null;
+    const state = JSON.parse(saved);
+    return { key: state.submitted?.key, resolved: state.submittedResolved };
+  }, projectId);
+  expect(restoredState).toEqual({ key: canceledOperationKey, resolved: true });
+
+  const seedLegacyCanceledSnapshot = () => page.evaluate((selectedProjectId) => {
+    const storageKey = `scene-planning:v1:${selectedProjectId}`;
+    const saved = sessionStorage.getItem(storageKey);
+    if (!saved) throw new Error("Scene planning state was not persisted.");
+    const state = JSON.parse(saved);
+    if (!state.submitted?.key || !state.submitted.characterId || !state.operation) {
+      throw new Error("The synthetic cancellation snapshot is incomplete.");
+    }
+    const operation = { ...state.operation };
+    delete operation.cancellation_state;
+    operation.status = "canceled";
+    operation.response = null;
+    state.operation = operation;
+    state.response = null;
+    state.submittedResolved = true;
+    sessionStorage.setItem(storageKey, JSON.stringify(state));
+    return { key: state.submitted.key, characterId: state.submitted.characterId };
+  }, projectId);
+  const readLegacyRecoveryState = () => page.evaluate((selectedProjectId) => {
+    const saved = sessionStorage.getItem(`scene-planning:v1:${selectedProjectId}`);
+    if (!saved) return null;
+    const state = JSON.parse(saved);
+    return {
+      key: state.submitted?.key ?? null,
+      resolved: state.submittedResolved,
+      status: state.operation?.status ?? null,
+      cancellationState: Object.hasOwn(state.operation ?? {}, "cancellation_state")
+        ? state.operation.cancellation_state
+        : null,
+    };
+  }, projectId);
+
+  legacyReadMode = "acknowledged";
+  const legacySnapshot = await seedLegacyCanceledSnapshot();
+  expect(legacySnapshot.key).toBe(canceledOperationKey);
+  await page.reload();
+  await expect.poll(() => operationReads).toBe(4);
+  await expect(page.getByRole("status")).toContainText("Planning was canceled.");
+  expect(await readLegacyRecoveryState()).toMatchObject({
+    key: canceledOperationKey,
+    resolved: true,
+    status: "canceled",
+    cancellationState: "acknowledged",
+  });
+
+  legacyReadMode = "requested";
+  await seedLegacyCanceledSnapshot();
+  await page.reload();
+  await expect.poll(() => operationReads).toBe(5);
+  const legacyPlanner = page.getByRole("region", { name: "Plan a scene" });
+  await expect(legacyPlanner.getByRole("status")).toContainText(
+    "Cancellation is still being processed.",
+  );
+  await expect(legacyPlanner.getByRole("button", { name: "Reconcile planning" })).toBeVisible();
+  await expect(legacyPlanner.getByRole("button", { name: "Cancel planning" })).toHaveCount(0);
+  expect(await readLegacyRecoveryState()).toMatchObject({
+    key: canceledOperationKey,
+    resolved: false,
+    status: "running",
+    cancellationState: "requested",
+  });
+
+  legacyReadMode = "malformed";
+  await seedLegacyCanceledSnapshot();
+  await page.reload();
+  await expect.poll(() => operationReads).toBe(6);
+  await expect(page.getByRole("alert")).toContainText(
+    "Cancellation outcome could not be confirmed. Use Reconcile planning before continuing.",
+  );
+  expect(await readLegacyRecoveryState()).toMatchObject({
+    key: canceledOperationKey,
+    resolved: false,
+    status: "canceled",
+    cancellationState: null,
+  });
+
+  legacyReadMode = "unavailable";
+  await seedLegacyCanceledSnapshot();
+  await page.reload();
+  await expect.poll(() => operationReads).toBe(7);
+  await expect(page.getByRole("alert")).toContainText(
+    "Cancellation outcome could not be confirmed. Use Reconcile planning before continuing.",
+  );
+  expect(await readLegacyRecoveryState()).toMatchObject({
+    key: canceledOperationKey,
+    resolved: false,
+    status: "canceled",
+    cancellationState: null,
+  });
+  legacyReadMode = "stale";
+  await seedLegacyCanceledSnapshot();
+  await page.reload();
+  await legacyReadReady;
+  await expect.poll(async () => (await readLegacyRecoveryState())?.resolved).toBe(false);
+  await page.locator(".project-choice").filter({ hasText: otherProjectName }).click();
+  await expect(page.getByRole("heading", { name: otherProjectName })).toBeVisible();
+  releaseLegacyRead();
+  await legacyReadFinished;
+  expect(await readLegacyRecoveryState()).toMatchObject({
+    key: canceledOperationKey,
+    resolved: false,
+    status: "canceled",
+    cancellationState: null,
+  });
+  expect(operationReadKeys.slice(3)).toEqual(Array(5).fill(canceledOperationKey));
+  expect(operationReadPaths.slice(3)).toEqual(
+    Array(5).fill(
+      `/api/projects/${projectId}/characters/${legacySnapshot.characterId}` +
+        `/scene-planning/operations/${canceledOperationKey}`,
+    ),
+  );
+  expect(planningRequests).toHaveLength(2);
+  expect(canceledKeys).toHaveLength(3);
+  expect(generationRequests).toEqual([]);
 });
 
 test("reconciles persisted overlength acceptance snapshots before correction", async ({ page, baseURL }) => {

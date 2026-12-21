@@ -1131,6 +1131,112 @@ def test_scene_planning_denied_admission_stays_blocked_through_web_route(
     assert dispatches == []
 
 
+def test_scene_planning_cancel_route_returns_persisted_state_for_queued_operation(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from media_generation.admission import evaluate_admission
+    from media_generation.admission_store import PendingAdmission
+    from media_generation.llama_cpp import InferenceKind
+    from media_generation import inference_service as inference_service_module
+    from test_inference_service import _admission, _configuration
+
+    profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
+    queued = PendingAdmission(
+        profile=profile,
+        demand=demand,
+        decision="queued",
+        reason="synthetic capacity available",
+        required_bytes=evaluate_admission(profile, demand).required_bytes,
+    )
+    cancel_calls: list[str] = []
+    dispatches: list[str] = []
+
+    def factory(database_path, root):
+        staging = root / "staging"
+        staging.mkdir(mode=0o700, exist_ok=True)
+        staging.chmod(0o700)
+        service = InferenceService(
+            database_path=database_path,
+            output_directory=staging,
+            configuration=_configuration(root / "runtime", profile),
+            admission_profile=profile,
+            workload_demand={InferenceKind.TEXT: demand},
+        )
+        monkeypatch.setattr(
+            service,
+            "build_scene_planning_prompt",
+            lambda **values: ScenePlanningPrompt(
+                prompt="synthetic planning input",
+                turns=tuple(dict(turn) for turn in values["turns"]),
+                trimmed_pairs=0,
+                input_tokens=1,
+            ),
+        )
+        monkeypatch.setattr(
+            service, "_admission_for", lambda *_args, **_kwargs: queued
+        )
+        original_cancel = service.cancel
+
+        def record_cancel(job_id: str) -> dict[str, object]:
+            cancel_calls.append(job_id)
+            return original_cancel(job_id)
+
+        service.cancel = record_cancel
+        return service
+
+    monkeypatch.setattr(
+        inference_service_module,
+        "count_scene_planning_token_batch",
+        lambda *_args, **_kwargs: [1],
+    )
+    monkeypatch.setattr(
+        inference_service_module,
+        "execute_invocation",
+        lambda *_args, **_kwargs: dispatches.append("unexpected dispatch"),
+    )
+
+    with _client(tmp_path, inference_service_factory=factory) as client:
+        csrf = _login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision = created_character["revision"]
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        operation_key = "queued-cancel-operation"
+        headers["Idempotency-Key"] = operation_key
+        body = {
+            "character_revision_id": revision["revision_id"],
+            "mode": "assisted",
+            "original_brief": "Plan a quiet forest scene.",
+            "turns": [],
+            "active_proposal": None,
+            "creator_edits": {"camera": "Keep the ridge in frame."},
+        }
+
+        accepted = client.post(endpoint, headers=headers, json=body)
+        assert accepted.status_code == 202
+        assert accepted.json()["operation"]["status"] == "queued"
+
+        operation_path = f"{endpoint}/operations/{operation_key}"
+        canceled = client.post(f"{operation_path}/cancel", headers=headers)
+        assert canceled.status_code == 200
+        canceled_operation = canceled.json()["operation"]
+        assert canceled_operation["job_id"] == accepted.json()["operation"]["job_id"]
+        assert canceled_operation["status"] == "canceled"
+        assert canceled_operation["cancellation_state"] == "acknowledged"
+        assert "creator_edits" not in canceled_operation["marker"]
+        assert client.get(operation_path).json()["operation"] == canceled_operation
+
+        repeated_cancel = client.post(f"{operation_path}/cancel", headers=headers)
+        assert repeated_cancel.status_code == 200
+        assert repeated_cancel.json()["operation"] == canceled_operation
+        assert cancel_calls == [canceled_operation["job_id"]] * 2
+        assert dispatches == []
+
+
 def test_scene_planning_context_overflow_prevents_enqueue(tmp_path, monkeypatch) -> None:
     operations: dict[str, dict] = {}
     enqueue_calls: list[tuple[str, str]] = []

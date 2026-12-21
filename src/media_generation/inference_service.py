@@ -2552,7 +2552,7 @@ class InferenceService:
                 }
             ):
                 response = result.get("value")
-        return {
+        result = {
             "job_id": operation["job_id"],
             "status": operation["status"],
             "max_attempts": operation["max_attempts"],
@@ -2561,6 +2561,10 @@ class InferenceService:
             "marker": operation["marker"],
             "response": response,
         }
+        cancellation_state = operation.get("cancellation_state")
+        if cancellation_state is not None:
+            result["cancellation_state"] = cancellation_state
+        return result
 
     def retry_scene_planning_operation(
         self, idempotency_key: str
