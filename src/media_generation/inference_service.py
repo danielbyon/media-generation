@@ -57,6 +57,7 @@ from .scene_planning import (
     ScenePlanningPrompt,
     build_scene_planning_prompt as _build_scene_planning_prompt,
     validate_scene_planning_marker,
+    validate_scene_planning_refinement_fields,
 )
 from .llama_cpp import (
     MAX_CONTEXT_TOKENS,
@@ -248,7 +249,7 @@ def _calibration_marker(document: Mapping[str, object]) -> dict[str, str] | None
 
 @dataclass(frozen=True, slots=True)
 class _PreparedRequest:
-    """Hold validated dispatch inputs that are safe to persist or inspect."""
+    """Hold validated dispatch inputs and planning context for response checks."""
 
     request: LlamaCppRequest
     invocation: PreparedInvocation
@@ -256,6 +257,7 @@ class _PreparedRequest:
     privacy: PrivacyComplianceResult
     admission: PendingAdmission
     image_pixel_count: int | None = None
+    scene_planning_marker: dict[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -3433,6 +3435,7 @@ class InferenceService:
         kind = request.kind
         marker = _calibration_marker(document)
         planning_marker_value = document.get(SCENE_PLANNING_MARKER_KEY)
+        planning_marker: dict[str, object] | None = None
         if planning_marker_value is not None:
             try:
                 planning_marker = validate_scene_planning_marker(
@@ -3641,6 +3644,7 @@ class InferenceService:
             privacy=privacy,
             admission=admission,
             image_pixel_count=image_pixel_count,
+            scene_planning_marker=planning_marker,
         )
 
     def _calibration_execution_evidence(
@@ -4175,6 +4179,60 @@ class InferenceService:
                     claim.job_id, claim.attempt_id
                 )
             )
+
+        if (
+            outcome is not None
+            and stop_reason[0] is None
+            and not calibration
+            and kind is InferenceKind.TEXT
+            and prepared.request.contract_id == SCENE_PLANNING_CONTRACT_ID
+            and response.category is ResponseCategory.VALID_OUTPUT
+            and isinstance(response.value, Mapping)
+            and response.value.get("status") == "refinement"
+        ):
+            planning_marker = prepared.scene_planning_marker
+            if not isinstance(planning_marker, Mapping):
+                response = ResponseResult(
+                    ResponseCategory.SEMANTIC_REJECTION,
+                    detail="scene planning refinement target is missing",
+                )
+            else:
+                source_operation_digest = planning_marker.get(
+                    "proposal_source_operation_key_sha256"
+                )
+                proposal_index = planning_marker.get("proposal_index")
+                if (
+                    not isinstance(source_operation_digest, str)
+                    or not source_operation_digest
+                    or type(proposal_index) is not int
+                    or proposal_index < 0
+                ):
+                    response = ResponseResult(
+                        ResponseCategory.SEMANTIC_REJECTION,
+                        detail="scene planning refinement target is missing",
+                    )
+                else:
+                    changes = response.value.get("changes")
+                    allowed_fields = planning_marker.get("allowed_fields")
+                    if (
+                        not isinstance(changes, Mapping)
+                        or not isinstance(allowed_fields, Sequence)
+                        or isinstance(allowed_fields, (str, bytes))
+                    ):
+                        response = ResponseResult(
+                            ResponseCategory.SEMANTIC_REJECTION,
+                            detail="scene planning refinement exceeds submitted fields",
+                        )
+                    else:
+                        try:
+                            validate_scene_planning_refinement_fields(
+                                changes, allowed_fields
+                            )
+                        except (TypeError, ValueError):
+                            response = ResponseResult(
+                                ResponseCategory.SEMANTIC_REJECTION,
+                                detail="scene planning refinement exceeds submitted fields",
+                            )
 
         inference_outcome = self._outcome_name(response.category)
         calibration_evidence: dict[str, object] | None = None
