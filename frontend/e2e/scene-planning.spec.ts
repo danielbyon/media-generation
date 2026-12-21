@@ -1815,13 +1815,15 @@ test("stale proposals keep creator edits and require an explicit replan", async 
     `replanned-scene-${randomUUID()}`,
     `revision-selection-scene-${randomUUID()}`,
     `pending-post-scene-${randomUUID()}`,
+    `boundary-scene-${randomUUID()}`,
   ];
   const acceptedEnvelopes = new Map<string, AcceptedEnvelope>();
+  const acceptedBodies: Array<Record<string, unknown>> = [];
   let acceptanceCount = 0;
+  let acceptanceReceiptReads = 0;
   let holdThirdAcceptancePost = false;
   let releaseThirdAcceptancePost!: () => void;
   let thirdAcceptancePostStarted!: () => void;
-  let thirdAcceptedSceneRefreshStarted!: () => void;
   let releaseAcceptedSceneRefresh!: () => void;
   let acceptedSceneRefreshStarted!: () => void;
   const thirdAcceptancePostReady = new Promise<void>((resolve) => {
@@ -1830,14 +1832,22 @@ test("stale proposals keep creator edits and require an explicit replan", async 
   const thirdAcceptancePostGate = new Promise<void>((resolve) => {
     releaseThirdAcceptancePost = resolve;
   });
-  const thirdAcceptedSceneRefreshReady = new Promise<void>((resolve) => {
-    thirdAcceptedSceneRefreshStarted = resolve;
-  });
   const acceptedSceneRefreshReady = new Promise<void>((resolve) => {
     acceptedSceneRefreshStarted = resolve;
   });
   const acceptedSceneRefreshGate = new Promise<void>((resolve) => {
     releaseAcceptedSceneRefresh = resolve;
+  });
+  await page.route("**/api/projects/*/scene-operations/*", async (route) => {
+    acceptanceReceiptReads += 1;
+    await route.fulfill({ json: { status: "absent" } });
+  });
+  await page.route("**/api/projects/*/scenes", async (route) => {
+    if (route.request().method() === "GET") {
+      await route.fulfill({ json: [...acceptedEnvelopes.values()] });
+    } else {
+      await route.continue();
+    }
   });
   await page.route("**/api/projects/*/scene-planning/accept", async (route) => {
     if (route.request().method() !== "POST") {
@@ -1845,6 +1855,7 @@ test("stale proposals keep creator edits and require an explicit replan", async 
       return;
     }
     const body = route.request().postDataJSON() as Record<string, unknown>;
+    acceptedBodies.push(body);
     const acceptanceIndex = acceptanceCount;
     const acceptedSceneId = acceptedSceneIds[acceptanceIndex];
     if (!acceptedSceneId) throw new Error("unexpected extra scene acceptance");
@@ -1899,9 +1910,6 @@ test("stale proposals keep creator edits and require an explicit replan", async 
           acceptedSceneRefreshStarted();
           await acceptedSceneRefreshGate;
         }
-        if (acceptedSceneId === acceptedSceneIds[2]) {
-          thirdAcceptedSceneRefreshStarted();
-        }
         await route.fulfill({ json: acceptedEnvelope });
       } else {
         await route.continue();
@@ -1915,8 +1923,10 @@ test("stale proposals keep creator edits and require an explicit replan", async 
       await route.fulfill({ json: [] });
     });
   }
+  const savedScenes = page.getByRole("complementary", { name: "Saved Scenes" }).getByLabel("Saved Scenes");
   await planner.getByRole("button", { name: "Accept proposal" }).click();
   await acceptedSceneRefreshReady;
+  await expect(savedScenes.locator(`option[value="${acceptedSceneIds[0]}"]`)).toHaveCount(1);
   await page.getByRole("button", { name: "New Scene" }).click();
   const sceneWorkspace = page.getByRole("region", { name: "Scenes" });
   await sceneWorkspace.getByRole("textbox", { name: "Camera" }).last().fill(
@@ -1926,7 +1936,6 @@ test("stale proposals keep creator edits and require an explicit replan", async 
   await sceneWorkspace.getByLabel("Seed").fill("42");
   releaseAcceptedSceneRefresh();
   await expect(planner.getByRole("button", { name: "Scene accepted" })).toBeVisible();
-  const savedScenes = page.getByRole("complementary", { name: "Saved Scenes" }).getByLabel("Saved Scenes");
   await expect(savedScenes).toHaveValue("");
   await expect(savedScenes.locator(`option[value="${acceptedSceneIds[0]}"]`)).toHaveCount(1);
   await expect(sceneWorkspace.getByRole("textbox", { name: "Camera" }).last()).toHaveValue(
@@ -1982,7 +1991,6 @@ test("stale proposals keep creator edits and require an explicit replan", async 
   await page.locator("#scene-prompt-override").fill("Keep this prompt after the POST.");
   await sceneWorkspace.getByLabel("Seed").fill("84");
   releaseThirdAcceptancePost();
-  await thirdAcceptedSceneRefreshReady;
   await expect(planner.getByRole("button", { name: "Scene accepted" })).toBeVisible();
   await expect(savedScenes).toHaveValue("");
   await expect(savedScenes.locator(`option[value="${acceptedSceneIds[2]}"]`)).toHaveCount(1);
@@ -1991,4 +1999,489 @@ test("stale proposals keep creator edits and require an explicit replan", async 
   );
   await expect(page.locator("#scene-prompt-override")).toHaveValue("Keep this prompt after the POST.");
   await expect(sceneWorkspace.getByLabel("Seed")).toHaveValue("84");
+
+  await page.getByRole("button", { name: "New Scene" }).click();
+  await planner.getByLabel("Your next instruction or answer").fill("Plan one scene at the field limit.");
+  await planner.getByRole("button", { name: "Send creator turn" }).click();
+  await expect.poll(() => planningRequests.length).toBe(9);
+  await planner.getByRole("button", { name: /Apply saved edits/ }).click();
+  await expect(planner.getByRole("button", { name: "Accept proposal" })).toBeEnabled();
+  const activityProposal = planner.getByRole("textbox", { name: "Activity" });
+  const overlengthActivity = "🦊".repeat(4001);
+  await activityProposal.fill(overlengthActivity);
+  const postsBeforeOverlength = acceptanceCount;
+  const receiptReadsBeforeOverlength = acceptanceReceiptReads;
+  await planner.getByRole("button", { name: "Accept proposal" }).click();
+  await expect(planner.getByRole("alert")).toContainText("Activity must be 4,000 characters or fewer");
+  expect(acceptanceCount).toBe(postsBeforeOverlength);
+  expect(acceptanceReceiptReads).toBe(receiptReadsBeforeOverlength);
+  expect((await activityProposal.inputValue()) === overlengthActivity).toBe(true);
+  const pendingAcceptance = await page.evaluate((id) => {
+    const saved = sessionStorage.getItem(`scene-planning:v1:${id}`);
+    if (!saved) throw new Error("Scene planning state was not persisted.");
+    return JSON.parse(saved).pendingAcceptance;
+  }, planningProjectId);
+  expect(pendingAcceptance).toBeNull();
+
+  const boundaryActivity = "🦊".repeat(4000);
+  await activityProposal.fill(boundaryActivity);
+  await planner.getByRole("button", { name: "Accept proposal" }).click();
+  await expect(planner.getByRole("button", { name: "Scene accepted" })).toBeVisible();
+  expect(acceptanceCount).toBe(postsBeforeOverlength + 1);
+  expect(acceptedBodies[3]?.activity === boundaryActivity).toBe(true);
+});
+
+test("reconciles persisted overlength acceptance snapshots before correction", async ({ page, baseURL }) => {
+  const origin = new URL(baseURL!).origin;
+  await page.route("**/*", async (route) => {
+    if (new URL(route.request().url()).origin !== origin) {
+      await route.abort("blockedbyclient");
+      return;
+    }
+    await route.continue();
+  });
+
+  const recoveryKey = "persisted-overlength-acceptance";
+  const recoveredSceneId = "receipt-recovered-scene";
+  let projectId = "";
+ let receiptMode: "http-error" | "timeout" | "malformed" | "mismatch" | "field-mismatch" | "committed" | "absent" = "http-error";
+  let acceptedEnvelope: AcceptedEnvelope | null = null;
+  let mismatchedEnvelope: AcceptedEnvelope | null = null;
+ let fieldMismatchedEnvelope: AcceptedEnvelope | null = null;
+  const receiptKeys: string[] = [];
+  const acceptancePosts: AcceptanceRequest[] = [];
+  const planningRequests: PlanningRequest[] = [];
+  const generationRequests: string[] = [];
+  const followUpProposalTitle = "Quiet ridge follow-up";
+
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "POST" && /\/scenes\/[^/]+\/generations$/.test(path)) {
+      generationRequests.push(path);
+    }
+  });
+
+  await page.route("**/api/projects/*/characters/*/scene-planning", async (route) => {
+    if (route.request().method() !== "POST") {
+      await route.continue();
+      return;
+    }
+    projectId = new URL(route.request().url()).pathname.split("/")[3];
+    planningRequests.push({
+      key: route.request().headers()["idempotency-key"] ?? "",
+      body: route.request().postDataJSON() as Record<string, unknown>,
+    });
+    const planningRequestNumber = planningRequests.length;
+    const proposal = {
+      title: planningRequestNumber === 2 ? followUpProposalTitle : "Quiet ridge",
+      summary: "A careful observation in a calm place.",
+      theme: "Patient attention",
+      fields: {
+        activity: "examining a silver fern",
+        location: "beside a basalt ridge",
+        camera: "medium three-quarter view",
+        lighting: "amber rim light and cool fill",
+        mood: "quiet wonder",
+      },
+    };
+    await route.fulfill({
+      status: 202,
+      json: {
+        accepted: true,
+        operation: {
+          job_id: `persisted-acceptance-planning-${planningRequestNumber}`,
+          status: "succeeded",
+          response: {
+            status: "proposals",
+            message: "A synthetic proposal is ready.",
+            proposals: [proposal],
+          },
+        },
+      },
+    });
+  });
+
+  await page.route("**/api/projects/*/scene-operations/*", async (route) => {
+    const key = decodeURIComponent(new URL(route.request().url()).pathname.split("/").at(-1)!);
+    receiptKeys.push(key);
+    if (key !== recoveryKey || receiptMode === "absent") {
+      await route.fulfill({ json: { status: "absent" } });
+      return;
+    }
+    if (receiptMode === "http-error") {
+      await route.fulfill({
+        status: 503,
+        json: { detail: "The saved Scene receipt is unavailable." },
+      });
+      return;
+    }
+    if (receiptMode === "timeout") {
+      await route.abort("timedout");
+      return;
+    }
+  if (receiptMode === "malformed") {
+    await route.fulfill({ json: { status: "unknown" } });
+    return;
+  }
+  const receipt = receiptMode === "mismatch"
+    ? mismatchedEnvelope
+    : receiptMode === "field-mismatch"
+      ? fieldMismatchedEnvelope
+      : acceptedEnvelope;
+    if (!receipt) throw new Error("The test receipt was not prepared.");
+    await route.fulfill({ json: { status: "committed", ...receipt } });
+  });
+
+  await page.route("**/api/projects/*/scene-planning/accept", async (route) => {
+    if (route.request().method() !== "POST") {
+      await route.continue();
+      return;
+    }
+    acceptancePosts.push({
+      key: route.request().headers()["idempotency-key"] ?? "",
+      body: route.request().postDataJSON() as Record<string, unknown>,
+    });
+    await route.fulfill({
+      status: 422,
+      json: { detail: "The acceptance request was rejected." },
+    });
+  });
+
+  await page.route("**/api/projects/*/scenes", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (
+      route.request().method() === "GET" &&
+      path === "/api/projects/" + projectId + "/scenes"
+    ) {
+      await route.fulfill({ json: acceptedEnvelope ? [acceptedEnvelope] : [] });
+      return;
+    }
+    await route.continue();
+  });
+
+  await page.goto("/");
+  await page.getByLabel("Owner password").fill(process.env.E2E_OWNER_PASSWORD!);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("heading", { name: "Your Projects" })).toBeVisible();
+  const projectName = "Persisted acceptance " + randomUUID();
+  await page.getByLabel("Project name").fill(projectName);
+  await page.getByRole("button", { name: "Create Project" }).click();
+  await expect(page.getByRole("heading", { name: projectName })).toBeVisible();
+
+  const characterName = "Receipt fox " + randomUUID().slice(0, 8);
+  await page.getByLabel("Character name").fill(characterName);
+  await page.getByRole("button", { name: "Add attribute" }).click();
+  await page.getByLabel("Attribute key 1").fill("Species");
+  await page.getByLabel("Attribute value 1").fill("Fox");
+  await page.getByLabel("Choose image").setInputFiles({
+    name: "persisted-acceptance-reference.png",
+    mimeType: "image/png",
+    buffer: readFileSync(join(process.env.E2E_DATA_ROOT!, "reference.png")),
+  });
+  await page.getByRole("button", { name: "Upload reference" }).click();
+  await expect(page.getByRole("status")).toContainText(
+    "Imported persisted-acceptance-reference.png.",
+  );
+  await page.locator('input[aria-label^="Use reference "]').first().check();
+  await page.getByRole("button", { name: "Create character" }).click();
+
+  const planner = page.getByRole("region", { name: "Plan a scene" });
+  await planner.getByLabel("Planning character").selectOption({ index: 1 });
+  await planner.getByLabel("Character revision").selectOption({ index: 1 });
+  await planner.getByLabel("Creative brief").fill("Plan a synthetic scene at first light.");
+  await planner.getByRole("button", { name: "Start planning" }).click();
+  await expect(planner.getByLabel("Scenario proposal")).toHaveValue("0");
+  const moodEdit = "Creator mood to preserve.";
+  const unsentInstruction = "Keep the ridge visible in the next proposal.";
+  await planner.getByRole("textbox", { name: "Mood" }).fill(moodEdit);
+  await planner.getByLabel("Your next instruction or answer").fill(unsentInstruction);
+
+  const pending = await page.evaluate(({ id, key }) => {
+    const saved = sessionStorage.getItem("scene-planning:v1:" + id);
+    if (!saved) throw new Error("Scene planning state was not persisted.");
+    const state = JSON.parse(saved);
+    const proposal = state.proposals[state.selectedProposalIndex ?? 0];
+    if (!proposal || !state.proposalSourceOperationKey) {
+      throw new Error("The synthetic proposal identity was not saved.");
+    }
+    const body = {
+      character_id: state.characterId,
+      character_revision_id: state.revisionId,
+      source_operation_key: state.proposalSourceOperationKey,
+      proposal_index: state.selectedProposalIndex,
+      ...proposal.fields,
+      ...state.edits,
+      activity: "🦊".repeat(4001),
+    };
+    state.pendingAcceptance = { key, body };
+    sessionStorage.setItem("scene-planning:v1:" + id, JSON.stringify(state));
+    return {
+      body,
+      characterId: state.characterId,
+      revisionId: state.revisionId,
+      edit: state.edits.mood,
+      draftTurn: state.draftTurn,
+    };
+  }, { id: projectId, key: recoveryKey });
+
+  const makeEnvelope = (
+    targetProjectId: string,
+    sceneId: string,
+    body: Record<string, unknown>,
+  ): AcceptedEnvelope => {
+    const revisionId = "receipt-revision-" + sceneId;
+    const createdAt = "2026-12-18T12:00:00Z";
+    return {
+      scene: {
+        scene_id: sceneId,
+        project_id: targetProjectId,
+        created_at: createdAt,
+        current_revision_id: revisionId,
+      },
+      revision: {
+        revision_id: revisionId,
+        scene_id: sceneId,
+        project_id: targetProjectId,
+        revision_number: 1,
+        created_at: createdAt,
+        snapshot_digest: "a".repeat(64),
+        character_binding: {
+          project_id: targetProjectId,
+          character_id: body.character_id,
+          revision_id: body.character_revision_id,
+          revision_digest: "b".repeat(64),
+        },
+        activity: body.activity,
+        location: body.location,
+        camera: body.camera,
+        lighting: body.lighting,
+        mood: body.mood,
+      },
+      compiled_prompt: null,
+      preview_digest: null,
+      effective_scene_snapshot: null,
+      preview_error: null,
+    };
+  };
+  acceptedEnvelope = makeEnvelope(projectId, recoveredSceneId, pending.body);
+  mismatchedEnvelope = makeEnvelope("different-project", "mismatched-receipt-scene", pending.body);
+  fieldMismatchedEnvelope = {
+    ...acceptedEnvelope,
+    revision: { ...acceptedEnvelope.revision, activity: "A different committed activity." },
+  };
+  const acceptedRevision = acceptedEnvelope.revision;
+  await page.route("**/api/projects/*/scenes/" + recoveredSceneId, async (route) => {
+    await route.fulfill({
+      status: 503,
+      json: { detail: "The optional Scene detail refresh failed." },
+    });
+  });
+  await page.route("**/api/projects/*/scenes/" + recoveredSceneId + "/revisions", async (route) => {
+    await route.fulfill({ json: [acceptedRevision] });
+  });
+  await page.route("**/api/projects/*/scenes/" + recoveredSceneId + "/generations", async (route) => {
+    await route.fulfill({ json: [] });
+  });
+
+  const readPendingState = () => page.evaluate((id) => {
+    const saved = sessionStorage.getItem("scene-planning:v1:" + id);
+    if (!saved) throw new Error("Scene planning state was not restored.");
+    const state = JSON.parse(saved);
+    return {
+      key: state.pendingAcceptance?.key ?? null,
+      activityLength: state.pendingAcceptance
+        ? Array.from(state.pendingAcceptance.body.activity ?? "").length
+        : null,
+      moodEdit: state.edits.mood,
+      draftTurn: state.draftTurn,
+      acceptedProposalKeys: state.acceptedProposalKeys,
+    };
+  }, projectId);
+
+  await page.reload();
+  await expect.poll(() => receiptKeys.length).toBe(1);
+  expect(receiptKeys[0]).toBe(recoveryKey);
+  expect(acceptancePosts).toEqual([]);
+  expect(await readPendingState()).toMatchObject({
+    key: recoveryKey,
+    activityLength: 4001,
+    moodEdit,
+    draftTurn: unsentInstruction,
+  });
+  const reconcileAcceptance = planner.getByRole("button", { name: "Reconcile acceptance" });
+  await expect(reconcileAcceptance).toBeVisible();
+  await expect(reconcileAcceptance).toBeEnabled();
+  await expect(planner.getByRole("button", { name: "Accept proposal" })).toHaveCount(0);
+
+  receiptMode = "timeout";
+  await page.reload();
+  await expect.poll(() => receiptKeys.length).toBe(2);
+  expect(acceptancePosts).toEqual([]);
+  expect(await readPendingState()).toMatchObject({
+    key: recoveryKey,
+    activityLength: 4001,
+    moodEdit,
+    draftTurn: unsentInstruction,
+  });
+
+  receiptMode = "malformed";
+  await page.reload();
+  await expect.poll(() => receiptKeys.length).toBe(3);
+  expect(acceptancePosts).toEqual([]);
+  expect(await readPendingState()).toMatchObject({
+    key: recoveryKey,
+    activityLength: 4001,
+    moodEdit,
+    draftTurn: unsentInstruction,
+  });
+
+  receiptMode = "mismatch";
+  await page.reload();
+  await expect.poll(() => receiptKeys.length).toBe(4);
+  expect(acceptancePosts).toEqual([]);
+  expect(await readPendingState()).toMatchObject({
+    key: recoveryKey,
+    activityLength: 4001,
+    moodEdit,
+    draftTurn: unsentInstruction,
+  });
+
+  receiptMode = "field-mismatch";
+  await page.reload();
+  await expect.poll(() => receiptKeys.length).toBe(5);
+  expect(acceptancePosts).toEqual([]);
+  expect(await readPendingState()).toMatchObject({
+    key: recoveryKey,
+    activityLength: 4001,
+    moodEdit,
+    draftTurn: unsentInstruction,
+  });
+
+  receiptMode = "committed";
+  await page.reload();
+  await expect(planner.getByRole("button", { name: "Scene accepted" })).toBeVisible();
+  expect(receiptKeys).toEqual(Array(6).fill(recoveryKey));
+  expect(acceptancePosts).toEqual([]);
+  const settledState = await readPendingState();
+  expect(settledState).toMatchObject({
+    key: null,
+    activityLength: null,
+    moodEdit,
+    draftTurn: unsentInstruction,
+  });
+  expect(settledState.acceptedProposalKeys).toContain(
+    JSON.stringify([pending.body.source_operation_key, pending.body.proposal_index]),
+  );
+  const savedScenes = page.getByRole("complementary", { name: "Saved Scenes" })
+    .getByLabel("Saved Scenes");
+  await expect(savedScenes.locator('option[value="' + recoveredSceneId + '"]')).toHaveCount(1);
+  await expect(savedScenes).toHaveValue("");
+  await expect(page.getByRole("region", { name: "Scenes" })
+    .getByRole("heading", { name: "New Scene draft" })).toBeVisible();
+
+  await planner.getByRole("button", { name: "Send creator turn" }).click();
+  await expect.poll(() => planningRequests.length).toBe(2);
+  const followUpPlanningKey = planningRequests[1]?.key;
+  if (!followUpPlanningKey) throw new Error("The second planning request has no operation key.");
+  expect(followUpPlanningKey).not.toBe(planningRequests[0]?.key);
+  await expect.poll(() => page.evaluate((id) => {
+    const saved = sessionStorage.getItem("scene-planning:v1:" + id);
+    if (!saved) return null;
+    const state = JSON.parse(saved);
+    return {
+      submittedKey: state.submitted?.key ?? null,
+      submittedResolved: state.submittedResolved,
+      responseStatus: state.response?.status ?? null,
+      operationJobId: state.operation?.job_id ?? null,
+      operationStatus: state.operation?.status ?? null,
+      proposalSourceOperationKey: state.proposalSourceOperationKey,
+      proposalTitle: state.proposals[state.selectedProposalIndex ?? 0]?.title ?? null,
+    };
+  }, projectId)).toEqual({
+    submittedKey: followUpPlanningKey,
+    submittedResolved: true,
+    responseStatus: "proposals",
+    operationJobId: "persisted-acceptance-planning-2",
+    operationStatus: "succeeded",
+    proposalSourceOperationKey: followUpPlanningKey,
+    proposalTitle: followUpProposalTitle,
+  });
+  const applySavedEdits = planner.getByRole("button", {
+    name: "Apply saved edits to selected proposal",
+  });
+  await expect(applySavedEdits).toBeVisible();
+  await expect(applySavedEdits).toBeEnabled();
+  await applySavedEdits.click();
+  await expect(planner.getByRole("textbox", { name: "Activity" })).toBeEnabled();
+  const nextMoodEdit = "Follow-up mood to preserve.";
+  const nextUnsentInstruction = "Leave the proposal open for another edit.";
+  await planner.getByRole("textbox", { name: "Mood" }).fill(nextMoodEdit);
+  await planner.getByLabel("Your next instruction or answer").fill(nextUnsentInstruction);
+  const absentKey = "persisted-overlength-acceptance-absent";
+  const absentPending = await page.evaluate(({ id, key }) => {
+    const saved = sessionStorage.getItem("scene-planning:v1:" + id);
+    if (!saved) throw new Error("The follow-up planning state was not persisted.");
+    const state = JSON.parse(saved);
+    const proposal = state.proposals[state.selectedProposalIndex ?? 0];
+    if (!proposal || !state.proposalSourceOperationKey) {
+      throw new Error("The follow-up proposal identity was not saved.");
+    }
+    const body = {
+      character_id: state.characterId,
+      character_revision_id: state.revisionId,
+      source_operation_key: state.proposalSourceOperationKey,
+      proposal_index: state.selectedProposalIndex,
+      ...proposal.fields,
+      ...state.edits,
+      activity: "🦊".repeat(4001),
+    };
+    state.pendingAcceptance = { key, body };
+    sessionStorage.setItem("scene-planning:v1:" + id, JSON.stringify(state));
+    return { body };
+  }, { id: projectId, key: absentKey });
+  receiptMode = "absent";
+  await page.reload();
+  await expect.poll(() => receiptKeys.length).toBe(7);
+  await expect(planner.getByRole("alert")).toContainText(
+    "Activity must be 4,000 characters or fewer",
+  );
+  expect(acceptancePosts).toEqual([]);
+  expect(await readPendingState()).toMatchObject({
+    key: null,
+    activityLength: null,
+    moodEdit: nextMoodEdit,
+    draftTurn: nextUnsentInstruction,
+  });
+  const correctedActivity = "Corrected activity from the current proposal.";
+  const freshAcceptanceResponsePromise = page.waitForResponse((response) => {
+    const request = response.request();
+    return request.method() === "POST" &&
+      new URL(request.url()).pathname.endsWith("/scene-planning/accept");
+  });
+  await planner.getByRole("textbox", { name: "Activity" }).fill(correctedActivity);
+  await planner.getByRole("button", { name: "Accept proposal" }).click();
+  await expect.poll(() => acceptancePosts.length).toBe(1);
+  const freshAcceptanceResponse = await freshAcceptanceResponsePromise;
+  expect(freshAcceptanceResponse.status()).toBe(422);
+  expect(await freshAcceptanceResponse.json()).toEqual({
+    detail: "The acceptance request was rejected.",
+  });
+  await expect(planner.getByRole("alert")).toContainText("The acceptance request was rejected.");
+  const reconcileAfterAmbiguousResponse = planner.getByRole("button", {
+    name: "Reconcile acceptance",
+  });
+  await expect(reconcileAfterAmbiguousResponse).toBeVisible();
+  await expect(reconcileAfterAmbiguousResponse).toBeEnabled();
+  expect(acceptancePosts[0].key).not.toBe(absentKey);
+  expect(acceptancePosts[0].body.activity).toBe(correctedActivity);
+  expect(acceptancePosts[0].body.mood).toBe(nextMoodEdit);
+  expect(acceptancePosts[0].key).not.toBe(recoveryKey);
+  expect(await readPendingState()).toMatchObject({
+    key: acceptancePosts[0].key,
+    activityLength: correctedActivity.length,
+    moodEdit: nextMoodEdit,
+    draftTurn: nextUnsentInstruction,
+  });
+  expect(Array.from(absentPending.body.activity).length).toBe(4001);
+  expect(generationRequests).toEqual([]);
 });

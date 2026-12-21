@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { CharacterRevision, CharacterSummary } from "./characterApi";
-import type { SceneFields } from "./sceneApi";
+import { getSceneOperation } from "./sceneApi";
+import type { SceneFields, SceneOperationReceipt } from "./sceneApi";
 
 type Turn =
   | { role: "assistant"; content: string; operation_key?: string }
@@ -85,6 +86,40 @@ const FIELD_KEYS: (keyof SceneFields)[] = [
   "lighting",
   "mood",
 ];
+const MAX_SCENE_FIELD_LENGTH = 4000;
+
+function overlengthAcceptanceField(fields: SceneValues): keyof SceneFields | null {
+  return FIELD_KEYS.find((key) => {
+    const value = fields[key];
+    // Match the API's Python character count, which measures Unicode code points.
+    return typeof value === "string" && Array.from(value).length > MAX_SCENE_FIELD_LENGTH;
+  }) ?? null;
+}
+
+function acceptanceFieldLengthMessage(field: keyof SceneFields): string {
+  const label = `${field[0].toUpperCase()}${field.slice(1)}`;
+  return `${label} must be 4,000 characters or fewer. The proposal and edits were kept.`;
+}
+
+/** A committed receipt must match the project's pinned character and saved fields. */
+function isMatchingCommittedAcceptance(
+  receipt: SceneOperationReceipt,
+  projectId: string,
+  body: AcceptanceBody,
+): receipt is Extract<SceneOperationReceipt, { status: "committed" }> {
+  if (receipt.status !== "committed") return false;
+  const { scene, revision } = receipt;
+  return (
+    scene.project_id === projectId &&
+    revision.project_id === projectId &&
+    revision.scene_id === scene.scene_id &&
+    revision.character_binding.project_id === projectId &&
+    revision.character_binding.character_id === body.character_id &&
+    revision.character_binding.revision_id === body.character_revision_id &&
+    FIELD_KEYS.every((key) => revision[key] === (body[key] ?? ""))
+  );
+}
+
 const EMPTY: PlanningState = {
   mode: "assisted",
   characterId: "",
@@ -864,6 +899,7 @@ export function ScenePlanningPanel({
   }
 
   async function acceptSnapshot(snapshot: PendingAcceptance) {
+    const overlengthField = overlengthAcceptanceField(snapshot.body);
     const operationToken = beginOperation();
     if (!operationToken) return;
     const workspaceIntentVersion = onSceneAcceptanceStarted();
@@ -874,16 +910,19 @@ export function ScenePlanningPanel({
       inFlight.current === operationToken;
     const endpoint = `/api/projects/${encodeURIComponent(projectId)}/scene-planning/accept`;
     try {
-      const receiptPath = `/api/projects/${encodeURIComponent(projectId)}/scene-operations/${encodeURIComponent(snapshot.key)}`;
       let accepted: any = null;
-      try {
-        const receipt = await call(receiptPath, csrfToken);
-        if (receipt?.status === "committed") accepted = receipt;
-      } catch {
-        accepted = null;
-      }
+      const receipt = await getSceneOperation(projectId, snapshot.key);
       if (!ownsAcceptance()) return;
-      if (typeof accepted?.scene?.scene_id !== "string") {
+      if (receipt.status === "committed") {
+        if (!isMatchingCommittedAcceptance(receipt, projectId, snapshot.body)) {
+          throw new Error("The saved Scene receipt does not match this acceptance.");
+        }
+        accepted = { scene: receipt.scene };
+      } else if (overlengthField) {
+        update({ pendingAcceptance: null });
+        setError(acceptanceFieldLengthMessage(overlengthField));
+        return;
+      } else {
         accepted = await call(endpoint, csrfToken, "POST", snapshot.key, snapshot.body);
       }
       const sceneId = accepted?.scene?.scene_id;
@@ -1016,6 +1055,12 @@ export function ScenePlanningPanel({
         Object.hasOwn(edits, key) ? edits[key] ?? null : proposal.fields[key],
       ]),
     ) as SceneValues;
+    const overlengthField = overlengthAcceptanceField(fields);
+    if (overlengthField) {
+      setError(acceptanceFieldLengthMessage(overlengthField));
+      return;
+    }
+    setError("");
     const snapshot: PendingAcceptance = {
       key: crypto.randomUUID(),
       body: {

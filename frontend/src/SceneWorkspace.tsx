@@ -336,11 +336,31 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     const workspaceCanSelectAcceptedScene =
       !busy && !recoveryBlocksEditing &&
       ((!dirty && promptOverride === "" && seed === "") || emptyNewDraft);
-    const applied = await refreshScene(sceneId, {
-      shouldApplyToWorkspace: () =>
-        workspaceCanSelectAcceptedScene &&
-        workspaceIntentVersionRef.current === intentVersion,
-    });
+    const savedScenes = await listScenes(requestedProjectId);
+    if (currentProjectIdRef.current !== requestedProjectId) return;
+    const acceptedScene = savedScenes.find((item) => item.scene.scene_id === sceneId);
+    if (!acceptedScene) {
+      throw new Error("The accepted Scene was not present in the refreshed Project list.");
+    }
+    setScenes((current) => [
+      ...current.filter((item) => item.scene.scene_id !== sceneId),
+      acceptedScene,
+    ]);
+    if (
+      !workspaceCanSelectAcceptedScene ||
+      workspaceIntentVersionRef.current !== intentVersion
+    ) return;
+    let applied: boolean;
+    try {
+      applied = await refreshScene(sceneId, {
+        shouldApplyToWorkspace: () =>
+          workspaceCanSelectAcceptedScene &&
+          workspaceIntentVersionRef.current === intentVersion,
+      });
+    } catch {
+      // The saved list confirms the commit. A failed editor refresh cannot make it uncertain.
+      return;
+    }
     if (
       !applied ||
       currentProjectIdRef.current !== requestedProjectId ||
