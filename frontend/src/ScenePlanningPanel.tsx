@@ -555,6 +555,7 @@ function isDefinitivePlanningPreAdmissionRejection(cause: unknown): cause is Api
       cause.payload.reason === "scene_planning_character_revision_stale"
     )) ||
     (cause.status === 422 && cause.payload.reason === "scene_planning_context_exceeded")
+    || (cause.status === 413 && cause.payload.reason === "scene_planning_request_too_large")
   );
 }
 

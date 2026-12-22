@@ -105,6 +105,7 @@ LOGGER = logging.getLogger(__name__)
 SESSION_COOKIE_NAME = "media_generation_session"
 MAX_MULTIPART_OVERHEAD = 64 * 1024
 MAX_SMALL_REQUEST_BYTES = 64 * 1024
+_SCENE_PLANNING_PATH = re.compile(r"/api/projects/[^/]+/characters/[^/]+/scene-planning")
 MAX_CONCURRENT_TRANSFERS = 2
 WEB_WORKER_RESCAN_SECONDS = 5.0
 WEB_SHUTDOWN_SETTLEMENT_SECONDS = 30.0
@@ -721,8 +722,9 @@ async def _send_boundary_error(
     status: int,
     *,
     extra_headers: tuple[tuple[bytes, bytes], ...] = (),
+    payload: dict[str, str | bool] | None = None,
 ) -> None:
-    body = b'{"detail":"request rejected"}'
+    body = json.dumps(payload or {"detail": "request rejected"}, separators=(",", ":")).encode()
     await send(
         {
             "type": "http.response.start",
@@ -791,7 +793,18 @@ class _WebBoundaryMiddleware:
                 await _send_boundary_error(send, 400)
                 return
             if int(value) > body_limit:
-                await _send_boundary_error(send, 413)
+                if method == "POST" and _SCENE_PLANNING_PATH.fullmatch(path):
+                    await _send_boundary_error(
+                        send,
+                        413,
+                        payload={
+                            "accepted": False,
+                            "reason": "scene_planning_request_too_large",
+                            "detail": "Planning request exceeded the accepted size limit.",
+                        },
+                    )
+                else:
+                    await _send_boundary_error(send, 413)
                 return
 
         slot_acquired = False

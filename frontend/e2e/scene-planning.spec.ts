@@ -1155,6 +1155,22 @@ for (const rejection of [
     detail: "character revision changed; refresh before planning",
     alert: "The character revision changed before planning was queued. Refresh or select the current revision before sending again. Your draft and edits were kept.",
   },
+  {
+    title: "installed wheel restores the draft after a definite oversized planning request rejection",
+    reason: "scene_planning_request_too_large",
+    detail: "Planning request exceeded the accepted size limit.",
+    alert: "Planning request exceeded the accepted size limit.",
+    status: 413,
+    structured: true,
+  },
+  {
+    title: "installed wheel keeps a generic 413 ambiguous after same-key 404",
+    reason: "",
+    detail: "request rejected",
+    alert: "Planning outcome could not be confirmed. Use Reconcile planning before continuing.",
+    status: 413,
+    structured: false,
+  },
 ]) test(rejection.title, async ({
   page,
   baseURL,
@@ -1223,10 +1239,9 @@ for (const rejection of [
     }
     if (planningRequests.length === 2) {
       await route.fulfill({
-        status: 409,
+        status: rejection.status ?? 409,
         json: {
-          accepted: false,
-          reason: rejection.reason,
+          ...(rejection.structured === false ? {} : { accepted: false, reason: rejection.reason }),
           detail: rejection.detail,
         },
       });
@@ -1393,6 +1408,25 @@ for (const rejection of [
   await planner.getByLabel("Your next instruction or answer").fill("Change the lighting.");
   await planner.getByRole("button", { name: "Send creator turn" }).click();
   await expect(planner.getByRole("alert")).toContainText(rejection.alert);
+  if (rejection.structured === false) {
+    expect(operationLookups).toEqual([planningRequests[1].key]);
+    expect(planningRequests).toHaveLength(2);
+    const unresolvedDraft = await page.evaluate((id) => {
+      const saved = sessionStorage.getItem(`scene-planning:v1:${id}`);
+      if (!saved) return null;
+      const state = JSON.parse(saved);
+      return {
+        submitted: state.submitted,
+        draftTurn: state.draftTurn,
+        resolved: state.submittedResolved,
+      };
+    }, projectId);
+    expect(unresolvedDraft).toMatchObject({
+      submitted: { key: planningRequests[1].key, body: planningRequests[1].body },
+      resolved: false,
+    });
+    return;
+  }
   await expect(planner.getByLabel("Your next instruction or answer")).toHaveValue(
     "Change the lighting.",
   );

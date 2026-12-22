@@ -368,6 +368,63 @@ def test_chunked_upload_limit_counts_raw_body_without_content_length() -> None:
     assert events[0]["status"] == 413
 
 
+def test_declared_oversized_scene_planning_is_definitive_before_enqueue() -> None:
+    events: list[dict[str, object]] = []
+    downstream_calls = 0
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(event: dict[str, object]) -> None:
+        events.append(event)
+
+    async def downstream(scope: dict[str, object], inner_receive: object, inner_send: object) -> None:
+        nonlocal downstream_calls
+        downstream_calls += 1
+
+    middleware = _WebBoundaryMiddleware(
+        downstream, expected_authority="127.0.0.1", expected_scheme="http"
+    )
+    scope = {
+        "type": "http", "method": "POST",
+        "path": "/api/projects/proj_1/characters/char_1/scene-planning",
+        "scheme": "http",
+        "headers": [(b"host", b"127.0.0.1"), (b"content-length", str(web.MAX_SMALL_REQUEST_BYTES + 1).encode())],
+    }
+
+    asyncio.run(middleware(scope, receive, send))
+
+    assert events[0]["status"] == 413
+    assert b'"accepted":false' in events[1]["body"]
+    assert b"scene_planning_request_too_large" in events[1]["body"]
+    assert downstream_calls == 0
+
+    for path in ("/api/projects/proj_1/other", "/api/projects/proj_1/characters/char_1/scene-planning"):
+        generic_events: list[dict[str, object]] = []
+        generic_calls = 0
+
+        async def generic_receive() -> dict[str, object]:
+            return {"type": "http.request", "body": b"x" * (web.MAX_SMALL_REQUEST_BYTES + 1), "more_body": False}
+
+        async def generic_send(event: dict[str, object]) -> None:
+            generic_events.append(event)
+
+        async def generic_downstream(scope: dict[str, object], inner_receive: object, inner_send: object) -> None:
+            nonlocal generic_calls
+            generic_calls += 1
+            await inner_receive()
+
+        generic_middleware = _WebBoundaryMiddleware(
+            generic_downstream, expected_authority="127.0.0.1", expected_scheme="http"
+        )
+        generic_scope = {**scope, "path": path, "headers": [(b"host", b"127.0.0.1")]}
+        asyncio.run(generic_middleware(generic_scope, generic_receive, generic_send))
+
+        assert generic_events[0]["status"] == 413
+        assert b"scene_planning_request_too_large" not in generic_events[1]["body"]
+        assert generic_calls == 1
+
+
 def test_authenticated_chunked_oversized_multipart_cleans_parser_files(
     tmp_path: Path,
     monkeypatch,
