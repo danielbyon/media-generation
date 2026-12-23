@@ -94,6 +94,19 @@ const FIELD_KEYS: (keyof SceneFields)[] = [
 const MAX_SCENE_FIELD_LENGTH = 4000;
 const MAX_ACCEPTANCE_BYTES = 64 * 1024;
 
+function acceptanceConflictMessage(payload: unknown): string {
+  if (isRecord(payload) && payload.accepted === false) {
+    const field = FIELD_KEYS.find((key) =>
+      payload.detail === `effective scene field '${key}' conflicts with a locked character value`,
+    );
+    if (field) {
+      const label = field[0].toUpperCase() + field.slice(1);
+      return `${label} conflicts with a locked character value. Clear ${label} or enter the locked value, then accept the proposal again. Your proposal and edits are still available.`;
+    }
+  }
+  return "This proposal could not be accepted because its pinned revision is stale or the request conflicts with a saved operation. The proposal and edits remain available. Select the current revision and send a creator instruction to request a fresh proposal.";
+}
+
 function acceptanceSizeError(body: AcceptanceBody): string | null {
   const field = FIELD_KEYS.find((key) => {
     const value = body[key];
@@ -1075,9 +1088,7 @@ export function ScenePlanningPanel({
       if (ownsAcceptance()) {
         if (cause instanceof ApiError && cause.status === 409) {
           update({ pendingAcceptance: null });
-          setError(
-            "This proposal could not be accepted because its pinned revision is stale or the request conflicts with a saved operation. The proposal and edits remain available. Select the current revision and send a creator instruction to request a fresh proposal.",
-          );
+          setError(acceptanceConflictMessage(cause.payload));
         } else {
           setError(
             cause instanceof Error

@@ -1148,6 +1148,64 @@ test("planning excludes server-blank input from saved turns and preserves nonbla
   });
 });
 
+for (const conflict of [
+  {
+    name: "locked Camera",
+    detail: "effective scene field 'camera' conflicts with a locked character value",
+    message: "Clear Camera or enter the locked value",
+  },
+  { name: "stale revision", detail: "CharacterRevision head has changed" },
+  { name: "operation key", detail: "Idempotency key was already used for different scene intent" },
+  { name: "unknown field", detail: "effective scene field 'other' conflicts with a locked character value" },
+]) {
+  test(`acceptance conflict preserves edits and explains ${conflict.name}`, async ({ page, baseURL }) => {
+    const origin = new URL(baseURL!).origin;
+    await page.route("**/*", (route) => new URL(route.request().url()).origin === origin
+      ? route.continue() : route.abort("blockedbyclient"));
+    await createRecoveryCharacter(page);
+    let projectId = "";
+    const posts: string[] = [];
+    await page.route("**/scene-planning", (route) => {
+      projectId = new URL(route.request().url()).pathname.split("/")[3];
+      return route.fulfill({ json: {
+        accepted: true, operation: { status: "succeeded", response: woodlandResponse },
+      } });
+    });
+    await page.route("**/scene-operations/*", (route) =>
+      route.fulfill({ json: { status: "absent" } }));
+    await page.route("**/scene-planning/accept", (route) => {
+      posts.push(route.request().postDataJSON().camera);
+      return route.fulfill({ status: 409, json: { accepted: false, detail: conflict.detail } });
+    });
+
+    const planner = page.getByRole("region", { name: "Plan a scene" });
+    await planner.getByLabel("Planning character").selectOption({ index: 1 });
+    await planner.getByLabel("Character revision").selectOption({ index: 1 });
+    await planner.getByLabel("Creative brief").fill("A woodland scene.");
+    await planner.getByRole("button", { name: "Start planning" }).click();
+    const camera = planner.getByRole("textbox", { name: "Camera" });
+    const draft = planner.getByLabel("Your next instruction or answer");
+    await camera.fill("Wide shot");
+    await draft.fill("Keep the trees in view.");
+    const accept = planner.getByRole("button", { name: "Accept proposal" });
+    await accept.click();
+    const alert = planner.getByRole("alert");
+    const fallback = "pinned revision is stale or the request conflicts with a saved operation";
+    await expect(alert).toContainText(conflict.message ?? fallback);
+    if (conflict.message) await expect(alert).not.toContainText(fallback);
+    await expect(alert).not.toContainText(conflict.detail);
+    await expect(accept).toBeEnabled();
+    await expect(camera).toHaveValue("Wide shot");
+    await expect(draft).toHaveValue("Keep the trees in view.");
+    const saved = await page.evaluate((id) =>
+      JSON.parse(sessionStorage.getItem("scene-planning:v1:" + id)!), projectId);
+    expect(saved.pendingAcceptance).toBeNull();
+    expect(saved.edits.camera).toBe("Wide shot");
+    expect(saved.draftTurn).toBe("Keep the trees in view.");
+    expect(posts).toEqual(["Wide shot"]);
+  });
+}
+
 test("unresolved acceptance blocks retry of a failed refinement and keeps both keys", async ({
   page, baseURL,
 }) => {
