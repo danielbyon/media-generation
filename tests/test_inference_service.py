@@ -810,8 +810,11 @@ def test_scene_planning_lookup_treats_ordinary_text_key_as_miss_and_keeps_confli
     assert dispatches == []
 
 
-def test_scene_planning_lookup_misses_for_valid_planning_calibration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "binding", ["valid", "unbound-v1", "null-v1", "omitted-v1", "mismatched-v2"]
+)
+def test_scene_planning_lookup_checks_planning_calibration_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, binding: str
 ) -> None:
     import hashlib
 
@@ -878,6 +881,19 @@ def test_scene_planning_lookup_misses_for_valid_planning_calibration(
     from media_generation.store import _inference_calibration_identity
 
     assert _inference_calibration_identity(request_value["_calibration"]) == identity
+    if binding in {"unbound-v1", "null-v1", "omitted-v1"}:
+        request_value["_calibration"] = {
+            "version": 1,
+            "kind": identity["kind"],
+            "candidate_sha256": identity["candidate_sha256"],
+            "configuration_sha256": identity["configuration_sha256"],
+        }
+        if binding == "null-v1":
+            request_value["response_contract"] = None
+        elif binding == "omitted-v1":
+            del request_value["response_contract"]
+    elif binding == "mismatched-v2":
+        request_value["_calibration"]["response_contract_identity_sha256"] = "0" * 64
     idempotency_key = "synthetic-planning-calibration-key"
     service._store.create_queued_inference(
         request_json=_canonical_json(request_value),
@@ -895,7 +911,11 @@ def test_scene_planning_lookup_misses_for_valid_planning_calibration(
         max_attempts=1,
     )
 
-    assert service.scene_planning_operation(idempotency_key) is None
+    if binding in {"valid", "omitted-v1"}:
+        assert service.scene_planning_operation(idempotency_key) is None
+    else:
+        with pytest.raises(BackendEvidenceError, match="calibration response contract"):
+            service.scene_planning_operation(idempotency_key)
 
 
 @pytest.mark.parametrize(
@@ -1683,6 +1703,7 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
         deadline_seconds=45,
     )
     assert first_calibration["status"] == "calibration_complete"
+    assert service.scene_planning_operation(first_key) is None
     first_job_id = str(first_calibration["job_id"])
     first_provenance = service.provenance(first_job_id)
     assert first_provenance["attempts"][0]["result"]["validation"]["category"] == (
@@ -2414,8 +2435,13 @@ def test_calibration_rejects_confirmation_for_a_different_workload_before_queue(
         ).fetchone()[0] == 0
 
 
+@pytest.mark.parametrize(
+    ("preparation_seconds", "timeout_stage"),
+    [(0, None), (44, None), (45, None), (45, "verify"), (44, "count")],
+)
 def test_planning_calibration_rejects_context_overflow_before_queue(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    preparation_seconds: int, timeout_stage: str | None,
 ) -> None:
     import sqlite3
 
@@ -2460,8 +2486,31 @@ def test_planning_calibration_rejects_context_overflow_before_queue(
         lambda *_args: "approved",
     )
 
-    def count_tokens(_configuration, prompts, *, timeout_seconds):
-        counter_calls.append((tuple(prompts), timeout_seconds))
+    clock = [100.0]
+    started = _utc_now().replace(microsecond=0)
+    monkeypatch.setattr(inference_service_module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(llama_cpp_module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        inference_service_module, "_utc_now", lambda: started + timedelta(seconds=clock[0] - 100)
+    )
+
+    def prepare(*args, **kwargs):
+        assert kwargs["verification_deadline"] == 145.0
+        if timeout_stage == "verify":
+            clock[0] += preparation_seconds
+            raise TimeoutError
+        invocation = prepare_invocation(*args, **kwargs)
+        clock[0] += preparation_seconds
+        return invocation
+
+    monkeypatch.setattr(inference_service_module, "prepare_invocation", prepare)
+
+    def count_tokens(_configuration, prompts, *, timeout_seconds=None, deadline=None):
+        assert timeout_seconds is None and deadline == 145.0
+        counter_calls.append((tuple(prompts), deadline - clock[0]))
+        if timeout_stage == "count":
+            clock[0] = deadline
+            raise TimeoutError
         return [3585]
 
     monkeypatch.setattr(
@@ -2475,13 +2524,18 @@ def test_planning_calibration_rejects_context_overflow_before_queue(
         deadline_seconds=45,
     )
 
-    assert result == {
-        "status": "preflight_blocked",
-        "reason": "scene_planning_context_exceeded",
-    }
-    assert len(counter_calls) == 1
-    assert request.prompt in counter_calls[0][0][0]
-    assert counter_calls[0][1] == 45
+    assert result["status"] == "preflight_blocked"
+    if preparation_seconds == 45:
+        assert result["reason"] == "request_deadline_expired"
+        assert counter_calls == []
+    else:
+        assert result["reason"] == (
+            "request_deadline_expired" if timeout_stage == "count"
+            else "scene_planning_context_exceeded"
+        )
+        assert len(counter_calls) == 1
+        assert request.prompt in counter_calls[0][0][0]
+        assert counter_calls[0][1] == 45 - preparation_seconds
     with sqlite3.connect(service.database_path) as connection:
         assert connection.execute(
             "SELECT COUNT(*) FROM inference_requests"

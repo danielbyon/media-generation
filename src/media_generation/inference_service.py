@@ -560,6 +560,8 @@ def _scene_planning_context_failure(
     request: LlamaCppRequest,
     configuration: LlamaCppConfiguration,
     deadline_seconds: float,
+    *,
+    deadline: float | None = None,
 ) -> str | None:
     """Check the rendered planning prompt against the context and output budgets."""
     if request.contract_id != SCENE_PLANNING_CONTRACT_ID:
@@ -570,13 +572,22 @@ def _scene_planning_context_failure(
             request.prompt,
             contract_id=SCENE_PLANNING_CONTRACT_ID,
         )
+        if deadline is not None and monotonic() >= deadline:
+            return "request_deadline_expired"
+        budget = (
+            {"deadline": deadline}
+            if deadline is not None
+            else {"timeout_seconds": float(deadline_seconds)}
+        )
         input_tokens = count_scene_planning_token_batch(
-            configuration,
-            (rendered,),
-            timeout_seconds=float(deadline_seconds),
+            configuration, (rendered,), **budget
         )[0]
     except (OSError, RuntimeError, TypeError, ValueError):
+        if deadline is not None and monotonic() >= deadline:
+            return "request_deadline_expired"
         return "scene_planning_token_counter_failed"
+    if deadline is not None and monotonic() >= deadline:
+        return "request_deadline_expired"
     if (
         isinstance(input_tokens, bool)
         or not isinstance(input_tokens, int)
@@ -1837,17 +1848,29 @@ class InferenceService:
         ):
             return {"status": "preflight_blocked", "reason": "deadline_invalid"}
         try:
+            started = monotonic()
             now = _utc_now()
             deadline_at = _timestamp(now + timedelta(seconds=float(deadline_seconds)))
+            planning_deadline = None
+            if request.contract_id == SCENE_PLANNING_CONTRACT_ID:
+                planning_deadline = started + (
+                    _parse_timestamp(deadline_at) - now
+                ).total_seconds()
             request_value = self._request_document(
                 request, deadline_at, float(deadline_seconds)
             )
             with private_workspace(self.output_directory) as workspace:
-                prepared = prepare_invocation(
-                    configuration,
-                    self._execution_request(request, request_value),
-                    workspace=workspace,
-                )
+                try:
+                    prepared = prepare_invocation(
+                        configuration,
+                        self._execution_request(request, request_value),
+                        workspace=workspace,
+                        verification_deadline=planning_deadline,
+                    )
+                except TimeoutError as error:
+                    if planning_deadline is not None and monotonic() >= planning_deadline:
+                        raise _PreflightBlocked("request_deadline_expired") from error
+                    raise
                 identity = self._calibration_identity(
                     request.kind, prepared.configuration, request.contract_id
                 )
@@ -1863,7 +1886,7 @@ class InferenceService:
                         "reason": "calibration_not_authorized",
                     }
                 context_failure = _scene_planning_context_failure(
-                    request, configuration, float(deadline_seconds)
+                    request, configuration, float(deadline_seconds), deadline=planning_deadline
                 )
                 if context_failure is not None:
                     return {
@@ -1901,6 +1924,8 @@ class InferenceService:
                 request_digest = _request_digest(request_value)
                 privacy_json = _canonical_json(privacy.to_dict())
                 configuration_json = _canonical_json(prepared.configuration)
+            if planning_deadline is not None and monotonic() >= planning_deadline:
+                raise _PreflightBlocked("request_deadline_expired")
             queued = self._store.create_queued_inference(
                 request_json=request_json,
                 request_digest=request_digest,

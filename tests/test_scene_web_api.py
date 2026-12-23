@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 from dataclasses import replace
+from urllib.parse import quote
 from uuid import uuid4
 
 import pytest
@@ -1248,8 +1249,9 @@ def test_scene_planning_denied_admission_replays_without_text_binding(
     assert dispatches == []
 
 
+@pytest.mark.parametrize("operation_key", ["queued-cancel-operation", "plan/1", "plan/1/retry"])
 def test_scene_planning_cancel_route_returns_persisted_state_for_queued_operation(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
+    tmp_path, monkeypatch: pytest.MonkeyPatch, operation_key: str
 ) -> None:
     from media_generation.admission import evaluate_admission
     from media_generation.admission_store import PendingAdmission
@@ -1324,7 +1326,6 @@ def test_scene_planning_cancel_route_returns_persisted_state_for_queued_operatio
         endpoint = (
             f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
         )
-        operation_key = "queued-cancel-operation"
         headers["Idempotency-Key"] = operation_key
         body = {
             "character_revision_id": revision["revision_id"],
@@ -1339,7 +1340,11 @@ def test_scene_planning_cancel_route_returns_persisted_state_for_queued_operatio
         assert accepted.status_code == 202
         assert accepted.json()["operation"]["status"] == "queued"
 
-        operation_path = f"{endpoint}/operations/{operation_key}"
+        operation_path = f"{endpoint}/operations/{quote(operation_key, safe='')}"
+        assert client.get(operation_path).json()["operation"] == accepted.json()["operation"]
+        retry = client.post(f"{operation_path}/retry", headers=headers)
+        assert retry.status_code == 409
+        assert retry.json()["detail"] == "scene planning operation is not retryable"
         canceled = client.post(f"{operation_path}/cancel", headers=headers)
         assert canceled.status_code == 200
         canceled_operation = canceled.json()["operation"]
@@ -1812,8 +1817,9 @@ def test_scene_planning_acceptance_replay_after_head_advance_and_no_dispatch(
         assert client.app.state.service.list_scene_generations(project_id, alternate_scene_id) == ()
 
 
+@pytest.mark.parametrize("operation_key", ["project-a-planning-operation", "plan/1/cancel"])
 def test_scene_planning_operation_routes_enforce_project_and_character_association(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, operation_key: str,
 ) -> None:
     operations: dict[str, dict] = {}
     enqueue_calls: list[tuple[str, str]] = []
@@ -1837,7 +1843,6 @@ def test_scene_planning_operation_routes_enforce_project_and_character_associati
         )
         assert linked.status_code == 200
 
-        operation_key = "project-a-planning-operation"
         operations[operation_key] = {
             "job_id": "project-a-planning-job",
             "status": "queued",
@@ -1871,11 +1876,11 @@ def test_scene_planning_operation_routes_enforce_project_and_character_associati
 
         path_a = (
             f"/api/projects/{project_a['project_id']}/characters/{character_id}"
-            f"/scene-planning/operations/{operation_key}"
+            f"/scene-planning/operations/{quote(operation_key, safe='')}"
         )
         path_b = (
             f"/api/projects/{project_b['project_id']}/characters/{character_id}"
-            f"/scene-planning/operations/{operation_key}"
+            f"/scene-planning/operations/{quote(operation_key, safe='')}"
         )
         status_operation = client.get(path_a).json()["operation"]
         assert "creator_edits" not in status_operation["marker"]

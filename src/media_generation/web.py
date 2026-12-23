@@ -2555,7 +2555,7 @@ def create_app(
         )
 
     @app.get(
-        "/api/projects/{project_id}/characters/{character_id}/scene-planning/operations/{operation_key}"
+        "/api/projects/{project_id}/characters/{character_id}/scene-planning/operations/{operation_key:path}"
     )
     def get_scene_planning_operation(
         project_id: str,
@@ -2571,7 +2571,7 @@ def create_app(
         }
 
     @app.post(
-        "/api/projects/{project_id}/characters/{character_id}/scene-planning/operations/{operation_key}/retry"
+        "/api/projects/{project_id}/characters/{character_id}/scene-planning/operations/{operation_key:path}/retry"
     )
     def retry_scene_planning_operation(
         project_id: str,
@@ -2589,7 +2589,7 @@ def create_app(
         return {"operation": scene_planning_operation_for_client(outcome, loaded[1])}
 
     @app.post(
-        "/api/projects/{project_id}/characters/{character_id}/scene-planning/operations/{operation_key}/cancel"
+        "/api/projects/{project_id}/characters/{character_id}/scene-planning/operations/{operation_key:path}/cancel"
     )
     def cancel_scene_planning_operation(
         project_id: str,

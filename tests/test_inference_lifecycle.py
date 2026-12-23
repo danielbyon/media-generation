@@ -1907,6 +1907,53 @@ def test_planning_worker_counts_with_remaining_deadline(
         assert not counter_file.exists()
 
 
+def test_planning_repair_expiring_after_preflight_settles_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = "repair-deadline"
+    service, request, counter_file = _service(
+        tmp_path, monkeypatch, InferenceKind.TEXT, "Synthetic planning request.",
+        [{"status": "proposals", "message": "Invalid", "proposals": []}],
+        contract_id=SCENE_PLANNING_CONTRACT_ID,
+    )
+    monkeypatch.setattr(
+        inference_service_module, "count_scene_planning_token_batch", lambda *a, **kw: (8,)
+    )
+    qualification = service.runtime_qualifications[InferenceKind.TEXT]
+    monkeypatch.setattr(service, "_runtime_qualification_for", lambda *a, **kw: qualification)
+    clock = [inference_service_module._utc_now().replace(microsecond=0)]
+    monkeypatch.setattr(inference_service_module, "_utc_now", lambda: clock[0])
+    queued = service.enqueue(
+        key, request, deadline_seconds=45,
+        scene_planning_marker=_scene_planning_refinement_marker(key, allowed_fields=("camera",)),
+    )
+    job_id = str(queued["job_id"])
+    preflight = service._preflight
+
+    def expire_after_repair_preflight(*args, **kwargs):
+        prepared = preflight(*args, **kwargs)
+        if kwargs["repair"] is not None:
+            timestamp = inference_service_module._timestamp(clock[0])
+            assert not service._store.fail_queued_inference_request(
+                job_id, timestamp, "request_deadline_expired"
+            )
+            assert not service._store.fail_queued_inference_request(
+                job_id, timestamp, "scene_planning_context_exceeded"
+            )
+            clock[0] += timedelta(seconds=45)
+        return prepared
+
+    monkeypatch.setattr(service, "_preflight", expire_after_repair_preflight)
+    report = service.work(job_id=job_id)
+    assert report["status"] == "request_failed", report
+    assert report["jobs"][0]["reason"] == "request_deadline_expired"
+    provenance = service.provenance(job_id)
+    assert provenance["status"] == "failed"
+    assert provenance["admission"]["decision"] == "released"
+    assert len(provenance["attempts"]) == 1
+    assert counter_file.read_text(encoding="utf-8") == "1"
+
+
 def test_scene_planning_refinement_with_allowed_camera_field_succeeds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

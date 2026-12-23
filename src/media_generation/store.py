@@ -54,6 +54,7 @@ from .character_analysis import (
     analysis_reference_idempotency_key,
     validate_character_analysis_marker,
 )
+from .inference import InferenceKind, response_contract
 from .scene_planning import (
     SCENE_PLANNING_MARKER_KEY,
     validate_scene_planning_marker,
@@ -3414,8 +3415,29 @@ END"""
                 or row["status"] != "queued"
                 or row["workload_kind"] != "inference"
                 or row["decision"] != "queued"
-                or int(row["attempt_count"])
-                != (1 if reason_code.startswith("scene_planning_repair_") else 0)
+            ):
+                return False
+            attempt_count = int(row["attempt_count"])
+            if reason_code == "request_deadline_expired" and attempt_count == 1:
+                # The claim deadline can pass after a successful repair preflight.
+                expired_repair = connection.execute(
+                    """SELECT 1 FROM inference_requests AS requests
+                       JOIN execution_jobs AS jobs ON jobs.job_id = requests.job_id
+                       JOIN execution_attempts AS attempts
+                         ON attempts.attempt_id = jobs.current_attempt_id
+                        AND attempts.job_id = jobs.job_id
+                       JOIN inference_attempt_results AS results
+                         ON results.job_id = jobs.job_id
+                        AND results.attempt_id = jobs.current_attempt_id
+                       WHERE jobs.job_id = ? AND requests.deadline_at <= ?
+                         AND attempts.attempt_number = 1
+                         AND results.repair_eligible = 1""",
+                    (job_id, timestamp),
+                ).fetchone()
+                if expired_repair is None:
+                    return False
+            elif attempt_count != (
+                1 if reason_code.startswith("scene_planning_repair_") else 0
             ):
                 return False
             failure_message = f"request preflight failed: {reason_code}"
@@ -7212,7 +7234,9 @@ resource.reason AS resource_reason
                         "response_contract_id"
                     )
                     if calibration_contract_id is None:
-                        if contract is not None:
+                        if "response_contract" in request and contract != response_contract(
+                            InferenceKind(calibration["kind"])
+                        ):
                             raise BackendEvidenceError(
                                 "stored calibration response contract is not identity-bound"
                             )
