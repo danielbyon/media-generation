@@ -256,6 +256,17 @@ def test_live_unresolved_import_blocks_writes_but_keeps_status_and_reads(
             json={"name": "Recovery board"},
         ).json()
         project_id = project["project_id"]
+
+        async def wait_for_startup_reconciliation() -> None:
+            state = client.app.state
+            while state.reconciliation["status"] == "recovering":
+                assert not state.web_worker_task.done()
+                await asyncio.sleep(0)
+            assert state.reconciliation["worker_state"] == "ready", state.reconciliation
+            assert state.reconciliation["imports_blocked"] is False
+
+        assert client.portal is not None
+        client.portal.call(wait_for_startup_reconciliation)
         first_operation = str(uuid4())
         first_image = _png_bytes()
         first_upload = client.post(
