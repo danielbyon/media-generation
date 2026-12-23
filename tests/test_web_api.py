@@ -259,9 +259,10 @@ def test_live_unresolved_import_blocks_writes_but_keeps_status_and_reads(
 
         async def wait_for_startup_reconciliation() -> None:
             state = client.app.state
-            while state.reconciliation["status"] == "recovering":
-                assert not state.web_worker_task.done()
-                await asyncio.sleep(0)
+            async with asyncio.timeout(2):
+                while state.reconciliation["status"] == "recovering":
+                    assert not state.web_worker_task.done()
+                    await asyncio.sleep(0.005)
             assert state.reconciliation["worker_state"] == "ready", state.reconciliation
             assert state.reconciliation["imports_blocked"] is False
 
