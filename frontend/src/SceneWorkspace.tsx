@@ -96,6 +96,15 @@ function sceneFieldPayload(fields: SceneFields, states: SceneFieldStates): Recor
   return payload;
 }
 
+function upsertScene(current: SceneEnvelope[], incoming: SceneEnvelope): SceneEnvelope[] {
+  const id = incoming.scene.scene_id;
+  const existing = current.find((item) => item.scene.scene_id === id);
+  if (existing && existing.revision.revision_number > incoming.revision.revision_number) {
+    return current;
+  }
+  return [...current.filter((item) => item.scene.scene_id !== id), incoming];
+}
+
 function upsertGeneration(
   current: SceneGenerationReceipt[],
   receipt: SceneGenerationReceipt,
@@ -311,10 +320,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     if (currentProjectIdRef.current !== requestedProjectId) return false;
     const applyToWorkspace = options.shouldApplyToWorkspace?.() ?? true;
     if (applyToWorkspace) applySceneData(envelope, revisions, generations);
-    setScenes((current) => {
-      const next = current.filter((item) => item.scene.scene_id !== sceneId);
-      return [...next, envelope];
-    });
+    setScenes((current) => upsertScene(current, envelope));
     return applyToWorkspace;
   }
 
@@ -342,10 +348,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     if (!acceptedScene) {
       throw new Error("The accepted Scene was not present in the refreshed Project list.");
     }
-    setScenes((current) => [
-      ...current.filter((item) => item.scene.scene_id !== sceneId),
-      acceptedScene,
-    ]);
+    setScenes((current) => upsertScene(current, acceptedScene));
     if (
       !workspaceCanSelectAcceptedScene ||
       workspaceIntentVersionRef.current !== intentVersion
@@ -412,6 +415,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     const isCurrent = () => active && currentProjectIdRef.current === projectId;
     async function initialize(): Promise<void> {
       setLoading(true);
+      setRuntimeInfo(null);
       setBusy(false);
       const recovered = await recovery.restoreOperations(isCurrent);
       if (!isCurrent()) return;
@@ -581,10 +585,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
       ? [envelope.revision, ...sceneRevisions.filter((item) => item.revision_id !== envelope.revision.revision_id)]
       : [envelope.revision];
     applySceneData(envelope, revisions, sameScene ? history : []);
-    setScenes((current) => [
-      ...current.filter((item) => item.scene.scene_id !== envelope.scene.scene_id),
-      envelope,
-    ]);
+    setScenes((current) => upsertScene(current, envelope));
   }
 
   function buildSceneSavePayload(): Record<string, unknown> {
@@ -842,6 +843,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
       {message && <p className="notice success" role="status">{message}</p>}
 
       <ScenePlanningPanel
+        planningEnabled={runtimeInfo?.scene_planning_enabled === true}
         projectId={projectId}
         csrfToken={csrfToken}
         characters={characters}

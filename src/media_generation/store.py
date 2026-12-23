@@ -54,7 +54,7 @@ from .character_analysis import (
     analysis_reference_idempotency_key,
     validate_character_analysis_marker,
 )
-from .inference import InferenceKind, response_contract
+from .inference import InferenceKind, matches_stored_default_response_contract
 from .scene_planning import (
     SCENE_PLANNING_MARKER_KEY,
     validate_scene_planning_marker,
@@ -7234,8 +7234,11 @@ resource.reason AS resource_reason
                         "response_contract_id"
                     )
                     if calibration_contract_id is None:
-                        if "response_contract" in request and contract != response_contract(
-                            InferenceKind(calibration["kind"])
+                        if (
+                            "response_contract" in request
+                            and not matches_stored_default_response_contract(
+                                InferenceKind(calibration["kind"]), contract
+                            )
                         ):
                             raise BackendEvidenceError(
                                 "stored calibration response contract is not identity-bound"

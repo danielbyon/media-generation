@@ -605,6 +605,7 @@ function planningOperationMessage(operation: PlanningOperation): string | null {
 
 /** Shows structured proposals and keeps each submitted turn available for recovery. */
 export function ScenePlanningPanel({
+  planningEnabled,
   projectId,
   csrfToken,
   characters,
@@ -612,6 +613,7 @@ export function ScenePlanningPanel({
   onSceneAcceptanceStarted,
   onSceneAccepted,
 }: {
+  planningEnabled: boolean;
   projectId: string;
   csrfToken: string;
   characters: CharacterSummary[];
@@ -1052,6 +1054,7 @@ export function ScenePlanningPanel({
   }
 
   function startTurn() {
+    if (!planningEnabled) return;
     const current = stateRef.current;
     const content = current.turns.length === 0 ? current.brief : current.draftTurn;
     const sourceIsCurrent = current.proposalRevisionId === current.revisionId;
@@ -1118,6 +1121,7 @@ export function ScenePlanningPanel({
       void acceptSnapshot(current.pendingAcceptance);
       return;
     }
+    if (!planningEnabled) return;
     const proposal = selectedProposal;
     const proposalSourceOperationKey = current.proposalSourceOperationKey;
     const proposalIndex = current.selectedProposalIndex;
@@ -1553,11 +1557,14 @@ export function ScenePlanningPanel({
       {state.operation && planningOperationMessage(state.operation) && (
         <p role="status">{planningOperationMessage(state.operation)}</p>
       )}
+      {!planningEnabled && (
+        <p className="muted">Scene planning is unavailable.</p>
+      )}
       <button
         type="button"
         onClick={startTurn}
         disabled={
-          busy || planningPending || acceptancePending ||
+          !planningEnabled || busy || planningPending || acceptancePending ||
           Boolean(state.submitted && !state.submittedResolved && !state.response) ||
           !selectedRevision ||
           selectedRevision.revision_id !== selectedCharacter?.current_revision_id ||
@@ -1599,7 +1606,7 @@ export function ScenePlanningPanel({
           type="button"
           onClick={accept}
         disabled={busy || planningPending || (!acceptancePending && (
-          selectedProposalAccepted || proposalNeedsReplan || hasDetachedEdits
+          !planningEnabled || selectedProposalAccepted || proposalNeedsReplan || hasDetachedEdits
         ))}
         >
           {selectedProposalAccepted ? "Scene accepted" : acceptancePending ? "Reconcile acceptance" : "Accept proposal"}

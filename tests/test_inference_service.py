@@ -811,7 +811,10 @@ def test_scene_planning_lookup_treats_ordinary_text_key_as_miss_and_keeps_confli
 
 
 @pytest.mark.parametrize(
-    "binding", ["valid", "unbound-v1", "null-v1", "omitted-v1", "mismatched-v2"]
+    "binding", [
+        "valid", "unbound-v1", "null-v1", "omitted-v1", "mismatched-v2",
+        "historical-v1", "blank-version-v1", "wrong-schema-v1",
+    ]
 )
 def test_scene_planning_lookup_checks_planning_calibration_binding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, binding: str
@@ -881,7 +884,7 @@ def test_scene_planning_lookup_checks_planning_calibration_binding(
     from media_generation.store import _inference_calibration_identity
 
     assert _inference_calibration_identity(request_value["_calibration"]) == identity
-    if binding in {"unbound-v1", "null-v1", "omitted-v1"}:
+    if binding.endswith("-v1"):
         request_value["_calibration"] = {
             "version": 1,
             "kind": identity["kind"],
@@ -892,6 +895,12 @@ def test_scene_planning_lookup_checks_planning_calibration_binding(
             request_value["response_contract"] = None
         elif binding == "omitted-v1":
             del request_value["response_contract"]
+        elif binding != "unbound-v1":
+            ordinary = inference_service_module.response_contract(InferenceKind.TEXT)
+            ordinary["validator_package_version"] = " " if binding == "blank-version-v1" else "4.23.0"
+            if binding == "wrong-schema-v1":
+                ordinary["schema_sha256"] = "0" * 64
+            request_value["response_contract"] = ordinary
     elif binding == "mismatched-v2":
         request_value["_calibration"]["response_contract_identity_sha256"] = "0" * 64
     idempotency_key = "synthetic-planning-calibration-key"
@@ -911,7 +920,7 @@ def test_scene_planning_lookup_checks_planning_calibration_binding(
         max_attempts=1,
     )
 
-    if binding in {"valid", "omitted-v1"}:
+    if binding in {"valid", "omitted-v1", "historical-v1"}:
         assert service.scene_planning_operation(idempotency_key) is None
     else:
         with pytest.raises(BackendEvidenceError, match="calibration response contract"):

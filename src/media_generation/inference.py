@@ -508,6 +508,28 @@ def response_contract(
     kind: InferenceKind, contract_id: str | None = None
 ) -> dict[str, str]:
     """Return stable schema, template, and validator provenance for a request."""
+    try:
+        validator_version = version("jsonschema")
+    except PackageNotFoundError as error:
+        raise RuntimeError("jsonschema package version is unavailable") from error
+    return _response_contract(kind, contract_id, validator_version)
+
+
+def matches_stored_default_response_contract(kind: InferenceKind, contract: object) -> bool:
+    """Classify an old default calibration using the validator version recorded at enqueue."""
+    if not isinstance(contract, dict):
+        return False
+    stored_version = contract.get("validator_package_version")
+    return (
+        isinstance(stored_version, str)
+        and bool(stored_version.strip())
+        and contract == _response_contract(kind, None, stored_version)
+    )
+
+
+def _response_contract(
+    kind: InferenceKind, contract_id: str | None, validator_version: str
+) -> dict[str, str]:
     normalized = _normalize_kind(kind)
     selected_contract = _normalize_contract_id(normalized, contract_id)
     schema_json = json.dumps(
@@ -517,10 +539,6 @@ def response_contract(
         separators=(",", ":"),
         sort_keys=True,
     )
-    try:
-        validator_version = version("jsonschema")
-    except PackageNotFoundError as error:
-        raise RuntimeError("jsonschema package version is unavailable") from error
     contract = {
         "kind": normalized.value,
         "schema_version": (

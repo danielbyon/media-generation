@@ -25,7 +25,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic import StrictBool, StrictFloat, StrictInt
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -271,6 +271,13 @@ class _ScenePlanningStartBody(BaseModel):
         Literal["activity", "location", "camera", "lighting", "mood"]
     ] = Field(default_factory=list)
     creator_edits: dict[str, str | None] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_planning_text(cls, value: Any) -> Any:
+        if isinstance(value, (dict, list, str)):
+            json.dumps(value, ensure_ascii=False).encode("utf-8")
+        return value
 
     @field_validator("original_brief")
     @classmethod
@@ -1556,6 +1563,13 @@ def create_app(
                 {"detail": "invalid login request"},
                 status_code=422,
             )
+        if request.method == "POST" and _SCENE_PLANNING_PATH.fullmatch(request.url.path):
+            # FastAPI normally includes the rejected input, which cannot be encoded here.
+            if any(
+                isinstance(item.get("ctx", {}).get("error"), UnicodeEncodeError)
+                for item in error.errors()
+            ):
+                return JSONResponse({"detail": "invalid scene planning text"}, status_code=422)
         return await request_validation_exception_handler(request, error)
 
     def require_origin(request: Request) -> None:
@@ -2896,6 +2910,9 @@ def create_app(
                 for operation, roles in capabilities.operation_reference_roles.items()
             }
         return {
+            "scene_planning_enabled": (
+                inference_service is not None and inference_service.has_scene_planning_text_binding
+            ),
             "adapter_id": adapter_id,
             "display_name": (
                 "Deterministic CPU test adapter" if is_deterministic else adapter_id

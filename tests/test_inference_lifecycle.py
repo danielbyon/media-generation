@@ -1858,6 +1858,59 @@ def test_planning_trim_batches_share_one_deadline(
     assert not counter_file.exists()
 
 
+@pytest.mark.parametrize("elapsed, expire_in_verification", [(0.9, False), (1.0, False), (0.9, True)])
+def test_scene_planning_enqueue_counts_against_original_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, elapsed: float, expire_in_verification: bool
+) -> None:
+    key = "planning-enqueue-deadline"
+    service, request, counter_file = _service(
+        tmp_path, monkeypatch, InferenceKind.TEXT, "Synthetic planning request.", [],
+        contract_id=SCENE_PLANNING_CONTRACT_ID,
+    )
+    qualification = service.runtime_qualifications[InferenceKind.TEXT]
+    monkeypatch.setattr(service, "_runtime_qualification_for", lambda *_args, **_kw: qualification)
+    start = inference_service_module._utc_now().replace(microsecond=0)
+    ticks = [100.0]
+    monkeypatch.setattr(inference_service_module, "monotonic", lambda: ticks[0])
+    monkeypatch.setattr(llama_cpp_module, "monotonic", lambda: ticks[0])
+    monkeypatch.setattr(
+        inference_service_module, "_utc_now",
+        lambda: start + timedelta(seconds=ticks[0] - 100),
+    )
+    budgets = []
+    prepare = inference_service_module.prepare_invocation
+
+    def count(*args, **kwargs):
+        budgets.append(kwargs.get("deadline"))
+        ticks[0] += elapsed
+        return (8,)
+
+    def prepare_with_budget(*args, **kwargs):
+        budgets.append(kwargs.get("verification_deadline"))
+        if expire_in_verification:
+            ticks[0] = 101
+            raise TimeoutError("synthetic verification timeout")
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(inference_service_module, "count_scene_planning_token_batch", count)
+    monkeypatch.setattr(inference_service_module, "prepare_invocation", prepare_with_budget)
+    result = service.enqueue(
+        key, request, deadline_seconds=1,
+        scene_planning_marker=_scene_planning_refinement_marker(key, allowed_fields=("camera",)),
+    )
+    with sqlite3.connect(service.database_path) as connection:
+        rows = connection.execute("SELECT deadline_at FROM inference_requests").fetchall()
+    if elapsed == 1 or expire_in_verification:
+        assert result == {"status": "preflight_blocked", "reason": "request_deadline_expired"}
+        assert rows == []
+        assert budgets == ([101, 101] if expire_in_verification else [101])
+    else:
+        assert result["status"] == "queued"
+        assert rows == [(inference_service_module._timestamp(start + timedelta(seconds=1)),)]
+        assert budgets == [101, 101]
+    assert not counter_file.exists()
+
+
 @pytest.mark.parametrize("repair", [False, True])
 def test_planning_worker_counts_with_remaining_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repair: bool
@@ -1878,8 +1931,8 @@ def test_planning_worker_counts_with_remaining_deadline(
     deadlines = []
 
     def count(*args, timeout_seconds=None, deadline=None):
-        if timeout_seconds is not None:
-            assert timeout_seconds == 45
+        assert timeout_seconds is None
+        if deadline == 145:
             return (8,)
         deadlines.append(deadline)
         if not repair or len(deadlines) == 2:

@@ -556,12 +556,40 @@ def _scene_planning_schema_diagnostic_fields(
     }
 
 
+def _enqueue_deadlines(
+    request: LlamaCppRequest, deadline_seconds: float
+) -> tuple[datetime, str, float | None]:
+    """Give planning preflight and the queued job the same expiry, including timestamp rounding."""
+    started = monotonic()
+    now = _utc_now()
+    deadline_at = _timestamp(now + timedelta(seconds=deadline_seconds))
+    planning_deadline = None
+    if request.contract_id == SCENE_PLANNING_CONTRACT_ID:
+        planning_deadline = started + (_parse_timestamp(deadline_at) - now).total_seconds()
+    return now, deadline_at, planning_deadline
+
+
+def _prepare_enqueue_invocation(
+    configuration: LlamaCppConfiguration,
+    request: LlamaCppRequest,
+    workspace: Path,
+    deadline: float | None,
+) -> PreparedInvocation:
+    try:
+        return prepare_invocation(
+            configuration, request, workspace=workspace, verification_deadline=deadline
+        )
+    except TimeoutError as error:
+        if deadline is not None and monotonic() >= deadline:
+            raise _PreflightBlocked("request_deadline_expired") from error
+        raise
+
+
 def _scene_planning_context_failure(
     request: LlamaCppRequest,
     configuration: LlamaCppConfiguration,
-    deadline_seconds: float,
     *,
-    deadline: float | None = None,
+    deadline: float | None,
 ) -> str | None:
     """Check the rendered planning prompt against the context and output budgets."""
     if request.contract_id != SCENE_PLANNING_CONTRACT_ID:
@@ -574,13 +602,8 @@ def _scene_planning_context_failure(
         )
         if deadline is not None and monotonic() >= deadline:
             return "request_deadline_expired"
-        budget = (
-            {"deadline": deadline}
-            if deadline is not None
-            else {"timeout_seconds": float(deadline_seconds)}
-        )
         input_tokens = count_scene_planning_token_batch(
-            configuration, (rendered,), **budget
+            configuration, (rendered,), deadline=deadline
         )[0]
     except (OSError, RuntimeError, TypeError, ValueError):
         if deadline is not None and monotonic() >= deadline:
@@ -1497,14 +1520,15 @@ class InferenceService:
             or not 0 < float(deadline_seconds) <= _MAX_DEADLINE_SECONDS
         ):
             return {"status": "preflight_blocked", "reason": "deadline_invalid"}
-        context_failure = _scene_planning_context_failure(
-            request, configuration, float(deadline_seconds)
-        )
-        if context_failure is not None:
-            return {"status": "preflight_blocked", "reason": context_failure}
         try:
-            now = _utc_now()
-            deadline_at = _timestamp(now + timedelta(seconds=float(deadline_seconds)))
+            now, deadline_at, planning_deadline = _enqueue_deadlines(
+                request, float(deadline_seconds)
+            )
+            context_failure = _scene_planning_context_failure(
+                request, configuration, deadline=planning_deadline
+            )
+            if context_failure is not None:
+                return {"status": "preflight_blocked", "reason": context_failure}
             request_value = self._request_document(
                 request, deadline_at, float(deadline_seconds)
             )
@@ -1537,10 +1561,11 @@ class InferenceService:
             request_json = _canonical_json(request_value)
             request_digest = _request_digest(request_value)
             with private_workspace(self.output_directory) as workspace:
-                prepared = prepare_invocation(
+                prepared = _prepare_enqueue_invocation(
                     configuration,
                     self._execution_request(request, request_value),
                     workspace=workspace,
+                    deadline=planning_deadline,
                 )
                 if analysis_marker is not None and self._character_analysis_configuration_fingerprint(
                     prepared.configuration
@@ -1568,6 +1593,8 @@ class InferenceService:
                     "reason": pending.reason or "admission_blocked",
                 }
             privacy_json = _canonical_json(privacy.to_dict())
+            if planning_deadline is not None and monotonic() >= planning_deadline:
+                raise _PreflightBlocked("request_deadline_expired")
             queued = self._store.create_queued_inference(
                 request_json=request_json,
                 request_digest=request_digest,
@@ -1848,29 +1875,19 @@ class InferenceService:
         ):
             return {"status": "preflight_blocked", "reason": "deadline_invalid"}
         try:
-            started = monotonic()
-            now = _utc_now()
-            deadline_at = _timestamp(now + timedelta(seconds=float(deadline_seconds)))
-            planning_deadline = None
-            if request.contract_id == SCENE_PLANNING_CONTRACT_ID:
-                planning_deadline = started + (
-                    _parse_timestamp(deadline_at) - now
-                ).total_seconds()
+            now, deadline_at, planning_deadline = _enqueue_deadlines(
+                request, float(deadline_seconds)
+            )
             request_value = self._request_document(
                 request, deadline_at, float(deadline_seconds)
             )
             with private_workspace(self.output_directory) as workspace:
-                try:
-                    prepared = prepare_invocation(
-                        configuration,
-                        self._execution_request(request, request_value),
-                        workspace=workspace,
-                        verification_deadline=planning_deadline,
-                    )
-                except TimeoutError as error:
-                    if planning_deadline is not None and monotonic() >= planning_deadline:
-                        raise _PreflightBlocked("request_deadline_expired") from error
-                    raise
+                prepared = _prepare_enqueue_invocation(
+                    configuration,
+                    self._execution_request(request, request_value),
+                    workspace=workspace,
+                    deadline=planning_deadline,
+                )
                 identity = self._calibration_identity(
                     request.kind, prepared.configuration, request.contract_id
                 )
@@ -1886,7 +1903,7 @@ class InferenceService:
                         "reason": "calibration_not_authorized",
                     }
                 context_failure = _scene_planning_context_failure(
-                    request, configuration, float(deadline_seconds), deadline=planning_deadline
+                    request, configuration, deadline=planning_deadline
                 )
                 if context_failure is not None:
                     return {

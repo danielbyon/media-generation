@@ -164,6 +164,8 @@ def test_scene_planning_without_text_binding_rejects_new_turn_without_enqueue(
         inference = client.app.state.inference_service
         assert InferenceKind.VISION in inference.configurations_by_kind
         assert not inference.has_scene_planning_text_binding
+        runtime = client.get(f"/api/projects/{project_id}/scene-runtime").json()
+        assert runtime["scene_planning_enabled"] is False
 
         endpoint = (
             f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
@@ -2112,6 +2114,40 @@ def test_scene_planning_rejects_blank_brief_before_enqueue(tmp_path, brief: str)
         assert operations == {}
 
 
+def test_scene_planning_rejects_unencodable_text_before_enqueue_and_replay(tmp_path) -> None:
+    operations: dict[str, dict] = {}
+    calls = []
+    with _client(tmp_path, inference_service_factory=_planning_service_factory(operations, calls)) as client:
+        csrf = _login(client)
+        project, character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = character["character"]["character_id"]
+        path = f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        headers = {
+            "Origin": ORIGIN, "X-CSRF-Token": csrf, "Content-Type": "application/json",
+            "Idempotency-Key": "planning-text",
+        }
+        body = {
+            "character_revision_id": character["revision"]["revision_id"],
+            "mode": "director",
+            "original_brief": "A quiet forest 🦊",
+        }
+        invalid = "synthetic-invalid-\ud800"
+        for expected_status in (202, 200):
+            for change in (
+                {"original_brief": invalid},
+                {"turns": [{"role": "assistant", "content": "Where?"},
+                           {"role": "creator", "content": invalid}]},
+                {"creator_edits": {"camera": invalid}},
+            ):
+                rejected = client.post(path, headers=headers, content=json.dumps({**body, **change}))
+                assert rejected.status_code == 422
+                assert "synthetic-invalid-" not in rejected.text
+            assert len(calls) == (0 if expected_status == 202 else 1)
+            assert client.post(path, headers=headers, json=body).status_code == expected_status
+        assert len(calls) == 1
+
+
 def test_scene_planning_preserves_nonblank_brief_for_replay_identity(
     tmp_path, monkeypatch,
 ) -> None:
@@ -2134,6 +2170,8 @@ def test_scene_planning_preserves_nonblank_brief_for_replay_identity(
             "Idempotency-Key": "exact-brief-replay",
         }
         original_brief = "  A synthetic scene at dusk.  "
+        runtime = client.get(f"/api/projects/{project_id}/scene-runtime").json()
+        assert runtime["scene_planning_enabled"] is True
         body = {
             "character_revision_id": created_character["revision"]["revision_id"],
             "mode": "director",
@@ -2955,6 +2993,7 @@ def test_scene_runtime_exposes_only_safe_adapter_identity(tmp_path) -> None:
         assert response.status_code == 200
         runtime = response.json()
         assert runtime == {
+            "scene_planning_enabled": False,
             "adapter_id": "deterministic-cpu-png-v1",
             "display_name": "Deterministic CPU test adapter",
             "backend_prompt_template": "none",

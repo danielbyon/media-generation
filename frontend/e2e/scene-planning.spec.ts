@@ -1,7 +1,30 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
+
+async function openPlanningStudio(page: Page, enabled = () => true) {
+  await page.route("/api/projects/*/scene-runtime", async (route) => {
+    if (!enabled()) return route.continue();
+    await route.fulfill({ json: {
+      scene_planning_enabled: true,
+      adapter_id: "deterministic-cpu-png-v1",
+      display_name: "Deterministic CPU test adapter",
+      backend_prompt_template: "none",
+      applicable_prompt_transformation: "identity",
+      configuration_identity: {
+        candidate_id: null,
+        configuration_sha256: `sha256:${"c".repeat(64)}`,
+      },
+      workload_limits: {
+        min_width: 1, min_height: 1, max_width: 256, max_height: 256, dimension_multiple: 1,
+        supports_references: true, max_references: 4, supports_editing: false,
+        max_source_images: 0, supported_operations: ["generate"],
+      },
+    } });
+  });
+  await page.goto("/");
+}
 
 type PlanningRequest = {
   key: string;
@@ -189,7 +212,7 @@ test("installed wheel recovers planning turns and accepts a refined structured p
     }
   });
 
-  await page.goto("/");
+  await openPlanningStudio(page);
   await page.getByLabel("Owner password").fill(process.env.E2E_OWNER_PASSWORD!);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.getByRole("heading", { name: "Your Projects" })).toBeVisible();
@@ -976,7 +999,7 @@ test("installed wheel recovers planning turns and accepts a refined structured p
 
 const registerPlanningRecoveryTest = (
   initialStatus: "queued" | "running",
-  recovery: "reload" | "manual reconciliation" = "reload",
+  recovery: "reload" | "manual reconciliation" | "reload with planning disabled" = "reload",
 ) => test(`installed wheel recovers a ${initialStatus} planning operation by ${recovery}`, async ({
   page,
   baseURL,
@@ -1021,7 +1044,8 @@ const registerPlanningRecoveryTest = (
     }
   });
 
-  await page.goto("/");
+  let planningEnabled = recovery !== "reload with planning disabled";
+  await openPlanningStudio(page, () => planningEnabled);
   await page.getByLabel("Owner password").fill(process.env.E2E_OWNER_PASSWORD!);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.getByRole("heading", { name: "Your Projects" })).toBeVisible();
@@ -1100,6 +1124,14 @@ const registerPlanningRecoveryTest = (
   await planner.getByRole("combobox").nth(1).selectOption({ index: 1 });
   await planner.getByLabel("Planning mode").selectOption("director");
   await planner.getByLabel("Creative brief").fill("Plan a synthetic first-light scene.");
+  if (!planningEnabled) {
+    await expect(planner.getByText("Scene planning is unavailable.")).toBeVisible();
+    await expect(planner.getByRole("button", { name: "Start planning" })).toBeDisabled();
+    expect(planningRequests).toHaveLength(0);
+    planningEnabled = true;
+    await page.reload();
+    await expect(planner.getByLabel("Creative brief")).toHaveValue("Plan a synthetic first-light scene.");
+  }
   await planner.getByRole("button", { name: "Start planning" }).click();
   await expect.poll(() => planningRequests.length).toBe(1);
   await expect.poll(() => page.evaluate((id) => {
@@ -1117,7 +1149,8 @@ const registerPlanningRecoveryTest = (
     resolved: false,
   });
 
-  if (recovery === "reload") {
+  if (recovery !== "manual reconciliation") {
+    planningEnabled = recovery !== "reload with planning disabled";
     await page.reload();
   } else {
     await page.getByRole("button", { name: "Reconcile planning" }).click();
@@ -1135,12 +1168,18 @@ const registerPlanningRecoveryTest = (
     { exact: true },
   )).toBeVisible();
   await expect(recoveredPlanner.getByLabel("Scenario proposal")).toHaveValue("0");
+  if (!planningEnabled) {
+    await recoveredPlanner.getByLabel("Your next instruction or answer").fill("Change the light.");
+    await expect(recoveredPlanner.getByRole("button", { name: "Send creator turn" })).toBeDisabled();
+    await expect(recoveredPlanner.getByRole("button", { name: "Accept proposal" })).toBeDisabled();
+  }
   expect(planningRequests).toHaveLength(2);
   expect(generationRequests).toEqual([]);
 });
 registerPlanningRecoveryTest("queued");
 registerPlanningRecoveryTest("running");
 registerPlanningRecoveryTest("queued", "manual reconciliation");
+registerPlanningRecoveryTest("queued", "reload with planning disabled");
 
 for (const rejection of [
   {
@@ -1369,7 +1408,7 @@ for (const rejection of [
     },
   );
 
-  await page.goto("/");
+  await openPlanningStudio(page);
   await page.getByLabel("Owner password").fill(process.env.E2E_OWNER_PASSWORD!);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.getByRole("heading", { name: "Your Projects" })).toBeVisible();
@@ -1572,7 +1611,7 @@ test("stale proposals keep creator edits and require an explicit replan", async 
     await route.continue();
   });
 
-  await page.goto("/");
+  await openPlanningStudio(page);
   await page.getByLabel("Owner password").fill(process.env.E2E_OWNER_PASSWORD!);
   await page.getByRole("button", { name: "Sign in" }).click();
   const projectName = `Stale proposal ${randomUUID()}`;
@@ -1965,11 +2004,13 @@ test("stale proposals keep creator edits and require an explicit replan", async 
     }
     await route.fulfill({ status: 201, json: { accepted: true, ...acceptedEnvelope } });
   });
+  let holdFirstDetail = true;
   for (const acceptedSceneId of acceptedSceneIds) {
     await page.route(`**/api/projects/*/scenes/${acceptedSceneId}`, async (route) => {
       const acceptedEnvelope = acceptedEnvelopes.get(acceptedSceneId);
       if (route.request().method() === "GET" && acceptedEnvelope) {
-        if (acceptedSceneId === acceptedSceneIds[0]) {
+        if (acceptedSceneId === acceptedSceneIds[0] && holdFirstDetail) {
+          holdFirstDetail = false;
           acceptedSceneRefreshStarted();
           await acceptedSceneRefreshGate;
         }
@@ -1980,6 +2021,26 @@ test("stale proposals keep creator edits and require an explicit replan", async 
     });
     await page.route(`**/api/projects/*/scenes/${acceptedSceneId}/revisions`, async (route) => {
       const acceptedEnvelope = acceptedEnvelopes.get(acceptedSceneId);
+      if (route.request().method() === "POST" && acceptedEnvelope) {
+        const body = route.request().postDataJSON();
+        expect(body.expected_current_revision_id).toBe(acceptedEnvelope.scene.current_revision_id);
+        const revisionId = randomUUID();
+        const updated = {
+          ...acceptedEnvelope,
+          scene: { ...acceptedEnvelope.scene, current_revision_id: revisionId },
+          revision: {
+            ...acceptedEnvelope.revision,
+            revision_id: revisionId,
+            predecessor_revision_id: acceptedEnvelope.scene.current_revision_id,
+            revision_number: 2,
+            activity: body.activity,
+            snapshot_digest: "c".repeat(64),
+          },
+        };
+        acceptedEnvelopes.set(acceptedSceneId, updated);
+        await route.fulfill({ status: 201, json: updated });
+        return;
+      }
       await route.fulfill({ json: acceptedEnvelope ? [acceptedEnvelope.revision] : [] });
     });
     await page.route(`**/api/projects/*/scenes/${acceptedSceneId}/generations`, async (route) => {
@@ -1990,8 +2051,14 @@ test("stale proposals keep creator edits and require an explicit replan", async 
   await planner.getByRole("button", { name: "Accept proposal" }).click();
   await acceptedSceneRefreshReady;
   await expect(savedScenes.locator(`option[value="${acceptedSceneIds[0]}"]`)).toHaveCount(1);
-  await page.getByRole("button", { name: "New Scene" }).click();
   const sceneWorkspace = page.getByRole("region", { name: "Scenes" });
+  await savedScenes.selectOption(acceptedSceneIds[0]);
+  await expect(page.getByRole("heading", { name: "Scene · revision 1" })).toBeVisible();
+  await sceneWorkspace.getByRole("textbox", { name: "Activity" }).last().fill("A later walk");
+  await page.getByRole("button", { name: "Save Revision", exact: true }).click();
+  const savedOption = savedScenes.locator(`option[value="${acceptedSceneIds[0]}"]`);
+  await expect(savedOption).toHaveText("Revision 2 · A later walk");
+  await page.getByRole("button", { name: "New Scene" }).click();
   await sceneWorkspace.getByRole("textbox", { name: "Camera" }).last().fill(
     "Keep this draft while acceptance finishes.",
   );
@@ -1999,6 +2066,7 @@ test("stale proposals keep creator edits and require an explicit replan", async 
   await sceneWorkspace.getByLabel("Seed").fill("42");
   releaseAcceptedSceneRefresh();
   await expect(planner.getByRole("button", { name: "Scene accepted" })).toBeVisible();
+  await expect(savedOption).toHaveText("Revision 2 · A later walk");
   await expect(savedScenes).toHaveValue("");
   await expect(savedScenes.locator(`option[value="${acceptedSceneIds[0]}"]`)).toHaveCount(1);
   await expect(sceneWorkspace.getByRole("textbox", { name: "Camera" }).last()).toHaveValue(
@@ -2007,7 +2075,7 @@ test("stale proposals keep creator edits and require an explicit replan", async 
   await expect(page.locator("#scene-prompt-override")).toHaveValue("Keep this exact prompt.");
   await expect(sceneWorkspace.getByLabel("Seed")).toHaveValue("42");
   await savedScenes.selectOption(acceptedSceneIds[0]);
-  await expect(page.getByRole("heading", { name: "Scene · revision 1" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Scene · revision 2" })).toBeVisible();
   await expect(sceneWorkspace.getByRole("textbox", { name: "Camera" }).last())
     .toHaveValue(String(acceptedEnvelopes.get(acceptedSceneIds[0])?.revision.camera));
   await expect(page.getByTestId("scene-effective-prompt")).toContainText("A quiet fox scene.");
@@ -2146,7 +2214,7 @@ test("reconciles planning cancellation without replaying a submitted turn", asyn
       generationRequests.push(path);
     }
   });
-  await page.goto("/");
+  await openPlanningStudio(page);
   await page.getByLabel("Owner password").fill(process.env.E2E_OWNER_PASSWORD!);
   await page.getByRole("button", { name: "Sign in" }).click();
 
@@ -2638,7 +2706,7 @@ test("reconciles persisted overlength acceptance snapshots before correction", a
     await route.continue();
   });
 
-  await page.goto("/");
+  await openPlanningStudio(page);
   await page.getByLabel("Owner password").fill(process.env.E2E_OWNER_PASSWORD!);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.getByRole("heading", { name: "Your Projects" })).toBeVisible();
