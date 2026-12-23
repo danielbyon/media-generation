@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import hashlib
 import json
@@ -2112,6 +2113,29 @@ def test_scene_planning_rejects_blank_brief_before_enqueue(tmp_path, brief: str)
         assert response.status_code == 422
         assert enqueue_calls == []
         assert operations == {}
+
+
+@pytest.mark.parametrize("error_type", ["string_unicode", "value_error"])
+def test_scene_acceptance_validation_does_not_echo_invalid_text(tmp_path, error_type) -> None:
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project, _ = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        request = web.Request({
+            "type": "http", "method": "POST", "headers": [],
+            "path": f"/api/projects/{project_id}/scene-planning/accept",
+        })
+        issue = {
+            "type": error_type, "loc": ("body", "activity"),
+            "input": "synthetic field", "msg": "synthetic validation error",
+        }
+        if error_type == "value_error":
+            issue["ctx"] = {"error": UnicodeEncodeError("utf-8", "x", 0, 1, "fixture")}
+        handler = client.app.exception_handlers[web.RequestValidationError]
+        response = asyncio.run(handler(request, web.RequestValidationError([issue])))
+        assert response.status_code == 422
+        assert json.loads(response.body) == {"detail": "invalid scene planning text"}
+        assert client.app.state.scene_profiles.list_scenes(project_id) == ()
 
 
 def test_scene_planning_rejects_unencodable_text_before_enqueue_and_replay(tmp_path) -> None:

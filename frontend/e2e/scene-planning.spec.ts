@@ -2156,10 +2156,37 @@ test("stale proposals keep creator edits and require an explicit replan", async 
 
   const boundaryActivity = "🦊".repeat(4000);
   await activityProposal.fill(boundaryActivity);
+  for (const name of ["Location", "Camera", "Lighting"]) {
+    await planner.getByRole("textbox", { name }).fill(boundaryActivity);
+  }
+  const mood = planner.getByRole("textbox", { name: "Mood" });
+  const byteBudget = await page.evaluate((id) => {
+    const state = JSON.parse(sessionStorage.getItem(`scene-planning:v1:${id}`)!);
+    const body = {
+      character_id: state.characterId,
+      character_revision_id: state.revisionId,
+      source_operation_key: state.proposalSourceOperationKey,
+      proposal_index: state.selectedProposalIndex,
+      ...state.edits,
+      mood: "",
+    };
+    return 64 * 1024 - new TextEncoder().encode(JSON.stringify(body)).length;
+  }, planningProjectId);
+  expect(byteBudget).toBeGreaterThan(0);
+  expect(byteBudget).toBeLessThan(4000);
+  const fullMood = "a".repeat(byteBudget);
+  await mood.fill(fullMood + "b");
+  await planner.getByRole("button", { name: "Accept proposal" }).click();
+  await expect(planner.getByRole("alert")).toContainText("64 KiB");
+  expect(acceptanceCount).toBe(postsBeforeOverlength);
+  expect(acceptanceReceiptReads).toBe(receiptReadsBeforeOverlength);
+  await expect(mood).toHaveValue(fullMood + "b");
+  await mood.fill(fullMood);
   await planner.getByRole("button", { name: "Accept proposal" }).click();
   await expect(planner.getByRole("button", { name: "Scene accepted" })).toBeVisible();
   expect(acceptanceCount).toBe(postsBeforeOverlength + 1);
   expect(acceptedBodies[3]?.activity === boundaryActivity).toBe(true);
+  expect(Buffer.byteLength(JSON.stringify(acceptedBodies[3]))).toBe(64 * 1024);
 });
 
 test("reconciles planning cancellation without replaying a submitted turn", async ({
@@ -2589,6 +2616,7 @@ test("reconciles persisted overlength acceptance snapshots before correction", a
   });
 
   const recoveryKey = "persisted-overlength-acceptance";
+  const oversizedKey = "persisted-oversized-acceptance";
   const recoveredSceneId = "receipt-recovered-scene";
   let projectId = "";
  let receiptMode: "http-error" | "timeout" | "malformed" | "mismatch" | "field-mismatch" | "committed" | "absent" = "http-error";
@@ -2651,7 +2679,7 @@ test("reconciles persisted overlength acceptance snapshots before correction", a
   await page.route("**/api/projects/*/scene-operations/*", async (route) => {
     const key = decodeURIComponent(new URL(route.request().url()).pathname.split("/").at(-1)!);
     receiptKeys.push(key);
-    if (key !== recoveryKey || receiptMode === "absent") {
+    if ((key !== recoveryKey && key !== oversizedKey) || receiptMode === "absent") {
       await route.fulfill({ json: { status: "absent" } });
       return;
     }
@@ -2999,6 +3027,31 @@ test("reconciles persisted overlength acceptance snapshots before correction", a
     moodEdit: nextMoodEdit,
     draftTurn: nextUnsentInstruction,
   });
+  await page.evaluate(({ id, key, body }) => {
+    const storageKey = "scene-planning:v1:" + id;
+    const state = JSON.parse(sessionStorage.getItem(storageKey)!);
+    const field = "🌿".repeat(4000);
+    state.pendingAcceptance = {
+      key,
+      body: { ...body, activity: field, location: field, camera: field, lighting: field, mood: field },
+    };
+    sessionStorage.setItem(storageKey, JSON.stringify(state));
+  }, { id: projectId, key: oversizedKey, body: absentPending.body });
+  receiptMode = "http-error";
+  await page.reload();
+  await expect(reconcileAcceptance).toBeEnabled();
+  expect(receiptKeys.at(-1)).toBe(oversizedKey);
+  expect((await readPendingState()).key).toBe(oversizedKey);
+  expect(acceptancePosts).toEqual([]);
+  receiptMode = "absent";
+  await reconcileAcceptance.click();
+  await expect(planner.getByRole("alert")).toContainText("64 KiB");
+  expect(receiptKeys.slice(-2)).toEqual([oversizedKey, oversizedKey]);
+  expect(acceptancePosts).toEqual([]);
+  expect(await readPendingState()).toMatchObject({
+    key: null, moodEdit: nextMoodEdit, draftTurn: nextUnsentInstruction,
+  });
+
   const correctedActivity = "Corrected activity from the current proposal.";
   const freshAcceptanceResponsePromise = page.waitForResponse((response) => {
     const request = response.request();
@@ -3020,6 +3073,7 @@ test("reconciles persisted overlength acceptance snapshots before correction", a
   await expect(reconcileAfterAmbiguousResponse).toBeVisible();
   await expect(reconcileAfterAmbiguousResponse).toBeEnabled();
   expect(acceptancePosts[0].key).not.toBe(absentKey);
+  expect(acceptancePosts[0].key).not.toBe(oversizedKey);
   expect(acceptancePosts[0].body.activity).toBe(correctedActivity);
   expect(acceptancePosts[0].body.mood).toBe(nextMoodEdit);
   expect(acceptancePosts[0].key).not.toBe(recoveryKey);

@@ -535,6 +535,8 @@ class PreparedInvocation:
     environment: Mapping[str, str]
     schema_sha256: str
     processed_image_geometry: QwenImageGeometry | None = None
+    # Local verification shares the worker's budget. This clock value stays out of persisted identity.
+    verification_deadline: float | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.runtime_config, LlamaCppConfiguration):
@@ -998,6 +1000,8 @@ class RuntimeQualification:
         configuration: LlamaCppConfiguration,
         kind: InferenceKind,
         contract_id: str | None = None,
+        *,
+        deadline: float | None = None,
     ) -> None:
         """Require exact build, component, host and Metal selection before calibration."""
         if not isinstance(configuration, LlamaCppConfiguration):
@@ -1012,8 +1016,8 @@ class RuntimeQualification:
             raise RuntimeQualificationError(
                 "runtime contract does not match the inference kind"
             ) from error
-        _verify_component_hashes(configuration)
-        binary_sha256 = _sha256_file(configuration.executable_path)
+        _verify_component_hashes(configuration, deadline=deadline)
+        binary_sha256 = _sha256_file(configuration.executable_path, deadline=deadline)
         if (
             self.build.executable_path != configuration.executable_path
             or self.build.source_version != expected_source_version
@@ -1059,6 +1063,7 @@ class RuntimeQualification:
             configuration,
             prepared.request.kind,
             expected_schema_sha256=prepared.schema_sha256,
+            deadline=prepared.verification_deadline,
             expected_contract_id=prepared.request.contract_id,
             expected_contract_identity_sha256=response_contract_identity_sha256(
                 prepared.request.kind, prepared.request.contract_id
@@ -1070,16 +1075,19 @@ class RuntimeQualification:
         configuration: LlamaCppConfiguration,
         kind: InferenceKind,
         contract_id: str | None = None,
+        *,
+        deadline: float | None = None,
     ) -> "DispatchQualificationReceipt":
         """Check existing evidence before a matching workload enters the queue."""
         if not isinstance(configuration, LlamaCppConfiguration):
             raise TypeError("configuration must be a LlamaCppConfiguration")
         if not isinstance(kind, InferenceKind):
             raise TypeError("kind must be an InferenceKind")
-        _verify_component_hashes(configuration)
+        _verify_component_hashes(configuration, deadline=deadline)
         return self._require_bindings(
             configuration,
             kind,
+            deadline=deadline,
             expected_schema_sha256=response_contract(kind, contract_id)["schema_sha256"],
             expected_contract_id=contract_id,
             expected_contract_identity_sha256=response_contract_identity_sha256(
@@ -1095,10 +1103,11 @@ class RuntimeQualification:
         expected_schema_sha256: str,
         expected_contract_id: str | None,
         expected_contract_identity_sha256: str | None,
+        deadline: float | None,
     ) -> "DispatchQualificationReceipt":
         """Match all qualification records to one runtime, kind, and bound."""
 
-        binary_sha256 = _sha256_file(configuration.executable_path)
+        binary_sha256 = _sha256_file(configuration.executable_path, deadline=deadline)
         model_sha256 = configuration.model_component.sha256
         projector_sha256 = configuration.projector_component.sha256
         build = self.build
@@ -1365,6 +1374,7 @@ def prepare_invocation(
         environment=environment,
         schema_sha256=contract["schema_sha256"],
         processed_image_geometry=processed_image_geometry,
+        verification_deadline=verification_deadline,
     )
 
 
@@ -1396,8 +1406,10 @@ def execute_invocation(
             prepared.runtime_config,
             prepared.request.kind,
             prepared.request.contract_id,
+            deadline=prepared.verification_deadline,
         )
     _validate_prepared_invocation(prepared)
+    _remaining_seconds(prepared.verification_deadline)
     captured = supervisor.run_capturing_streams(
         prepared.argv,
         env=prepared.environment,
@@ -1785,7 +1797,9 @@ def _validate_prepared_invocation(prepared: PreparedInvocation) -> None:
     if prompt != prepared.request.prompt:
         raise RuntimeQualificationError("prepared prompt file changed")
     try:
-        _verify_component_hashes(prepared.runtime_config)
+        _verify_component_hashes(
+            prepared.runtime_config, deadline=prepared.verification_deadline
+        )
     except ValueError as error:
         raise RuntimeQualificationError(
             "model or projector component hash no longer matches its pin"

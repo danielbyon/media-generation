@@ -90,18 +90,22 @@ const FIELD_KEYS: (keyof SceneFields)[] = [
   "mood",
 ];
 const MAX_SCENE_FIELD_LENGTH = 4000;
+const MAX_ACCEPTANCE_BYTES = 64 * 1024;
 
-function overlengthAcceptanceField(fields: SceneValues): keyof SceneFields | null {
-  return FIELD_KEYS.find((key) => {
-    const value = fields[key];
+function acceptanceSizeError(body: AcceptanceBody): string | null {
+  const field = FIELD_KEYS.find((key) => {
+    const value = body[key];
     // Match the API's Python character count, which measures Unicode code points.
     return typeof value === "string" && Array.from(value).length > MAX_SCENE_FIELD_LENGTH;
-  }) ?? null;
-}
-
-function acceptanceFieldLengthMessage(field: keyof SceneFields): string {
-  const label = `${field[0].toUpperCase()}${field.slice(1)}`;
-  return `${label} must be 4,000 characters or fewer. The proposal and edits were kept.`;
+  });
+  if (field) {
+    const label = `${field[0].toUpperCase()}${field.slice(1)}`;
+    return `${label} must be 4,000 characters or fewer. The proposal and edits were kept.`;
+  }
+  if (new TextEncoder().encode(JSON.stringify(body)).byteLength > MAX_ACCEPTANCE_BYTES) {
+    return "Shorten the scene fields to fit the 64 KiB request limit. The proposal and edits were kept.";
+  }
+  return null;
 }
 
 /** A committed receipt must match the project's pinned character and saved fields. */
@@ -988,7 +992,6 @@ export function ScenePlanningPanel({
   }
 
   async function acceptSnapshot(snapshot: PendingAcceptance) {
-    const overlengthField = overlengthAcceptanceField(snapshot.body);
     const operationToken = beginOperation();
     if (!operationToken) return;
     const workspaceIntentVersion = onSceneAcceptanceStarted();
@@ -1007,11 +1010,13 @@ export function ScenePlanningPanel({
           throw new Error("The saved Scene receipt does not match this acceptance.");
         }
         accepted = { scene: receipt.scene };
-      } else if (overlengthField) {
-        update({ pendingAcceptance: null });
-        setError(acceptanceFieldLengthMessage(overlengthField));
-        return;
       } else {
+        const sizeError = acceptanceSizeError(snapshot.body);
+        if (sizeError) {
+          update({ pendingAcceptance: null });
+          setError(sizeError);
+          return;
+        }
         accepted = await call(endpoint, csrfToken, "POST", snapshot.key, snapshot.body);
       }
       const sceneId = accepted?.scene?.scene_id;
@@ -1146,21 +1151,22 @@ export function ScenePlanningPanel({
         Object.hasOwn(edits, key) ? edits[key] ?? null : proposal.fields[key],
       ]),
     ) as SceneValues;
-    const overlengthField = overlengthAcceptanceField(fields);
-    if (overlengthField) {
-      setError(acceptanceFieldLengthMessage(overlengthField));
+    const body: AcceptanceBody = {
+      character_id: current.characterId,
+      character_revision_id: current.revisionId,
+      source_operation_key: proposalSourceOperationKey,
+      proposal_index: proposalIndex,
+      ...fields,
+    };
+    const sizeError = acceptanceSizeError(body);
+    if (sizeError) {
+      setError(sizeError);
       return;
     }
     setError("");
     const snapshot: PendingAcceptance = {
       key: crypto.randomUUID(),
-      body: {
-        character_id: current.characterId,
-        character_revision_id: current.revisionId,
-        source_operation_key: proposalSourceOperationKey,
-        proposal_index: proposalIndex,
-        ...fields,
-      },
+      body,
     };
     const next = { ...current, pendingAcceptance: snapshot };
     if (!saveOperationSnapshot(next)) return;

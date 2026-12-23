@@ -250,7 +250,9 @@ test("runner retains one wheel and verifies a private copy for each fresh instal
   assert.equal(second.built, false);
   assert.notEqual(second.install, first.install);
   assert.notEqual(second.data, first.data);
+  const retainedFiles = readdirSync(root);
   invoke({ E2E_WHEEL_OUTPUT: wheel }, /EEXIST|already exists/);
+  assert.deepEqual(readdirSync(root), retainedFiles);
   assert.equal(readFileSync(wheel, "utf8"), "fixture");
   invoke({ E2E_WHEEL_INPUT: wheel }, /E2E_WHEEL_INPUT_SHA256/);
   invoke({ ...reuse, E2E_WHEEL_OUTPUT: wheel }, /mutually exclusive/);

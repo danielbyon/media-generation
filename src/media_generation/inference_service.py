@@ -471,11 +471,13 @@ def _normal_fingerprint(value: object) -> str | None:
     return normalized
 
 
-def _hash_regular_file(path: Path) -> tuple[int, str]:
+def _hash_regular_file(path: Path, *, deadline: float | None = None) -> tuple[int, str]:
     digest = hashlib.sha256()
     size = 0
     with open_regular(path) as source:
         while True:
+            if deadline is not None and monotonic() >= deadline:
+                raise TimeoutError("planning verification deadline expired")
             block = source.read(64 * 1024)
             if not block:
                 break
@@ -1581,6 +1583,7 @@ class InferenceService:
                 privacy,
                 configuration_mapping=prepared.configuration,
                 contract_id=request.contract_id,
+                deadline=planning_deadline,
             )
             if pending is None:
                 return {
@@ -1874,6 +1877,7 @@ class InferenceService:
             or not 0 < float(deadline_seconds) <= _MAX_DEADLINE_SECONDS
         ):
             return {"status": "preflight_blocked", "reason": "deadline_invalid"}
+        planning_deadline = None
         try:
             now, deadline_at, planning_deadline = _enqueue_deadlines(
                 request, float(deadline_seconds)
@@ -1889,7 +1893,8 @@ class InferenceService:
                     deadline=planning_deadline,
                 )
                 identity = self._calibration_identity(
-                    request.kind, prepared.configuration, request.contract_id
+                    request.kind, prepared.configuration, request.contract_id,
+                    deadline=planning_deadline,
                 )
                 workload_sha256 = self._calibration_workload_sha256(
                     request, request_value, float(deadline_seconds)
@@ -1914,9 +1919,9 @@ class InferenceService:
                 if qualification is None:
                     raise _PreflightBlocked("runtime_qualification_missing")
                 qualification.require_static_for(
-                    configuration, request.kind, request.contract_id
+                    configuration, request.kind, request.contract_id, deadline=planning_deadline
                 )
-                self._verified_candidate(request.kind)
+                self._verified_candidate(request.kind, planning_deadline)
                 privacy = self._privacy_result(prepared)
                 pending = self._admission_for(
                     request.kind,
@@ -1924,6 +1929,7 @@ class InferenceService:
                     calibration=True,
                     configuration_mapping=prepared.configuration,
                     contract_id=request.contract_id,
+                    deadline=planning_deadline,
                 )
                 if pending is None or pending.decision != "queued":
                     return {
@@ -1958,6 +1964,10 @@ class InferenceService:
                 admission=pending,
                 max_attempts=1,
             )
+        except TimeoutError:
+            if planning_deadline is not None and monotonic() >= planning_deadline:
+                return {"status": "preflight_blocked", "reason": "request_deadline_expired"}
+            return {"status": "preflight_blocked", "reason": "request_validation_failed"}
         except IdempotencyConflictError:
             return {"status": "preflight_blocked", "reason": "idempotency_conflict"}
         except _PreflightBlocked as error:
@@ -1977,13 +1987,17 @@ class InferenceService:
         kind: InferenceKind,
         configuration: Mapping[str, object],
         contract_id: str | None = None,
+        *,
+        deadline: float | None = None,
     ) -> dict[str, str]:
         candidate_path, trusted_evidence = self._candidate_inputs_for(kind)
         if candidate_path is None:
             raise _PreflightBlocked("candidate_missing")
         try:
-            candidate_size, candidate_digest = _hash_regular_file(candidate_path)
+            candidate_size, candidate_digest = _hash_regular_file(candidate_path, deadline=deadline)
         except Exception as error:
+            if isinstance(error, TimeoutError) and deadline is not None and monotonic() >= deadline:
+                raise
             raise _PreflightBlocked("candidate_verification_failed") from error
         evidence = [
             {
@@ -2024,6 +2038,8 @@ class InferenceService:
         kind: InferenceKind,
         configuration_mapping: Mapping[str, object],
         contract_id: str | None = None,
+        *,
+        deadline: float | None = None,
     ) -> RuntimeQualification | None:
         """Restore matching evidence; planning requires its exact calibration."""
         configured = self.runtime_qualifications.get(kind)
@@ -2056,7 +2072,7 @@ class InferenceService:
         ):
             return None if requires_exact_calibration else configured
         identity = self._calibration_identity(
-            kind, configuration_mapping, contract_id
+            kind, configuration_mapping, contract_id, deadline=deadline
         )
         try:
             calibration = self._store.get_completed_inference_calibration(
@@ -2913,6 +2929,7 @@ class InferenceService:
         calibration: bool = False,
         configuration_mapping: Mapping[str, object] | None = None,
         contract_id: str | None = None,
+        deadline: float | None = None,
     ) -> PendingAdmission | None:
         profile = self.admission_profile
         demand = self.workload_demands.get(kind)
@@ -2978,13 +2995,18 @@ class InferenceService:
                     required_bytes=decision.required_bytes,
                     unknown_reasons=(reason,),
                 )
-        qualification = (
-            self.runtime_qualifications.get(kind)
-            if calibration or configuration_mapping is None
-            else self._runtime_qualification_for(
-                kind, configuration_mapping, contract_id
+        try:
+            qualification = (
+                self.runtime_qualifications.get(kind)
+                if calibration or configuration_mapping is None
+                else self._runtime_qualification_for(
+                    kind, configuration_mapping, contract_id, deadline=deadline
+                )
             )
-        )
+        except TimeoutError as error:
+            if deadline is not None and monotonic() >= deadline:
+                raise _PreflightBlocked("request_deadline_expired") from error
+            raise
         if qualification is None:
             return PendingAdmission(
                 profile=profile,
@@ -2996,12 +3018,14 @@ class InferenceService:
             )
         try:
             if calibration:
-                qualification.require_static_for(configuration, kind, contract_id)
+                qualification.require_static_for(configuration, kind, contract_id, deadline=deadline)
             else:
                 qualification.require_for_admission(
-                    configuration, kind, contract_id
+                    configuration, kind, contract_id, deadline=deadline
                 )
-        except (RuntimeQualificationError, OSError, ValueError, TypeError):
+        except (RuntimeQualificationError, OSError, ValueError, TypeError) as error:
+            if isinstance(error, TimeoutError) and deadline is not None and monotonic() >= deadline:
+                raise _PreflightBlocked("request_deadline_expired") from error
             return PendingAdmission(
                 profile=profile,
                 demand=demand,
@@ -3583,15 +3607,6 @@ class InferenceService:
         decision = evaluate_admission(profile, demand)
         if decision.status != "queued":
             raise _PreflightBlocked("admission_not_ready")
-        self._verified_candidate(kind)
-        image_path = self._revalidate_image(document, kind, workspace)
-        execution_request = self._execution_request(
-            request,
-            document,
-            image_path_override=image_path,
-            repair_category=None if repair is None else repair[0],
-            prior_response=None if repair is None else repair[1],
-        )
         planning_deadline = None
         # Repair settlement requires a reason bound to the existing first attempt.
         expiry_reason = (
@@ -3607,6 +3622,18 @@ class InferenceService:
             if remaining <= 0:
                 raise _PreflightBlocked(expiry_reason, scope="request")
             planning_deadline = started + remaining
+        try:
+            self._verified_candidate(kind, planning_deadline)
+        except TimeoutError as error:
+            raise _PreflightBlocked(expiry_reason, scope="request") from error
+        image_path = self._revalidate_image(document, kind, workspace)
+        execution_request = self._execution_request(
+            request,
+            document,
+            image_path_override=image_path,
+            repair_category=None if repair is None else repair[0],
+            prior_response=None if repair is None else repair[1],
+        )
         try:
             invocation = prepare_invocation(
                 configuration,
@@ -3681,7 +3708,7 @@ class InferenceService:
                 self.runtime_qualifications.get(kind)
                 if calibration
                 else self._runtime_qualification_for(
-                    kind, invocation.configuration, request.contract_id
+                    kind, invocation.configuration, request.contract_id, deadline=planning_deadline
                 )
             )
             if qualification is None:
@@ -3696,14 +3723,14 @@ class InferenceService:
                 )
             if calibration:
                 expected_identity = self._calibration_identity(
-                    kind, invocation.configuration, request.contract_id
+                    kind, invocation.configuration, request.contract_id, deadline=planning_deadline
                 )
                 if marker != expected_identity:
                     raise RuntimeQualificationError(
                         "calibration identity does not match current configuration"
                     )
                 qualification.require_static_for(
-                    configuration, kind, request.contract_id
+                    configuration, kind, request.contract_id, deadline=planning_deadline
                 )
             else:
                 qualification.require_for(configuration, invocation)
@@ -4033,7 +4060,7 @@ class InferenceService:
         return snapshot_path
 
     def _candidate_matches_configuration(
-        self, declaration: CandidateDeclaration, kind: InferenceKind
+        self, declaration: CandidateDeclaration, kind: InferenceKind, deadline: float | None = None
     ) -> bool:
         configuration = self._configuration_for(kind)
         if configuration is None:
@@ -4045,7 +4072,11 @@ class InferenceService:
             return False
         try:
             executable = engine.executable.resolved_path(declaration.root_index)
-            executable_size, executable_digest = _hash_regular_file(executable)
+            executable_size, executable_digest = _hash_regular_file(executable, deadline=deadline)
+        except TimeoutError:
+            if deadline is not None and monotonic() >= deadline:
+                raise
+            return False
         except (OSError, ValueError):
             return False
         if (
@@ -4070,7 +4101,11 @@ class InferenceService:
             declared = matches[0].artifact
             try:
                 path = declared.resolved_path(declaration.root_index)
-                size, digest = _hash_regular_file(path)
+                size, digest = _hash_regular_file(path, deadline=deadline)
+            except TimeoutError:
+                if deadline is not None and monotonic() >= deadline:
+                    raise
+                return False
             except (OSError, ValueError):
                 return False
             if (
@@ -4082,7 +4117,9 @@ class InferenceService:
                 return False
         return True
 
-    def _verified_candidate(self, kind: InferenceKind) -> CandidateDeclaration:
+    def _verified_candidate(
+        self, kind: InferenceKind, deadline: float | None = None
+    ) -> CandidateDeclaration:
         """Return the independently trusted candidate bound to this runtime."""
         candidate_path, trusted_evidence = self._candidate_inputs_for(kind)
         if candidate_path is None:
@@ -4093,8 +4130,11 @@ class InferenceService:
                 candidate_path,
                 trusted_evidence=trusted_evidence,
                 selected_backend_kind=LLAMA_CPP_BACKEND_KIND,
+                deadline=deadline,
             )
         except Exception as error:
+            if isinstance(error, TimeoutError) and deadline is not None and monotonic() >= deadline:
+                raise
             raise _PreflightBlocked("candidate_verification_failed") from error
         evidence = report.get("evidence") if isinstance(report, Mapping) else None
         if (
@@ -4104,7 +4144,7 @@ class InferenceService:
             or evidence.get("independent_evidence_authority") != "ready"
         ):
             raise _PreflightBlocked("candidate_not_ready")
-        if not self._candidate_matches_configuration(declaration, kind):
+        if not self._candidate_matches_configuration(declaration, kind, deadline):
             raise _PreflightBlocked("candidate_runtime_binding_mismatch")
         return declaration
 
@@ -4219,7 +4259,13 @@ class InferenceService:
                     )
         except Exception as caught:
             error = caught
-            if isinstance(caught, BackendPreparationError):
+            if (
+                isinstance(caught, TimeoutError)
+                and prepared.invocation.verification_deadline is not None
+                and monotonic() >= prepared.invocation.verification_deadline
+            ):
+                stop_reason[0] = "timeout"
+            elif isinstance(caught, BackendPreparationError):
                 if caught.code == "deadline":
                     stop_reason[0] = "timeout"
                 elif caught.code == "canceled":

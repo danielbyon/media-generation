@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import {
-  appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync,
+  appendFileSync, closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
   readFileSync, readdirSync, realpathSync, rmSync, writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
@@ -82,10 +82,18 @@ try {
     wheelPath = join(wheelRoot, wheels[0]);
     if (wheelOutput !== undefined) {
       if (basename(wheelOutput) !== wheels[0]) throw new Error("Keep the original wheel filename");
-      writeFileSync(wheelOutput, readFileSync(wheelPath), { flag: "wx", mode: 0o400 });
-      const retainedDigest = wheelDigest(wheelOutput);
-      if (retainedDigest !== wheelDigest(wheelPath)) throw new Error("Retained wheel digest mismatch");
-      console.log(`Retained wheel SHA-256 ${retainedDigest}`);
+      const staging = mkdtempSync(join(dirname(wheelOutput), ".retain-"));
+      try {
+        const copy = join(staging, wheels[0]);
+        writeFileSync(copy, readFileSync(wheelPath), { flag: "wx", mode: 0o400 });
+        const retainedDigest = wheelDigest(copy);
+        if (retainedDigest !== wheelDigest(wheelPath)) throw new Error("Retained wheel digest mismatch");
+        // Publish the verified copy atomically. An existing destination always wins.
+        linkSync(copy, wheelOutput);
+        console.log(`Retained wheel SHA-256 ${retainedDigest}`);
+      } finally {
+        rmSync(staging, { recursive: true, force: true });
+      }
     }
   }
   command(python, ["-I", "-m", "pip", "install", "--no-compile", "--target", installedRoot, wheelPath]);

@@ -106,6 +106,7 @@ SESSION_COOKIE_NAME = "media_generation_session"
 MAX_MULTIPART_OVERHEAD = 64 * 1024
 MAX_SMALL_REQUEST_BYTES = 64 * 1024
 _SCENE_PLANNING_PATH = re.compile(r"/api/projects/[^/]+/characters/[^/]+/scene-planning")
+_SCENE_ACCEPTANCE_PATH = re.compile(r"/api/projects/[^/]+/scene-planning/accept")
 MAX_CONCURRENT_TRANSFERS = 2
 WEB_WORKER_RESCAN_SECONDS = 5.0
 WEB_SHUTDOWN_SETTLEMENT_SECONDS = 30.0
@@ -255,9 +256,18 @@ class _ScenePlanningTurnBody(BaseModel):
         return None if value is None else _validate_scene_planning_operation_key(value)
 
 
-class _ScenePlanningStartBody(BaseModel):
+class _ScenePlanningBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_planning_text(cls, value: Any) -> Any:
+        if isinstance(value, (dict, list, str)):
+            json.dumps(value, ensure_ascii=False).encode("utf-8")
+        return value
+
+
+class _ScenePlanningStartBody(_ScenePlanningBody):
     character_revision_id: str = Field(min_length=1, max_length=200)
     mode: Literal["assisted", "director"]
     original_brief: str = Field(min_length=1)
@@ -271,13 +281,6 @@ class _ScenePlanningStartBody(BaseModel):
         Literal["activity", "location", "camera", "lighting", "mood"]
     ] = Field(default_factory=list)
     creator_edits: dict[str, str | None] = Field(default_factory=dict)
-
-    @model_validator(mode="before")
-    @classmethod
-    def _validate_planning_text(cls, value: Any) -> Any:
-        if isinstance(value, (dict, list, str)):
-            json.dumps(value, ensure_ascii=False).encode("utf-8")
-        return value
 
     @field_validator("original_brief")
     @classmethod
@@ -316,9 +319,7 @@ class _ScenePlanningStartBody(BaseModel):
         return value
 
 
-class _ScenePlanningAcceptBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class _ScenePlanningAcceptBody(_ScenePlanningBody):
     character_id: str = Field(min_length=1, max_length=200)
     character_revision_id: str = Field(min_length=1, max_length=200)
     source_operation_key: str = Field(min_length=1, max_length=200)
@@ -1563,10 +1564,14 @@ def create_app(
                 {"detail": "invalid login request"},
                 status_code=422,
             )
-        if request.method == "POST" and _SCENE_PLANNING_PATH.fullmatch(request.url.path):
+        if request.method == "POST" and (
+            _SCENE_PLANNING_PATH.fullmatch(request.url.path)
+            or _SCENE_ACCEPTANCE_PATH.fullmatch(request.url.path)
+        ):
             # FastAPI normally includes the rejected input, which cannot be encoded here.
             if any(
-                isinstance(item.get("ctx", {}).get("error"), UnicodeEncodeError)
+                item.get("type") == "string_unicode"
+                or isinstance(item.get("ctx", {}).get("error"), UnicodeEncodeError)
                 for item in error.errors()
             ):
                 return JSONResponse({"detail": "invalid scene planning text"}, status_code=422)

@@ -10,6 +10,7 @@ import stat
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
+from time import monotonic
 from typing import Iterable
 
 from ._candidate_contract import (
@@ -151,6 +152,7 @@ class _Evaluator:
         *,
         trusted_evidence: Iterable[TrustedEvidence] = (),
         selected_backend_kind: str | None = None,
+        deadline: float | None = None,
     ) -> None:
         if (
             selected_backend_kind is not None
@@ -160,6 +162,7 @@ class _Evaluator:
                 f"selected backend kind {selected_backend_kind!r} is unknown"
             )
         self.declaration = declaration
+        self.deadline = deadline
         self.selected_backend_kind = selected_backend_kind
         self.roots = declaration.root_index
         self.trusted_evidence = tuple(trusted_evidence)
@@ -203,6 +206,7 @@ class _Evaluator:
                 maximum=pin.size_bytes + 1,
                 require_executable=require_executable,
                 capture_content=capture_content,
+                deadline=self.deadline,
             )
         # Captured bytes belong only to the current caller. Keep no content in
         # either persistent collection, including the returned evaluation's
@@ -816,7 +820,7 @@ class _Evaluator:
             )
             return
         after = _observe_target(
-            declaration, "inventory.evidence", evidence.document
+            declaration, "inventory.evidence", evidence.document, deadline=self.deadline
         )
         if after.status != READY:
             self.items.append(
@@ -1069,6 +1073,7 @@ def _observe_file(
     maximum: int,
     require_executable: bool = False,
     capture_content: bool = False,
+    deadline: float | None = None,
 ) -> ObservedArtifact:
     """Hash a file while binding its descriptor to the declared directory entry.
 
@@ -1112,6 +1117,8 @@ def _observe_file(
         total = 0
         with os.fdopen(descriptor, "rb", closefd=False) as handle:
             while True:
+                if deadline is not None and monotonic() >= deadline:
+                    raise TimeoutError("candidate verification deadline expired")
                 chunk = handle.read(min(HASH_CHUNK_BYTES, maximum - total + 1))
                 if not chunk:
                     break
@@ -1179,6 +1186,8 @@ def _observe_file(
     except FileNotFoundError:
         return ObservedArtifact(MISSING, "file_missing", None, None)
     except OSError as error:
+        if deadline is not None and isinstance(error, TimeoutError):
+            raise
         if error.errno == errno.ENOENT:
             return ObservedArtifact(MISSING, "file_missing", None, None)
         if error.errno in {errno.ELOOP, errno.ENOTDIR}:
@@ -1200,7 +1209,8 @@ def _file_identity(facts: os.stat_result) -> tuple[int, int, int, int, int]:
         facts.st_ctime_ns,
     )
 def _observe_target(
-    declaration: CandidateDeclaration, target: str, pin: ArtifactPin
+    declaration: CandidateDeclaration, target: str, pin: ArtifactPin,
+    *, deadline: float | None = None,
 ) -> ObservedArtifact:
     """Observe one declared acquisition target against its full-file pin."""
     root = declaration.root_index[pin.root]
@@ -1209,6 +1219,7 @@ def _observe_target(
         root.path,
         maximum=pin.size_bytes + 1,
         require_executable=declaration.requires_executable(target),
+        deadline=deadline,
     )
     if observed.status == READY and observed.size_bytes != pin.size_bytes:
         return ObservedArtifact(
@@ -1226,12 +1237,14 @@ def evaluate_candidate(
     *,
     trusted_evidence: Iterable[TrustedEvidence] = (),
     selected_backend_kind: str | None = None,
+    deadline: float | None = None,
 ) -> CandidateEvaluation:
-    """Run the authoritative offline static evaluation."""
+    """Run the offline static evaluation, checking any monotonic deadline between reads."""
     return _Evaluator(
         declaration,
         trusted_evidence=trusted_evidence,
         selected_backend_kind=selected_backend_kind,
+        deadline=deadline,
     ).evaluate()
 def inspect_candidate(
     declaration_path: Path,
@@ -1255,9 +1268,11 @@ def verify_candidate(
     *,
     trusted_evidence: Iterable[TrustedEvidence] = (),
     selected_backend_kind: str | None = None,
+    deadline: float | None = None,
 ) -> dict[str, object]:
     """Verify a candidate without writing artifacts.
 
+    Callers with a time budget can pass an absolute monotonic deadline for file hashing.
     ``selected_backend_kind`` applies compatibility rules owned by the selected
     engine. The default keeps the stable-diffusion.cpp contract.
     """
@@ -1266,6 +1281,7 @@ def verify_candidate(
         declaration,
         trusted_evidence=trusted_evidence,
         selected_backend_kind=selected_backend_kind,
+        deadline=deadline,
     ).report("verify")
 def candidate_exit_code(status: str) -> int:
     """Map a static result to a stable CLI exit code."""

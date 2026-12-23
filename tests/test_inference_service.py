@@ -587,7 +587,7 @@ def test_calibration_surfaces_durable_scene_planning_preflight_failure(
     monkeypatch.setattr(
         inference_service_module, "sys", SimpleNamespace(platform="darwin")
     )
-    monkeypatch.setattr(service, "_verified_candidate", lambda _kind: None)
+    monkeypatch.setattr(service, "_verified_candidate", lambda _kind, _deadline: None)
 
     idempotency_key = "scene-planning-calibration-preflight-failure"
     challenge = service.calibration_challenge(
@@ -1304,6 +1304,7 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     from media_generation.supervisor import ProcessSupervisor
 
     static_runtime_bindings: list[tuple[InferenceKind, str | None]] = []
+    static_deadlines: list[float | None] = []
     original_require_static_for = RuntimeQualification.require_static_for
 
     def record_static_runtime_binding(
@@ -1311,13 +1312,17 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
         configuration,
         inference_kind,
         response_contract_id=None,
+        *,
+        deadline=None,
     ):
         static_runtime_bindings.append((inference_kind, response_contract_id))
+        static_deadlines.append(deadline)
         return original_require_static_for(
             qualification,
             configuration,
             inference_kind,
             response_contract_id,
+            deadline=deadline,
         )
 
     monkeypatch.setattr(
@@ -1924,6 +1929,9 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     assert persisted is not None and persisted["job_id"] == final_job_id
     if contract_id == SCENE_PLANNING_CONTRACT_ID:
         assert (InferenceKind.TEXT, SCENE_PLANNING_CONTRACT_ID) in static_runtime_bindings
+        assert len(static_deadlines) >= 4
+        assert all(deadline is not None for deadline in static_deadlines)
+        assert static_deadlines[0] == static_deadlines[1]
     evidence = persisted["validation"]["calibration_evidence"]
     raw_calibration_response = (
         raw_capture_directory / f"response-{calibration_attempt_count}.bin"
@@ -3295,7 +3303,7 @@ def test_qwen_preflight_rejects_an_oversized_bounded_repair(
         admission_profile=profile,
         workload_demand={InferenceKind.VISION: demand},
     )
-    monkeypatch.setattr(service, "_verified_candidate", lambda _kind: object())
+    monkeypatch.setattr(service, "_verified_candidate", lambda _kind, _deadline: object())
     document, peek, digest = _preflight_inputs(service, request)
 
     with private_workspace(output_directory) as workspace:

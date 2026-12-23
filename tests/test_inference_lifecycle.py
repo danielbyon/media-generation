@@ -1911,6 +1911,61 @@ def test_scene_planning_enqueue_counts_against_original_deadline(
     assert not counter_file.exists()
 
 
+@pytest.mark.parametrize("stage", ["admission", "worker", "launch"])
+def test_planning_qualification_hashes_stop_at_original_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    key = "planning-qualification-budget"
+    service, request, counter_file = _service(
+        tmp_path, monkeypatch, InferenceKind.TEXT, "A planning fixture.", [],
+        contract_id=SCENE_PLANNING_CONTRACT_ID,
+    )
+    qualification = service.runtime_qualifications[InferenceKind.TEXT]
+    monkeypatch.setattr(service, "_runtime_qualification_for", lambda *_args, **_kw: qualification)
+    start = inference_service_module._utc_now().replace(microsecond=0)
+    ticks = [100.0]
+    monkeypatch.setattr(inference_service_module, "monotonic", lambda: ticks[0])
+    monkeypatch.setattr(llama_cpp_module, "monotonic", lambda: ticks[0])
+    monkeypatch.setattr(
+        inference_service_module, "_utc_now",
+        lambda: start + timedelta(seconds=ticks[0] - 100),
+    )
+    monkeypatch.setattr(
+        inference_service_module, "count_scene_planning_token_batch", lambda *a, **kw: (8,)
+    )
+    hash_file = llama_cpp_module._sha256_file
+    executable_deadlines = []
+    target = {"admission": 1, "worker": 2, "launch": 3}[stage]
+
+    def expire_at_executable(path, *, deadline=None):
+        if path == qualification.build.executable_path:
+            executable_deadlines.append(deadline)
+            if len(executable_deadlines) == target:
+                ticks[0] = 145
+        return hash_file(path, deadline=deadline)
+
+    monkeypatch.setattr(llama_cpp_module, "_sha256_file", expire_at_executable)
+    queued = service.enqueue(
+        key, request, deadline_seconds=45,
+        scene_planning_marker=_scene_planning_refinement_marker(key, allowed_fields=("camera",)),
+    )
+    if stage == "admission":
+        assert queued == {"status": "preflight_blocked", "reason": "request_deadline_expired"}
+        assert service.scene_planning_operation(key) is None
+    else:
+        ticks[0] += 44
+        job_id = str(queued["job_id"])
+        service.work(job_id=job_id)
+        provenance = service.provenance(job_id)
+        assert provenance["admission"]["decision"] == "released"
+        if stage == "worker":
+            assert provenance["attempts"] == []
+        else:
+            assert provenance["attempts"][0]["result"]["validation"]["category"] == "timeout"
+    assert executable_deadlines == [145] * target
+    assert not counter_file.exists()
+
+
 @pytest.mark.parametrize("repair", [False, True])
 def test_planning_worker_counts_with_remaining_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repair: bool
