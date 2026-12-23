@@ -1039,25 +1039,32 @@ for (const [outcome, draft, expected] of [
     await page.route("**/*", (route) => new URL(route.request().url()).origin === origin
       ? route.continue() : route.abort("blockedbyclient"));
     await createRecoveryCharacter(page);
+    let projectId = "";
     const keys: string[] = [];
     const retries: string[] = [];
     const clarification = (question: string) => ({
       status: "clarification", message: "One detail needed.", question,
     });
     await page.route("**/scene-planning", async (route) => {
+      projectId = new URL(route.request().url()).pathname.split("/")[3];
       keys.push(route.request().headers()["idempotency-key"]);
       const operation = keys.length === 1
         ? { status: "succeeded", response: clarification("Where is the fox?") }
         : { status: "failed", retry_eligible: true, response: null };
       await route.fulfill({ json: { accepted: true, operation } });
     });
+    const receipt = {
+      job_id: "retried-planning-job",
+      status: outcome,
+      max_attempts: 2,
+      retry_eligible: false,
+      request_digest: "d".repeat(64),
+      marker: { mode: "assisted", intent_sha256: "e".repeat(64) },
+      response: outcome === "succeeded" ? clarification("What time of day?") : null,
+    };
     await page.route("**/scene-planning/operations/*/retry", async (route) => {
       retries.push(new URL(route.request().url()).pathname.split("/").at(-2)!);
-      await route.fulfill({ json: { operation: {
-        status: outcome,
-        retry_eligible: false,
-        response: outcome === "succeeded" ? clarification("What time of day?") : null,
-      } } });
+      await route.fulfill({ json: { operation: receipt } });
     });
 
     const planner = page.getByRole("region", { name: "Plan a scene" });
@@ -1075,6 +1082,10 @@ for (const [outcome, draft, expected] of [
       outcome === "succeeded" ? "What time of day?" : "Revise the request",
     );
     await expect(instruction).toHaveValue(expected);
+    await expect.poll(() => page.evaluate((id) => {
+      const saved = JSON.parse(sessionStorage.getItem(`scene-planning:v1:${id}`)!);
+      return { key: saved.submitted.key, operation: saved.operation };
+    }, projectId)).toEqual({ key: keys[1], operation: receipt });
     await page.reload();
     await expect(instruction).toHaveValue(expected);
     expect(keys).toHaveLength(2);

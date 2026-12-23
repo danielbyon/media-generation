@@ -1962,6 +1962,93 @@ def test_scene_planning_acceptance_replay_after_head_advance_and_no_dispatch(
         assert client.app.state.service.list_scene_generations(project_id, alternate_scene_id) == ()
 
 
+@pytest.mark.parametrize(
+    ("transition", "expected_status"),
+    [
+        ("running", 200),
+        ("succeeded", 200),
+        ("ambiguous", 200),
+        ("not_found", 404),
+        ("missing_receipt", 404),
+        ("changed_scope", 404),
+        ("changed_job", 409),
+        ("wrong_ack_job", 409),
+        ("unknown_ack", 503),
+    ],
+)
+def test_scene_planning_retry_requires_the_same_persisted_operation(
+    tmp_path, monkeypatch, transition, expected_status,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, character = _project_and_character(client, csrf)
+        endpoint = (
+            f"/api/projects/{project['project_id']}/characters/"
+            f"{character['character']['character_id']}/scene-planning"
+        )
+        key = "retry-turn"
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        start = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": key},
+            json={
+                "character_revision_id": character["revision"]["revision_id"],
+                "mode": "director",
+                "original_brief": "A quiet morning.",
+            },
+        )
+        assert start.status_code == 202
+        operation = operations[key]
+        operation.update(status="failed", retry_eligible=True)
+        job_id = operation["job_id"]
+        retries = []
+
+        def retry(operation_key):
+            retries.append(operation_key)
+            if transition == "not_found":
+                return {"status": "not_found"}
+            if transition == "unknown_ack":
+                return {"status": "unknown", "job_id": job_id}
+            if transition == "wrong_ack_job":
+                return {"status": "queued", "job_id": "other-job"}
+            if transition == "missing_receipt":
+                del operations[key]
+            elif transition == "changed_scope":
+                operations[key] = {
+                    **operation,
+                    "marker": {**operation["marker"], "project_id": "other-project"},
+                }
+            elif transition == "changed_job":
+                operations[key] = {**operation, "job_id": "other-job"}
+            else:
+                # The worker may advance the job before the web route reads it.
+                operations[key] = {**operation, "status": transition, "retry_eligible": False}
+                if transition == "succeeded":
+                    operations[key]["response"] = {
+                        "status": "clarification", "question": "Where is the scene?",
+                    }
+            return {"status": "queued", "job_id": job_id}
+
+        monkeypatch.setattr(
+            client.app.state.inference_service, "retry_scene_planning_operation", retry
+        )
+        path = f"{endpoint}/operations/{key}"
+        result = client.post(f"{path}/retry", headers=headers)
+        assert result.status_code == expected_status
+        if expected_status == 200:
+            assert result.json() == client.get(path).json()
+            assert result.json()["operation"]["status"] == transition
+        else:
+            assert "operation" not in result.json()
+        assert retries == [key]
+        assert len(enqueue_calls) == 1
+
+
 @pytest.mark.parametrize("operation_key", ["project-a-planning-operation", "plan/1/cancel"])
 def test_scene_planning_operation_routes_enforce_project_and_character_association(
     tmp_path, monkeypatch, operation_key: str,
@@ -1990,7 +2077,7 @@ def test_scene_planning_operation_routes_enforce_project_and_character_associati
 
         operations[operation_key] = {
             "job_id": "project-a-planning-job",
-            "status": "queued",
+            "status": "failed",
             "max_attempts": 2,
             "retry_eligible": True,
             "request_digest": "d" * 64,
@@ -2008,15 +2095,23 @@ def test_scene_planning_operation_routes_enforce_project_and_character_associati
         }
         inference = client.app.state.inference_service
 
-        def retry(key: str) -> dict:
+        def retry_lookup(key: str) -> dict:
             retry_calls.append(key)
-            return {**operations[key], "status": "queued", "retry_eligible": False}
+            return operations[key]
+
+        def retry_execution(job_id, timestamp):
+            assert job_id == operations[operation_key]["job_id"]
+            operations[operation_key] = {
+                **operations[operation_key], "status": "queued", "retry_eligible": False,
+            }
+            return True
 
         def cancel(job_id: str) -> dict:
             cancel_calls.append(job_id)
             return {"job_id": job_id, "status": "canceled"}
 
-        monkeypatch.setattr(inference, "retry_scene_planning_operation", retry)
+        monkeypatch.setattr(inference._store, "get_scene_planning_operation", retry_lookup)
+        monkeypatch.setattr(inference._store, "retry_execution", retry_execution)
         monkeypatch.setattr(inference, "cancel", cancel)
 
         path_a = (
@@ -2029,7 +2124,11 @@ def test_scene_planning_operation_routes_enforce_project_and_character_associati
         )
         status_operation = client.get(path_a).json()["operation"]
         assert "creator_edits" not in status_operation["marker"]
-        retry_operation = client.post(f"{path_a}/retry", headers=headers).json()["operation"]
+        retry = client.post(f"{path_a}/retry", headers=headers)
+        assert retry.status_code == 200
+        retry_operation = retry.json()["operation"]
+        assert retry_operation == client.get(path_a).json()["operation"]
+        assert retry_operation == {**status_operation, "status": "queued", "retry_eligible": False}
         assert "creator_edits" not in retry_operation["marker"]
         cancel_operation = client.post(f"{path_a}/cancel", headers=headers).json()["operation"]
         assert "creator_edits" not in cancel_operation.get("marker", {})

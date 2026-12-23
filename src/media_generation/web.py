@@ -2613,10 +2613,25 @@ def create_app(
         if loaded is None:
             raise HTTPException(status_code=404, detail="scene planning operation not found")
         assert inference_service is not None
+        job_id = loaded[0]["job_id"]
         outcome = inference_service.retry_scene_planning_operation(operation_key)
-        if outcome.get("status") == "not_retryable":
+        status = outcome.get("status")
+        if status == "not_retryable":
             raise HTTPException(status_code=409, detail="scene planning operation is not retryable")
-        return {"operation": scene_planning_operation_for_client(outcome, loaded[1])}
+        if status == "not_found":
+            raise HTTPException(status_code=404, detail="scene planning operation not found")
+        if status != "queued":
+            raise HTTPException(status_code=503, detail="scene planning retry could not be confirmed")
+        if outcome.get("job_id") != job_id:
+            raise HTTPException(status_code=409, detail="scene planning operation identity changed")
+
+        # The retry only acknowledges requeueing. The worker may already have advanced.
+        persisted = load_scene_planning_operation(project_id, character_id, operation_key)
+        if persisted is None:
+            raise HTTPException(status_code=404, detail="scene planning operation not found")
+        if persisted[0].get("job_id") != job_id:
+            raise HTTPException(status_code=409, detail="scene planning operation identity changed")
+        return {"operation": scene_planning_operation_for_client(*persisted)}
 
     @app.post(
         "/api/projects/{project_id}/characters/{character_id}/scene-planning/operations/{operation_key:path}/cancel"
