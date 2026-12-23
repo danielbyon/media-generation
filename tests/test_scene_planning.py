@@ -185,6 +185,61 @@ def test_context_budget_trims_oldest_turn_pair_and_preserves_current_intent() ->
     assert planning_input["creator_edits"] == {"camera": None}
 
 
+@pytest.mark.parametrize("fits", [True, False])
+def test_context_budget_batches_ordered_suffixes(fits: bool) -> None:
+    turns = tuple(
+        {"role": role, "content": f"{role}-{i:02}"}
+        for i in range(19) for role in ("assistant", "creator")
+    )
+    batches = []
+
+    def count(prompts):
+        starts = []
+        for prompt in prompts:
+            assert "creator-18" in prompt and "protected brief" in prompt
+            starts.append(next(i for i in range(19) if f"assistant-{i:02}" in prompt))
+        batches.append(starts)
+        return tuple(40 if fits and i in (10, 12) else 90 - i for i in starts)
+
+    def build():
+        return build_scene_planning_prompt(
+            mode="director", character_context={}, original_brief="protected brief",
+            turns=turns, active_proposal=None, creator_edits={},
+            count_rendered_tokens=count, context_tokens=100, output_tokens=50,
+        )
+
+    if fits:
+        result = build()
+        assert result.trimmed_pairs == 10
+        assert result.turns == turns[20:]
+        assert result.input_tokens == 40
+    else:
+        with pytest.raises(ScenePlanningContextOverflow) as error:
+            build()
+        assert error.value.input_tokens == 72
+    assert [i for batch in batches for i in batch] == list(range(16 if fits else 19))
+    assert [len(batch) for batch in batches] == ([8, 8] if fits else [8, 8, 3])
+
+
+@pytest.mark.parametrize("counts", [(1,), (1, 0), (1, True)])
+def test_context_budget_validates_entire_batch_before_selection(counts) -> None:
+    with pytest.raises(ValueError, match="native tokenizer"):
+        build_scene_planning_prompt(
+            mode="director",
+            character_context={},
+            original_brief="Synthetic brief",
+            turns=tuple(
+                {"role": role, "content": role}
+                for role in ("assistant", "creator") * 2
+            ),
+            active_proposal=None,
+            creator_edits={},
+            count_rendered_tokens=lambda prompts: counts,
+            context_tokens=100,
+            output_tokens=50,
+        )
+
+
 def test_context_budget_trims_oversized_history_before_rendering_it(monkeypatch) -> None:
     turns = (
         {"role": "assistant", "content": 'old "answer" ' + '"' * 40_000},

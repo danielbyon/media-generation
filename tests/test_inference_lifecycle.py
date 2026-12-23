@@ -42,7 +42,7 @@ from media_generation.llama_cpp import (
     private_workspace,
 )
 from media_generation.privacy import PrivacyComplianceResult, PrivacyComplianceStatus
-from media_generation.scene_planning import make_scene_planning_marker
+from media_generation.scene_planning import ScenePlanningContextOverflow, make_scene_planning_marker
 from media_generation.service import ExecutionClaimControl, GenerationService
 from media_generation.store import SQLiteStore, _public_inference_provenance
 from test_llama_cpp import _qualification
@@ -1819,6 +1819,92 @@ def _scene_planning_refinement_marker(
         proposal_index=0 if proposal_source_operation_key is not None else None,
         allowed_fields=allowed_fields,
     )
+
+
+def test_planning_trim_batches_share_one_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _, counter_file = _service(
+        tmp_path, monkeypatch, InferenceKind.TEXT, "Synthetic planning request.",
+        [], contract_id=SCENE_PLANNING_CONTRACT_ID,
+    )
+    ticks = [20.0]
+    monkeypatch.setattr(inference_service_module, "monotonic", lambda: ticks[0])
+    calls = []
+
+    def count(configuration, prompts, *, deadline):
+        calls.append((len(prompts), deadline))
+        ticks[0] += 2
+        return (5000,) * len(prompts)
+
+    monkeypatch.setattr(inference_service_module, "count_scene_planning_token_batch", count)
+    with pytest.raises(ScenePlanningContextOverflow):
+        service.build_scene_planning_prompt(
+            mode="director",
+            character_context={},
+            original_brief="Synthetic brief",
+            turns=tuple(
+                {"role": role, "content": f"{role}-{i}"}
+                for i in range(10) for role in ("assistant", "creator")
+            ),
+            active_proposal=None,
+            creator_edits={},
+            proposal_source_operation_key=None,
+            proposal_index=None,
+            allowed_fields=(),
+            timeout_seconds=5,
+        )
+    assert calls == [(8, 25), (2, 25)]
+    assert not counter_file.exists()
+
+
+@pytest.mark.parametrize("repair", [False, True])
+def test_planning_worker_counts_with_remaining_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repair: bool
+) -> None:
+    key = "planning-remaining-budget"
+    service, request, counter_file = _service(
+        tmp_path, monkeypatch, InferenceKind.TEXT, "Synthetic planning request.",
+        [{"status": "proposals", "message": "Invalid", "proposals": []}],
+        contract_id=SCENE_PLANNING_CONTRACT_ID,
+    )
+    qualification = service.runtime_qualifications[InferenceKind.TEXT]
+    monkeypatch.setattr(service, "_runtime_qualification_for", lambda *_args, **_kw: qualification)
+    clock = [inference_service_module._utc_now().replace(microsecond=0)]
+    monkeypatch.setattr(inference_service_module, "_utc_now", lambda: clock[0])
+    ticks = [100.0]
+    monkeypatch.setattr(inference_service_module, "monotonic", lambda: ticks[0])
+    monkeypatch.setattr(llama_cpp_module, "monotonic", lambda: ticks[0])
+    deadlines = []
+
+    def count(*args, timeout_seconds=None, deadline=None):
+        if timeout_seconds is not None:
+            assert timeout_seconds == 45
+            return (8,)
+        deadlines.append(deadline)
+        if not repair or len(deadlines) == 2:
+            ticks[0] += 1
+            clock[0] += timedelta(seconds=1)
+            raise TimeoutError("synthetic deadline")
+        return (8,)
+
+    monkeypatch.setattr(inference_service_module, "count_scene_planning_token_batch", count)
+    queued = service.enqueue(
+        key, request, deadline_seconds=45,
+        scene_planning_marker=_scene_planning_refinement_marker(key, allowed_fields=("camera",)),
+    )
+    clock[0] += timedelta(seconds=44)
+    job_id = str(queued["job_id"])
+    service.work(job_id=job_id)
+    assert deadlines == ([101, 101] if repair else [101])
+    provenance = service.provenance(job_id)
+    assert provenance["status"] == "failed"
+    assert provenance["admission"]["decision"] == "released"
+    assert len(provenance["attempts"]) == int(repair)
+    if repair:
+        assert counter_file.read_text(encoding="utf-8") == "1"
+    else:
+        assert not counter_file.exists()
 
 
 def test_scene_planning_refinement_with_allowed_camera_field_succeeds(

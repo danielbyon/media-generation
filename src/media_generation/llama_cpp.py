@@ -15,6 +15,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic
 from types import MappingProxyType
 
 from .inference import (
@@ -291,11 +292,23 @@ def qwen_processed_image_geometry(
     )
 
 
-def _sha256_file(path: Path) -> str:
+def _remaining_seconds(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("planning deadline expired")
+    return remaining
+
+
+def _sha256_file(path: Path, *, deadline: float | None = None) -> str:
     digest = hashlib.sha256()
+    _remaining_seconds(deadline)
     with path.open("rb") as source:
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
+            if deadline is not None:
+                _remaining_seconds(deadline)
     return digest.hexdigest()
 
 
@@ -678,13 +691,16 @@ def count_scene_planning_token_batch(
     rendered_prompts: Sequence[str],
     *,
     timeout_seconds: float | None = None,
+    deadline: float | None = None,
 ) -> tuple[int, ...]:
     """Count rendered planner prompts with the vocabulary from the pinned model.
 
+    The monotonic deadline covers hash verification and subprocess execution.
     Prompt bytes travel only on stdin. The helper executable, model component,
     and pinned llama.cpp source identity are recorded in the planning runtime
     configuration used for qualification and durable admission.
     """
+    started = monotonic()
     if not isinstance(configuration, LlamaCppConfiguration):
         raise TypeError("configuration must be a LlamaCppConfiguration")
     counter_path = configuration.token_counter_executable_path
@@ -704,13 +720,18 @@ def count_scene_planning_token_batch(
         or timeout_seconds <= 0
     ):
         raise ValueError("timeout_seconds must be positive or None")
-    _verify_component_hashes(configuration)
+    if deadline is not None and not math.isfinite(deadline):
+        raise ValueError("planning deadline must be finite")
+    if timeout_seconds is not None:
+        limit = started + timeout_seconds
+        deadline = limit if deadline is None else min(deadline, limit)
+    _verify_component_hashes(configuration, deadline=deadline)
     input_bytes = b"\x00".join(prompt.encode("utf-8") for prompt in prompts)
     try:
         expected_counter_sha256 = configuration._token_counter_executable_sha256
         if (
             expected_counter_sha256 is None
-            or _sha256_file(counter_path) != expected_counter_sha256
+            or _sha256_file(counter_path, deadline=deadline) != expected_counter_sha256
         ):
             raise ValueError(
                 "native token counter executable hash no longer matches its configuration pin"
@@ -722,10 +743,13 @@ def count_scene_planning_token_batch(
             stderr=subprocess.PIPE,
             check=False,
             env=_owned_environment(metal=False),
-            timeout=None if timeout_seconds is None else float(timeout_seconds),
+            timeout=_remaining_seconds(deadline),
         )
+    except TimeoutError:
+        raise
     except (OSError, subprocess.SubprocessError) as error:
         raise RuntimeError("native scene-planning token count failed") from error
+    _remaining_seconds(deadline)
     if completed.returncode != 0:
         raise RuntimeError("native scene-planning token count failed")
     try:
@@ -1266,6 +1290,7 @@ def prepare_invocation(
     request: LlamaCppRequest,
     *,
     workspace: Path,
+    verification_deadline: float | None = None,
 ) -> PreparedInvocation:
     """Write private inputs and build an argv vector for the pinned CLI."""
     if not isinstance(configuration, LlamaCppConfiguration):
@@ -1277,7 +1302,7 @@ def prepare_invocation(
         and configuration.context_tokens > MAX_CONTEXT_TOKENS
     ):
         raise ValueError("scene planning requires a runtime context of at most 4096 tokens")
-    _verify_component_hashes(configuration)
+    _verify_component_hashes(configuration, deadline=verification_deadline)
     private_path = _private_directory(Path(workspace))
     image_path: Path | None = None
     processed_image_geometry: QwenImageGeometry | None = None
@@ -2005,12 +2030,14 @@ def _validate_qwen_vision_response(
     return validate_vision_response(normalized_json)
 
 
-def _verify_component_hashes(configuration: LlamaCppConfiguration) -> None:
+def _verify_component_hashes(
+    configuration: LlamaCppConfiguration, *, deadline: float | None = None
+) -> None:
     for name, component in (
         ("model", configuration.model_component),
         ("projector", configuration.projector_component),
     ):
-        if _sha256_file(component.path) != component.sha256:
+        if _sha256_file(component.path, deadline=deadline) != component.sha256:
             raise ValueError(f"{name} component hash does not match its declared pin")
 
 

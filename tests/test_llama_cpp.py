@@ -1833,6 +1833,44 @@ def test_native_scene_planning_counter_uses_stdin_and_batches_prompts(
     ] == hashlib.sha256(counter.read_bytes()).hexdigest()
 
 
+@pytest.mark.parametrize("verification_seconds", [2, 4])
+def test_planning_counter_charges_verification_to_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verification_seconds: int
+) -> None:
+    counter = tmp_path / "counter"
+    counter.write_bytes(b"synthetic counter")
+    counter.chmod(0o700)
+    configuration = _configuration(tmp_path / "runtime", token_counter_executable_path=counter)
+    clock = [10.0]
+    monkeypatch.setattr(llama_cpp, "monotonic", lambda: clock[0], raising=False)
+    original_hash = llama_cpp._sha256_file
+    verified = []
+    launched = []
+
+    def verify(path, **kwargs):
+        verified.append(path)
+        clock[0] += verification_seconds
+        return original_hash(path, **kwargs)
+
+    def run(*args, **kwargs):
+        launched.append(kwargs["timeout"])
+        return SimpleNamespace(returncode=0, stdout=b"8\n")
+
+    monkeypatch.setattr(llama_cpp, "_sha256_file", verify)
+    monkeypatch.setattr(llama_cpp.subprocess, "run", run)
+    if verification_seconds == 4:
+        with pytest.raises(TimeoutError):
+            llama_cpp.count_scene_planning_token_batch(configuration, ("synthetic",), timeout_seconds=8)
+        assert len(verified) == 2
+        assert not launched
+    else:
+        assert llama_cpp.count_scene_planning_token_batch(
+            configuration, ("synthetic",), timeout_seconds=8
+        ) == (8,)
+        assert len(verified) == 3
+        assert launched == [2.0]
+
+
 def test_native_scene_planning_counter_rejects_zero_count(tmp_path: Path) -> None:
     counter = tmp_path / "zero-token-counter"
     counter.write_text(

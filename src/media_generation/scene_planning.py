@@ -17,6 +17,8 @@ from .inference import (
 
 
 SCENE_PLANNING_MARKER_KEY = "_scene_planning"
+# Bound temporary prompt copies while sharing a vocabulary load across suffixes.
+_TRIM_BATCH_SIZE = 8
 _MARKER_VERSION = 2
 _MARKER_KEYS = frozenset(
     {
@@ -124,6 +126,7 @@ def build_scene_planning_prompt(
     max_trimmed_pairs = max(0, (len(all_turns) - 2) // 2)
     last_count: int | None = None
     protected_bytes: int | None = None
+    batch: list[tuple[int, str, str]] = []
     for trimmed_pairs in range(max_trimmed_pairs + 1):
         retained_turns = all_turns[trimmed_pairs * 2 :]
         planning_input: dict[str, object] = {
@@ -158,26 +161,31 @@ def build_scene_planning_prompt(
             encoded,
             contract_id=SCENE_PLANNING_CONTRACT_ID,
         )
-        token_counts = count_rendered_tokens((rendered,))
+        batch.append((trimmed_pairs, encoded, rendered))
+        if len(batch) < _TRIM_BATCH_SIZE and trimmed_pairs < max_trimmed_pairs:
+            continue
+        token_counts = count_rendered_tokens(tuple(item[2] for item in batch))
         if not isinstance(token_counts, Sequence) or isinstance(
             token_counts, (str, bytes)
-        ) or len(token_counts) != 1:
+        ) or len(token_counts) != len(batch):
             raise ValueError("native tokenizer returned an invalid batch")
-        token_count = token_counts[0]
-        if (
+        if any(
             isinstance(token_count, bool)
             or not isinstance(token_count, int)
             or token_count <= 0
+            for token_count in token_counts
         ):
             raise ValueError("native tokenizer returned an invalid count")
-        last_count = token_count
-        if token_count <= input_limit:
-            return ScenePlanningPrompt(
-                prompt=encoded,
-                turns=tuple(retained_turns),
-                trimmed_pairs=trimmed_pairs,
-                input_tokens=token_count,
-            )
+        for (removed, prompt, _), token_count in zip(batch, token_counts, strict=True):
+            if token_count <= input_limit:
+                return ScenePlanningPrompt(
+                    prompt=prompt,
+                    turns=tuple(all_turns[removed * 2 :]),
+                    trimmed_pairs=removed,
+                    input_tokens=token_count,
+                )
+        last_count = token_counts[-1]
+        batch.clear()
     if protected_bytes is not None:
         raise ScenePlanningContextOverflow(
             input_tokens=last_count,

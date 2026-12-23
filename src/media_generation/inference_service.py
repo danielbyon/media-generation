@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import sys
+from time import monotonic
 from typing import Protocol
 import uuid
 
@@ -693,6 +694,15 @@ class InferenceService:
             raise RuntimeError("scene planning text runtime is not configured")
         if configuration.token_counter_executable_path is None:
             raise RuntimeError("scene planning native token counter is not configured")
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+        ):
+            raise ValueError("planning timeout must be positive")
+        deadline = monotonic() + timeout_seconds
+
         return _build_scene_planning_prompt(
             mode=mode,
             character_context=character_context,
@@ -704,9 +714,7 @@ class InferenceService:
             proposal_index=proposal_index,
             allowed_fields=allowed_fields,
             count_rendered_tokens=lambda prompts: count_scene_planning_token_batch(
-                configuration,
-                prompts,
-                timeout_seconds=timeout_seconds,
+                configuration, prompts, deadline=deadline
             ),
             context_tokens=min(configuration.context_tokens, MAX_CONTEXT_TOKENS),
             output_tokens=configuration.max_tokens,
@@ -3542,19 +3550,41 @@ class InferenceService:
             repair_category=None if repair is None else repair[0],
             prior_response=None if repair is None else repair[1],
         )
+        planning_deadline = None
+        # Repair settlement requires a reason bound to the existing first attempt.
+        expiry_reason = (
+            "scene_planning_repair_token_counter_failed"
+            if repair is not None else "request_deadline_expired"
+        )
+        if request.contract_id == SCENE_PLANNING_CONTRACT_ID:
+            started = monotonic()
+            remaining = min(
+                float(document["deadline_seconds"]),
+                (_parse_timestamp(peek.deadline_at) - _utc_now()).total_seconds(),
+            )
+            if remaining <= 0:
+                raise _PreflightBlocked(expiry_reason, scope="request")
+            planning_deadline = started + remaining
         try:
             invocation = prepare_invocation(
-                configuration, execution_request, workspace=workspace
+                configuration,
+                execution_request,
+                workspace=workspace,
+                verification_deadline=planning_deadline,
             )
-            if request.contract_id == SCENE_PLANNING_CONTRACT_ID:
+            if planning_deadline is not None:
                 repair_stage = repair is not None
+                if monotonic() >= planning_deadline:
+                    raise _PreflightBlocked(expiry_reason, scope="request")
                 try:
                     input_tokens = count_scene_planning_token_batch(
                         configuration,
                         (invocation.request.prompt,),
-                        timeout_seconds=float(document["deadline_seconds"]),
+                        deadline=planning_deadline,
                     )[0]
                 except (OSError, RuntimeError, TypeError, ValueError) as error:
+                    if monotonic() >= planning_deadline:
+                        raise _PreflightBlocked(expiry_reason, scope="request") from error
                     reason = (
                         "scene_planning_repair_token_counter_failed"
                         if repair_stage
@@ -3636,6 +3666,12 @@ class InferenceService:
             else:
                 qualification.require_for(configuration, invocation)
         except (RuntimeQualificationError, OSError, ValueError, TypeError) as error:
+            if (
+                isinstance(error, TimeoutError)
+                and planning_deadline is not None
+                and monotonic() >= planning_deadline
+            ):
+                raise _PreflightBlocked(expiry_reason, scope="request") from error
             raise _PreflightBlocked("runtime_qualification_mismatch") from error
         if not calibration and (
             qualification.resources is None

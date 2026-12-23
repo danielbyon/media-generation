@@ -596,11 +596,12 @@ def test_calibration_surfaces_durable_scene_planning_preflight_failure(
     assert challenge["status"] == "confirmation_required"
     counter_calls = 0
 
-    def count_once_then_fail(_configuration, _prompts, *, timeout_seconds):
+    def count_once_then_fail(_configuration, _prompts, *, timeout_seconds=None, deadline=None):
         nonlocal counter_calls
         counter_calls += 1
         if counter_calls == 1:
             return (8,)
+        assert deadline is not None and timeout_seconds is None
         raise RuntimeError("synthetic worker preflight failure")
 
     monkeypatch.setattr(
