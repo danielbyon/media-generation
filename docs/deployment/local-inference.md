@@ -93,6 +93,13 @@ adapter passes `--single-turn` only for `TEXT` requests using
 runtime pins and argument vectors. Calibration and dispatch require the
 planning contract to match this exact runner identity.
 
+The adapter configuration keeps the version registered for privacy checks
+in `engine.version`, which ends in `+single-turn-v1` for all three workloads.
+For the qualified runner version, read `qualification_receipt.source_version`
+in the attempt's validation record. Its suffix is
+`+scene-planning-single-turn-v1` for scene planning and `+single-turn-v1` for
+ordinary TEXT and VISION.
+
 This repository ships only the legacy patch at
 `patches/llama.cpp/mtmd-single-turn.patch`. It does not include the planning
 patch or a reproducible build recipe for the pinned planning binary. Before

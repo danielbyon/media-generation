@@ -1043,6 +1043,49 @@ def test_static_planning_calibration_binds_contract_and_binary(
         )
 
 
+@pytest.mark.parametrize(
+    ("kind", "contract_id", "runner_suffix"),
+    [
+        (InferenceKind.TEXT, None, "+single-turn-v1"),
+        (InferenceKind.VISION, None, "+single-turn-v1"),
+        (InferenceKind.TEXT, SCENE_PLANNING_CONTRACT_ID, "+scene-planning-single-turn-v1"),
+    ],
+)
+def test_registered_adapter_and_qualified_runner_versions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: InferenceKind,
+    contract_id: str | None,
+    runner_suffix: str,
+) -> None:
+    source = "1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e"
+    config = _configuration(tmp_path, hardware_fingerprint_sha256=_digest("test host"))
+    image_path = None
+    if kind is InferenceKind.VISION:
+        image_path = tmp_path / "image.png"
+        image_path.write_bytes(b"synthetic image")
+    if contract_id == SCENE_PLANNING_CONTRACT_ID:
+        monkeypatch.setattr(
+            llama_cpp,
+            "LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256",
+            hashlib.sha256(config.executable_path.read_bytes()).hexdigest(),
+        )
+    request = replace(_request(kind, image_path=image_path), contract_id=contract_id)
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(config, request, workspace=workspace)
+        profile = application_privacy_profile(prepared.adapter_id, prepared.configuration)
+        qualification = _qualification(config, prepared, contract_id=contract_id)
+        receipt = qualification.require_for(config, prepared)
+
+    assert prepared.configuration["engine"] == {
+        "id": LLAMA_CPP_TOOL_ID,
+        "version": source + "+single-turn-v1",
+    }
+    assert profile.tool_version == prepared.configuration["engine"]["version"]
+    assert receipt.source_version == source + runner_suffix
+    assert receipt.executable_sha256 == qualification.build.binary_sha256
+
+
 def test_planning_dispatch_uses_only_its_qualified_runner_identity(
     monkeypatch, tmp_path: Path
 ) -> None:
