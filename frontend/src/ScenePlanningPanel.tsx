@@ -63,6 +63,7 @@ type PlanningState = {
   characterId: string;
   revisionId: string;
   brief: string;
+  unsentBrief: string | null;
   draftTurn: string;
   turns: Turn[];
   response: PlanningResponse | null;
@@ -75,6 +76,7 @@ type PlanningState = {
   refinementFields: (keyof SceneFields)[];
   submitted: SubmittedTurn | null;
   submittedResolved: boolean;
+  retryPending: boolean;
   pendingAcceptance: PendingAcceptance | null;
   operation: PlanningOperation | null;
   proposalRevisionId: string | null;
@@ -132,6 +134,7 @@ const EMPTY: PlanningState = {
   characterId: "",
   revisionId: "",
   brief: "",
+  unsentBrief: null,
   draftTurn: "",
   turns: [],
   response: null,
@@ -143,6 +146,7 @@ const EMPTY: PlanningState = {
   refinementFields: [...FIELD_KEYS],
   submitted: null,
   submittedResolved: false,
+  retryPending: false,
   pendingAcceptance: null,
   operation: null,
   proposalRevisionId: null,
@@ -444,6 +448,8 @@ function isPlanningState(value: unknown): value is PlanningState {
     typeof value.characterId === "string" &&
     typeof value.revisionId === "string" &&
     typeof value.brief === "string" &&
+    (value.unsentBrief === null || typeof value.unsentBrief === "string") &&
+    typeof value.retryPending === "boolean" &&
     typeof value.draftTurn === "string" &&
     isPlanningTurns(value.turns) &&
     (value.response === null || parsePlanningResponse(value.response) !== null) &&
@@ -753,6 +759,15 @@ export function ScenePlanningPanel({
       current.submitted.characterId !== exact.characterId ||
       current.characterId !== exact.characterId
     ) return;
+    // A status read can still see the original failure before the retry commits.
+    if (current.retryPending && (
+      (operation.status === "failed" && operation.retry_eligible !== false) ||
+      (operation.status === "succeeded") !== (operation.response != null) ||
+      isLegacyCanceledOperation(operation)
+    )) {
+      setError("Retry outcome is unknown. Use Reconcile planning before continuing.");
+      return;
+    }
     const terminal = isPlanningOperationTerminal(operation);
     const cancellationPending = hasCancellationState(operation) && !terminal;
     const response = cancellationPending
@@ -763,6 +778,7 @@ export function ScenePlanningPanel({
       operation,
       response: cancellationPending ? null : current.response,
       submittedResolved: response !== null || terminal,
+      retryPending: current.retryPending && !terminal && !response,
     };
     const latestTurn = exact.body.turns.at(-1);
     // A retry settles the saved turn, even if the creator has since replaced
@@ -773,6 +789,10 @@ export function ScenePlanningPanel({
         current.failedInstructions.some((item) => item.operationKey === exact.key));
     if (response) {
       next.response = response;
+      if (exact.body.turns.length === 0 && current.brief !== exact.body.original_brief) {
+        next.unsentBrief = current.brief;
+        next.brief = exact.body.original_brief;
+      }
       if (!draftWasEdited) next.draftTurn = "";
       next.turns = [
         ...exact.body.turns,
@@ -1196,7 +1216,7 @@ export function ScenePlanningPanel({
       ...EMPTY,
       mode: current.mode,
       characterId,
-      brief: current.brief,
+      brief: current.unsentBrief ?? current.brief,
     });
   }
 
@@ -1229,46 +1249,32 @@ export function ScenePlanningPanel({
   }
 
   async function retryPlanning() {
-    const exact = stateRef.current.submitted;
-    if (!exact || stateRef.current.pendingAcceptance) return;
+    const current = stateRef.current;
+    const exact = current.submitted;
+    if (
+      !exact ||
+      current.pendingAcceptance ||
+      !current.submittedResolved ||
+      current.operation?.retry_eligible !== true
+    ) return;
     const operationToken = beginOperation();
     if (!operationToken) return;
     try {
       if (!saveOperationSnapshot({
-        ...stateRef.current,
+        ...current,
         submittedResolved: false,
+        retryPending: true,
         operation: null,
         response: null,
       })) return;
       const result = await call(`${operationPath(exact)}/retry`, csrfToken, "POST");
-      const operation = result?.operation ?? result;
-      if (isRecord(operation)) applyOperation(exact, operation as PlanningOperation);
-    } catch (cause) {
-      if (activeProject.current !== projectId) return;
-      try {
-        const result = await call(operationPath(exact), csrfToken);
-        const operation = result?.operation ?? result;
-        if (!isPlanningOperation(operation)) {
-          throw new Error("The server returned an invalid planning receipt.");
-        }
-        applyOperation(exact, operation);
-        if (activeProject.current === projectId) setError("");
-      } catch (receiptCause) {
-        const current = stateRef.current;
-        if (current.submitted?.key === exact.key) {
-          replaceState({ ...current, operation: null, submittedResolved: false });
-        }
-        if (activeProject.current === projectId) {
-          const retryMessage = cause instanceof Error
-            ? cause.message
-            : "The retry response was lost.";
-          const receiptMessage = receiptCause instanceof Error
-            ? receiptCause.message
-            : "The operation receipt could not be read.";
-          setError(
-            `Retry outcome is unknown. ${retryMessage} ${receiptMessage} Reconcile planning before continuing.`,
-          );
-        }
+      if (inFlight.current !== operationToken) return;
+      const operation = planningOperationFrom(result);
+      if (!operation) throw new Error("The server returned an invalid retry receipt.");
+      applyOperation(exact, operation);
+    } catch {
+      if (activeProject.current === projectId && inFlight.current === operationToken) {
+        await readOperation(exact, operationToken);
       }
     } finally {
       finishOperation(operationToken);
@@ -1316,45 +1322,44 @@ export function ScenePlanningPanel({
     }
   }
 
-  async function reconcileCancellation(exact: SubmittedTurn | null = stateRef.current.submitted) {
-    if (!exact) return;
-    const operationToken = beginOperation();
-    if (!operationToken) return;
+  async function readOperation(exact: SubmittedTurn, operationToken: symbol) {
+    const cancellation = needsReadOnlyCancellationReconciliation(stateRef.current.operation);
+    const unknown = cancellation
+      ? "Cancellation outcome could not be confirmed. Use Reconcile planning before continuing."
+      : "Retry outcome is unknown. Use Reconcile planning before continuing.";
+    const isCurrent = () =>
+      activeProject.current === projectId &&
+      stateRef.current.submitted?.key === exact.key &&
+      stateRef.current.submitted.characterId === exact.characterId &&
+      stateRef.current.characterId === exact.characterId &&
+      inFlight.current === operationToken;
     try {
       const result = await call(operationPath(exact), csrfToken);
+      if (!isCurrent()) return;
       const operation = planningOperationFrom(result);
-      const current = stateRef.current;
-      if (
-        activeProject.current !== projectId ||
-        current.submitted?.key !== exact.key ||
-        current.submitted.characterId !== exact.characterId ||
-        current.characterId !== exact.characterId ||
-        inFlight.current !== operationToken
-      ) return;
-      if (!operation || !hasCancellationState(operation)) {
-        setError(
-          "Cancellation outcome could not be confirmed. Use Reconcile planning before continuing.",
-        );
+      if (!operation || (cancellation && !hasCancellationState(operation))) {
+        setError(unknown);
         return;
       }
       applyOperation(exact, operation);
     } catch {
-      const current = stateRef.current;
-      if (
-        activeProject.current === projectId &&
-        current.submitted?.key === exact.key &&
-        current.submitted.characterId === exact.characterId &&
-        current.characterId === exact.characterId &&
-        inFlight.current === operationToken
-      ) {
-        setError(
-          "Cancellation outcome could not be confirmed. Use Reconcile planning before continuing.",
-        );
-      }
+      if (isCurrent()) setError(unknown);
+    }
+  }
+
+  async function reconcileOperation(exact: SubmittedTurn | null = stateRef.current.submitted) {
+    if (!exact) return;
+    const operationToken = beginOperation();
+    if (!operationToken) return;
+    try {
+      await readOperation(exact, operationToken);
     } finally {
       finishOperation(operationToken);
     }
   }
+
+  const readOnlyRecovery = state.retryPending ||
+    needsReadOnlyCancellationReconciliation(state.operation);
 
   useEffect(() => {
     if (
@@ -1366,12 +1371,12 @@ export function ScenePlanningPanel({
     const recoveryKey = `${projectId}:plan:${state.submitted.key}`;
     if (lastPlanRecovery.current === recoveryKey) return;
     lastPlanRecovery.current = recoveryKey;
-    if (needsReadOnlyCancellationReconciliation(state.operation)) {
-      void reconcileCancellation(state.submitted);
+    if (readOnlyRecovery) {
+      void reconcileOperation(state.submitted);
     } else {
       void submit(state.submitted);
     }
-    // A cancellation is reconciled read-only; other requests retain their normal recovery.
+    // Read retry and cancellation receipts without replaying a mutation.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, stateProjectId, state.submitted?.key]);
 
@@ -1444,6 +1449,12 @@ export function ScenePlanningPanel({
             disabled={busy || planningPending || acceptancePending}
             onChange={(event) => update({ brief: event.target.value })}
           />
+        </label>
+      )}
+      {state.unsentBrief !== null && (
+        <label>
+          Unsent replacement brief
+          <textarea value={state.unsentBrief} readOnly />
         </label>
       )}
       {state.turns.map((item, index) => (
@@ -1606,8 +1617,8 @@ export function ScenePlanningPanel({
         <button
           type="button"
           className="secondary-button"
-          onClick={() => void (needsReadOnlyCancellationReconciliation(state.operation)
-            ? reconcileCancellation()
+          onClick={() => void (readOnlyRecovery
+            ? reconcileOperation()
             : submit())}
           disabled={busy}
         >
