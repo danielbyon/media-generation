@@ -392,6 +392,80 @@ def test_generation_admission_returns_before_the_lifespan_worker_finishes(
             assert operation["execution_status"] == "succeeded"
 
 
+@pytest.mark.parametrize("key, neighbor", [(".", "..."), ("..", ".scene")])
+def test_scene_planning_dot_segments_reject_only_new_starts(
+    tmp_path, key, neighbor,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    prompt_calls: list[dict] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(
+            operations, enqueue_calls, prompt_calls=prompt_calls
+        ),
+    ) as client:
+        csrf = _login(client)
+        project, character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = character["character"]["character_id"]
+        revision = character["revision"]
+        endpoint = f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf, "Idempotency-Key": key}
+        body = {
+            "character_revision_id": revision["revision_id"],
+            "mode": "director",
+            "original_brief": "A quiet scene at dawn.",
+        }
+
+        rejected = client.post(endpoint, headers=headers, json=body)
+        assert rejected.status_code == 422
+        assert rejected.json() == {"detail": "scene planning operation key invalid"}
+        assert operations == {}
+
+        # An older client could already have a receipt under this exact key.
+        operations[key] = {
+            "job_id": "prior-planning-job",
+            "status": "queued",
+            "max_attempts": 2,
+            "retry_eligible": False,
+            "request_digest": "d" * 64,
+            "marker": make_scene_planning_marker(
+                project_id=project_id,
+                character_id=character_id,
+                character_revision_id=revision["revision_id"],
+                character_revision_digest=revision["snapshot_digest"],
+                mode=body["mode"],
+                idempotency_key=key,
+                intent_sha256=scene_planning_intent_sha256(
+                    **body,
+                    character_revision_digest=revision["snapshot_digest"],
+                    turns=(),
+                    active_proposal=None,
+                    creator_edits={},
+                ),
+            ),
+            "response": None,
+        }
+        replay = client.post(endpoint, headers=headers, json=body)
+        assert replay.status_code == 200
+        assert replay.json()["replayed"] is True
+        assert replay.json()["operation"]["job_id"] == "prior-planning-job"
+        conflict = client.post(
+            endpoint, headers=headers, json={**body, "original_brief": "A new scene."}
+        )
+        assert conflict.status_code == 409
+        assert conflict.json()["accepted"] is False
+        assert prompt_calls == []
+        assert enqueue_calls == []
+
+        created = client.post(
+            endpoint, headers={**headers, "Idempotency-Key": neighbor}, json=body
+        )
+        assert created.status_code == 202
+        assert [k for k, _ in enqueue_calls] == [neighbor]
+
+
 def test_scene_planning_enqueue_replays_after_character_head_advances(
     tmp_path,
 ) -> None:
@@ -1700,7 +1774,7 @@ def test_refinement_output_cannot_change_fields_outside_submitted_allowlist(
 
 @pytest.mark.parametrize(
     "source_key",
-    ["plan source", "plan-雪", "p" * 200, "é" * 127 + "a"],
+    [".", "..", "plan source", "plan-雪", "p" * 200, "é" * 127 + "a"],
 )
 def test_scene_planning_acceptance_replay_after_head_advance_and_no_dispatch(
     tmp_path, monkeypatch, source_key,

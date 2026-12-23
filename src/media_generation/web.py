@@ -2408,6 +2408,10 @@ def create_app(
             )
         if not inference_service.has_scene_planning_text_binding:
             raise HTTPException(status_code=503, detail="scene planning is not configured")
+        # Browsers resolve these path segments before reaching the operation routes.
+        # Check only new starts so older keys can still replay their receipts above.
+        if operation_key in {".", ".."}:
+            raise HTTPException(status_code=422, detail="scene planning operation key invalid")
         if body.active_proposal is not None:
             try:
                 validate_scene_planning_refinement_history(
