@@ -2348,6 +2348,9 @@ def _load_runtime_qualifications(
                 label=f"{name} resource evidence",
             )
         )
+        contract_id = None if stream_raw is None else stream_raw.get("contract_id")
+        if contract_id is not None and not isinstance(contract_id, str):
+            raise InputValidationError("response stream contract identity is invalid")
         _verify_runtime_qualification_evidence(
             kind,
             base,
@@ -2355,7 +2358,7 @@ def _load_runtime_qualifications(
             stream_raw,
             hardware_raw,
             resources_raw,
-            None if stream_raw is None else stream_raw.get("contract_id"),
+            contract_id,
         )
         try:
             build_values = {

@@ -1224,6 +1224,12 @@ export function ScenePlanningPanel({
     const operationToken = beginOperation();
     if (!operationToken) return;
     try {
+      if (!saveOperationSnapshot({
+        ...stateRef.current,
+        submittedResolved: false,
+        operation: null,
+        response: null,
+      })) return;
       const result = await call(`${operationPath(exact)}/retry`, csrfToken, "POST");
       const operation = result?.operation ?? result;
       if (isRecord(operation)) applyOperation(exact, operation as PlanningOperation);

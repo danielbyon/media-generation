@@ -442,11 +442,8 @@ def test_runtime_configuration_loads_vision_bounds_and_coordinate_convention(
     assert configuration.coordinate_convention == "processed-image-pixels"
 
 
-def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
+def _runtime_qualification_factory(tmp_path, source_version, patch_sha256):
     import hashlib
-    import json
-
-    from media_generation.cli import _load_runtime_qualifications
 
     executable = tmp_path / "llama-cli"
     executable.write_bytes(b"runtime")
@@ -454,8 +451,7 @@ def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
     projector_sha256 = "2" * 64
     executable_sha256 = hashlib.sha256(executable.read_bytes()).hexdigest()
     hardware_sha256 = "3" * 64
-    source_commit = LLAMA_CPP_SOURCE_VERSION.split("+", 1)[0]
-    patch_sha256 = "4be84c1914029055c9a029b8c31dc6e6b3d769339e3ce6d813647413f5aedb77"
+    source_commit = source_version.split("+", 1)[0]
 
     def write_evidence(name, payload):
         path = tmp_path / name
@@ -604,7 +600,7 @@ def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
         return {
             "build": {
                 "executable_path": executable.name,
-                "source_version": LLAMA_CPP_SOURCE_VERSION,
+                "source_version": source_version,
                 "binary_sha256": executable_sha256,
                 "build_id": f"{source_commit}-gfx1151-{patch_sha256[:12]}",
                 "evidence_path": build_evidence_path.name,
@@ -612,7 +608,7 @@ def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
             },
             "response_stream": {
                 **stream_common,
-                "source_version": LLAMA_CPP_SOURCE_VERSION,
+                "source_version": source_version,
                 "inference_kind": kind.value,
                 "schema_sha256": schema_sha256,
                 **({"contract_id": contract_id} if contract_id is not None else {}),
@@ -646,6 +642,68 @@ def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
             },
         }
 
+    return qualification, executable, build_evidence_path
+
+
+def test_planning_qualification_requires_a_string_contract_id(tmp_path, monkeypatch, capsys):
+    import hashlib
+
+    from media_generation import cli, llama_cpp
+    from media_generation.inference import SCENE_PLANNING_CONTRACT_ID
+
+    qualification, executable, _ = _runtime_qualification_factory(
+        tmp_path,
+        cli.LLAMA_CPP_SCENE_PLANNING_SOURCE_VERSION,
+        cli.LLAMA_CPP_SCENE_PLANNING_PATCH_SHA256,
+    )
+    binary_digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+    for module in (cli, llama_cpp):
+        monkeypatch.setattr(module, "LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256", binary_digest)
+    record = qualification(InferenceKind.TEXT, SCENE_PLANNING_CONTRACT_ID)
+    path = tmp_path / "planning-qualification.json"
+    path.write_text(json.dumps({"text": record}), encoding="utf-8")
+    loaded = cli._load_runtime_qualifications(path)[InferenceKind.TEXT]
+    assert loaded.response_stream.contract_id == SCENE_PLANNING_CONTRACT_ID
+
+    monkeypatch.setattr(cli, "load_admission_profile", lambda *_: object())
+    monkeypatch.setattr(cli, "_load_llama_cpp_configuration", lambda _: object())
+    database = tmp_path / "jobs.sqlite"
+    for invalid in ([], {}, 42):
+        record["response_stream"]["contract_id"] = invalid
+        path.write_text(json.dumps({"text": record}), encoding="utf-8")
+        exit_code = cli_main([
+            "inference", "worker",
+            "--db", str(database),
+            "--output-dir", str(tmp_path / "stage"),
+            "--runtime-config", "runtime.json",
+            "--runtime-qualification", str(path),
+            "--candidate", "candidate.json",
+            "--trusted-evidence", "evidence.json",
+            "--inventory-report", "inventory.json",
+            "--admission-policy", "policy.json",
+            "--workload-demands", "demands.json",
+        ])
+        output = capsys.readouterr()
+        assert exit_code == 2
+        assert output.out == ""
+        assert json.loads(output.err) == {"error": {
+            "code": "validation_error",
+            "message": "response stream contract identity is invalid",
+        }}
+        assert not database.exists()
+
+
+def test_runtime_qualification_matches_private_receipts_for_each_kind(tmp_path):
+    import hashlib
+
+    from media_generation.cli import _load_runtime_qualifications
+
+    qualification, executable, build_evidence_path = _runtime_qualification_factory(
+        tmp_path,
+        LLAMA_CPP_SOURCE_VERSION,
+        "4be84c1914029055c9a029b8c31dc6e6b3d769339e3ce6d813647413f5aedb77",
+    )
+    source_commit = LLAMA_CPP_SOURCE_VERSION.split("+", 1)[0]
     qualification_file = tmp_path / "qualification.json"
     qualification_file.write_text(
         json.dumps(

@@ -1082,6 +1082,87 @@ for (const [outcome, draft, expected] of [
   });
 }
 
+test("retry saves the unresolved turn before dispatch and recovers it on reload", async ({
+  page, baseURL,
+}) => {
+  const origin = new URL(baseURL!).origin;
+  await page.route("**/*", (route) => new URL(route.request().url()).origin === origin
+    ? route.continue() : route.abort("blockedbyclient"));
+  await createRecoveryCharacter(page);
+  const starts: PlanningRequest[] = [];
+  const retries: string[] = [];
+  let projectId = "";
+  let releaseRetry!: () => void;
+  const retryGate = new Promise<void>((resolve) => { releaseRetry = resolve; });
+  await page.route("**/scene-planning", async (route) => {
+    const request = route.request();
+    projectId = new URL(request.url()).pathname.split("/")[3];
+    starts.push({
+      key: request.headers()["idempotency-key"],
+      body: request.postDataJSON(),
+    });
+    const operation = starts.length === 2
+      ? { status: "failed", retry_eligible: true, response: null }
+      : { status: "succeeded", response: {
+        status: "clarification", message: "One detail needed.",
+        question: starts.length === 1 ? "Where is the fox?" : "What time of day?",
+      } };
+    await route.fulfill({ json: { accepted: true, replayed: starts.length === 3, operation } });
+  });
+  await page.route("**/scene-planning/operations/*/retry", async (route) => {
+    retries.push(new URL(route.request().url()).pathname.split("/").at(-2)!);
+    await retryGate;
+    await route.abort();
+  });
+
+  const planner = page.getByRole("region", { name: "Plan a scene" });
+  await planner.getByLabel("Planning character").selectOption({ index: 1 });
+  await planner.getByRole("combobox").nth(1).selectOption({ index: 1 });
+  await planner.getByLabel("Creative brief").fill("Plan a scene with a fox.");
+  await planner.getByRole("button", { name: "Start planning" }).click();
+  const instruction = planner.getByLabel("Your next instruction or answer");
+  await instruction.fill("In a clearing.");
+  await planner.getByRole("button", { name: "Send creator turn" }).click();
+  await expect(planner.getByRole("status")).toContainText("Planning failed.");
+  const draft = "Beside the lake instead.";
+  await instruction.fill(draft);
+  const retry = planner.getByRole("button", { name: "Retry planning" });
+  await page.evaluate((id) => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key === `scene-planning:v1:${id}` && JSON.parse(value).submittedResolved === false) {
+        Storage.prototype.setItem = setItem;
+        throw new DOMException("Storage full", "QuotaExceededError");
+      }
+      setItem.call(this, key, value);
+    };
+  }, projectId);
+  await retry.click();
+  await expect(planner.getByText("The request could not be saved for recovery. No operation was sent.")).toBeVisible();
+  await expect(retry).toBeEnabled();
+  await expect(instruction).toHaveValue(draft);
+  expect(retries).toHaveLength(0);
+
+  try {
+    await retry.click();
+    await expect.poll(() => retries.length).toBe(1);
+    const saved = await page.evaluate((id) =>
+      JSON.parse(sessionStorage.getItem(`scene-planning:v1:${id}`)!), projectId);
+    expect(saved.submittedResolved).toBe(false);
+    expect(saved.operation).toBeNull();
+    expect(saved.submitted).toMatchObject(starts[1]);
+    expect(saved.draftTurn).toBe(draft);
+    await page.reload();
+  } finally {
+    releaseRetry();
+  }
+  await expect(planner.getByRole("status")).toContainText("What time of day?");
+  await expect(instruction).toHaveValue(draft);
+  expect(starts).toHaveLength(3);
+  expect(starts[2]).toEqual(starts[1]);
+  expect(retries).toEqual([starts[1].key]);
+});
+
 const registerPlanningRecoveryTest = (
   initialStatus: "queued" | "running",
   recovery: "reload" | "manual reconciliation" | "reload with planning disabled" = "reload",
