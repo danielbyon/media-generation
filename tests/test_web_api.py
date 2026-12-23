@@ -3,8 +3,10 @@
 from io import BytesIO
 import asyncio
 import concurrent.futures
+from contextvars import ContextVar
 import os
 from pathlib import Path
+from queue import Queue
 import sqlite3
 import threading
 import pytest
@@ -922,6 +924,114 @@ def test_project_and_character_reference_routes_share_transfer_capacity(
             first_bytes,
         ]
         assert maximum_active_transfers == web.MAX_CONCURRENT_TRANSFERS
+
+
+@pytest.mark.parametrize(
+    "second_owner",
+    [None, "scene/earlier/image", "peer/fixture/image", "peer/fixture/upload"],
+    ids=["one-earlier-image", "two-earlier-images", "peer-image", "peer-upload"],
+)
+def test_reference_upload_with_active_transfers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second_owner: str | None
+) -> None:
+    with _client(tmp_path) as client:
+        def project(name: str) -> str:
+            response = client.post("/api/projects", headers=headers, json={"name": name})
+            assert response.status_code == 201
+            return response.json()["project_id"]
+
+        def upload(project_id: str, operation_id: str):
+            return client.build_request(
+                "POST",
+                f"/api/projects/{project_id}/reference-imports",
+                headers={**headers, "X-Reference-Import-ID": operation_id},
+                files={"file": ("reference.png", _png_bytes(), "image/png")},
+            )
+
+        def image(project_id: str):
+            seed = client.send(upload(project_id, str(uuid4())))
+            assert seed.status_code == 201
+            artifact_id = seed.json()["artifact"]["artifact_id"]
+            return client.build_request(
+                "GET", f"/api/projects/{project_id}/references/{artifact_id}/image"
+            )
+
+        # Build each worker's requests in its own session on the same application.
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": _login(client)}
+        earlier = project("Earlier")
+        requests = [("scene", image(earlier))]
+        if second_owner == "scene/earlier/image":
+            requests.append(("scene", image(earlier)))
+        scene = project("Scene")
+        operation_id = str(uuid4())
+        probe = upload(scene, operation_id)
+        lookup = client.build_request(
+            "GET", f"/api/projects/{scene}/reference-imports/{operation_id}"
+        )
+        projects = {earlier: "earlier"}
+        if second_owner and second_owner.startswith("peer/"):
+            client.cookies.clear()
+            headers = {"Origin": ORIGIN, "X-CSRF-Token": _login(client)}
+            fixture = project("Fixture")
+            projects[fixture] = "fixture"
+            peer = (
+                image(fixture)
+                if second_owner == "peer/fixture/image"
+                else upload(fixture, str(uuid4()))
+            )
+            requests.append(("peer", peer))
+
+        worker: ContextVar[str] = ContextVar("worker")
+        owners: Queue[str] = Queue()
+        release = threading.Event()
+        service = client.app.state.service
+
+        def hold(method, kind: str):
+            def observed(project_id, *args):
+                # Both service calls run after admission. Record only fixture labels.
+                if project_id in projects:
+                    owners.put(f"{worker.get()}/{projects[project_id]}/{kind}")
+                    if not release.wait(timeout=5):
+                        raise TimeoutError("test did not release transfers")
+                return method(project_id, *args)
+
+            return observed
+
+        def send(name, request):
+            token = worker.set(name)
+            try:
+                return client.send(request)
+            finally:
+                worker.reset(token)
+
+        for method, kind in (
+            ("get_project_reference_image", "image"),
+            ("import_project_reference", "upload"),
+        ):
+            monkeypatch.setattr(service, method, hold(getattr(service, method), kind))
+        slots = client.app.state.transfer_slots
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            pending = [pool.submit(send, *request) for request in requests]
+            try:
+                active = sorted(owners.get(timeout=5) for _ in pending)
+                expected = ["scene/earlier/image"] + ([second_owner] if second_owner else [])
+                assert active == sorted(expected)
+                assert slots.locked() == (second_owner is not None)
+                response = client.send(probe)
+                if second_owner:
+                    assert response.status_code == 503, active
+                    assert response.headers["retry-after"] == "1"
+                    assert response.json() == {"detail": "request rejected"}
+                else:
+                    assert response.status_code == 201, active
+            finally:
+                release.set()
+            for future, (_, request) in zip(pending, requests):
+                expected_status = 200 if request.method == "GET" else 201
+                assert future.result(timeout=5).status_code == expected_status
+        assert slots._value == web.MAX_CONCURRENT_TRANSFERS == 2
+        status = client.send(lookup)
+        assert status.status_code == (404 if second_owner else 200)
 
 
 def test_exhausted_transfer_capacity_returns_retryable_overload() -> None:
