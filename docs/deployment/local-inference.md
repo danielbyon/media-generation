@@ -93,6 +93,13 @@ adapter passes `--single-turn` only for `TEXT` requests using
 runtime pins and argument vectors. Calibration and dispatch require the
 planning contract to match this exact runner identity.
 
+This repository ships only the legacy patch at
+`patches/llama.cpp/mtmd-single-turn.patch`. It does not include the planning
+patch or a reproducible build recipe for the pinned planning binary. Before
+enabling planning, verify the planning patch and executable against the
+digests above and retain their trusted build records. If either artifact or
+its provenance is unavailable, leave planning disabled.
+
 Standard `llama-cli` is not part of this adapter. Its console output has not
 been shown to meet the one-document stdout contract. Selecting it would require
 a parser tied to upstream transcript formatting. If calibration shows that the
@@ -168,7 +175,10 @@ stays unchanged.
 
 The runtime configuration pins the counter's SHA-256 when it is created. Each
 count checks that the executable still matches the pinned digest before launch.
-After replacing the helper, create a new configuration and qualify its digest.
+Before replacing the helper, stop admitting new planning requests and let
+the worker finish queued requests and pending repairs. A digest mismatch
+can permanently fail an accepted request. After replacing the helper, create
+a new configuration and qualify its digest.
 
 Build the counter from a clean llama.cpp checkout at
 [`1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e`](https://github.com/ggml-org/llama.cpp/tree/1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e).
@@ -338,7 +348,15 @@ entries. Queue records retain the original deadline across a repair attempt.
 Only an invalid response eligible under the response contract can use the
 single repair attempt. If that response is still invalid, the attempt is
 recorded as `repair_exhausted`; no third invocation is launched. A process
-crash does not grant another invocation.
+crash does not grant another invocation. A failed planning turn cannot be
+requeued manually. Reconcile an uncertain outcome before submitting a new
+creator turn.
+
+Before disabling the last inference binding, check for interrupted attempts
+that still own the shared resource. Reconcile them while inference recovery
+is available. Otherwise the web worker blocks image dispatch until an
+operator reconciles the resource and restarts the worker.
+
 Use `inference cancel` to fence a request and `inference recover` to reconcile
 an interrupted worker. Inspect `inference provenance` for redacted request,
 attempt, qualification, and termination evidence. Raw prompts, image paths,

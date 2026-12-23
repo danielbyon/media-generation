@@ -2933,64 +2933,34 @@ test("reconciles persisted overlength acceptance snapshots before correction", a
     };
   }, projectId);
 
-  await page.reload();
-  await expect.poll(() => receiptKeys.length).toBe(1);
-  expect(receiptKeys[0]).toBe(recoveryKey);
-  expect(acceptancePosts).toEqual([]);
-  expect(await readPendingState()).toMatchObject({
-    key: recoveryKey,
-    activityLength: 4001,
-    moodEdit,
-    draftTurn: unsentInstruction,
-  });
   const reconcileAcceptance = planner.getByRole("button", { name: "Reconcile acceptance" });
-  await expect(reconcileAcceptance).toBeVisible();
-  await expect(reconcileAcceptance).toBeEnabled();
-  await expect(planner.getByRole("button", { name: "Accept proposal" })).toHaveCount(0);
+  const unavailable = "The saved Scene receipt is unavailable.";
+  const mismatch = "The saved Scene receipt does not match this acceptance.";
+  const uncertainReceipts = [
+    ["http-error", unavailable],
+    ["timeout", "Failed to fetch"],
+    ["malformed", "The server returned an invalid Scene operation receipt."],
+    ["mismatch", mismatch],
+    ["field-mismatch", mismatch],
+  ] as const;
 
-  receiptMode = "timeout";
-  await page.reload();
-  await expect.poll(() => receiptKeys.length).toBe(2);
-  expect(acceptancePosts).toEqual([]);
-  expect(await readPendingState()).toMatchObject({
-    key: recoveryKey,
-    activityLength: 4001,
-    moodEdit,
-    draftTurn: unsentInstruction,
-  });
-
-  receiptMode = "malformed";
-  await page.reload();
-  await expect.poll(() => receiptKeys.length).toBe(3);
-  expect(acceptancePosts).toEqual([]);
-  expect(await readPendingState()).toMatchObject({
-    key: recoveryKey,
-    activityLength: 4001,
-    moodEdit,
-    draftTurn: unsentInstruction,
-  });
-
-  receiptMode = "mismatch";
-  await page.reload();
-  await expect.poll(() => receiptKeys.length).toBe(4);
-  expect(acceptancePosts).toEqual([]);
-  expect(await readPendingState()).toMatchObject({
-    key: recoveryKey,
-    activityLength: 4001,
-    moodEdit,
-    draftTurn: unsentInstruction,
-  });
-
-  receiptMode = "field-mismatch";
-  await page.reload();
-  await expect.poll(() => receiptKeys.length).toBe(5);
-  expect(acceptancePosts).toEqual([]);
-  expect(await readPendingState()).toMatchObject({
-    key: recoveryKey,
-    activityLength: 4001,
-    moodEdit,
-    draftTurn: unsentInstruction,
-  });
+  for (const [index, [mode, expectedError]] of uncertainReceipts.entries()) {
+    receiptMode = mode;
+    await page.reload();
+    // Request arrival alone does not mean the panel has handled the receipt.
+    await expect(planner.getByRole("alert")).toHaveText(expectedError);
+    await expect(reconcileAcceptance).toBeVisible();
+    await expect(reconcileAcceptance).toBeEnabled();
+    await expect(planner.getByRole("button", { name: "Accept proposal" })).toHaveCount(0);
+    expect(receiptKeys).toEqual(Array(index + 1).fill(recoveryKey));
+    expect(acceptancePosts).toEqual([]);
+    expect(await readPendingState()).toMatchObject({
+      key: recoveryKey,
+      activityLength: 4001,
+      moodEdit,
+      draftTurn: unsentInstruction,
+    });
+  }
 
   receiptMode = "committed";
   await page.reload();
@@ -3099,6 +3069,7 @@ test("reconciles persisted overlength acceptance snapshots before correction", a
   }, { id: projectId, key: oversizedKey, body: absentPending.body });
   receiptMode = "http-error";
   await page.reload();
+  await expect(planner.getByRole("alert")).toHaveText(unavailable);
   await expect(reconcileAcceptance).toBeEnabled();
   expect(receiptKeys.at(-1)).toBe(oversizedKey);
   expect((await readPendingState()).key).toBe(oversizedKey);
