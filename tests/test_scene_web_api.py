@@ -37,7 +37,13 @@ from media_generation.scene_service import SceneService
 from media_generation.service import GenerationService
 from media_generation.scenes import SceneFieldState
 from media_generation.store import SQLiteStore
-from test_web_api import ORIGIN, _client, _login, _png_bytes
+from test_web_api import (
+    ORIGIN,
+    _client,
+    _login,
+    _png_bytes,
+    _wait_for_startup_reconciliation,
+)
 
 
 def _project_and_character(client, csrf: str) -> tuple[dict, dict]:
@@ -45,6 +51,7 @@ def _project_and_character(client, csrf: str) -> tuple[dict, dict]:
     project = client.post(
         "/api/projects", headers=headers, json={"name": "Scene project"}
     ).json()
+    _wait_for_startup_reconciliation(client)
     uploaded = client.post(
         f"/api/projects/{project['project_id']}/reference-imports",
         headers={**headers, "X-Reference-Import-ID": str(uuid4())},
