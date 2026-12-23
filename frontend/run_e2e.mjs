@@ -1,9 +1,12 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import {
+  appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync,
+  readFileSync, readdirSync, realpathSync, rmSync, writeFileSync,
+} from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const frontendRoot = dirname(fileURLToPath(import.meta.url));
@@ -13,6 +16,9 @@ const dataRoot = join(scratch, "data");
 const installedRoot = join(scratch, "installed");
 const wheelRoot = join(scratch, "wheels");
 const diagnosticsPath = process.env.E2E_DIAGNOSTICS_PATH;
+const wheelInput = process.env.E2E_WHEEL_INPUT;
+const wheelInputSha256 = process.env.E2E_WHEEL_INPUT_SHA256;
+const wheelOutput = process.env.E2E_WHEEL_OUTPUT;
 const backendLogPath = join(scratch, "backend.log");
 // Diagnostic runs keep raw Playwright files in scratch so cleanup removes them after sanitization.
 const testResultsRoot = diagnosticsPath
@@ -34,11 +40,55 @@ function command(executable, args, cwd = scratch) {
   }
 }
 
+// Both options take an absolute wheel path under this checkout's ignored build/e2e-wheels/.
+// The caller creates the directory and keeps the original wheel filename for pip.
+function checkWheelPath(path) {
+  const storage = join(projectRoot, "build", "e2e-wheels");
+  if (resolve(path) !== path || !path.startsWith(storage + sep) || !path.endsWith(".whl") ||
+      realpathSync(dirname(path)) !== dirname(path) ||
+      spawnSync("git", ["check-ignore", "-q", "--", path], { cwd: projectRoot }).status !== 0) {
+    throw new Error("Use an ignored .whl path under build/e2e-wheels/ in this worktree");
+  }
+}
+
+function wheelDigest(path) {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
 try {
-  command(python, ["-I", "-m", "pip", "wheel", projectRoot, "--no-deps", "--wheel-dir", wheelRoot]);
-  const wheels = readdirSync(wheelRoot).filter((name) => name.endsWith(".whl"));
-  if (wheels.length !== 1) throw new Error("expected exactly one built wheel");
-  command(python, ["-I", "-m", "pip", "install", "--no-compile", "--target", installedRoot, join(wheelRoot, wheels[0])]);
+  let wheelPath;
+  if (wheelInput !== undefined) {
+    if (wheelOutput !== undefined) throw new Error("Wheel input and output are mutually exclusive");
+    if (!/^[a-f0-9]{64}$/i.test(wheelInputSha256 ?? "")) {
+      throw new Error("E2E_WHEEL_INPUT_SHA256 must be a 64-character SHA-256 digest");
+    }
+    checkWheelPath(wheelInput);
+    if (!lstatSync(wheelInput).isFile()) {
+      throw new Error("E2E_WHEEL_INPUT must name an existing regular .whl file");
+    }
+    // Verify the private copy that pip will open, even if the retained file changes later.
+    mkdirSync(wheelRoot);
+    wheelPath = join(wheelRoot, basename(wheelInput));
+    writeFileSync(wheelPath, readFileSync(wheelInput), { flag: "wx", mode: 0o400 });
+    if (wheelDigest(wheelPath) !== wheelInputSha256.toLowerCase()) {
+      throw new Error("E2E_WHEEL_INPUT digest mismatch");
+    }
+  } else {
+    if (wheelInputSha256 !== undefined) throw new Error("E2E_WHEEL_INPUT_SHA256 requires E2E_WHEEL_INPUT");
+    if (wheelOutput !== undefined) checkWheelPath(wheelOutput);
+    command(python, ["-I", "-m", "pip", "wheel", projectRoot, "--no-deps", "--wheel-dir", wheelRoot]);
+    const wheels = readdirSync(wheelRoot).filter((name) => name.endsWith(".whl"));
+    if (wheels.length !== 1) throw new Error("expected exactly one built wheel");
+    wheelPath = join(wheelRoot, wheels[0]);
+    if (wheelOutput !== undefined) {
+      if (basename(wheelOutput) !== wheels[0]) throw new Error("Keep the original wheel filename");
+      writeFileSync(wheelOutput, readFileSync(wheelPath), { flag: "wx", mode: 0o400 });
+      const retainedDigest = wheelDigest(wheelOutput);
+      if (retainedDigest !== wheelDigest(wheelPath)) throw new Error("Retained wheel digest mismatch");
+      console.log(`Retained wheel SHA-256 ${retainedDigest}`);
+    }
+  }
+  command(python, ["-I", "-m", "pip", "install", "--no-compile", "--target", installedRoot, wheelPath]);
 
   const reservation = createServer();
   await new Promise((resolve, reject) => {
@@ -90,7 +140,7 @@ try {
     const digest = createHash("sha256").update(Buffer.from(await response.arrayBuffer())).digest("hex");
     if (digest !== asset.sha256) throw new Error("served bytes differ from installed static asset");
   }
-  console.log(`Installed-wheel API and ${provenance.assets.length} static assets verified; wheel SHA-256 ${createHash("sha256").update(readFileSync(join(wheelRoot, wheels[0]))).digest("hex")}`);
+  console.log(`Installed-wheel API and ${provenance.assets.length} static assets verified; wheel SHA-256 ${wheelDigest(wheelPath)}`);
   const result = spawnSync(process.execPath, [
     join(frontendRoot, "node_modules", "@playwright", "test", "cli.js"),
     "test", "--config", "playwright.config.ts", ...process.argv.slice(2),
