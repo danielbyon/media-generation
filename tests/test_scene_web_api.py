@@ -574,18 +574,14 @@ def test_scene_planning_rejects_malformed_history_before_consuming_operation_key
                 "turns": [{"role": "assistant", "content": "previous result"}],
             },
         )
+        assistant = {"role": "assistant", "content": "Which view?"}
+        creator = {"role": "creator", "content": "Please change the camera."}
         creator_operation_metadata = client.post(
             endpoint,
             headers=operation_headers,
             json={
                 **body,
-                "turns": [
-                    {
-                        "role": "creator",
-                        "content": "Please change the camera.",
-                        "operation_key": "forbidden-creator-key",
-                    }
-                ],
+                "turns": [assistant, {**creator, "operation_key": "forbidden-creator-key"}],
             },
         )
 
@@ -594,7 +590,9 @@ def test_scene_planning_rejects_malformed_history_before_consuming_operation_key
         assert enqueue_calls == []
         assert "valid-after-invalid" not in operations
 
-        valid = client.post(endpoint, headers=operation_headers, json=body)
+        valid = client.post(
+            endpoint, headers=operation_headers, json={**body, "turns": [assistant, creator]}
+        )
 
         assert valid.status_code == 202
         assert len(enqueue_calls) == 1
@@ -612,52 +610,107 @@ def test_scene_planning_rejects_boolean_proposal_indices_at_api_boundary(tmp_pat
         project, created_character = _project_and_character(client, csrf)
         project_id = project["project_id"]
         character_id = created_character["character"]["character_id"]
-        revision_id = created_character["revision"]["revision_id"]
-        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
-        start = client.post(
-            f"/api/projects/{project_id}/characters/{character_id}/scene-planning",
-            headers={**headers, "Idempotency-Key": "boolean-refinement-index"},
-            json={
-                "character_revision_id": revision_id,
-                "mode": "assisted",
-                "original_brief": "Plan a quiet scene.",
-                "turns": [{"role": "creator", "content": "Change the camera."}],
-                "active_proposal": {
-                    "title": "Woodland pause",
-                    "summary": "A quiet pause beneath trees.",
-                    "theme": None,
-                    "activity": "standing quietly",
-                    "location": "woodland clearing",
-                    "camera": "wide view",
-                    "lighting": "soft light",
-                    "mood": "calm",
-                },
-                "proposal_source_operation_key": "prior-proposal-operation",
-                "proposal_index": True,
-                "allowed_fields": ["camera"],
-                "creator_edits": {},
-            },
+        revision = created_character["revision"]
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
         )
-        acceptance = client.post(
-            f"/api/projects/{project_id}/scene-planning/accept",
-            headers={**headers, "Idempotency-Key": "boolean-acceptance-index"},
-            json={
-                "character_id": character_id,
-                "character_revision_id": revision_id,
-                "source_operation_key": "prior-proposal-operation",
-                "proposal_index": True,
-                "activity": "standing quietly",
-                "location": "woodland clearing",
-                "camera": "wide view",
-                "lighting": "soft light",
-                "mood": "calm",
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        refinement = _start_refinable_proposal(
+            client, endpoint, headers, revision, operations, index=1
+        )
+        refinement_headers = {**headers, "Idempotency-Key": "boolean-refinement-index"}
+        start = client.post(
+            endpoint, headers=refinement_headers, json={**refinement, "proposal_index": True}
+        )
+        acceptance_endpoint = f"/api/projects/{project_id}/scene-planning/accept"
+        acceptance_headers = {**headers, "Idempotency-Key": "boolean-acceptance-index"}
+        acceptance_body = {
+            "character_id": character_id,
+            "character_revision_id": revision["revision_id"],
+            "source_operation_key": refinement["proposal_source_operation_key"],
+            "proposal_index": refinement["proposal_index"],
+            **{
+                key: refinement["active_proposal"][key]
+                for key in ("activity", "location", "camera", "lighting", "mood")
             },
+        }
+        acceptance = client.post(
+            acceptance_endpoint,
+            headers=acceptance_headers,
+            json={**acceptance_body, "proposal_index": True},
         )
 
         assert start.status_code == 422
         assert acceptance.status_code == 422
-        assert enqueue_calls == []
-        assert operations == {}
+        assert len(enqueue_calls) == 1
+        assert set(operations) == {refinement["proposal_source_operation_key"]}
+        assert client.post(endpoint, headers=refinement_headers, json=refinement).status_code == 202
+        assert client.post(
+            acceptance_endpoint, headers=acceptance_headers, json=acceptance_body
+        ).status_code == 201
+
+
+def _start_refinable_proposal(client, endpoint, headers, revision, operations, *, index=0):
+    source_key = "refinement-source"
+    source = client.post(
+        endpoint,
+        headers={**headers, "Idempotency-Key": source_key},
+        json={
+            "character_revision_id": revision["revision_id"],
+            "mode": "assisted",
+            "original_brief": "Plan a quiet forest scene.",
+            "turns": [],
+            "active_proposal": None,
+            "creator_edits": {},
+        },
+    )
+    assert source.status_code == 202
+    proposal = {
+        "title": "Forest pause",
+        "summary": "A quiet pause among the trees.",
+        "theme": None,
+        "fields": {
+            "activity": "standing",
+            "location": "forest",
+            "camera": "wide view",
+            "lighting": "soft light",
+            "mood": "calm",
+        },
+    }
+    proposal_response = {
+        "status": "proposals",
+        "message": "Choose a direction.",
+        "proposals": [proposal, {**proposal, "title": "Forest lookout"}],
+    }
+    operations[source_key].update(
+        status="succeeded",
+        response=proposal_response,
+    )
+
+    selected = proposal_response["proposals"][index]
+    return {
+        "character_revision_id": revision["revision_id"],
+        "mode": "assisted",
+        "original_brief": "Plan a quiet forest scene.",
+        "turns": [
+            {
+                "role": "assistant",
+                "content": json.dumps(proposal_response),
+                "operation_key": source_key,
+            },
+            {"role": "creator", "content": "Move the camera closer."},
+        ],
+        "active_proposal": {
+            **selected["fields"],
+            "title": selected["title"],
+            "summary": selected["summary"],
+            "theme": selected["theme"],
+        },
+        "proposal_source_operation_key": source_key,
+        "proposal_index": index,
+        "allowed_fields": ["camera"],
+        "creator_edits": {},
+    }
 
 
 def test_scene_planning_replay_binds_refinement_target_and_allowlist(tmp_path) -> None:
@@ -676,65 +729,7 @@ def test_scene_planning_replay_binds_refinement_target_and_allowlist(tmp_path) -
             f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
         )
         headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
-        source_key = "refinement-source"
-        source = client.post(
-            endpoint,
-            headers={**headers, "Idempotency-Key": source_key},
-            json={
-                "character_revision_id": revision["revision_id"],
-                "mode": "assisted",
-                "original_brief": "Plan a quiet forest scene.",
-                "turns": [],
-                "active_proposal": None,
-                "creator_edits": {},
-            },
-        )
-        assert source.status_code == 202
-        proposal = {
-            "title": "Forest pause",
-            "summary": "A quiet pause among the trees.",
-            "theme": None,
-            "fields": {
-                "activity": "standing",
-                "location": "forest",
-                "camera": "wide view",
-                "lighting": "soft light",
-                "mood": "calm",
-            },
-        }
-        proposal_response = {
-            "status": "proposals",
-            "message": "Choose a direction.",
-            "proposals": [proposal, {**proposal, "title": "Forest lookout"}],
-        }
-        operations[source_key].update(
-            status="succeeded",
-            response=proposal_response,
-        )
-
-        refinement = {
-            "character_revision_id": revision["revision_id"],
-            "mode": "assisted",
-            "original_brief": "Plan a quiet forest scene.",
-            "turns": [
-                {
-                    "role": "assistant",
-                    "content": json.dumps(proposal_response),
-                    "operation_key": source_key,
-                },
-                {"role": "creator", "content": "Move the camera closer."},
-            ],
-            "active_proposal": {
-                **proposal["fields"],
-                "title": proposal["title"],
-                "summary": proposal["summary"],
-                "theme": proposal["theme"],
-            },
-            "proposal_source_operation_key": source_key,
-            "proposal_index": 0,
-            "allowed_fields": ["camera"],
-            "creator_edits": {},
-        }
+        refinement = _start_refinable_proposal(client, endpoint, headers, revision, operations)
         first = client.post(
             endpoint,
             headers={**headers, "Idempotency-Key": "refinement-turn"},

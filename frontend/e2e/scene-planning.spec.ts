@@ -1093,6 +1093,122 @@ for (const [outcome, draft, expected] of [
   });
 }
 
+const woodlandResponse = {
+  status: "proposals",
+  message: "Choose a scene.",
+  proposals: [{
+    title: "Fox", summary: "A woodland scene.", theme: null,
+    fields: { activity: "standing", location: "forest", camera: "wide", lighting: null, mood: "calm" },
+  }],
+};
+
+test("planning excludes server-blank input from saved turns and preserves nonblank edits", async ({
+  page, baseURL,
+}) => {
+  const origin = new URL(baseURL!).origin;
+  await page.route("**/*", (route) => new URL(route.request().url()).origin === origin
+    ? route.continue() : route.abort("blockedbyclient"));
+  await createRecoveryCharacter(page);
+  const bodies: Record<string, unknown>[] = [];
+  await page.route("**/scene-planning", async (route) => {
+    bodies.push(route.request().postDataJSON());
+    await route.fulfill({ json: { accepted: true, operation: {
+      status: "succeeded", response: woodlandResponse,
+    } } });
+  });
+  const planner = page.getByRole("region", { name: "Plan a scene" });
+  await planner.getByLabel("Planning character").selectOption({ index: 1 });
+  await planner.getByLabel("Character revision").selectOption({ index: 1 });
+  const brief = planner.getByLabel("Creative brief");
+  await brief.fill("\u0085");
+  await expect(planner.getByRole("button", { name: "Start planning" })).toBeDisabled();
+  expect(bodies).toHaveLength(0);
+  await brief.fill("\ufeff");
+  await expect(planner.getByRole("button", { name: "Start planning" })).toBeEnabled();
+  const original = " \u0085A woodland scene. ";
+  await brief.fill(original);
+  await planner.getByRole("button", { name: "Start planning" }).click();
+  const camera = planner.getByRole("textbox", { name: "Camera" });
+  await camera.fill("\u0085");
+  await expect(camera).toHaveValue("");
+  const mood = "  quiet\u0085 ";
+  await planner.getByRole("textbox", { name: "Mood" }).fill(mood);
+  const instruction = planner.getByLabel("Your next instruction or answer");
+  await instruction.fill("\u001c\u001f");
+  const send = planner.getByRole("button", { name: "Send creator turn" });
+  await expect(send).toBeDisabled();
+  expect(bodies).toHaveLength(1);
+  await instruction.fill("  Move closer.  ");
+  await send.click();
+  await expect.poll(() => bodies.length).toBe(2);
+  expect(bodies[1]).toMatchObject({
+    original_brief: original,
+    creator_edits: { camera: null, mood },
+    turns: [expect.objectContaining({ role: "assistant" }), { role: "creator", content: "Move closer." }],
+  });
+});
+
+test("unresolved acceptance blocks retry of a failed refinement and keeps both keys", async ({
+  page, baseURL,
+}) => {
+  const origin = new URL(baseURL!).origin;
+  await page.route("**/*", (route) => new URL(route.request().url()).origin === origin
+    ? route.continue() : route.abort("blockedbyclient"));
+  await createRecoveryCharacter(page);
+  const keys: string[] = [];
+  const accepts: string[] = [];
+  let projectId = "";
+  let retries = 0;
+  await page.route("**/scene-planning", async (route) => {
+    projectId = new URL(route.request().url()).pathname.split("/")[3];
+    keys.push(route.request().headers()["idempotency-key"]);
+    const operation = keys.length === 1 ? {
+      status: "succeeded", response: woodlandResponse,
+    } : { status: "failed", retry_eligible: true, response: null };
+    await route.fulfill({ json: { accepted: true, operation } });
+  });
+  await page.route("**/scene-planning/operations/*/retry", async (route) => {
+    retries++;
+    await route.fulfill({ json: { operation: { status: "queued" } } });
+  });
+  await page.route("**/scene-planning/accept", async (route) => {
+    accepts.push(route.request().headers()["idempotency-key"]);
+    await route.abort();
+  });
+  const lookups: string[] = [];
+  await page.route("**/scene-operations/*", (route) => {
+    lookups.push(new URL(route.request().url()).pathname.split("/").at(-1)!);
+    return lookups.length === 1
+      ? route.fulfill({ json: { status: "absent" } })
+      : route.fulfill({ status: 503 });
+  });
+  const planner = page.getByRole("region", { name: "Plan a scene" });
+  await planner.getByLabel("Planning character").selectOption({ index: 1 });
+  await planner.getByLabel("Character revision").selectOption({ index: 1 });
+  await planner.getByLabel("Creative brief").fill("A woodland scene.");
+  await planner.getByRole("button", { name: "Start planning" }).click();
+  await planner.getByLabel("Your next instruction or answer").fill("Move closer.");
+  await planner.getByRole("button", { name: "Send creator turn" }).click();
+  const retry = planner.getByRole("button", { name: "Retry planning" });
+  await expect(retry).toBeEnabled();
+  await planner.getByRole("button", { name: "Accept proposal" }).click();
+  const reconcile = planner.getByRole("button", { name: "Reconcile acceptance" });
+  await expect(reconcile).toBeEnabled();
+  await expect(retry).toBeDisabled();
+  await reconcile.click();
+  await expect(reconcile).toBeEnabled();
+  await expect(retry).toBeDisabled();
+  expect(keys).toHaveLength(2);
+  expect(accepts).toHaveLength(1);
+  expect(lookups).toEqual([accepts[0], accepts[0]]);
+  expect(retries).toBe(0);
+  const saved = await page.evaluate((id) =>
+    JSON.parse(sessionStorage.getItem("scene-planning:v1:" + id)!), projectId);
+  expect(saved.submitted.key).toBe(keys[1]);
+  expect(saved.pendingAcceptance.key).toBe(accepts[0]);
+  expect(saved.pendingAcceptance.body.source_operation_key).toBe(keys[0]);
+});
+
 test("retry saves the unresolved turn before dispatch and recovers it on reload", async ({
   page, baseURL,
 }) => {

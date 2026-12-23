@@ -1265,9 +1265,9 @@ def _run_inference_enqueue_cli(
 
 
 @pytest.mark.parametrize(
-    ("kind", "qwen_vision", "calibration_reply", "contract_id"),
+    ("kind", "qwen_vision", "calibration_reply", "contract_id", "peak_bytes"),
     [
-        (kind, qwen_vision, calibration_reply, None)
+        (kind, qwen_vision, calibration_reply, None, GIB)
         for kind, qwen_vision in (
             (InferenceKind.TEXT, False),
             (InferenceKind.VISION, True),
@@ -1281,8 +1281,11 @@ def _run_inference_enqueue_cli(
             "evidence_failure",
         )
     ]
-    + [(InferenceKind.VISION, False, "valid", CHARACTER_ANALYSIS_CONTRACT_ID)]
-    + [(InferenceKind.TEXT, False, "valid", SCENE_PLANNING_CONTRACT_ID)],
+    + [
+        (InferenceKind.VISION, False, "valid", CHARACTER_ANALYSIS_CONTRACT_ID, GIB),
+        (InferenceKind.TEXT, False, "valid", SCENE_PLANNING_CONTRACT_ID, GIB),
+        (InferenceKind.TEXT, False, "valid", SCENE_PLANNING_CONTRACT_ID, 24 * GIB),
+    ],
 )
 def test_calibration_transition_persists_restores_and_executes_with_shared_memory_alias(
     tmp_path: Path,
@@ -1292,6 +1295,7 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     qwen_vision: bool,
     calibration_reply: str,
     contract_id: str | None,
+    peak_bytes: int,
 ) -> None:
     """Exercise calibration and ordinary dispatch through durable SQLite state."""
     if calibration_reply == "evidence_failure" and not qwen_vision:
@@ -1610,7 +1614,7 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     monkeypatch.setattr(
         inference_service_module,
         "DarwinProcessFootprint",
-        lambda: DarwinProcessFootprint(query=lambda _pid: GIB),
+        lambda: DarwinProcessFootprint(query=lambda _pid: peak_bytes),
     )
     monkeypatch.setattr(ProcessSupervisor, "_wait_group_empty", lambda _self, _pid: True)
 
@@ -2011,6 +2015,51 @@ def test_calibration_transition_persists_restores_and_executes_with_shared_memor
     assert restored.response_stream is not None
     assert restored.hardware is not None
     assert restored.resources is not None
+    if contract_id == SCENE_PLANNING_CONTRACT_ID:
+        configured_resources = replace(
+            restored.resources,
+            measured_peak_bytes=8 * GIB,
+            evidence_sha256="b" * 64,
+        )
+        with monkeypatch.context() as configured:
+            configured.setitem(
+                restarted.runtime_qualifications,
+                kind,
+                replace(restored, resources=configured_resources),
+            )
+            combined = restarted._runtime_qualification_for(
+                kind, persisted["configuration"], contract_id
+            )
+            assert combined is not None
+            assert combined.resources == (
+                restored.resources
+                if peak_bytes >= configured_resources.measured_peak_bytes
+                else configured_resources
+            )
+
+            def planning_admission():
+                return restarted._admission_for(
+                    kind,
+                    restarted._privacy_result(prepared),
+                    configuration_mapping=persisted["configuration"],
+                    contract_id=contract_id,
+                )
+
+            admission = planning_admission()
+            assert admission is not None
+            if peak_bytes > demand_bytes:
+                assert admission.decision == "blocked"
+                assert admission.reason == "workload_demand_below_qualified_peak"
+                assert counter_path.read_text(encoding="utf-8") == str(calibration_attempt_count)
+                mismatched = replace(configured_resources, context_tokens=context_tokens + 1)
+                configured.setitem(
+                    restarted.runtime_qualifications, kind, replace(restored, resources=mismatched)
+                )
+                mismatch = planning_admission()
+                assert mismatch is not None
+                assert mismatch.reason == "runtime_qualification_mismatch"
+                return
+            assert admission.decision == "queued"
     if contract_id in {
         CHARACTER_ANALYSIS_CONTRACT_ID,
         SCENE_PLANNING_CONTRACT_ID,

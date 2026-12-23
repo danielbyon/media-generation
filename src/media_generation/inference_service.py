@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -2385,6 +2385,20 @@ class InferenceService:
         ):
             raise _PreflightBlocked("calibration_evidence_digest_mismatch")
 
+        resources = configured.resources
+        if (
+            requires_exact_calibration
+            and resources is not None
+            and measured_peak >= resources.measured_peak_bytes
+        ):
+            # Keep the configured binding checks and take the measurement, capacity
+            # and digest together from the higher (or equally high) planning receipt.
+            resources = replace(
+                resources,
+                measured_peak_bytes=measured_peak,
+                available_memory_bytes=pool.available_bytes,
+                evidence_sha256=resource_hash,
+            )
         return RuntimeQualification(
             build=configured.build,
             response_stream=ResponseStreamVerification(
@@ -2411,7 +2425,7 @@ class InferenceService:
                 evidence_sha256=hardware_hash,
                 metal_device=runtime.metal_device,
             ),
-            resources=configured.resources or ResourceDemandEvidence(
+            resources=resources or ResourceDemandEvidence(
                 executable_sha256=configured.build.binary_sha256,
                 model_sha256=runtime.model_component.sha256,
                 projector_sha256=runtime.projector_component.sha256,

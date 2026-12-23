@@ -479,9 +479,16 @@ function proposalForPrompt(proposal: Proposal | undefined): ActiveProposal | nul
   return proposal ? { ...proposal.fields, title: proposal.title, summary: proposal.summary, theme: proposal.theme } : null;
 }
 
+// Python str.strip() includes four separators outside Unicode White_Space.
+function isBlankPlanningText(value: string): boolean {
+  return !/[^\p{White_Space}\u001c-\u001f]/u.test(value);
+}
+
 function normalizedEdits(edits: CreatorEdits): CreatorEdits {
   return Object.fromEntries(
-    Object.entries(edits).map(([key, value]) => [key, value === "" ? null : value]),
+    Object.entries(edits).map(([key, value]) => [
+      key, value !== null && isBlankPlanningText(value) ? null : value,
+    ]),
   ) as CreatorEdits;
 }
 
@@ -1071,7 +1078,7 @@ export function ScenePlanningPanel({
     const sourceIsCurrent = current.proposalRevisionId === current.revisionId;
     const activeProposal = sourceIsCurrent ? proposalForPrompt(selectedProposal) : null;
     if (
-      !content.trim() ||
+      isBlankPlanningText(content) ||
       !selectedCharacter ||
       !selectedRevision ||
       selectedRevision.revision_id !== selectedCharacter.current_revision_id ||
@@ -1080,9 +1087,12 @@ export function ScenePlanningPanel({
       acceptancePending
     ) return;
 
+    // Keep the existing trim behavior unless it would remove all server-visible text.
+    const trimmed = content.trim();
+    const turnContent = isBlankPlanningText(trimmed) ? content : trimmed;
     const nextTurns = current.turns.length === 0
       ? []
-      : [...current.turns, { role: "creator" as const, content: content.trim() }];
+      : [...current.turns, { role: "creator" as const, content: turnContent }];
     const selectedIdentity = current.proposalSourceOperationKey &&
       current.selectedProposalIndex !== null
       ? acceptedProposalIdentity(
@@ -1096,7 +1106,7 @@ export function ScenePlanningPanel({
     const body: PlanningStartBody = {
       character_revision_id: current.revisionId,
       mode: current.mode,
-      original_brief: current.brief || content.trim(),
+      original_brief: current.brief || turnContent,
       turns: nextTurns,
       active_proposal: activeProposal,
       proposal_source_operation_key: activeProposal && selectedProposal
@@ -1114,7 +1124,7 @@ export function ScenePlanningPanel({
     };
     const next: PlanningState = {
       ...current,
-      brief: current.brief || content.trim(),
+      brief: current.brief || turnContent,
       draftTurn: "",
       turns: nextTurns,
       response: null,
@@ -1210,7 +1220,7 @@ export function ScenePlanningPanel({
     const current = stateRef.current;
     if (!current.proposalSourceOperationKey || current.selectedProposalIndex === null) return;
     update({
-      edits: { ...current.edits, [key]: value.trim() ? value : null },
+      edits: { ...current.edits, [key]: isBlankPlanningText(value) ? null : value },
       editProposalIdentity: acceptedProposalIdentity(
         current.proposalSourceOperationKey,
         current.selectedProposalIndex,
@@ -1220,7 +1230,7 @@ export function ScenePlanningPanel({
 
   async function retryPlanning() {
     const exact = stateRef.current.submitted;
-    if (!exact) return;
+    if (!exact || stateRef.current.pendingAcceptance) return;
     const operationToken = beginOperation();
     if (!operationToken) return;
     try {
@@ -1586,7 +1596,7 @@ export function ScenePlanningPanel({
           Boolean(state.submitted && !state.submittedResolved && !state.response) ||
           !selectedRevision ||
           selectedRevision.revision_id !== selectedCharacter?.current_revision_id ||
-        (state.turns.length ? !state.draftTurn.trim() : !state.brief.trim())
+          isBlankPlanningText(state.turns.length ? state.draftTurn : state.brief)
         }
       >
         {busy ? "Working…" : state.turns.length ? "Send creator turn" : "Start planning"}
@@ -1605,7 +1615,12 @@ export function ScenePlanningPanel({
         </button>
       )}
       {state.submitted && state.submittedResolved && state.operation?.retry_eligible === true && (
-        <button type="button" className="secondary-button" onClick={() => void retryPlanning()} disabled={busy}>
+        <button
+          type="button"
+          className="secondary-button"
+          onClick={() => void retryPlanning()}
+          disabled={busy || acceptancePending}
+        >
           Retry planning
         </button>
       )}
