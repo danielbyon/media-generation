@@ -3675,19 +3675,9 @@ def test_scene_planning_operation_returns_validated_refusal() -> None:
         "marker": {},
     }
     refusal = {"status": "refused", "reason": "Revise the request and try again."}
-    provenance = {
-        "attempts": [
-            {
-                "result": {
-                    "validation": {"category": "refusal"},
-                    "value": refusal,
-                }
-            }
-        ]
-    }
+    operation["result"] = {"validation": {"category": "refusal"}, "value": refusal}
     store = SimpleNamespace(
         get_scene_planning_operation=lambda key: operation if key == "planning-key" else None,
-        get_inference_provenance=lambda job_id: provenance if job_id == "planning-job" else {},
     )
     service = SimpleNamespace(_store=store)
 
@@ -3695,6 +3685,11 @@ def test_scene_planning_operation_returns_validated_refusal() -> None:
 
     assert result is not None
     assert result["response"] == refusal
+    assert "result" not in result
+
+    operation["result"] = {"validation": {"category": "invalid_output"}, "value": refusal}
+    rejected = InferenceService.scene_planning_operation(service, "planning-key")
+    assert rejected is not None and rejected["response"] is None
 
 
 def test_character_analysis_marker_rejects_non_analysis_contract_before_enqueue(

@@ -693,6 +693,67 @@ def test_scene_planning_replay_binds_refinement_target_and_allowlist(tmp_path) -
         assert len(enqueue_calls) == 2
 
 
+@pytest.mark.parametrize(
+    "status, mismatch",
+    [(status, None) for status in (
+        "queued", "blocked", "running", "succeeded", "failed", "canceled", "ambiguous"
+    )] + [("running", "intent_sha256"), ("running", "job_id")],
+)
+def test_scene_planning_duplicate_at_admission_returns_stored_receipt(
+    tmp_path, status, mismatch
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, character = _project_and_character(client, csrf)
+        endpoint = (
+            f"/api/projects/{project['project_id']}/characters/"
+            f"{character['character']['character_id']}/scene-planning"
+        )
+        key = "overlapping-planning-start"
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf, "Idempotency-Key": key}
+        body = {
+            "character_revision_id": character["revision"]["revision_id"],
+            "mode": "director",
+            "original_brief": "A quiet scene at dawn.",
+        }
+        inference = client.app.state.inference_service
+        create = inference.enqueue
+
+        def concurrent_start(operation_key, request, *, scene_planning_marker):
+            # The other start won after this request's initial lookup.
+            create(operation_key, request, scene_planning_marker=scene_planning_marker)
+            operation = operations[operation_key]
+            operation["status"] = status
+            if status == "succeeded":
+                operation["response"] = {"status": "refused", "reason": "Revise the brief."}
+            if mismatch == "intent_sha256":
+                operation["marker"]["intent_sha256"] = "f" * 64
+            job_id = "other-job" if mismatch == "job_id" else operation["job_id"]
+            return {"created": False, "job_id": job_id, "status": status}
+
+        inference.enqueue = concurrent_start
+        replay = client.post(endpoint, headers=headers, json=body)
+        assert len(enqueue_calls) == 1
+        if mismatch:
+            assert replay.status_code == 409
+            assert replay.json()["accepted"] is False
+            assert "operation" not in replay.json()
+            return
+        receipt = client.get(f"{endpoint}/operations/{key}")
+        assert replay.status_code == receipt.status_code == 200
+        assert replay.json() == {
+            "accepted": True,
+            "replayed": True,
+            "operation": receipt.json()["operation"],
+        }
+        assert replay.json()["operation"]["status"] == status
+
+
 def test_scene_planning_enqueue_idempotency_conflict_returns_409(tmp_path) -> None:
     operations: dict[str, dict] = {}
     enqueue_calls: list[tuple[str, str]] = []

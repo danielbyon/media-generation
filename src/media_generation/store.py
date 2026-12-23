@@ -7171,12 +7171,14 @@ resource.reason AS resource_reason
             or len(idempotency_key.encode("utf-8")) > 255
         ):
             raise ValueError("planning operation key is invalid")
-        with self._connection() as connection:
+        # Pin the result to the same snapshot as its job and revision association.
+        with self._connection(read_transaction=True) as connection:
             row = connection.execute(
                 """SELECT requests.job_id, requests.request_digest,
                           requests.idempotency_key, requests.request_json,
                           jobs.status, jobs.max_attempts, jobs.retry_eligible,
                           admission.decision AS admission_decision,
+                          results.validation_json, results.result_json,
                           (SELECT cancellations.state
                            FROM execution_cancellations AS cancellations
                            WHERE cancellations.job_id = jobs.job_id
@@ -7184,6 +7186,9 @@ resource.reason AS resource_reason
                            LIMIT 1) AS cancellation_state
                    FROM inference_requests AS requests
                    JOIN execution_jobs AS jobs ON jobs.job_id = requests.job_id
+                   LEFT JOIN inference_attempt_results AS results
+                     ON results.job_id = jobs.job_id
+                    AND results.attempt_id = jobs.current_attempt_id
                    LEFT JOIN execution_admissions AS admission
                      ON admission.job_id = jobs.job_id
                    WHERE requests.idempotency_key = ?
@@ -7321,6 +7326,11 @@ resource.reason AS resource_reason
                 "request_digest": str(row["request_digest"]),
                 "marker": marker,
             }
+            if row["result_json"] is not None:
+                operation["result"] = {
+                    "validation": json.loads(str(row["validation_json"])),
+                    "value": json.loads(str(row["result_json"])),
+                }
             cancellation_state = row["cancellation_state"]
             if cancellation_state is not None:
                 if cancellation_state not in {"requested", "acknowledged", "too_late"}:

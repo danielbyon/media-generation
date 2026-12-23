@@ -997,6 +997,91 @@ test("installed wheel recovers planning turns and accepts a refined structured p
   await expect(cleanPlanner.getByLabel("Creative brief")).toHaveValue("");
 });
 
+async function createRecoveryCharacter(page: Page, enabled = () => true) {
+  await openPlanningStudio(page, enabled);
+  await page.getByLabel("Owner password").fill(process.env.E2E_OWNER_PASSWORD!);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("heading", { name: "Your Projects" })).toBeVisible();
+
+  const projectName = `Planning recovery ${randomUUID()}`;
+  await page.getByLabel("Project name").fill(projectName);
+  await page.getByRole("button", { name: "Create Project" }).click();
+  await expect(page.getByRole("heading", { name: projectName })).toBeVisible();
+
+  const characterName = `Recovery fox ${randomUUID().slice(0, 8)}`;
+  await page.getByLabel("Character name").fill(characterName);
+  await page.getByRole("button", { name: "Add attribute" }).click();
+  await page.getByLabel("Attribute key 1").fill("Species");
+  await page.getByLabel("Attribute value 1").fill("Fox");
+  await page.getByLabel("Choose image").setInputFiles({
+    name: "planning-recovery-reference.png",
+    mimeType: "image/png",
+    buffer: readFileSync(join(process.env.E2E_DATA_ROOT!, "reference.png")),
+  });
+  await page.getByRole("button", { name: "Upload reference" }).click();
+  await expect(page.getByRole("status")).toContainText(
+    "Imported planning-recovery-reference.png.",
+  );
+  await page.locator('input[aria-label^="Use reference "]').first().check();
+  await page.getByRole("button", { name: "Create character" }).click();
+}
+
+for (const [outcome, draft, expected] of [
+  ["succeeded", "Beside the lake instead.", "Beside the lake instead."],
+  ["failed", "Beside the lake instead.", "Beside the lake instead."],
+  ["succeeded", "In a clearing.", ""],
+  ["failed", "", ""],
+] as const) {
+  test(`retry settles the original turn as ${outcome} with draft "${draft}"`, async ({
+    page, baseURL,
+  }) => {
+    const origin = new URL(baseURL!).origin;
+    await page.route("**/*", (route) => new URL(route.request().url()).origin === origin
+      ? route.continue() : route.abort("blockedbyclient"));
+    await createRecoveryCharacter(page);
+    const keys: string[] = [];
+    const retries: string[] = [];
+    const clarification = (question: string) => ({
+      status: "clarification", message: "One detail needed.", question,
+    });
+    await page.route("**/scene-planning", async (route) => {
+      keys.push(route.request().headers()["idempotency-key"]);
+      const operation = keys.length === 1
+        ? { status: "succeeded", response: clarification("Where is the fox?") }
+        : { status: "failed", retry_eligible: true, response: null };
+      await route.fulfill({ json: { accepted: true, operation } });
+    });
+    await page.route("**/scene-planning/operations/*/retry", async (route) => {
+      retries.push(new URL(route.request().url()).pathname.split("/").at(-2)!);
+      await route.fulfill({ json: { operation: {
+        status: outcome,
+        retry_eligible: false,
+        response: outcome === "succeeded" ? clarification("What time of day?") : null,
+      } } });
+    });
+
+    const planner = page.getByRole("region", { name: "Plan a scene" });
+    await planner.getByLabel("Planning character").selectOption({ index: 1 });
+    await planner.getByRole("combobox").nth(1).selectOption({ index: 1 });
+    await planner.getByLabel("Creative brief").fill("Plan a scene with a fox.");
+    await planner.getByRole("button", { name: "Start planning" }).click();
+    const instruction = planner.getByLabel("Your next instruction or answer");
+    await instruction.fill("In a clearing.");
+    await planner.getByRole("button", { name: "Send creator turn" }).click();
+    await expect(instruction).toHaveValue("In a clearing.");
+    await instruction.fill(draft);
+    await planner.getByRole("button", { name: "Retry planning" }).click();
+    await expect(planner.getByRole("status")).toContainText(
+      outcome === "succeeded" ? "What time of day?" : "Revise the request",
+    );
+    await expect(instruction).toHaveValue(expected);
+    await page.reload();
+    await expect(instruction).toHaveValue(expected);
+    expect(keys).toHaveLength(2);
+    expect(retries).toEqual([keys[1]]);
+  });
+}
+
 const registerPlanningRecoveryTest = (
   initialStatus: "queued" | "running",
   recovery: "reload" | "manual reconciliation" | "reload with planning disabled" = "reload",
@@ -1045,32 +1130,7 @@ const registerPlanningRecoveryTest = (
   });
 
   let planningEnabled = recovery !== "reload with planning disabled";
-  await openPlanningStudio(page, () => planningEnabled);
-  await page.getByLabel("Owner password").fill(process.env.E2E_OWNER_PASSWORD!);
-  await page.getByRole("button", { name: "Sign in" }).click();
-  await expect(page.getByRole("heading", { name: "Your Projects" })).toBeVisible();
-
-  const projectName = `Planning recovery ${randomUUID()}`;
-  await page.getByLabel("Project name").fill(projectName);
-  await page.getByRole("button", { name: "Create Project" }).click();
-  await expect(page.getByRole("heading", { name: projectName })).toBeVisible();
-
-  const characterName = `Recovery fox ${randomUUID().slice(0, 8)}`;
-  await page.getByLabel("Character name").fill(characterName);
-  await page.getByRole("button", { name: "Add attribute" }).click();
-  await page.getByLabel("Attribute key 1").fill("Species");
-  await page.getByLabel("Attribute value 1").fill("Fox");
-  await page.getByLabel("Choose image").setInputFiles({
-    name: "planning-recovery-reference.png",
-    mimeType: "image/png",
-    buffer: readFileSync(join(process.env.E2E_DATA_ROOT!, "reference.png")),
-  });
-  await page.getByRole("button", { name: "Upload reference" }).click();
-  await expect(page.getByRole("status")).toContainText(
-    "Imported planning-recovery-reference.png.",
-  );
-  await page.locator('input[aria-label^="Use reference "]').first().check();
-  await page.getByRole("button", { name: "Create character" }).click();
+  await createRecoveryCharacter(page, () => planningEnabled);
 
   await page.route("**/api/projects/*/characters/*/scene-planning", async (route) => {
     const request = route.request();

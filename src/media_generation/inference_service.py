@@ -2623,22 +2623,15 @@ class InferenceService:
         operation = self._store.get_scene_planning_operation(idempotency_key)
         if operation is None:
             return None
-        provenance = self._store.get_inference_provenance(str(operation["job_id"]))
+        stored_result = operation.get("result")
         response = None
-        attempts = provenance.get("attempts")
-        if isinstance(attempts, list) and attempts:
-            latest = attempts[-1]
-            result = latest.get("result") if isinstance(latest, Mapping) else None
-            validation = result.get("validation") if isinstance(result, Mapping) else None
-            if (
-                isinstance(validation, Mapping)
-                and validation.get("category")
-                in {
-                    ResponseCategory.VALID_OUTPUT.value,
-                    ResponseCategory.REFUSAL.value,
-                }
-            ):
-                response = result.get("value")
+        if isinstance(stored_result, Mapping):
+            validation = stored_result.get("validation")
+            if isinstance(validation, Mapping) and validation.get("category") in {
+                ResponseCategory.VALID_OUTPUT.value,
+                ResponseCategory.REFUSAL.value,
+            }:
+                response = stored_result.get("value")
         result = {
             "job_id": operation["job_id"],
             "status": operation["status"],

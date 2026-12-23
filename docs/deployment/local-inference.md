@@ -207,12 +207,14 @@ inference operations and accepted scenes through existing durable records.
 Closing a tab does not preserve the conversation.
 
 When a planning operation ends without a response, its creator instruction
-remains visible for reference. The next request uses the valid conversation
-history and a new creator turn, so the server can validate each assistant
-response against its durable operation. If the character head advances, the
-proposal stays pinned to its original CharacterRevision and the creator's
-edits remain available. Select the current revision and request a new plan
-before accepting it.
+remains visible for reference. The server checks the turn sequence for every
+new request. When you refine a proposal, it also checks assistant responses
+from the selected proposal onward against their saved operations. A new plan
+without an active proposal skips that lookup.
+
+If the character head advances, the proposal stays pinned to its original
+CharacterRevision and the creator's edits remain available. Select the
+current revision and request a new plan before accepting it.
 
 A physical planning qualification must restore evidence for this exact response
 contract and counter identity before ordinary planning dispatch. Record latency

@@ -757,9 +757,16 @@ export function ScenePlanningPanel({
       response: cancellationPending ? null : current.response,
       submittedResolved: response !== null || terminal,
     };
+    const latestTurn = exact.body.turns.at(-1);
+    // A retry settles the saved turn, even if the creator has since replaced
+    // or cleared the instruction restored after its first failure.
+    const draftWasEdited = latestTurn?.role === "creator" &&
+      current.draftTurn !== latestTurn.content &&
+      (current.draftTurn !== "" ||
+        current.failedInstructions.some((item) => item.operationKey === exact.key));
     if (response) {
       next.response = response;
-      next.draftTurn = "";
+      if (!draftWasEdited) next.draftTurn = "";
       next.turns = [
         ...exact.body.turns,
         {
@@ -792,7 +799,6 @@ export function ScenePlanningPanel({
       }
       next.edits = current.edits;
     } else if (terminal) {
-      const latestTurn = exact.body.turns.at(-1);
       const failedContent = latestTurn?.role === "creator"
         ? latestTurn.content
         : exact.body.turns.length === 0
@@ -806,7 +812,7 @@ export function ScenePlanningPanel({
       }
       if (latestTurn?.role === "creator") {
         next.turns = exact.body.turns.slice(0, -1);
-        next.draftTurn = latestTurn.content;
+        if (!draftWasEdited) next.draftTurn = latestTurn.content;
       } else {
         next.turns = exact.body.turns;
       }

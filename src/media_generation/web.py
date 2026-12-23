@@ -2530,7 +2530,12 @@ def create_app(
                 status_code=status_code,
                 content={"accepted": False, "reason": reason},
             )
-        if queued.get("status") not in {"queued", "blocked", "replayed"}:
+        # Another start may have committed after the initial key lookup. Its
+        # execution status can already be running or terminal by admission.
+        duplicate = queued.get("created") is False and queued.get("status") in {
+            "queued", "blocked", "running", "succeeded", "failed", "canceled", "ambiguous",
+        }
+        if not duplicate and queued.get("status") not in {"queued", "blocked", "replayed"}:
             return JSONResponse(
                 status_code=409
                 if queued.get("status") == "idempotency_conflict"
@@ -2548,6 +2553,7 @@ def create_app(
         operation_marker = operation.get("marker")
         if (
             not isinstance(operation_marker, Mapping)
+            or (duplicate and operation.get("job_id") != queued.get("job_id"))
             or operation_marker.get("project_id") != project_id
             or operation_marker.get("character_id") != character_id
             or operation_marker.get("character_revision_id") != revision.revision_id
@@ -2563,14 +2569,15 @@ def create_app(
                     "detail": "planning operation key is already bound to different input",
                 },
             )
+        receipt = {
+            "accepted": True,
+            "replayed": duplicate or queued.get("status") == "replayed",
+            "operation": scene_planning_operation_for_client(operation, operation_marker),
+        }
+        if duplicate:
+            return JSONResponse(status_code=200, content=receipt)
         return JSONResponse(
-            status_code=202,
-            content={
-                "accepted": True,
-                "replayed": queued.get("status") == "replayed",
-                "operation": scene_planning_operation_for_client(operation, operation_marker),
-                "trimmed_pairs": planned.trimmed_pairs,
-            },
+            status_code=202, content={**receipt, "trimmed_pairs": planned.trimmed_pairs}
         )
 
     @app.get(

@@ -2062,6 +2062,56 @@ def test_planning_repair_expiring_after_preflight_settles_immediately(
     assert counter_file.read_text(encoding="utf-8") == "1"
 
 
+def test_planning_receipt_keeps_status_and_response_in_one_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from media_generation.service import Project
+    from test_scene_store import CREATED_AT, PROJECT_ID, _character
+
+    response = {"status": "refused", "reason": "Please revise the brief."}
+    service, request, counter = _service(
+        tmp_path, monkeypatch, InferenceKind.TEXT, "A synthetic scene.", [response],
+        contract_id=SCENE_PLANNING_CONTRACT_ID,
+    )
+    monkeypatch.setattr(
+        inference_service_module, "count_scene_planning_token_batch", lambda *a, **kw: (8,)
+    )
+    qualification = service.runtime_qualifications[InferenceKind.TEXT]
+    monkeypatch.setattr(service, "_runtime_qualification_for", lambda *a, **kw: qualification)
+    store = service._store
+    store.create_project(Project(PROJECT_ID, "Project A", CREATED_AT))
+    revision = _character(store, tmp_path)
+    key = "snapshot-planning"
+    marker = make_scene_planning_marker(
+        project_id=PROJECT_ID,
+        character_id=revision.character_id,
+        character_revision_id=revision.revision_id,
+        character_revision_digest=revision.snapshot_digest,
+        mode="assisted",
+        idempotency_key=key,
+        intent_sha256="b" * 64,
+    )
+    queued = service.enqueue(key, request, scene_planning_marker=marker)
+    assert queued["status"] == "queued"
+    lookup = store.get_scene_planning_operation
+
+    def finish_after_lookup(operation_key):
+        operation = lookup(operation_key)
+        # Settle immediately after the Store has read the queued status.
+        service.work(job_id=str(queued["job_id"]))
+        return operation
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "get_scene_planning_operation", finish_after_lookup)
+        before = service.scene_planning_operation(key)
+    after = service.scene_planning_operation(key)
+    assert after is not None and after["status"] == "succeeded"
+    assert after["response"] == response
+    assert before is not None and before["status"] == "queued"
+    assert before["response"] is None
+    assert counter.read_text(encoding="utf-8") == "1"
+
+
 def test_scene_planning_refinement_with_allowed_camera_field_succeeds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
