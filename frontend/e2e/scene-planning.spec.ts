@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
@@ -1475,6 +1475,39 @@ test("initial retry keeps the original brief separate from an unsent replacement
   await expect(planner.getByLabel("Unsent replacement brief")).toHaveValue(replacement);
 });
 
+/** Build the client-visible marker; the web API removes `creator_edits` from receipts. */
+function retryableFailureForRequest(input: {
+  key: string;
+  projectId: string;
+  characterId: string;
+  characterRevisionId: string;
+  mode: "assisted" | "director";
+  body: unknown;
+}) {
+  const digest = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
+  const serializedBody = JSON.stringify(input.body) ?? "null";
+  return {
+    job_id: "retryable-planning-job",
+    status: "failed",
+    retry_eligible: true,
+    request_digest: digest(`${input.key}:${serializedBody}`),
+    marker: {
+      version: 2,
+      project_id: input.projectId,
+      character_id: input.characterId,
+      character_revision_id: input.characterRevisionId,
+      character_revision_digest: digest(`revision:${input.projectId}:${input.characterId}:${input.characterRevisionId}`),
+      mode: input.mode,
+      operation_key_sha256: digest(input.key),
+      intent_sha256: digest(serializedBody),
+      proposal_source_operation_key_sha256: null,
+      proposal_index: null,
+      allowed_fields: [],
+    },
+    response: null,
+  };
+}
+
 test("a definite retry rejection restores the matching retryable failure", async ({
   page, baseURL,
 }) => {
@@ -1486,20 +1519,28 @@ test("a definite retry rejection restores the matching retryable failure", async
   const retryKeys: string[] = [];
   const receiptKeys: string[] = [];
   let projectId = "";
-  const originalFailure = {
-    job_id: "retryable-planning-job",
-    status: "failed",
-    retry_eligible: true,
-    request_digest: "retryable-planning-digest",
-    marker: "retryable-planning-marker",
-    response: null,
-  };
+  let originalFailure: ReturnType<typeof retryableFailureForRequest> | null = null;
   await page.route("**/scene-planning", async (route) => {
     const request = route.request();
-    projectId = new URL(request.url()).pathname.split("/")[3];
+    const pathParts = new URL(request.url()).pathname.split("/");
+    projectId = pathParts[3];
+    const characterId = pathParts[5];
+    const key = request.headers()["idempotency-key"]!;
+    const body = request.postDataJSON() as {
+      character_revision_id: string;
+      mode: "assisted" | "director";
+    };
     starts.push({
-      key: request.headers()["idempotency-key"],
+      key,
       body: request.postDataJSON(),
+    });
+    originalFailure = retryableFailureForRequest({
+      key,
+      projectId,
+      characterId,
+      characterRevisionId: body.character_revision_id,
+      mode: body.mode,
+      body,
     });
     await route.fulfill({ json: { accepted: true, operation: originalFailure } });
   });
@@ -1512,6 +1553,7 @@ test("a definite retry rejection restores the matching retryable failure", async
         json: { detail: "scene planning operation is not retryable" },
       });
     } else {
+      if (!originalFailure) throw new Error("Initial planning receipt was not recorded.");
       await route.fulfill({
         json: { operation: { ...originalFailure, status: "queued", retry_eligible: false } },
       });
@@ -1523,6 +1565,7 @@ test("a definite retry rejection restores the matching retryable failure", async
       return;
     }
     receiptKeys.push(new URL(route.request().url()).pathname.split("/").at(-1)!);
+    if (!originalFailure) throw new Error("Initial planning receipt was not recorded.");
     await route.fulfill({ json: { operation: originalFailure } });
   });
 
@@ -1540,11 +1583,12 @@ test("a definite retry rejection restores the matching retryable failure", async
   expect(starts).toHaveLength(1);
   expect(retryKeys).toEqual([starts[0].key]);
   expect(receiptKeys).toEqual([starts[0].key]);
+  const expectedFailure = originalFailure!;
   const restored = await page.evaluate((id) =>
     JSON.parse(sessionStorage.getItem(`scene-planning:v1:${id}`)!), projectId);
   expect(restored.submittedResolved).toBe(true);
   expect(restored.retryPending).toBe(false);
-  expect(restored.operation).toMatchObject(originalFailure);
+  expect(restored.operation).toMatchObject(expectedFailure);
 
   await retry.click();
   await expect(planner.getByRole("status")).toContainText("queued");
@@ -1554,7 +1598,7 @@ test("a definite retry rejection restores the matching retryable failure", async
   expect(retryKeys).toEqual([starts[0].key, starts[0].key]);
 });
 
-test("a retry rejection with a mismatched receipt stays unresolved", async ({
+test("a retry rejection with a marker-only receipt mismatch stays unresolved", async ({
   page, baseURL,
 }) => {
   const origin = new URL(baseURL!).origin;
@@ -1565,26 +1609,29 @@ test("a retry rejection with a mismatched receipt stays unresolved", async ({
   const retryKeys: string[] = [];
   const receiptKeys: string[] = [];
   let projectId = "";
-  const originalFailure = {
-    job_id: "retryable-planning-job",
-    status: "failed",
-    retry_eligible: true,
-    request_digest: "retryable-planning-digest",
-    marker: "retryable-planning-marker",
-    response: null,
-  };
-  const mismatchedFailure = {
-    ...originalFailure,
-    job_id: "different-planning-job",
-    request_digest: "different-planning-digest",
-    marker: "different-planning-marker",
-  };
+  let originalFailure: ReturnType<typeof retryableFailureForRequest> | null = null;
+  let mismatchedFailure: ReturnType<typeof retryableFailureForRequest> | null = null;
   await page.route("**/scene-planning", async (route) => {
     const request = route.request();
-    projectId = new URL(request.url()).pathname.split("/")[3];
+    const pathParts = new URL(request.url()).pathname.split("/");
+    projectId = pathParts[3];
+    const characterId = pathParts[5];
+    const key = request.headers()["idempotency-key"]!;
+    const body = request.postDataJSON() as {
+      character_revision_id: string;
+      mode: "assisted" | "director";
+    };
     starts.push({
-      key: request.headers()["idempotency-key"],
+      key,
       body: request.postDataJSON(),
+    });
+    originalFailure = retryableFailureForRequest({
+      key,
+      projectId,
+      characterId,
+      characterRevisionId: body.character_revision_id,
+      mode: body.mode,
+      body,
     });
     await route.fulfill({ json: { accepted: true, operation: originalFailure } });
   });
@@ -1602,6 +1649,11 @@ test("a retry rejection with a mismatched receipt stays unresolved", async ({
       return;
     }
     receiptKeys.push(new URL(route.request().url()).pathname.split("/").at(-1)!);
+    if (!originalFailure) throw new Error("Initial planning receipt was not recorded.");
+    mismatchedFailure = {
+      ...originalFailure,
+      marker: { ...originalFailure.marker, intent_sha256: "f".repeat(64) },
+    };
     await route.fulfill({ json: { operation: mismatchedFailure } });
   });
 
@@ -1614,15 +1666,20 @@ test("a retry rejection with a mismatched receipt stays unresolved", async ({
   await expect(retry).toBeEnabled();
 
   await retry.click();
+  const expectedFailure = originalFailure!;
   const reconcile = planner.getByRole("button", { name: "Reconcile planning" });
   await expect(reconcile).toBeEnabled();
   await expect(retry).toHaveCount(0);
   await expect(planner.getByRole("alert")).toContainText("Retry outcome is unknown.");
+  const changedFailure = mismatchedFailure!;
   let saved = await page.evaluate((id) =>
     JSON.parse(sessionStorage.getItem(`scene-planning:v1:${id}`)!), projectId);
   expect(saved.submittedResolved).toBe(false);
   expect(saved.retryPending).toBe(true);
   expect(saved.operation).toBeNull();
+  expect(changedFailure.job_id).toBe(expectedFailure.job_id);
+  expect(changedFailure.request_digest).toBe(expectedFailure.request_digest);
+  expect(changedFailure.marker).not.toEqual(expectedFailure.marker);
 
   await reconcile.click();
   await expect(reconcile).toBeEnabled();

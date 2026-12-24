@@ -47,6 +47,19 @@ type AcceptanceBody = {
   source_operation_key: string;
   proposal_index: number;
 } & SceneValues;
+type ClientScenePlanningMarker = {
+  version: 2;
+  project_id: string;
+  character_id: string;
+  character_revision_id: string;
+  character_revision_digest: string;
+  mode: "assisted" | "director";
+  operation_key_sha256: string;
+  intent_sha256: string;
+  proposal_source_operation_key_sha256: string | null;
+  proposal_index: number | null;
+  allowed_fields: (keyof SceneFields)[];
+};
 type PendingAcceptance = { key: string; body: AcceptanceBody };
 type FailedInstruction = { operationKey: string; content: string };
 type PlanningOperation = {
@@ -92,6 +105,20 @@ const FIELD_KEYS: (keyof SceneFields)[] = [
   "lighting",
   "mood",
 ];
+// Public receipts omit creator_edits, which the server keeps in storage.
+const CLIENT_PLANNING_MARKER_KEYS = [
+  "version",
+  "project_id",
+  "character_id",
+  "character_revision_id",
+  "character_revision_digest",
+  "mode",
+  "operation_key_sha256",
+  "intent_sha256",
+  "proposal_source_operation_key_sha256",
+  "proposal_index",
+  "allowed_fields",
+] as const;
 const MAX_SCENE_FIELD_LENGTH = 4000;
 const MAX_ACCEPTANCE_BYTES = 64 * 1024;
 
@@ -619,11 +646,71 @@ function isDefinitivePlanningRetryRejection(cause: unknown): cause is ApiError {
   );
 }
 
+function isPlanningMarkerDigest(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
+function clientScenePlanningMarkerFrom(value: unknown): ClientScenePlanningMarker | null {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).length !== CLIENT_PLANNING_MARKER_KEYS.length ||
+    !CLIENT_PLANNING_MARKER_KEYS.every((key) => Object.hasOwn(value, key))
+  ) return null;
+  if (
+    value.version !== 2 ||
+    typeof value.project_id !== "string" ||
+    !value.project_id ||
+    typeof value.character_id !== "string" ||
+    !value.character_id ||
+    typeof value.character_revision_id !== "string" ||
+    !value.character_revision_id ||
+    !isPlanningMarkerDigest(value.character_revision_digest) ||
+    (value.mode !== "assisted" && value.mode !== "director") ||
+    !isPlanningMarkerDigest(value.operation_key_sha256) ||
+    !isPlanningMarkerDigest(value.intent_sha256) ||
+    (value.proposal_source_operation_key_sha256 !== null &&
+      !isPlanningMarkerDigest(value.proposal_source_operation_key_sha256)) ||
+    (value.proposal_index !== null &&
+      (typeof value.proposal_index !== "number" ||
+        !Number.isInteger(value.proposal_index) ||
+        value.proposal_index < 0)) ||
+    !Array.isArray(value.allowed_fields) ||
+    !value.allowed_fields.every((field) =>
+      typeof field === "string" && FIELD_KEYS.includes(field as keyof SceneFields),
+    ) ||
+    (value.proposal_source_operation_key_sha256 === null) !== (value.proposal_index === null) ||
+    (value.proposal_source_operation_key_sha256 === null && value.allowed_fields.length > 0)
+  ) return null;
+  return value as unknown as ClientScenePlanningMarker;
+}
+
+/** Matches public marker fields directly, without serializing the receipt object. */
+function isMatchingClientScenePlanningMarker(previous: unknown, receipt: unknown): boolean {
+  const previousMarker = clientScenePlanningMarkerFrom(previous);
+  const receiptMarker = clientScenePlanningMarkerFrom(receipt);
+  if (!previousMarker || !receiptMarker) return false;
+  return (
+    previousMarker.version === receiptMarker.version &&
+    previousMarker.project_id === receiptMarker.project_id &&
+    previousMarker.character_id === receiptMarker.character_id &&
+    previousMarker.character_revision_id === receiptMarker.character_revision_id &&
+    previousMarker.character_revision_digest === receiptMarker.character_revision_digest &&
+    previousMarker.mode === receiptMarker.mode &&
+    previousMarker.operation_key_sha256 === receiptMarker.operation_key_sha256 &&
+    previousMarker.intent_sha256 === receiptMarker.intent_sha256 &&
+    previousMarker.proposal_source_operation_key_sha256 ===
+      receiptMarker.proposal_source_operation_key_sha256 &&
+    previousMarker.proposal_index === receiptMarker.proposal_index &&
+    previousMarker.allowed_fields.length === receiptMarker.allowed_fields.length &&
+    previousMarker.allowed_fields.every((field, index) => field === receiptMarker.allowed_fields[index])
+  );
+}
+
 function isMatchingRetryableFailure(
   previous: PlanningOperation,
   receipt: PlanningOperation,
 ): boolean {
-  const identityFields = ["job_id", "request_digest", "marker"] as const;
+  const identityFields = ["job_id", "request_digest"] as const;
   return (
     previous.status === "failed" &&
     previous.retry_eligible === true &&
@@ -633,7 +720,8 @@ function isMatchingRetryableFailure(
     receipt.response == null &&
     identityFields.every((field) =>
       typeof previous[field] === "string" && previous[field] === receipt[field],
-    )
+    ) &&
+    isMatchingClientScenePlanningMarker(previous.marker, receipt.marker)
   );
 }
 
