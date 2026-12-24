@@ -88,29 +88,62 @@ that maintenance constraint and keeps the same executable contract on both
 platforms. Qualify the exact built binary against the deployed response and
 privacy contracts before physical dispatch.
 
-Scene planning uses a separate TEXT-only runner profile. It is pinned to the
-same upstream commit, patch SHA-256
-`9d6361f57398cad1dbe6473d083f6aca1d7b0a775e380bcf1ea1c598e7b0c54a`, and
-binary SHA-256
-`b0c8292461cf4d39d2cd610a45ce10ca80a99f63c74f4238d76f6a5a1ac7fcd6`. The
-adapter passes `--single-turn` only for `TEXT` requests using
-`scene-planning/v1`. Existing TEXT and VISION contracts keep their current
-runtime pins and argument vectors. Calibration and dispatch require the
-planning contract to match this exact runner identity.
+Scene planning uses a separate TEXT-only runner built from the same pinned
+upstream commit. Its source version is
+`1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e+scene-planning-native-runner-v4`.
+The build applies no patch to llama.cpp; the patch field is the SHA-256 of an
+empty patch, `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`.
+The prospective Mac binary is pinned to
+`109a2b2eb430fc86f414741c5897eb025efd952ac835d06694353151285bd866`.
+
+The first-party runner uses llama.cpp's single-turn chat-template and tokenizer
+APIs. It disables the upstream warmup decode before model initialization, then
+checks that the exact scene-planning grammar sampler initializes before prompt
+evaluation. It decodes the rendered prompt in batches no larger than the
+context's batch limit and requests logits only for the last prompt token. The
+runner sets the MTMD profile's `0.2` sampling temperature. It writes generated
+response bytes to stdout without rewriting them and sends diagnostics to
+stderr. A vocabulary-only CTest checks that the runner preserves a non-EOG
+control token's spelling, matching llama.cpp's text output. The application
+checks that the response is complete and valid under
+the schema, including rules the upstream grammar converter does not enforce,
+and controls the existing bounded repair.
+Only `TEXT` requests using `scene-planning/v1` use this executable. Their argv
+includes `--single-turn` and `--no-escape` and omits projector arguments.
+Ordinary TEXT and VISION keep the existing patched MTMD executable, pins, and
+argument vectors. The registered adapter version in `engine.version` also
+stays unchanged. Calibration and dispatch require a receipt that matches this
+planning runner identity; receipts for the earlier runner do not match.
+
+The earlier planning profile named patch SHA-256
+`9d6361f57398cad1dbe6473d083f6aca1d7b0a775e380bcf1ea1c598e7b0c54a` and binary
+SHA-256 `b0c8292461cf4d39d2cd610a45ce10ca80a99f63c74f4238d76f6a5a1ac7fcd6`.
+That patch is not in the tracked patch directory, and this build does not claim
+to reproduce it. Keep its failed qualification records as history. The new
+identity is separate and requires its own build and qualification evidence.
+
+The runner CTests use the repository's synthetic vocabulary-only GGUF. They
+check the startup profile, successful and rejected grammar initialization,
+rendered prompt and token parity, prompt-batch boundaries, and bounded
+output-stream behavior
+without loading model weights or generating a response. These checks do not
+qualify model execution or the authenticated planning workflow. Keep planning
+disabled until the new identity has a candidate-bound calibration and the
+separately authorized ordinary and physical workflow evidence.
 
 The adapter configuration keeps the version registered for privacy checks
 in `engine.version`, which ends in `+single-turn-v1` for all three workloads.
 For the qualified runner version, read `qualification_receipt.source_version`
 in the attempt's validation record. Its suffix is
-`+scene-planning-single-turn-v1` for scene planning and `+single-turn-v1` for
+`+scene-planning-native-runner-v4` for scene planning and `+single-turn-v1` for
 ordinary TEXT and VISION.
 
-This repository ships only the legacy patch at
-`patches/llama.cpp/mtmd-single-turn.patch`. It does not include the planning
-patch or a reproducible build recipe for the pinned planning binary. Before
-enabling planning, verify the planning patch and executable against the
-digests above and retain their trusted build records. If either artifact or
-its provenance is unavailable, leave planning disabled.
+The legacy patch remains at `patches/llama.cpp/mtmd-single-turn.patch`. The
+planning runner source and build recipe live in
+`native/llama-scene-planning-runner/`. Before enabling planning, verify the
+runner, vocabulary helper, model and projector against their recorded digests
+and retain trusted build records. Leave planning disabled if an artifact or
+its provenance is missing or mismatched.
 
 Standard `llama-cli` is not part of this adapter. Its console output has not
 been shown to meet the one-document stdout contract. Selecting it would require
@@ -211,6 +244,14 @@ The native CTest exercises the fixture's chat formatting, special-token parsing,
 and BOS and EOS counting with a vocabulary-only GGUF. It generates no model
 response. Physical qualification binds the counter to the selected
 production runtime and verifies the authenticated planning workflow.
+
+The prospective Mac helper was rebuilt statically with `GGML_METAL=OFF` and
+`GGML_NATIVE=ON`. Its SHA-256 is
+`40ac91722c2a1cba281477d91f5e1608c8b70965585af64f0b484ae8142b1998`. Runtime
+configuration records the helper path and digest separately from the
+registered adapter version. The helper CTests pass with the same synthetic
+vocabulary fixture; they do not load model weights or establish a planning
+qualification.
 
 Each request budgets the complete rendered invocation against the 4,096-token
 context and 512-token output allowance. That includes runtime wrappers, JSON

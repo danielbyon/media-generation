@@ -1697,27 +1697,32 @@ def _build_argv(
     schema_path: Path,
     image_path: Path | None,
 ) -> tuple[str, ...]:
+    scene_planning = (
+        request.kind is InferenceKind.TEXT
+        and request.contract_id == SCENE_PLANNING_CONTRACT_ID
+    )
     argv = [
         str(configuration.executable_path),
         "--model",
         str(configuration.model_component.path),
-        "--mmproj",
-        str(configuration.projector_component.path),
-        "--ctx-size",
-        str(configuration.context_tokens),
-        "--offline",
-        "--file",
-        str(prompt_path),
-        "--json-schema-file",
-        str(schema_path),
-        "--predict",
-        str(configuration.max_tokens),
-        "--no-perf",
     ]
-    if (
-        request.kind is InferenceKind.TEXT
-        and request.contract_id == SCENE_PLANNING_CONTRACT_ID
-    ):
+    if not scene_planning:
+        argv.extend(("--mmproj", str(configuration.projector_component.path)))
+    argv.extend(
+        (
+            "--ctx-size",
+            str(configuration.context_tokens),
+            "--offline",
+            "--file",
+            str(prompt_path),
+            "--json-schema-file",
+            str(schema_path),
+            "--predict",
+            str(configuration.max_tokens),
+            "--no-perf",
+        )
+    )
+    if scene_planning:
         # Keep JSON-escaped planning content identical to the counted prompt.
         argv.extend(("--single-turn", "--no-escape"))
     if (
@@ -1735,16 +1740,11 @@ def _build_argv(
         )
     if configuration.metal_device is not None:
         argv.extend(
-            (
-                "--n-gpu-layers",
-                "all",
-                "--device",
-                configuration.metal_device,
-                "--mmproj-offload",
-                "--log-verbosity",
-                "3",
-            )
+            ("--n-gpu-layers", "all", "--device", configuration.metal_device)
         )
+        if not scene_planning:
+            argv.append("--mmproj-offload")
+        argv.extend(("--log-verbosity", "3"))
     if image_path is not None:
         argv.extend(("--image", str(image_path)))
     if request.prompt in argv:

@@ -33,13 +33,19 @@ def test_scene_planning_runner_pin_is_separate_from_legacy_runtime():
     )
     assert privacy.LLAMA_CPP_SCENE_PLANNING_SOURCE_VERSION == (
         "1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e"
-        "+scene-planning-single-turn-v1"
+        "+scene-planning-native-runner-v4"
     )
     assert privacy.LLAMA_CPP_SCENE_PLANNING_PATCH_SHA256 == (
-        "9d6361f57398cad1dbe6473d083f6aca1d7b0a775e380bcf1ea1c598e7b0c54a"
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     )
     assert privacy.LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256 == (
-        "b0c8292461cf4d39d2cd610a45ce10ca80a99f63c74f4238d76f6a5a1ac7fcd6"
+        "109a2b2eb430fc86f414741c5897eb025efd952ac835d06694353151285bd866"
+    )
+    assert privacy.LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256 != (
+        "6e469436c6570fd239ccdeaecf6804f831206d312490ad5ab3d5064ab115d532"
+    )
+    assert privacy.LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256 != (
+        "3a6f938fb641f6005bec4e86b12d754afbeba11763990e1f874b3dc820605329"
     )
 
 
@@ -908,10 +914,10 @@ def test_runtime_qualification_loader_allows_all_execution_evidence_to_be_deferr
     if planning_profile:
         source_version = (
             "1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e"
-            "+scene-planning-single-turn-v1"
+            "+scene-planning-native-runner-v4"
         )
         patch_sha256 = (
-            "9d6361f57398cad1dbe6473d083f6aca1d7b0a775e380bcf1ea1c598e7b0c54a"
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         )
         monkeypatch.setattr(
             cli,

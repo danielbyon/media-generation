@@ -760,6 +760,14 @@ def test_metal_invocation_pins_device_and_offloads_model_and_projector(
         )
 
     argv = list(prepared.argv)
+    assert argv[1:7] == [
+        "--model",
+        str(config.model_component.path),
+        "--mmproj",
+        str(config.projector_component.path),
+        "--ctx-size",
+        str(config.context_tokens),
+    ]
     assert argv[argv.index("--n-gpu-layers") + 1] == "all"
     assert argv[argv.index("--device") + 1] == "MTL0"
     assert "--mmproj-offload" in argv
@@ -823,9 +831,32 @@ def test_vision_invocation_passes_only_a_local_image_path(tmp_path: Path) -> Non
         )
 
         assert "--single-turn" not in prepared.argv
+        assert prepared.argv[prepared.argv.index("--mmproj") + 1] == str(
+            config.projector_component.path
+        )
         assert prepared.argv[prepared.argv.index("--image") + 1] == str(image_path)
+        prompt_path = prepared.argv[prepared.argv.index("--file") + 1]
         schema_path = Path(
             prepared.argv[prepared.argv.index("--json-schema-file") + 1]
+        )
+        assert prepared.argv == (
+            str(config.executable_path),
+            "--model",
+            str(config.model_component.path),
+            "--mmproj",
+            str(config.projector_component.path),
+            "--ctx-size",
+            str(config.context_tokens),
+            "--offline",
+            "--file",
+            prompt_path,
+            "--json-schema-file",
+            str(schema_path),
+            "--predict",
+            str(config.max_tokens),
+            "--no-perf",
+            "--image",
+            str(image_path),
         )
         assert json.loads(schema_path.read_text(encoding="utf-8")) == response_schema(
             InferenceKind.VISION
@@ -1018,10 +1049,10 @@ def test_static_planning_calibration_binds_contract_and_binary(
         executable_path=config.executable_path,
         source_version=(
             "1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e"
-            "+scene-planning-single-turn-v1"
+            "+scene-planning-native-runner-v4"
         ),
         binary_sha256=binary_sha256,
-        build_id="planning-single-turn-build",
+        build_id="planning-native-runner-build",
         evidence_sha256=_digest("planning build"),
         metal_enabled=True,
     )
@@ -1043,12 +1074,44 @@ def test_static_planning_calibration_binds_contract_and_binary(
         )
 
 
+def test_planning_build_evidence_accepts_v4_pin_and_rejects_older_pins(
+    tmp_path: Path,
+) -> None:
+    config = _configuration(tmp_path / "planning-build-evidence")
+    source_version = llama_cpp.LLAMA_CPP_SCENE_PLANNING_SOURCE_VERSION
+    common = {
+        "executable_path": config.executable_path,
+        "source_version": source_version,
+        "build_id": "planning-native-runner-build",
+        "evidence_sha256": _digest("planning build evidence"),
+        "metal_enabled": True,
+    }
+
+    accepted = llama_cpp.RuntimeBuildEvidence(
+        **common,
+        binary_sha256=llama_cpp.LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256,
+    )
+    assert accepted.binary_sha256 == (
+        "109a2b2eb430fc86f414741c5897eb025efd952ac835d06694353151285bd866"
+    )
+    for stale_digest in (
+        "6e469436c6570fd239ccdeaecf6804f831206d312490ad5ab3d5064ab115d532",
+        "3a6f938fb641f6005bec4e86b12d754afbeba11763990e1f874b3dc820605329",
+    ):
+        with pytest.raises(ValueError, match="pinned runner"):
+            llama_cpp.RuntimeBuildEvidence(**common, binary_sha256=stale_digest)
+
+
 @pytest.mark.parametrize(
     ("kind", "contract_id", "runner_suffix"),
     [
         (InferenceKind.TEXT, None, "+single-turn-v1"),
         (InferenceKind.VISION, None, "+single-turn-v1"),
-        (InferenceKind.TEXT, SCENE_PLANNING_CONTRACT_ID, "+scene-planning-single-turn-v1"),
+        (
+            InferenceKind.TEXT,
+            SCENE_PLANNING_CONTRACT_ID,
+            "+scene-planning-native-runner-v4",
+        ),
     ],
 )
 def test_registered_adapter_and_qualified_runner_versions(
@@ -1096,7 +1159,7 @@ def test_planning_dispatch_uses_only_its_qualified_runner_identity(
     binary_sha256 = hashlib.sha256(config.executable_path.read_bytes()).hexdigest()
     source_version = (
         "1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e"
-        "+scene-planning-single-turn-v1"
+        "+scene-planning-native-runner-v4"
     )
     monkeypatch.setattr(
         llama_cpp,
@@ -2011,6 +2074,29 @@ def test_scene_planning_invocation_preserves_escaped_prompt_content(
 
         assert "--no-escape" in prepared.argv
         assert "--single-turn" in prepared.argv
+        assert "--mmproj" not in prepared.argv
+        assert "--mmproj-offload" not in prepared.argv
+        planning_prompt_path = prepared.argv[prepared.argv.index("--file") + 1]
+        planning_schema_path = prepared.argv[
+            prepared.argv.index("--json-schema-file") + 1
+        ]
+        assert prepared.argv == (
+            str(configuration.executable_path),
+            "--model",
+            str(configuration.model_component.path),
+            "--ctx-size",
+            str(configuration.context_tokens),
+            "--offline",
+            "--file",
+            planning_prompt_path,
+            "--json-schema-file",
+            planning_schema_path,
+            "--predict",
+            str(configuration.max_tokens),
+            "--no-perf",
+            "--single-turn",
+            "--no-escape",
+        )
         assert prepared.configuration["engine"]["version"] == LLAMA_CPP_SOURCE_VERSION
         assert (workspace / "prompt.txt").read_bytes() == rendered_prompt.encode(
             "utf-8"
@@ -2027,6 +2113,50 @@ def test_scene_planning_invocation_preserves_escaped_prompt_content(
 
     assert "--no-escape" not in ordinary.argv
     assert "--single-turn" not in ordinary.argv
+    assert ordinary.argv[ordinary.argv.index("--mmproj") + 1] == str(
+        configuration.projector_component.path
+    )
+    ordinary_prompt_path = ordinary.argv[ordinary.argv.index("--file") + 1]
+    ordinary_schema_path = ordinary.argv[
+        ordinary.argv.index("--json-schema-file") + 1
+    ]
+    assert ordinary.argv == (
+        str(configuration.executable_path),
+        "--model",
+        str(configuration.model_component.path),
+        "--mmproj",
+        str(configuration.projector_component.path),
+        "--ctx-size",
+        str(configuration.context_tokens),
+        "--offline",
+        "--file",
+        ordinary_prompt_path,
+        "--json-schema-file",
+        ordinary_schema_path,
+        "--predict",
+        str(configuration.max_tokens),
+        "--no-perf",
+    )
+
+
+def test_scene_planning_build_evidence_rejects_historical_runner_binary(
+    tmp_path: Path,
+) -> None:
+    configuration = _configuration(tmp_path / "stale-runner")
+
+    with pytest.raises(
+        ValueError, match="planning build binary does not match its pinned runner"
+    ):
+        llama_cpp.RuntimeBuildEvidence(
+            executable_path=configuration.executable_path,
+            source_version=llama_cpp.LLAMA_CPP_SCENE_PLANNING_SOURCE_VERSION,
+            binary_sha256=(
+                "b0c8292461cf4d39d2cd610a45ce10ca80a99f63c74f4238d76f6a5a1ac7fcd6"
+            ),
+            build_id="historical-planning-runner",
+            evidence_sha256=_digest("historical runner receipt"),
+            metal_enabled=True,
+        )
 
 
 def test_native_scene_planning_counter_rejects_model_hash_drift_before_invocation(
