@@ -256,6 +256,10 @@ class _ScenePlanningTurnBody(BaseModel):
         return None if value is None else _validate_scene_planning_operation_key(value)
 
 
+class _NonFiniteScenePlanningValueError(ValueError):
+    """Marks JSON numbers that cannot be represented as finite values."""
+
+
 class _ScenePlanningBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -263,7 +267,12 @@ class _ScenePlanningBody(BaseModel):
     @classmethod
     def _validate_planning_text(cls, value: Any) -> Any:
         if isinstance(value, (dict, list, str)):
-            json.dumps(value, ensure_ascii=False).encode("utf-8")
+            try:
+                json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            except UnicodeEncodeError:
+                raise
+            except ValueError as error:
+                raise _NonFiniteScenePlanningValueError from error
         return value
 
 
@@ -1568,6 +1577,17 @@ def create_app(
             _SCENE_PLANNING_PATH.fullmatch(request.url.path)
             or _SCENE_ACCEPTANCE_PATH.fullmatch(request.url.path)
         ):
+            if _SCENE_PLANNING_PATH.fullmatch(request.url.path) and any(
+                isinstance(
+                    (item.get("ctx") or {}).get("error"),
+                    _NonFiniteScenePlanningValueError,
+                )
+                for item in error.errors()
+            ):
+                return JSONResponse(
+                    {"detail": "scene planning input contains non-finite numbers"},
+                    status_code=422,
+                )
             # FastAPI normally includes the rejected input, which cannot be encoded here.
             if any(
                 item.get("type") == "string_unicode"

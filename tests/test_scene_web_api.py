@@ -599,6 +599,84 @@ def test_scene_planning_rejects_malformed_history_before_consuming_operation_key
         assert "valid-after-invalid" in operations
 
 
+def test_scene_planning_rejects_non_finite_nested_values_without_echo_or_enqueue(
+    tmp_path,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = character["character"]["character_id"]
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        body = {
+            "character_revision_id": character["revision"]["revision_id"],
+            "mode": "assisted",
+            "original_brief": "Plan a quiet forest scene.",
+            "turns": [],
+            "active_proposal": None,
+            "creator_edits": {},
+        }
+        invalid_body = json.dumps({
+            **body,
+            "active_proposal": {"unexpected": {"numeric_value": "FINITE_VALUE"}},
+        }).replace(
+            '"numeric_value": "FINITE_VALUE"',
+            '"numeric_value": 1e400',
+        )
+
+        new_start = client.post(
+            endpoint,
+            headers={
+                **headers,
+                "Content-Type": "application/json",
+                "Idempotency-Key": "non-finite-new-start",
+            },
+            content=invalid_body,
+        )
+        assert new_start.status_code == 422
+        assert new_start.json() == {
+            "detail": "scene planning input contains non-finite numbers"
+        }
+        assert "Infinity" not in new_start.text
+        assert operations == {}
+        assert enqueue_calls == []
+
+        operation_key = "non-finite-replay"
+        accepted = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": operation_key},
+            json=body,
+        )
+        assert accepted.status_code == 202
+        assert operation_key in operations
+        assert len(enqueue_calls) == 1
+
+        invalid_replay = client.post(
+            endpoint,
+            headers={
+                **headers,
+                "Content-Type": "application/json",
+                "Idempotency-Key": operation_key,
+            },
+            content=invalid_body,
+        )
+        assert invalid_replay.status_code == 422
+        assert invalid_replay.json() == {
+            "detail": "scene planning input contains non-finite numbers"
+        }
+        assert "Infinity" not in invalid_replay.text
+        assert set(operations) == {operation_key}
+        assert len(enqueue_calls) == 1
+
+
 def test_scene_planning_rejects_boolean_proposal_indices_at_api_boundary(tmp_path) -> None:
     operations: dict[str, dict] = {}
     enqueue_calls: list[tuple[str, str]] = []

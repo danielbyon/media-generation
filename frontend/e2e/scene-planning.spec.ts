@@ -1076,18 +1076,45 @@ for (const [outcome, draft, expected] of [
     await instruction.fill("In a clearing.");
     await planner.getByRole("button", { name: "Send creator turn" }).click();
     await expect(instruction).toHaveValue("In a clearing.");
+    const failedInstruction = planner.getByTestId("failed-planning-instruction");
+    if (outcome === "succeeded") {
+      await expect(failedInstruction).toHaveCount(1);
+      await page.evaluate((id) => {
+        const storageKey = `scene-planning:v1:${id}`;
+        const saved = JSON.parse(sessionStorage.getItem(storageKey)!);
+        saved.failedInstructions.push({
+          operationKey: "unrelated-failed-operation",
+          content: "Keep this unrelated failed instruction.",
+        });
+        sessionStorage.setItem(storageKey, JSON.stringify(saved));
+      }, projectId);
+      await page.reload();
+      await expect(failedInstruction).toHaveCount(2);
+    }
     await instruction.fill(draft);
     await planner.getByRole("button", { name: "Retry planning" }).click();
     await expect(planner.getByRole("status")).toContainText(
       outcome === "succeeded" ? "What time of day?" : "Revise the request",
     );
     await expect(instruction).toHaveValue(expected);
+    if (outcome === "succeeded") {
+      await expect(failedInstruction).toHaveCount(1);
+      await expect(failedInstruction).toHaveText(
+        "Earlier instruction with no response: Keep this unrelated failed instruction.",
+      );
+    }
     await expect.poll(() => page.evaluate((id) => {
       const saved = JSON.parse(sessionStorage.getItem(`scene-planning:v1:${id}`)!);
       return { key: saved.submitted.key, operation: saved.operation };
     }, projectId)).toEqual({ key: keys[1], operation: receipt });
     await page.reload();
     await expect(instruction).toHaveValue(expected);
+    if (outcome === "succeeded") {
+      await expect(failedInstruction).toHaveCount(1);
+      await expect(failedInstruction).toHaveText(
+        "Earlier instruction with no response: Keep this unrelated failed instruction.",
+      );
+    }
     expect(keys).toHaveLength(2);
     expect(retries).toEqual([keys[1]]);
   });

@@ -948,6 +948,9 @@ export function ScenePlanningPanel({
         current.failedInstructions.some((item) => item.operationKey === exact.key));
     if (response) {
       next.response = response;
+      next.failedInstructions = current.failedInstructions.filter(
+        (item) => item.operationKey !== exact.key,
+      );
       if (exact.body.turns.length === 0 && current.brief !== exact.body.original_brief) {
         next.unsentBrief = current.brief;
         next.brief = exact.body.original_brief;
