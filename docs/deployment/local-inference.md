@@ -123,12 +123,14 @@ The Mac invocation adds `--n-gpu-layers all`, the configured Metal device, and
 the prepared host reports `MTL0`. The worker passes `--offline` and the
 configured `--ctx-size`, capped at 4,096 tokens for non-Qwen runtimes and
 8,192 for Qwen vision. Output is capped at 512 tokens; lower limits are
-allowed. Qwen vision image-token bounds range from 1,024 to 4,096. Each request
-has one absolute deadline of at most 300 seconds from
-enqueue. Planning prompt trimming and enqueue admission each have their own
-300-second pre-enqueue bound. These checks run in sequence, so the HTTP request
-may spend time in both bounds before the durable job deadline starts at enqueue.
-The queued job still has one deadline of at most 300 seconds from enqueue.
+allowed. Qwen vision image-token bounds range from 1,024 to 4,096. Planning
+prompt trimming runs before `enqueue` with its own 300-second bound. `enqueue`
+then sets the durable absolute deadline, of at most 300 seconds, before token
+counting and admission preparation. It stores that same timestamp with the
+request. Enqueue preparation and queued execution share the deadline, so time
+spent counting tokens and checking admission reduces the time left for the
+worker; a job may enter the queue with less than 300 seconds remaining. Prompt
+trimming happens before the durable deadline starts and does not extend it.
 Vision accepts images up to 8,388,608 pixels. Image generation keeps
 its 16,777,216-pixel limit. Captured stdout is capped at 1 MiB and stderr at
 64 KiB. The response contract remains one JSON document on stdout, with
