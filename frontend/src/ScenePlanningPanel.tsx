@@ -81,6 +81,7 @@ type PlanningState = {
   operation: PlanningOperation | null;
   proposalRevisionId: string | null;
   acceptedProposalKeys: string[];
+  acceptedProposalFields: Record<string, SceneValues>;
   failedInstructions: FailedInstruction[];
 };
 
@@ -164,6 +165,7 @@ const EMPTY: PlanningState = {
   operation: null,
   proposalRevisionId: null,
   acceptedProposalKeys: [],
+  acceptedProposalFields: {},
   failedInstructions: [],
 };
 
@@ -290,6 +292,9 @@ function readState(projectId: string): PlanningState {
       acceptedProposalKeys: Array.isArray(value.acceptedProposalKeys)
         ? value.acceptedProposalKeys
         : [],
+      acceptedProposalFields: isAcceptedProposalFields(value.acceptedProposalFields)
+        ? value.acceptedProposalFields
+        : {},
     };
     return isPlanningState(candidate) ? candidate : { ...EMPTY };
   } catch {
@@ -348,6 +353,12 @@ function isSceneValues(value: unknown): value is SceneValues {
   return isRecord(value) &&
     Object.keys(value).length === FIELD_KEYS.length &&
     FIELD_KEYS.every((key) => Object.hasOwn(value, key) && isSceneValue(value[key]));
+}
+
+function isAcceptedProposalFields(value: unknown): value is Record<string, SceneValues> {
+  return isRecord(value) && Object.entries(value).every(([key, fields]) =>
+    key.length > 0 && isSceneValues(fields),
+  );
 }
 
 function isSceneEdits(value: unknown): value is CreatorEdits {
@@ -486,6 +497,7 @@ function isPlanningState(value: unknown): value is PlanningState {
     (value.proposalRevisionId === null || typeof value.proposalRevisionId === "string") &&
     Array.isArray(value.acceptedProposalKeys) &&
     value.acceptedProposalKeys.every((key) => typeof key === "string") &&
+    isAcceptedProposalFields(value.acceptedProposalFields) &&
     Array.isArray(value.failedInstructions) &&
     value.failedInstructions.every((item) =>
       isRecord(item) &&
@@ -735,6 +747,18 @@ export function ScenePlanningPanel({
   const selectedProposalEdits = editsMatchSelectedProposal ? state.edits : {};
   const selectedProposalAccepted = Boolean(
     selectedProposalKey && state.acceptedProposalKeys.includes(selectedProposalKey),
+  );
+  const acceptedProposalFields = selectedProposalKey
+    ? state.acceptedProposalFields[selectedProposalKey]
+    : undefined;
+  const selectedProposalValues = selectedProposal
+    ? { ...selectedProposal.fields, ...selectedProposalEdits } as SceneValues
+    : null;
+  const acceptedProposalHasUnsavedChanges = Boolean(
+    selectedProposalAccepted &&
+    acceptedProposalFields &&
+    selectedProposalValues &&
+    FIELD_KEYS.some((key) => selectedProposalValues[key] !== acceptedProposalFields[key]),
   );
   const proposalNeedsReplan = Boolean(
     selectedProposal && selectedCharacter && (
@@ -1082,6 +1106,12 @@ export function ScenePlanningPanel({
           acceptedProposalKeys: stateRef.current.acceptedProposalKeys.includes(identity)
             ? stateRef.current.acceptedProposalKeys
             : [...stateRef.current.acceptedProposalKeys, identity],
+          acceptedProposalFields: {
+            ...stateRef.current.acceptedProposalFields,
+            [identity]: Object.fromEntries(
+              FIELD_KEYS.map((key) => [key, snapshot.body[key]]),
+            ) as SceneValues,
+          },
         });
       }
     } catch (cause) {
@@ -1666,6 +1696,11 @@ export function ScenePlanningPanel({
         >
           {selectedProposalAccepted ? "Scene accepted" : acceptancePending ? "Reconcile acceptance" : "Accept proposal"}
         </button>
+      )}
+      {acceptedProposalHasUnsavedChanges && (
+        <p role="status">
+          This Scene was saved with earlier values. Changes in this proposal are unsaved. Use Saved Scenes to select the saved Scene and save a revision.
+        </p>
       )}
       {error && <p role="alert" className="notice error">{error}</p>}
     </section>

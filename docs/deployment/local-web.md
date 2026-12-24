@@ -155,11 +155,13 @@ disabled:
 --scene-planning-workload-demands /etc/media-generation/scene-planning-workload-demands.json
 ```
 
-The runtime and workload demand must select TEXT. Before a planning operation is
-admitted, the inference service restores an exact `scene-planning/v1`
-calibration receipt and checks its contract identity. A default TEXT receipt or
-a VISION receipt does not qualify. When character analysis is enabled too, the
-web process uses the TEXT and VISION bindings in one inference service.
+The runtime and workload demand must select TEXT. The SQLite database passed
+to `--db` must contain the completed calibration record for this exact
+`scene-planning/v1` binding. The runtime and evidence files alone do not qualify
+a fresh application database. Before admission, the inference service restores
+the matching record and checks its contract identity. A default TEXT receipt
+or a VISION receipt does not qualify. When character analysis is enabled too,
+the web process uses the TEXT and VISION bindings in one inference service.
 
 Planning starts only after an authenticated creator request. Accepting a
 proposal saves a SceneRevision; it does not start image generation.

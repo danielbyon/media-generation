@@ -1102,6 +1102,149 @@ const woodlandResponse = {
   }],
 };
 
+test("accepted proposal marks later creator and planner changes as unsaved after reload", async ({
+  page, baseURL,
+}) => {
+  const origin = new URL(baseURL!).origin;
+  await page.route("**/*", (route) => new URL(route.request().url()).origin === origin
+    ? route.continue() : route.abort("blockedbyclient"));
+  await createRecoveryCharacter(page);
+
+  const planningRequests: PlanningRequest[] = [];
+  const acceptances: AcceptanceRequest[] = [];
+  const sceneId = "saved-planning-scene";
+  let projectId = "";
+  let acceptedEnvelope: AcceptedEnvelope | null = null;
+  const initialResponse = {
+    status: "proposals",
+    message: "Choose a scene.",
+    proposals: [{
+      title: "Fox", summary: "A woodland scene.", theme: null,
+      fields: {
+        activity: "standing", location: "forest", camera: "wide",
+        lighting: "soft daylight", mood: "calm",
+      },
+    }],
+  };
+  await page.route("**/scene-planning", async (route) => {
+    const request = route.request();
+    projectId = new URL(request.url()).pathname.split("/")[3];
+    planningRequests.push({
+      key: request.headers()["idempotency-key"] ?? "",
+      body: request.postDataJSON(),
+    });
+    const response = planningRequests.length === 1
+      ? initialResponse
+      : {
+        status: "refinement",
+        message: "The planner changed the activity.",
+        changes: { activity: "walking among the trees" },
+      };
+    await route.fulfill({ json: { accepted: true, operation: { status: "succeeded", response } } });
+  });
+  await page.route("**/scene-operations/*", (route) =>
+    route.fulfill({ json: { status: "absent" } }));
+  await page.route("**/scene-planning/accept", async (route) => {
+    const request = route.request();
+    const body = request.postDataJSON() as Record<string, unknown>;
+    acceptances.push({
+      key: request.headers()["idempotency-key"] ?? "",
+      body,
+    });
+    const createdAt = "2026-12-22T12:00:00Z";
+    const revisionId = "saved-planning-revision";
+    const scene = {
+      scene_id: sceneId,
+      project_id: projectId,
+      created_at: createdAt,
+      current_revision_id: revisionId,
+    };
+    const revision = {
+      revision_id: revisionId,
+      scene_id: sceneId,
+      project_id: projectId,
+      revision_number: 1,
+      created_at: createdAt,
+      snapshot_digest: "a".repeat(64),
+      character_binding: {
+        project_id: projectId,
+        character_id: body.character_id,
+        revision_id: body.character_revision_id,
+        revision_digest: "b".repeat(64),
+      },
+      activity: body.activity,
+      location: body.location,
+      camera: body.camera,
+      lighting: body.lighting,
+      mood: body.mood,
+    };
+    acceptedEnvelope = {
+      scene, revision, compiled_prompt: "A quiet woodland scene.",
+      preview_digest: null, effective_scene_snapshot: null, preview_error: null,
+    };
+    await route.fulfill({ status: 201, json: { accepted: true, ...acceptedEnvelope } });
+  });
+  await page.route("**/api/projects/*/scenes", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    await route.fulfill({ json: acceptedEnvelope ? [acceptedEnvelope] : [] });
+  });
+  await page.route("**/api/projects/*/scenes/saved-planning-scene", async (route) => {
+    if (acceptedEnvelope) await route.fulfill({ json: acceptedEnvelope });
+    else await route.fulfill({ status: 404, json: { detail: "Scene not found." } });
+  });
+  await page.route("**/api/projects/*/scenes/saved-planning-scene/revisions", async (route) =>
+    route.fulfill({ json: acceptedEnvelope ? [acceptedEnvelope.revision] : [] }));
+  await page.route("**/api/projects/*/scenes/saved-planning-scene/generations", async (route) =>
+    route.fulfill({ json: [] }));
+
+  const planner = page.getByRole("region", { name: "Plan a scene" });
+  await planner.getByLabel("Planning character").selectOption({ index: 1 });
+  await planner.getByLabel("Character revision").selectOption({ index: 1 });
+  await planner.getByLabel("Creative brief").fill("A quiet woodland scene.");
+  await planner.getByRole("button", { name: "Start planning" }).click();
+  await planner.getByRole("button", { name: "Accept proposal" }).click();
+  await expect(planner.getByRole("button", { name: "Scene accepted" })).toBeVisible();
+  expect(acceptances).toHaveLength(1);
+
+  const camera = planner.getByRole("textbox", { name: "Camera" });
+  await camera.fill("A closer view through the trees.");
+  const unsaved = planner.getByText(
+    "This Scene was saved with earlier values. Changes in this proposal are unsaved. Use Saved Scenes to select the saved Scene and save a revision.",
+  );
+  await expect(unsaved).toBeVisible();
+  await expect(
+    page.getByRole("complementary", { name: "Saved Scenes" }).getByLabel("Saved Scenes"),
+  ).toHaveValue(sceneId);
+  await page.reload();
+
+  const recoveredPlanner = page.getByRole("region", { name: "Plan a scene" });
+  await expect(recoveredPlanner.getByText(
+    "This Scene was saved with earlier values. Changes in this proposal are unsaved. Use Saved Scenes to select the saved Scene and save a revision.",
+  )).toBeVisible();
+  await expect(recoveredPlanner.getByRole("textbox", { name: "Camera" }))
+    .toHaveValue("A closer view through the trees.");
+  await expect(recoveredPlanner.getByRole("button", { name: "Scene accepted" })).toBeDisabled();
+
+  await recoveredPlanner.getByLabel("Your next instruction or answer").fill("Add a little rain.");
+  await recoveredPlanner.getByRole("button", { name: "Send creator turn" }).click();
+  await expect(recoveredPlanner.getByText(
+    "This Scene was saved with earlier values. Changes in this proposal are unsaved. Use Saved Scenes to select the saved Scene and save a revision.",
+  )).toBeVisible();
+  await expect(recoveredPlanner.getByRole("textbox", { name: "Activity" }))
+    .toHaveValue("walking among the trees");
+  expect(planningRequests).toHaveLength(2);
+  expect(planningRequests[1]?.body).toMatchObject({
+    proposal_source_operation_key: planningRequests[0]?.key,
+    proposal_index: 0,
+    creator_edits: { camera: "A closer view through the trees." },
+  });
+  expect(acceptances).toHaveLength(1);
+  expect(acceptances[0]?.key).toBeTruthy();
+  await expect(
+    page.getByRole("complementary", { name: "Saved Scenes" }).getByLabel("Saved Scenes"),
+  ).toHaveValue(sceneId);
+});
+
 test("planning excludes server-blank input from saved turns and preserves nonblank edits", async ({
   page, baseURL,
 }) => {

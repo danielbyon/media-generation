@@ -9,8 +9,13 @@ the worker account still has the operating system permissions granted to it.
 
 Schema 13 has no migration from earlier releases. Keep each database,
 artifact directory, and unresolved attempt record with the release that wrote
-it. Restore those pieces together during rollback. The owner must separately
-authorize retiring an earlier installation or archiving its state.
+it. Restore those pieces together during rollback. Do not start an older worker
+against a database written by a newer release. The older worker may reject a
+queued request's private planning marker and leave that request unsettled.
+Preserve queued work and restore the matching release and its state together;
+do not strip marker fields or discard queue records during rollback. The owner
+must separately authorize retiring an earlier installation or archiving its
+state.
 
 ## Image generation
 
@@ -120,7 +125,11 @@ configured `--ctx-size`, capped at 4,096 tokens for non-Qwen runtimes and
 8,192 for Qwen vision. Output is capped at 512 tokens; lower limits are
 allowed. Qwen vision image-token bounds range from 1,024 to 4,096. Each request
 has one absolute deadline of at most 300 seconds from
-enqueue. Vision accepts images up to 8,388,608 pixels. Image generation keeps
+enqueue. Planning prompt trimming and enqueue admission each have their own
+300-second pre-enqueue bound. These checks run in sequence, so the HTTP request
+may spend time in both bounds before the durable job deadline starts at enqueue.
+The queued job still has one deadline of at most 300 seconds from enqueue.
+Vision accepts images up to 8,388,608 pixels. Image generation keeps
 its 16,777,216-pixel limit. Captured stdout is capped at 1 MiB and stderr at
 64 KiB. The response contract remains one JSON document on stdout, with
 diagnostics on stderr.
