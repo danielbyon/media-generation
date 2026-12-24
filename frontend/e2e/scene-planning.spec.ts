@@ -1225,6 +1225,13 @@ test("accepted proposal marks later creator and planner changes as unsaved after
     .toHaveValue("A closer view through the trees.");
   await expect(recoveredPlanner.getByRole("button", { name: "Scene accepted" })).toBeDisabled();
 
+  await recoveredPlanner.getByRole("textbox", { name: "Camera" }).fill("wide");
+  await expect(recoveredPlanner.getByText(
+    "This Scene was saved with earlier values. Changes in this proposal are unsaved. Use Saved Scenes to select the saved Scene and save a revision.",
+  )).toHaveCount(0);
+  await expect(recoveredPlanner.getByRole("textbox", { name: "Camera" })).toHaveValue("wide");
+  await expect(recoveredPlanner.getByLabel("Your next instruction or answer")).toHaveValue("");
+
   await recoveredPlanner.getByLabel("Your next instruction or answer").fill("Add a little rain.");
   await recoveredPlanner.getByRole("button", { name: "Send creator turn" }).click();
   await expect(recoveredPlanner.getByText(
@@ -1236,7 +1243,7 @@ test("accepted proposal marks later creator and planner changes as unsaved after
   expect(planningRequests[1]?.body).toMatchObject({
     proposal_source_operation_key: planningRequests[0]?.key,
     proposal_index: 0,
-    creator_edits: { camera: "A closer view through the trees." },
+    creator_edits: { camera: "wide" },
   });
   expect(acceptances).toHaveLength(1);
   expect(acceptances[0]?.key).toBeTruthy();
