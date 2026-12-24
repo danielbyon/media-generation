@@ -610,6 +610,33 @@ function isPlanningOperationNotFound(cause: unknown): cause is ApiError {
   );
 }
 
+function isDefinitivePlanningRetryRejection(cause: unknown): cause is ApiError {
+  return (
+    cause instanceof ApiError &&
+    cause.status === 409 &&
+    isRecord(cause.payload) &&
+    cause.payload.detail === "scene planning operation is not retryable"
+  );
+}
+
+function isMatchingRetryableFailure(
+  previous: PlanningOperation,
+  receipt: PlanningOperation,
+): boolean {
+  const identityFields = ["job_id", "request_digest", "marker"] as const;
+  return (
+    previous.status === "failed" &&
+    previous.retry_eligible === true &&
+    previous.response == null &&
+    receipt.status === "failed" &&
+    receipt.retry_eligible === true &&
+    receipt.response == null &&
+    identityFields.every((field) =>
+      typeof previous[field] === "string" && previous[field] === receipt[field],
+    )
+  );
+}
+
 function planningOperationFrom(value: unknown): PlanningOperation | null {
   if (!isRecord(value)) return null;
   const candidate = Object.hasOwn(value, "operation") ? value.operation : value;
@@ -684,6 +711,8 @@ export function ScenePlanningPanel({
   }, [projectId]);
 
   useEffect(() => {
+    if (stateProjectId === projectId) return;
+    // Initial state already belongs to this project; only a project change needs reset.
     skipPersist.current = true;
     inFlight.current = null;
     setBusy(false);
@@ -691,7 +720,7 @@ export function ScenePlanningPanel({
     setState(restored);
     setStateProjectId(projectId);
     setError("");
-  }, [projectId]);
+  }, [projectId, stateProjectId]);
 
   useEffect(() => {
     if (skipPersist.current) {
@@ -787,7 +816,11 @@ export function ScenePlanningPanel({
     return `/api/projects/${encodeURIComponent(projectId)}/characters/${encodeURIComponent(exact.characterId)}/scene-planning/operations/${encodeURIComponent(exact.key)}`;
   }
 
-  function applyOperation(exact: SubmittedTurn, operation: PlanningOperation) {
+  function applyOperation(
+    exact: SubmittedTurn,
+    operation: PlanningOperation,
+    confirmedRetryRejection = false,
+  ) {
     if (activeProject.current !== projectId) return;
     const current = stateRef.current;
     // Mount recovery can deserialize the same saved submission more than once.
@@ -796,9 +829,10 @@ export function ScenePlanningPanel({
       current.submitted.characterId !== exact.characterId ||
       current.characterId !== exact.characterId
     ) return;
-    // A status read can still see the original failure before the retry commits.
+    // An unchanged failed receipt is inconclusive after an ambiguous retry response.
     if (current.retryPending && (
-      (operation.status === "failed" && operation.retry_eligible !== false) ||
+      (operation.status === "failed" && operation.retry_eligible !== false &&
+        !confirmedRetryRejection) ||
       (operation.status === "succeeded") !== (operation.response != null) ||
       isLegacyCanceledOperation(operation)
     )) {
@@ -1298,6 +1332,7 @@ export function ScenePlanningPanel({
       !current.submittedResolved ||
       current.operation?.retry_eligible !== true
     ) return;
+    const retryFailureSnapshot = current.operation;
     const operationToken = beginOperation();
     if (!operationToken) return;
     try {
@@ -1313,9 +1348,13 @@ export function ScenePlanningPanel({
       const operation = planningOperationFrom(result);
       if (!operation) throw new Error("The server returned an invalid retry receipt.");
       applyOperation(exact, operation);
-    } catch {
+    } catch (cause) {
       if (activeProject.current === projectId && inFlight.current === operationToken) {
-        await readOperation(exact, operationToken);
+        await readOperation(
+          exact,
+          operationToken,
+          isDefinitivePlanningRetryRejection(cause) ? retryFailureSnapshot : null,
+        );
       }
     } finally {
       finishOperation(operationToken);
@@ -1363,7 +1402,11 @@ export function ScenePlanningPanel({
     }
   }
 
-  async function readOperation(exact: SubmittedTurn, operationToken: symbol) {
+  async function readOperation(
+    exact: SubmittedTurn,
+    operationToken: symbol,
+    rejectedRetryFailure: PlanningOperation | null = null,
+  ) {
     const cancellation = needsReadOnlyCancellationReconciliation(stateRef.current.operation);
     const unknown = cancellation
       ? "Cancellation outcome could not be confirmed. Use Reconcile planning before continuing."
@@ -1380,6 +1423,14 @@ export function ScenePlanningPanel({
       const operation = planningOperationFrom(result);
       if (!operation || (cancellation && !hasCancellationState(operation))) {
         setError(unknown);
+        return;
+      }
+      if (rejectedRetryFailure) {
+        if (!isMatchingRetryableFailure(rejectedRetryFailure, operation)) {
+          setError(unknown);
+          return;
+        }
+        applyOperation(exact, operation, true);
         return;
       }
       applyOperation(exact, operation);

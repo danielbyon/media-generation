@@ -1475,6 +1475,167 @@ test("initial retry keeps the original brief separate from an unsent replacement
   await expect(planner.getByLabel("Unsent replacement brief")).toHaveValue(replacement);
 });
 
+test("a definite retry rejection restores the matching retryable failure", async ({
+  page, baseURL,
+}) => {
+  const origin = new URL(baseURL!).origin;
+  await page.route("**/*", (route) => new URL(route.request().url()).origin === origin
+    ? route.continue() : route.abort("blockedbyclient"));
+  await createRecoveryCharacter(page);
+  const starts: PlanningRequest[] = [];
+  const retryKeys: string[] = [];
+  const receiptKeys: string[] = [];
+  let projectId = "";
+  const originalFailure = {
+    job_id: "retryable-planning-job",
+    status: "failed",
+    retry_eligible: true,
+    request_digest: "retryable-planning-digest",
+    marker: "retryable-planning-marker",
+    response: null,
+  };
+  await page.route("**/scene-planning", async (route) => {
+    const request = route.request();
+    projectId = new URL(request.url()).pathname.split("/")[3];
+    starts.push({
+      key: request.headers()["idempotency-key"],
+      body: request.postDataJSON(),
+    });
+    await route.fulfill({ json: { accepted: true, operation: originalFailure } });
+  });
+  await page.route("**/scene-planning/operations/*/retry", async (route) => {
+    const key = new URL(route.request().url()).pathname.split("/").at(-2)!;
+    retryKeys.push(key);
+    if (retryKeys.length === 1) {
+      await route.fulfill({
+        status: 409,
+        json: { detail: "scene planning operation is not retryable" },
+      });
+    } else {
+      await route.fulfill({
+        json: { operation: { ...originalFailure, status: "queued", retry_eligible: false } },
+      });
+    }
+  });
+  await page.route("**/scene-planning/operations/*", async (route) => {
+    if (route.request().method() !== "GET") {
+      await route.continue();
+      return;
+    }
+    receiptKeys.push(new URL(route.request().url()).pathname.split("/").at(-1)!);
+    await route.fulfill({ json: { operation: originalFailure } });
+  });
+
+  const planner = page.getByRole("region", { name: "Plan a scene" });
+  await planner.getByLabel("Planning character").selectOption({ index: 1 });
+  await planner.getByLabel("Character revision").selectOption({ index: 1 });
+  await planner.getByLabel("Creative brief").fill("Plan a quiet forest scene.");
+  await planner.getByRole("button", { name: "Start planning" }).click();
+  const retry = planner.getByRole("button", { name: "Retry planning" });
+  await expect(retry).toBeEnabled();
+
+  await retry.click();
+  await expect(retry).toBeEnabled();
+  await expect(planner.getByRole("status")).toContainText("Planning failed.");
+  expect(starts).toHaveLength(1);
+  expect(retryKeys).toEqual([starts[0].key]);
+  expect(receiptKeys).toEqual([starts[0].key]);
+  const restored = await page.evaluate((id) =>
+    JSON.parse(sessionStorage.getItem(`scene-planning:v1:${id}`)!), projectId);
+  expect(restored.submittedResolved).toBe(true);
+  expect(restored.retryPending).toBe(false);
+  expect(restored.operation).toMatchObject(originalFailure);
+
+  await retry.click();
+  await expect(planner.getByRole("status")).toContainText("queued");
+  await expect(retry).toHaveCount(0);
+  await expect(planner.getByRole("button", { name: "Reconcile planning" })).toBeEnabled();
+  expect(starts).toHaveLength(1);
+  expect(retryKeys).toEqual([starts[0].key, starts[0].key]);
+});
+
+test("a retry rejection with a mismatched receipt stays unresolved", async ({
+  page, baseURL,
+}) => {
+  const origin = new URL(baseURL!).origin;
+  await page.route("**/*", (route) => new URL(route.request().url()).origin === origin
+    ? route.continue() : route.abort("blockedbyclient"));
+  await createRecoveryCharacter(page);
+  const starts: PlanningRequest[] = [];
+  const retryKeys: string[] = [];
+  const receiptKeys: string[] = [];
+  let projectId = "";
+  const originalFailure = {
+    job_id: "retryable-planning-job",
+    status: "failed",
+    retry_eligible: true,
+    request_digest: "retryable-planning-digest",
+    marker: "retryable-planning-marker",
+    response: null,
+  };
+  const mismatchedFailure = {
+    ...originalFailure,
+    job_id: "different-planning-job",
+    request_digest: "different-planning-digest",
+    marker: "different-planning-marker",
+  };
+  await page.route("**/scene-planning", async (route) => {
+    const request = route.request();
+    projectId = new URL(request.url()).pathname.split("/")[3];
+    starts.push({
+      key: request.headers()["idempotency-key"],
+      body: request.postDataJSON(),
+    });
+    await route.fulfill({ json: { accepted: true, operation: originalFailure } });
+  });
+  await page.route("**/scene-planning/operations/*/retry", async (route) => {
+    const key = new URL(route.request().url()).pathname.split("/").at(-2)!;
+    retryKeys.push(key);
+    await route.fulfill({
+      status: 409,
+      json: { detail: "scene planning operation is not retryable" },
+    });
+  });
+  await page.route("**/scene-planning/operations/*", async (route) => {
+    if (route.request().method() !== "GET") {
+      await route.continue();
+      return;
+    }
+    receiptKeys.push(new URL(route.request().url()).pathname.split("/").at(-1)!);
+    await route.fulfill({ json: { operation: mismatchedFailure } });
+  });
+
+  const planner = page.getByRole("region", { name: "Plan a scene" });
+  await planner.getByLabel("Planning character").selectOption({ index: 1 });
+  await planner.getByLabel("Character revision").selectOption({ index: 1 });
+  await planner.getByLabel("Creative brief").fill("Plan a quiet forest scene.");
+  await planner.getByRole("button", { name: "Start planning" }).click();
+  const retry = planner.getByRole("button", { name: "Retry planning" });
+  await expect(retry).toBeEnabled();
+
+  await retry.click();
+  const reconcile = planner.getByRole("button", { name: "Reconcile planning" });
+  await expect(reconcile).toBeEnabled();
+  await expect(retry).toHaveCount(0);
+  await expect(planner.getByRole("alert")).toContainText("Retry outcome is unknown.");
+  let saved = await page.evaluate((id) =>
+    JSON.parse(sessionStorage.getItem(`scene-planning:v1:${id}`)!), projectId);
+  expect(saved.submittedResolved).toBe(false);
+  expect(saved.retryPending).toBe(true);
+  expect(saved.operation).toBeNull();
+
+  await reconcile.click();
+  await expect(reconcile).toBeEnabled();
+  await expect(retry).toHaveCount(0);
+  saved = await page.evaluate((id) =>
+    JSON.parse(sessionStorage.getItem(`scene-planning:v1:${id}`)!), projectId);
+  expect(saved.submittedResolved).toBe(false);
+  expect(saved.retryPending).toBe(true);
+  expect(starts).toHaveLength(1);
+  expect(retryKeys).toEqual([starts[0].key]);
+  expect(receiptKeys).toEqual([starts[0].key, starts[0].key]);
+});
+
 test("a stale failure cannot settle a lost retry during fallback, reload or reconciliation", async ({
   page, baseURL,
 }) => {
