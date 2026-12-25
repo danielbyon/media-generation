@@ -1577,7 +1577,10 @@ def create_app(
             _SCENE_PLANNING_PATH.fullmatch(request.url.path)
             or _SCENE_ACCEPTANCE_PATH.fullmatch(request.url.path)
         ):
-            if _SCENE_PLANNING_PATH.fullmatch(request.url.path) and any(
+            if (
+                _SCENE_PLANNING_PATH.fullmatch(request.url.path)
+                or _SCENE_ACCEPTANCE_PATH.fullmatch(request.url.path)
+            ) and any(
                 isinstance(
                     (item.get("ctx") or {}).get("error"),
                     _NonFiniteScenePlanningValueError,

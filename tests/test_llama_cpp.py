@@ -945,6 +945,64 @@ def test_runtime_configuration_binds_context_and_image_bounds(tmp_path: Path) ->
         assert prepared.configuration["generation"] == {"max_tokens": 512}
 
 
+@pytest.mark.parametrize(
+    ("context_tokens", "max_tokens"),
+    [(2048, 512), (4096, 256)],
+)
+def test_scene_planning_rejects_nonqualified_context_and_output_profiles(
+    tmp_path: Path,
+    context_tokens: int,
+    max_tokens: int,
+) -> None:
+    config = _configuration(
+        tmp_path,
+        context_tokens=context_tokens,
+        max_tokens=max_tokens,
+    )
+    request = replace(_request(), contract_id=SCENE_PLANNING_CONTRACT_ID)
+
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        with pytest.raises(
+            ValueError,
+            match="scene planning requires exactly 4096 context tokens and 512 output tokens",
+        ):
+            llama_cpp.prepare_invocation(config, request, workspace=workspace)
+
+
+def test_scene_planning_uses_exact_profile_and_generic_text_keeps_lower_limits(
+    tmp_path: Path,
+) -> None:
+    planning = _configuration(tmp_path / "planning")
+    planning_request = replace(
+        _request(),
+        contract_id=SCENE_PLANNING_CONTRACT_ID,
+    )
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        planning_invocation = llama_cpp.prepare_invocation(
+            planning,
+            planning_request,
+            workspace=workspace,
+        )
+
+    assert planning_invocation.configuration["context_tokens"] == 4096
+    assert planning_invocation.configuration["generation"] == {"max_tokens": 512}
+
+    generic = _configuration(
+        tmp_path / "generic",
+        context_tokens=2048,
+        max_tokens=256,
+    )
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        generic_invocation = llama_cpp.prepare_invocation(
+            generic,
+            _request(),
+            workspace=workspace,
+        )
+
+    assert generic_invocation.configuration["context_tokens"] == 2048
+    assert generic_invocation.configuration["generation"] == {"max_tokens": 256}
+
+
 def test_qualification_rejects_resource_evidence_for_other_context_or_image_limit(
     tmp_path: Path,
 ) -> None:

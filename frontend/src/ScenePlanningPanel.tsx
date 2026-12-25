@@ -71,6 +71,10 @@ type PlanningOperation = {
   [key: string]: unknown;
 };
 type CancellationState = "requested" | "acknowledged" | "too_late";
+type RetryRejection = {
+  operationKey: string;
+  failure: PlanningOperation;
+};
 type PlanningState = {
   mode: "assisted" | "director";
   characterId: string;
@@ -90,6 +94,8 @@ type PlanningState = {
   submitted: SubmittedTurn | null;
   submittedResolved: boolean;
   retryPending: boolean;
+  // Retain a definite retry rejection until a matching receipt can be read.
+  retryRejection: RetryRejection | null;
   pendingAcceptance: PendingAcceptance | null;
   operation: PlanningOperation | null;
   proposalRevisionId: string | null;
@@ -188,6 +194,7 @@ const EMPTY: PlanningState = {
   submitted: null,
   submittedResolved: false,
   retryPending: false,
+  retryRejection: null,
   pendingAcceptance: null,
   operation: null,
   proposalRevisionId: null,
@@ -300,6 +307,9 @@ function readState(projectId: string): PlanningState {
         : [...FIELD_KEYS],
       submitted,
       operation,
+      retryRejection: isRetryRejection(value.retryRejection)
+        ? value.retryRejection
+        : null,
       response: legacyCanceledOperation ||
         (hasCancellationRecord && !isPlanningOperationTerminal(operation))
         ? null
@@ -519,6 +529,7 @@ function isPlanningState(value: unknown): value is PlanningState {
     value.refinementFields.every((field) => FIELD_KEYS.includes(field as keyof SceneFields)) &&
     (value.submitted === null || isSubmittedTurn(value.submitted)) &&
     typeof value.submittedResolved === "boolean" &&
+    (value.retryRejection === null || isRetryRejection(value.retryRejection)) &&
     (value.pendingAcceptance === null || isPendingAcceptance(value.pendingAcceptance)) &&
     (value.operation === null || isPlanningOperation(value.operation)) &&
     (value.proposalRevisionId === null || typeof value.proposalRevisionId === "string") &&
@@ -531,6 +542,15 @@ function isPlanningState(value: unknown): value is PlanningState {
       typeof item.operationKey === "string" &&
       typeof item.content === "string",
     );
+}
+
+function isRetryRejection(value: unknown): value is RetryRejection {
+  return isRecord(value) &&
+    typeof value.operationKey === "string" &&
+    value.operationKey.length > 0 &&
+    isPlanningOperation(value.failure) &&
+    value.failure.status === "failed" &&
+    value.failure.retry_eligible === true;
 }
 
 function proposalForPrompt(proposal: Proposal | undefined): ActiveProposal | null {
@@ -706,11 +726,23 @@ function isMatchingClientScenePlanningMarker(previous: unknown, receipt: unknown
   );
 }
 
-function isMatchingRetryableFailure(
+function isMatchingOperationIdentity(
   previous: PlanningOperation,
   receipt: PlanningOperation,
 ): boolean {
   const identityFields = ["job_id", "request_digest"] as const;
+  return (
+    identityFields.every((field) =>
+      typeof previous[field] === "string" && previous[field] === receipt[field],
+    ) &&
+    isMatchingClientScenePlanningMarker(previous.marker, receipt.marker)
+  );
+}
+
+function isMatchingRetryableFailure(
+  previous: PlanningOperation,
+  receipt: PlanningOperation,
+): boolean {
   return (
     previous.status === "failed" &&
     previous.retry_eligible === true &&
@@ -718,10 +750,7 @@ function isMatchingRetryableFailure(
     receipt.status === "failed" &&
     receipt.retry_eligible === true &&
     receipt.response == null &&
-    identityFields.every((field) =>
-      typeof previous[field] === "string" && previous[field] === receipt[field],
-    ) &&
-    isMatchingClientScenePlanningMarker(previous.marker, receipt.marker)
+    isMatchingOperationIdentity(previous, receipt)
   );
 }
 
@@ -935,6 +964,7 @@ export function ScenePlanningPanel({
     const next: PlanningState = {
       ...current,
       operation,
+      retryRejection: null,
       response: cancellationPending ? null : current.response,
       submittedResolved: response !== null || terminal,
       retryPending: current.retryPending && !terminal && !response,
@@ -1316,6 +1346,7 @@ export function ScenePlanningPanel({
       response: null,
       submitted: snapshot,
       submittedResolved: false,
+      retryRejection: null,
       operation: null,
     };
     if (!saveOperationSnapshot(next)) return;
@@ -1431,6 +1462,7 @@ export function ScenePlanningPanel({
         ...current,
         submittedResolved: false,
         retryPending: true,
+        retryRejection: null,
         operation: null,
         response: null,
       })) return;
@@ -1441,11 +1473,30 @@ export function ScenePlanningPanel({
       applyOperation(exact, operation);
     } catch (cause) {
       if (activeProject.current === projectId && inFlight.current === operationToken) {
-        await readOperation(
-          exact,
-          operationToken,
-          isDefinitivePlanningRetryRejection(cause) ? retryFailureSnapshot : null,
-        );
+        const rejected = isDefinitivePlanningRetryRejection(cause);
+        const latest = stateRef.current;
+        const currentSubmission = latest.submitted;
+        if (
+          currentSubmission?.key === exact.key &&
+          currentSubmission.characterId === exact.characterId &&
+          latest.characterId === exact.characterId &&
+          latest.retryPending
+        ) {
+          if (rejected) {
+            saveOperationSnapshot({
+              ...latest,
+              retryRejection: {
+                operationKey: exact.key,
+                failure: retryFailureSnapshot,
+              },
+            });
+          }
+          await readOperation(
+            exact,
+            operationToken,
+            rejected ? retryFailureSnapshot : null,
+          );
+        }
       }
     } finally {
       finishOperation(operationToken);
@@ -1498,6 +1549,11 @@ export function ScenePlanningPanel({
     operationToken: symbol,
     rejectedRetryFailure: PlanningOperation | null = null,
   ) {
+    const savedRejection = stateRef.current.retryRejection;
+    const knownRejectedRetryFailure = rejectedRetryFailure ??
+      (stateRef.current.retryPending && savedRejection?.operationKey === exact.key
+        ? savedRejection.failure
+        : null);
     const cancellation = needsReadOnlyCancellationReconciliation(stateRef.current.operation);
     const unknown = cancellation
       ? "Cancellation outcome could not be confirmed. Use Reconcile planning before continuing."
@@ -1516,12 +1572,16 @@ export function ScenePlanningPanel({
         setError(unknown);
         return;
       }
-      if (rejectedRetryFailure) {
-        if (!isMatchingRetryableFailure(rejectedRetryFailure, operation)) {
+      if (knownRejectedRetryFailure) {
+        if (!isMatchingOperationIdentity(knownRejectedRetryFailure, operation)) {
           setError(unknown);
           return;
         }
-        applyOperation(exact, operation, true);
+        applyOperation(
+          exact,
+          operation,
+          isMatchingRetryableFailure(knownRejectedRetryFailure, operation),
+        );
         return;
       }
       applyOperation(exact, operation);

@@ -1592,6 +1592,13 @@ test("a definite retry rejection restores the matching retryable failure", async
       return;
     }
     receiptKeys.push(new URL(route.request().url()).pathname.split("/").at(-1)!);
+    if (receiptKeys.length === 1) {
+      await route.fulfill({
+        status: 503,
+        json: { detail: "temporary receipt lookup failure" },
+      });
+      return;
+    }
     if (!originalFailure) throw new Error("Initial planning receipt was not recorded.");
     await route.fulfill({ json: { operation: originalFailure } });
   });
@@ -1603,19 +1610,42 @@ test("a definite retry rejection restores the matching retryable failure", async
   await planner.getByRole("button", { name: "Start planning" }).click();
   const retry = planner.getByRole("button", { name: "Retry planning" });
   await expect(retry).toBeEnabled();
+  const creativeBrief = planner.getByLabel("Creative brief");
+  await creativeBrief.fill("Keep this replacement brief.");
 
   await retry.click();
-  await expect(retry).toBeEnabled();
-  await expect(planner.getByRole("status")).toContainText("Planning failed.");
+  const reconcile = planner.getByRole("button", { name: "Reconcile planning" });
+  await expect(reconcile).toBeEnabled();
+  await expect(retry).toHaveCount(0);
+  await expect(planner.getByRole("alert")).toContainText("Retry outcome is unknown.");
   expect(starts).toHaveLength(1);
   expect(retryKeys).toEqual([starts[0].key]);
   expect(receiptKeys).toEqual([starts[0].key]);
   const expectedFailure = originalFailure!;
+  const pending = await page.evaluate((id) => {
+    return JSON.parse(sessionStorage.getItem("scene-planning:v1:" + id)!);
+  }, projectId);
+  expect(pending.submittedResolved).toBe(false);
+  expect(pending.retryPending).toBe(true);
+  expect(pending.operation).toBeNull();
+  expect(pending.brief).toBe("Keep this replacement brief.");
+  expect(pending.retryRejection).toMatchObject({
+    operationKey: starts[0].key,
+    failure: expectedFailure,
+  });
+
+  await page.reload();
+  await expect(retry).toBeEnabled();
+  await expect(creativeBrief).toHaveValue("Keep this replacement brief.");
+  await expect(planner.getByRole("status")).toContainText("Planning failed.");
+  expect(retryKeys).toEqual([starts[0].key]);
+  expect(receiptKeys).toEqual([starts[0].key, starts[0].key]);
   const restored = await page.evaluate((id) =>
     JSON.parse(sessionStorage.getItem(`scene-planning:v1:${id}`)!), projectId);
   expect(restored.submittedResolved).toBe(true);
   expect(restored.retryPending).toBe(false);
   expect(restored.operation).toMatchObject(expectedFailure);
+  expect(restored.retryRejection).toBeNull();
 
   await retry.click();
   await expect(planner.getByRole("status")).toContainText("queued");
@@ -1623,6 +1653,126 @@ test("a definite retry rejection restores the matching retryable failure", async
   await expect(planner.getByRole("button", { name: "Reconcile planning" })).toBeEnabled();
   expect(starts).toHaveLength(1);
   expect(retryKeys).toEqual([starts[0].key, starts[0].key]);
+});
+
+test("a rejected retry reconciles a matching advanced receipt after reload", async ({
+  page, baseURL,
+}) => {
+  const origin = new URL(baseURL!).origin;
+  await page.route("**/*", (route) => new URL(route.request().url()).origin === origin
+    ? route.continue() : route.abort("blockedbyclient"));
+  await createRecoveryCharacter(page);
+  const starts: PlanningRequest[] = [];
+  const retryKeys: string[] = [];
+  const receiptKeys: string[] = [];
+  let projectId = "";
+  let originalFailure: ReturnType<typeof retryableFailureForRequest> | null = null;
+  const recoveredProposalResponse = {
+    status: "proposals",
+    message: "The matching planning operation completed.",
+    proposals: [{
+      title: "Quiet clearing",
+      summary: "A quiet clearing beneath tall trees.",
+      theme: null,
+      fields: {
+        activity: "standing quietly",
+        location: "a forest clearing",
+        camera: "wide view",
+        lighting: "soft morning light",
+        mood: "calm",
+      },
+    }],
+  };
+
+  await page.route("**/scene-planning", async (route) => {
+    const request = route.request();
+    const pathParts = new URL(request.url()).pathname.split("/");
+    projectId = pathParts[3];
+    const characterId = pathParts[5];
+    const key = request.headers()["idempotency-key"]!;
+    const body = request.postDataJSON() as {
+      character_revision_id: string;
+      mode: "assisted" | "director";
+    };
+    starts.push({ key, body: request.postDataJSON() });
+    originalFailure = retryableFailureForRequest({
+      key,
+      projectId,
+      characterId,
+      characterRevisionId: body.character_revision_id,
+      mode: body.mode,
+      body,
+    });
+    await route.fulfill({ json: { accepted: true, operation: originalFailure } });
+  });
+  await page.route("**/scene-planning/operations/*/retry", async (route) => {
+    retryKeys.push(new URL(route.request().url()).pathname.split("/").at(-2)!);
+    await route.fulfill({
+      status: 409,
+      json: { detail: "scene planning operation is not retryable" },
+    });
+  });
+  await page.route("**/scene-planning/operations/*", async (route) => {
+    if (route.request().method() !== "GET") {
+      await route.continue();
+      return;
+    }
+    receiptKeys.push(new URL(route.request().url()).pathname.split("/").at(-1)!);
+    if (receiptKeys.length === 1) {
+      await route.fulfill({
+        status: 503,
+        json: { detail: "temporary receipt lookup failure" },
+      });
+      return;
+    }
+    if (!originalFailure) throw new Error("Initial planning receipt was not recorded.");
+    await route.fulfill({
+      json: {
+        operation: {
+          ...originalFailure,
+          status: "succeeded",
+          retry_eligible: false,
+          response: recoveredProposalResponse,
+        },
+      },
+    });
+  });
+
+  const planner = page.getByRole("region", { name: "Plan a scene" });
+  await planner.getByLabel("Planning character").selectOption({ index: 1 });
+  await planner.getByLabel("Character revision").selectOption({ index: 1 });
+  await planner.getByLabel("Creative brief").fill("Plan a quiet forest scene.");
+  await planner.getByRole("button", { name: "Start planning" }).click();
+  const retry = planner.getByRole("button", { name: "Retry planning" });
+  await expect(retry).toBeEnabled();
+
+  await retry.click();
+  await expect(planner.getByRole("button", { name: "Reconcile planning" })).toBeEnabled();
+  await expect(retry).toHaveCount(0);
+  await expect(planner.getByRole("alert")).toContainText("Retry outcome is unknown.");
+  expect(starts).toHaveLength(1);
+  expect(retryKeys).toEqual([starts[0].key]);
+  expect(receiptKeys).toEqual([starts[0].key]);
+
+  await page.reload();
+  await expect.poll(() => page.evaluate((id) => {
+    const saved = JSON.parse(sessionStorage.getItem(`scene-planning:v1:${id}`)!);
+    return {
+      submittedResolved: saved.submittedResolved,
+      retryPending: saved.retryPending,
+      status: saved.operation?.status ?? null,
+      retryRejection: saved.retryRejection,
+    };
+  }, projectId)).toEqual({
+    submittedResolved: true,
+    retryPending: false,
+    status: "succeeded",
+    retryRejection: null,
+  });
+  await expect(planner.getByRole("button", { name: "Retry planning" })).toHaveCount(0);
+  expect(starts).toHaveLength(1);
+  expect(retryKeys).toEqual([starts[0].key]);
+  expect(receiptKeys).toEqual([starts[0].key, starts[0].key]);
 });
 
 test("a retry rejection with a marker-only receipt mismatch stays unresolved", async ({
@@ -1638,6 +1788,15 @@ test("a retry rejection with a marker-only receipt mismatch stays unresolved", a
   let projectId = "";
   let originalFailure: ReturnType<typeof retryableFailureForRequest> | null = null;
   let mismatchedFailure: ReturnType<typeof retryableFailureForRequest> | null = null;
+  let returnMatchingReceipt = false;
+  let signalMatchingReceiptStarted = () => {};
+  let releaseMatchingReceipt = () => {};
+  const matchingReceiptStarted = new Promise<void>((resolve) => {
+    signalMatchingReceiptStarted = resolve;
+  });
+  const matchingReceiptGate = new Promise<void>((resolve) => {
+    releaseMatchingReceipt = resolve;
+  });
   await page.route("**/scene-planning", async (route) => {
     const request = route.request();
     const pathParts = new URL(request.url()).pathname.split("/");
@@ -1677,6 +1836,12 @@ test("a retry rejection with a marker-only receipt mismatch stays unresolved", a
     }
     receiptKeys.push(new URL(route.request().url()).pathname.split("/").at(-1)!);
     if (!originalFailure) throw new Error("Initial planning receipt was not recorded.");
+    if (returnMatchingReceipt) {
+      signalMatchingReceiptStarted();
+      await matchingReceiptGate;
+      await route.fulfill({ json: { operation: originalFailure } });
+      return;
+    }
     mismatchedFailure = {
       ...originalFailure,
       marker: { ...originalFailure.marker, intent_sha256: "f".repeat(64) },
@@ -1704,6 +1869,10 @@ test("a retry rejection with a marker-only receipt mismatch stays unresolved", a
   expect(saved.submittedResolved).toBe(false);
   expect(saved.retryPending).toBe(true);
   expect(saved.operation).toBeNull();
+  expect(saved.retryRejection).toMatchObject({
+    operationKey: starts[0].key,
+    failure: expectedFailure,
+  });
   expect(changedFailure.job_id).toBe(expectedFailure.job_id);
   expect(changedFailure.request_digest).toBe(expectedFailure.request_digest);
   expect(changedFailure.marker).not.toEqual(expectedFailure.marker);
@@ -1718,6 +1887,29 @@ test("a retry rejection with a marker-only receipt mismatch stays unresolved", a
   expect(starts).toHaveLength(1);
   expect(retryKeys).toEqual([starts[0].key]);
   expect(receiptKeys).toEqual([starts[0].key, starts[0].key]);
+
+  returnMatchingReceipt = true;
+  await page.evaluate((id) => {
+    const key = "scene-planning:v1:" + id;
+    const saved = JSON.parse(sessionStorage.getItem(key)!);
+    saved.characterId = "stale-character";
+    sessionStorage.setItem(key, JSON.stringify(saved));
+  }, projectId);
+  await page.reload();
+  await matchingReceiptStarted;
+  const reconcileAfterReload = planner.getByRole("button", { name: "Reconcile planning" });
+  await expect(reconcileAfterReload).toBeDisabled();
+  releaseMatchingReceipt();
+  await expect(reconcileAfterReload).toBeEnabled();
+  await expect(planner.getByRole("button", { name: "Retry planning" })).toHaveCount(0);
+  expect(receiptKeys).toHaveLength(3);
+  expect(retryKeys).toEqual([starts[0].key]);
+  const staleCharacterState = await page.evaluate((id) => {
+    return JSON.parse(sessionStorage.getItem("scene-planning:v1:" + id)!);
+  }, projectId);
+  expect(staleCharacterState.characterId).toBe("stale-character");
+  expect(staleCharacterState.submittedResolved).toBe(false);
+  expect(staleCharacterState.retryPending).toBe(true);
 });
 
 test("a stale failure cannot settle a lost retry during fallback, reload or reconciliation", async ({

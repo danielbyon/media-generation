@@ -1306,11 +1306,13 @@ def prepare_invocation(
         raise TypeError("configuration must be a LlamaCppConfiguration")
     if not isinstance(request, LlamaCppRequest):
         raise TypeError("request must be a LlamaCppRequest")
-    if (
-        request.contract_id == SCENE_PLANNING_CONTRACT_ID
-        and configuration.context_tokens > MAX_CONTEXT_TOKENS
+    if request.contract_id == SCENE_PLANNING_CONTRACT_ID and (
+        configuration.context_tokens != MAX_CONTEXT_TOKENS
+        or configuration.max_tokens != _MAX_GENERATION_TOKENS
     ):
-        raise ValueError("scene planning requires a runtime context of at most 4096 tokens")
+        raise ValueError(
+            "scene planning requires exactly 4096 context tokens and 512 output tokens"
+        )
     _verify_component_hashes(configuration, deadline=verification_deadline)
     private_path = _private_directory(Path(workspace))
     image_path: Path | None = None

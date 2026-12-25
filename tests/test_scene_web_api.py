@@ -676,6 +676,41 @@ def test_scene_planning_rejects_non_finite_nested_values_without_echo_or_enqueue
         assert set(operations) == {operation_key}
         assert len(enqueue_calls) == 1
 
+        acceptance_endpoint = f"/api/projects/{project_id}/scene-planning/accept"
+        acceptance_body = {
+            **body,
+            "character_id": character_id,
+            "source_operation_key": operation_key,
+            "proposal_index": 0,
+            "activity": "FINITE_VALUE",
+            "location": "a quiet trail",
+            "camera": "wide view",
+            "lighting": "soft morning light",
+            "mood": "calm",
+        }
+        invalid_acceptance_body = json.dumps(acceptance_body).replace(
+            '"activity": "FINITE_VALUE"',
+            '"activity": 1e400',
+        )
+        assert '"activity": 1e400' in invalid_acceptance_body
+        invalid_acceptance = client.post(
+            acceptance_endpoint,
+            headers={
+                **headers,
+                "Content-Type": "application/json",
+                "Idempotency-Key": "non-finite-acceptance",
+            },
+            content=invalid_acceptance_body,
+        )
+        assert invalid_acceptance.status_code == 422
+        assert invalid_acceptance.json() == {
+            "detail": "scene planning input contains non-finite numbers"
+        }
+        assert "Infinity" not in invalid_acceptance.text
+        assert client.app.state.scene_profiles.list_scenes(project_id) == ()
+        assert set(operations) == {operation_key}
+        assert len(enqueue_calls) == 1
+
 
 def test_scene_planning_rejects_boolean_proposal_indices_at_api_boundary(tmp_path) -> None:
     operations: dict[str, dict] = {}
@@ -1360,11 +1395,14 @@ def test_scene_planning_denied_admission_replays_without_text_binding(
         staging = root / "staging"
         staging.mkdir(mode=0o700, exist_ok=True)
         staging.chmod(0o700)
+        planning_configuration = replace(
+            _configuration(root / "runtime", profile), max_tokens=512
+        )
         service = InferenceService(
             database_path=database_path,
             output_directory=staging,
             configurations_by_kind={
-                InferenceKind.TEXT: _configuration(root / "runtime", profile)
+                InferenceKind.TEXT: planning_configuration
             },
             admission_profile=profile,
             workload_demand={InferenceKind.TEXT: demand},
@@ -1492,11 +1530,14 @@ def test_scene_planning_cancel_route_returns_persisted_state_for_queued_operatio
         staging = root / "staging"
         staging.mkdir(mode=0o700, exist_ok=True)
         staging.chmod(0o700)
+        planning_configuration = replace(
+            _configuration(root / "runtime", profile), max_tokens=512
+        )
         service = InferenceService(
             database_path=database_path,
             output_directory=staging,
             configurations_by_kind={
-                InferenceKind.TEXT: _configuration(root / "runtime", profile)
+                InferenceKind.TEXT: planning_configuration
             },
             admission_profile=profile,
             workload_demand={InferenceKind.TEXT: demand},

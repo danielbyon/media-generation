@@ -450,6 +450,7 @@ def test_scene_planning_stream_requires_counter_bound_calibration(
     counter.chmod(0o700)
     configuration = replace(
         _configuration(tmp_path, profile),
+        max_tokens=512,
         metal_device="MTL0",
         token_counter_executable_path=counter,
     )
@@ -697,6 +698,7 @@ def test_scene_planning_operation_reports_persisted_blocked_admission(
     counter.chmod(0o700)
     configuration = replace(
         _configuration(tmp_path / "runtime", profile),
+        max_tokens=512,
         token_counter_executable_path=counter,
     )
     service = InferenceService(
@@ -749,6 +751,7 @@ def test_scene_planning_lookup_treats_ordinary_text_key_as_miss_and_keeps_confli
     counter.chmod(0o700)
     configuration = replace(
         _configuration(tmp_path / "runtime", profile),
+        max_tokens=512,
         token_counter_executable_path=counter,
     )
     service = InferenceService(
@@ -951,6 +954,7 @@ def test_scene_planning_lookup_fails_closed_for_corrupt_planning_rows(
     counter.chmod(0o700)
     configuration = replace(
         _configuration(tmp_path / "runtime", profile),
+        max_tokens=512,
         token_counter_executable_path=counter,
     )
     service = InferenceService(
@@ -1033,6 +1037,7 @@ def test_queued_planning_context_configuration_failure_releases_admission(
     counter.chmod(0o700)
     configuration = replace(
         _configuration(tmp_path / "runtime", profile),
+        max_tokens=512,
         token_counter_executable_path=counter,
     )
     database_path = tmp_path / "scene.sqlite3"
