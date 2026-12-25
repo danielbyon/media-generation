@@ -77,7 +77,7 @@ def test_web_profile_accepts_only_the_pinned_runtime_and_memory_policy(
 ) -> None:
     gib = 1024**3
     configuration = {
-        "candidate_id": "sha256:0a920a21d0faa744916ee0b49f8e1b2aff969c076c326c12e8efd2a4d6f578d6",
+        "candidate_id": "sha256:8664546f4644fe339d11a1eb212a8d97cd027002749735fa88ef9f7cd6e9e6fd",
         "engine": {
             "version": "master-1171-f93d45b",
             "build": "macos-arm64-relwithdebinfo-metal-embedded",
@@ -116,9 +116,13 @@ def test_web_profile_accepts_only_the_pinned_runtime_and_memory_policy(
         _validate_web_runtime_configuration(adapter, profile, demand)
     profile.origin = "local_host"
 
-    adapter.configuration = {**configuration, "candidate_id": "sha256:wrong"}
-    with pytest.raises(InputValidationError, match="qualified candidate"):
-        _validate_web_runtime_configuration(adapter, profile, demand)
+    for candidate_id in (
+        "sha256:0a920a21d0faa744916ee0b49f8e1b2aff969c076c326c12e8efd2a4d6f578d6",
+        f"sha256:{'0' * 64}",
+    ):
+        adapter.configuration = {**configuration, "candidate_id": candidate_id}
+        with pytest.raises(InputValidationError, match="qualified candidate"):
+            _validate_web_runtime_configuration(adapter, profile, demand)
     adapter.configuration = configuration
     demand.system_ram_bytes = 111 * gib
     with pytest.raises(InputValidationError, match="112 GiB"):

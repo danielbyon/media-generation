@@ -58,7 +58,7 @@ _QWEN_SPATIAL_MERGE_SIZE = 2
 _QWEN_IMAGE_ALIGNMENT = _QWEN_PATCH_SIZE * _QWEN_SPATIAL_MERGE_SIZE
 _QWEN_MIN_IMAGE_TOKENS = 1024
 _QWEN_MAX_IMAGE_TOKENS = 4096
-_MAX_CALIBRATION_STDERR_BYTES = 64 * 1024
+_MAX_METAL_CALIBRATION_STDERR_BYTES = 128 * 1024
 _CALIBRATION_FAILURE_STAGES = frozenset(
     {
         "calibration_execution",
@@ -1241,7 +1241,7 @@ class LlamaCppOutcome:
             raise TypeError("stdout_prefix must be bytes")
         if not isinstance(self.stderr_prefix, bytes):
             raise TypeError("stderr_prefix must be bytes")
-        if len(self.stderr_prefix) > _MAX_CALIBRATION_STDERR_BYTES:
+        if len(self.stderr_prefix) > _MAX_METAL_CALIBRATION_STDERR_BYTES:
             raise ValueError("stderr_prefix exceeds the calibration diagnostic bound")
         if len(self.stdout_prefix) > _MAX_RESPONSE_BYTES:
             raise ValueError("stdout_prefix exceeds the capture limit")
@@ -1385,7 +1385,7 @@ def execute_invocation(
     qualification: RuntimeQualification | None,
     calibration: bool = False,
 ) -> LlamaCppOutcome:
-    """Run once after all evidence matches, then validate the captured JSON."""
+    """Run once with a bounded response and optional Metal diagnostics."""
     if not isinstance(prepared, PreparedInvocation):
         raise TypeError("prepared must be a PreparedInvocation")
     if not isinstance(qualification, RuntimeQualification):
@@ -1410,16 +1410,20 @@ def execute_invocation(
         )
     _validate_prepared_invocation(prepared)
     _remaining_seconds(prepared.verification_deadline)
+    metal_calibration_diagnostics = (
+        calibration and prepared.runtime_config.metal_device is not None
+    )
     captured = supervisor.run_capturing_streams(
         prepared.argv,
         env=prepared.environment,
         cwd=prepared.workspace,
         max_stdout_bytes=_MAX_RESPONSE_BYTES,
         max_stderr_bytes=(
-            _MAX_CALIBRATION_STDERR_BYTES
-            if calibration and prepared.runtime_config.metal_device is not None
+            _MAX_METAL_CALIBRATION_STDERR_BYTES
+            if metal_calibration_diagnostics
             else 0
         ),
+        metal_calibration_diagnostics=metal_calibration_diagnostics,
     )
     response = _validate_captured(prepared, captured)
     return LlamaCppOutcome(

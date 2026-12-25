@@ -1672,6 +1672,159 @@ def test_fake_child_response_is_captured_by_the_process_supervisor(
     assert len(authority.observations) == 1
 
 
+@pytest.mark.parametrize(
+    ("stderr_size", "complete"),
+    [
+        (83_810, True),
+        (128 * 1024, True),
+        (128 * 1024 + 1, False),
+    ],
+)
+def test_metal_calibration_captures_complete_text_diagnostics_within_bound(
+    tmp_path: Path,
+    stderr_size: int,
+    complete: bool,
+) -> None:
+    """Keep complete Metal diagnostics in memory only within the fixed bound."""
+    diagnostics = (
+        b"llama_model_load: using device MTL0 (Apple M5 Max) (0) - 18000 MiB free\n"
+        b"llm_load_tensors: offloaded 27/27 layers to GPU\n"
+        b"llm_load_tensors: MTL0 model buffer size = 2300.00 MiB\n"
+        b"llama_kv_cache_init: MTL0 KV buffer size = 192.00 MiB\n"
+        b"alloc_compute_meta: MTL0 compute buffer size = 256.00 MiB\n"
+    )
+    stderr = b" " * (stderr_size - len(diagnostics)) + diagnostics
+    stderr_path = tmp_path / "metal-diagnostics.bin"
+    stderr_path.write_bytes(stderr)
+    fake_executable = tmp_path / "fake-metal-cli"
+    fake_executable.write_text(
+        "#!" + sys.executable + "\n"
+        "import pathlib, sys\n"
+        "sys.stdout.write('{\"status\":\"ok\",\"answer\":\"yes\","
+        "\"evidence_spans\":[]}')\n"
+        f"sys.stderr.buffer.write(pathlib.Path({str(stderr_path)!r}).read_bytes())\n",
+        encoding="utf-8",
+    )
+    fake_executable.chmod(0o700)
+    config = _configuration(
+        tmp_path,
+        executable=fake_executable,
+        hardware_fingerprint_sha256=_digest("qualified host"),
+        metal_device="MTL0",
+    )
+
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(
+            config, _request(), workspace=workspace
+        )
+        base_qualification = _qualification(config, prepared)
+        qualification = replace(
+            base_qualification,
+            build=replace(base_qualification.build, metal_enabled=True),
+            hardware=replace(base_qualification.hardware, metal_device="MTL0"),
+        )
+        authority = _RecordingAuthority()
+        supervisor = ProcessSupervisor(
+            authority,
+            expected_argv=prepared.argv,
+            expected_environment=prepared.environment,
+            drain_timeout_seconds=0.2,
+        )
+
+        outcome = llama_cpp.execute_invocation(
+            prepared,
+            supervisor,
+            qualification=qualification,
+            calibration=True,
+        )
+
+    if complete:
+        result = llama_cpp.summarize_metal_calibration_diagnostics(
+            outcome.stderr_prefix,
+            stderr_bytes=outcome.observation.stderr_bytes,
+            kind=InferenceKind.TEXT,
+            device="MTL0",
+        )
+        assert result["selected_device"] == "MTL0"
+        assert result["offloaded_layers"] == result["total_layers"] == 27
+    else:
+        with pytest.raises(
+            llama_cpp.RuntimeQualificationError, match="complete Metal diagnostics"
+        ):
+            llama_cpp.summarize_metal_calibration_diagnostics(
+                outcome.stderr_prefix,
+                stderr_bytes=outcome.observation.stderr_bytes,
+                kind=InferenceKind.TEXT,
+                device="MTL0",
+            )
+    assert outcome.response.category is ResponseCategory.VALID_OUTPUT
+    assert outcome.observation.stderr_bytes == stderr_size
+    assert outcome.observation.stderr_sha256 == hashlib.sha256(stderr).hexdigest()
+    assert outcome.stderr_prefix == stderr[: 128 * 1024]
+    assert b"llama_model_load:" not in repr(outcome.observation).encode("utf-8")
+
+
+def test_metal_calibration_diagnostics_reject_complete_malformed_utf8() -> None:
+    stderr = b"llama_model_load: using device MTL0\xff"
+
+    with pytest.raises(
+        llama_cpp.RuntimeQualificationError, match="not valid UTF-8"
+    ):
+        llama_cpp.summarize_metal_calibration_diagnostics(
+            stderr,
+            stderr_bytes=len(stderr),
+            kind=InferenceKind.TEXT,
+            device="MTL0",
+        )
+
+
+@pytest.mark.parametrize("stderr_limit", [64 * 1024, 64 * 1024 + 1])
+def test_standard_supervisor_keeps_exact_stderr_capture_limit(
+    tmp_path: Path,
+    stderr_limit: int,
+) -> None:
+    marker = tmp_path / "spawned"
+    argv = (
+        sys.executable,
+        "-c",
+        f"from pathlib import Path; Path({str(marker)!r}).write_text('started'); "
+        "import sys; sys.stderr.buffer.write(b'x' * 65536)",
+    )
+    authority = _RecordingAuthority()
+    supervisor = ProcessSupervisor(
+        authority,
+        expected_argv=argv,
+        expected_environment={},
+    )
+
+    if stderr_limit == 64 * 1024:
+        captured = supervisor.run_capturing_streams(
+            argv,
+            env={},
+            cwd=tmp_path,
+            max_stdout_bytes=1,
+            max_stderr_bytes=stderr_limit,
+        )
+        assert captured.stderr_prefix == b"x" * stderr_limit
+        assert captured.observation.stderr_bytes == stderr_limit
+        assert captured.observation.stderr_sha256 == hashlib.sha256(
+            b"x" * stderr_limit
+        ).hexdigest()
+        assert marker.read_text(encoding="utf-8") == "started"
+    else:
+        with pytest.raises(ValueError, match="max_stderr_bytes"):
+            supervisor.run_capturing_streams(
+                argv,
+                env={},
+                cwd=tmp_path,
+                max_stdout_bytes=1,
+                max_stderr_bytes=stderr_limit,
+            )
+        assert not marker.exists()
+
+    assert len(authority.launches) == (1 if stderr_limit == 64 * 1024 else 0)
+
+
 def _run_text_response(
     root: Path,
     *,

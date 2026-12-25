@@ -2015,6 +2015,33 @@ def test_scene_planning_acceptance_replay_after_head_advance_and_no_dispatch(
         assert alternate_replay_after_advance.json()["replayed"] is True
         assert alternate_replay_after_advance.json()["scene"]["scene_id"] == alternate_scene_id
         assert alternate_replay_after_advance.json()["revision"]["revision_id"] == alternate_revision_id
+        persisted_alternate_revisions = scene_profiles.list_revisions(
+            project_id, alternate_scene_id
+        )
+        assert len(persisted_alternate_revisions) == 1
+        persisted_alternate_revision = persisted_alternate_revisions[0]
+        assert (
+            persisted_alternate_revision.activity,
+            persisted_alternate_revision.location,
+            persisted_alternate_revision.camera,
+            persisted_alternate_revision.lighting,
+            persisted_alternate_revision.mood,
+        ) == tuple(
+            alternate_body[field]
+            for field in ("activity", "location", "camera", "lighting", "mood")
+        )
+        assert persisted_alternate_revision.character_binding.to_dict() == {
+            "project_id": project_id,
+            "character_id": character_id,
+            "revision_id": revision_id,
+            "revision_digest": revision_digest,
+        }
+        locked_species = next(
+            attribute
+            for attribute in created_character["revision"]["attributes"]
+            if attribute["key"] == "species"
+        )
+        assert locked_species == {"key": "species", "value": "fox", "locked": True}
 
         changed_proposal_identity = client.post(
             endpoint,

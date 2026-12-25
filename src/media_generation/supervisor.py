@@ -46,6 +46,7 @@ from .errors import BackendEvidenceError, BackendPreparationError
 _CAPTURE_BYTES = 2048
 _MAX_STDOUT_CAPTURE_BYTES = 1024 * 1024
 _MAX_STDERR_CAPTURE_BYTES = 64 * 1024
+_MAX_METAL_CALIBRATION_STDERR_CAPTURE_BYTES = 128 * 1024
 _READ_BYTES = 65536
 _PROBE_BYTES = 262144
 _DEFAULT_DRAIN_TIMEOUT_SECONDS = 1.0
@@ -176,7 +177,7 @@ class CapturedStreams:
             raise TypeError("stdout_prefix must be bytes")
         if not isinstance(self.stderr_prefix, bytes):
             raise TypeError("stderr_prefix must be bytes")
-        if len(self.stderr_prefix) > _MAX_STDERR_CAPTURE_BYTES:
+        if len(self.stderr_prefix) > _MAX_METAL_CALIBRATION_STDERR_CAPTURE_BYTES:
             raise ValueError("stderr_prefix exceeds the diagnostic capture limit")
 
 
@@ -551,18 +552,21 @@ class ProcessSupervisor:
         cwd: Path,
         max_stdout_bytes: int,
         max_stderr_bytes: int = 0,
+        metal_calibration_diagnostics: bool = False,
         observation_enricher: Callable[
             [ProcessObservation, bytes, bytes], dict[str, object]
         ] | None = None,
     ) -> CapturedStreams:
         """Run once with bounded in-memory stream prefixes.
 
-        The persisted observation retains the full stream digest and byte count
-        without stream text. Diagnostic callers may request a bounded stderr
-        prefix for private failure analysis. Callers must compare byte counts
-        with retained prefix lengths before parsing either possibly truncated
-        stream.
+        The observation keeps full-stream byte counts and digests without stream
+        text. Ordinary calls retain at most 64 KiB of stderr. Metal calibration
+        may opt into a 128 KiB limit so its parser can validate complete
+        diagnostics. Callers must compare stream byte counts with retained
+        prefix lengths before parsing either possibly truncated stream.
         """
+        if type(metal_calibration_diagnostics) is not bool:
+            raise TypeError("metal_calibration_diagnostics must be a bool")
         if (
             isinstance(max_stdout_bytes, bool)
             or not isinstance(max_stdout_bytes, int)
@@ -571,14 +575,18 @@ class ProcessSupervisor:
             raise ValueError(
                 f"max_stdout_bytes must be between 1 and {_MAX_STDOUT_CAPTURE_BYTES}"
             )
+        stderr_capture_limit = (
+            _MAX_METAL_CALIBRATION_STDERR_CAPTURE_BYTES
+            if metal_calibration_diagnostics
+            else _MAX_STDERR_CAPTURE_BYTES
+        )
         if (
             isinstance(max_stderr_bytes, bool)
             or not isinstance(max_stderr_bytes, int)
-            or not 0 <= max_stderr_bytes <= _MAX_STDERR_CAPTURE_BYTES
+            or not 0 <= max_stderr_bytes <= stderr_capture_limit
         ):
             raise ValueError(
-                "max_stderr_bytes must be between 0 and "
-                f"{_MAX_STDERR_CAPTURE_BYTES}"
+                f"max_stderr_bytes must be between 0 and {stderr_capture_limit}"
             )
         actual_argv, actual_environment, started = self._begin_invocation(
             argv, env, already_used_message="supervisor run may be called only once"
