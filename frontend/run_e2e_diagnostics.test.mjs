@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,20 +24,10 @@ const frontendRoot = dirname(fileURLToPath(import.meta.url));
 const runner = join(frontendRoot, "run_e2e.mjs");
 const realPython = process.env.PYTHON ?? "python3";
 
-test("runner retains complete backend output and its failing Playwright status", () => {
-  const root = mkdtempSync(join(tmpdir(), "media-generation-runner-diagnostics-"));
-  const runnerTemp = join(root, "runner-tmp");
-  const shimPath = join(root, "python-shim.mjs");
-  const outputPath = join(root, "diagnostics.zip");
-  const backendExitMarker = join(root, "backend-exit.marker");
-  const fixtureName = `runner-diagnostics-${process.pid}-${Date.now()}.spec.mjs`;
-  const fixturePath = join(frontendRoot, "e2e", fixtureName);
-  mkdirSync(runnerTemp);
-
-  const shim = `#!/usr/bin/env node
+const shim = `#!/usr/bin/env node
 import { createServer } from "node:http";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { writeSync } from "node:fs";
 
@@ -52,12 +47,16 @@ if (sanitizerIndex >= 0) {
   process.exit(result.status ?? 1);
 }
 if (args.includes("wheel")) {
+  console.log("shim build");
   mkdirSync(option("--wheel-dir"), { recursive: true });
   writeFileSync(join(option("--wheel-dir"), "runner-fixture.whl"), "fixture");
   process.exit(0);
 }
 if (args.includes("install")) {
-  mkdirSync(option("--target"), { recursive: true });
+  console.log("shim install", option("--target"));
+  if (readFileSync(args.at(-1), "utf8") !== "fixture") process.exit(4);
+  if (args.at(-1) === process.env.E2E_WHEEL_INPUT) process.exit(5);
+  mkdirSync(option("--target"));
   process.exit(0);
 }
 if (!args.some((arg) => arg.endsWith("e2e_server.py"))) process.exit(2);
@@ -73,6 +72,7 @@ const stdoutLog = Buffer.from("STDOUT_BEGIN\\n" + "OUT\\n".repeat(65536) + "STDO
 const stderrLog = Buffer.from("STDERR_BEGIN\\n" + "ERR\\n".repeat(65536) + "STDERR_END\\n");
 const baseURL = new URL(process.env.E2E_BASE_URL);
 const dataRoot = process.env.E2E_DATA_ROOT;
+if (!process.env.E2E_DIAGNOSTICS_PATH) console.log("shim data", dataRoot);
 let requestCount = 0;
 mkdirSync(dataRoot, { recursive: true });
 const server = createServer((request, response) => {
@@ -98,6 +98,16 @@ process.on("SIGTERM", () => server.close(() => {
 }));
 process.on("exit", () => writeFileSync(process.env.E2E_TEST_BACKEND_EXIT_MARKER, "backend exited"));
 `;
+
+test("runner retains complete backend output and its failing Playwright status", () => {
+  const root = mkdtempSync(join(tmpdir(), "media-generation-runner-diagnostics-"));
+  const runnerTemp = join(root, "runner-tmp");
+  const shimPath = join(root, "python-shim.mjs");
+  const outputPath = join(root, "diagnostics.zip");
+  const backendExitMarker = join(root, "backend-exit.marker");
+  const fixtureName = `runner-diagnostics-${process.pid}-${Date.now()}.spec.mjs`;
+  const fixturePath = join(frontendRoot, "e2e", fixtureName);
+  mkdirSync(runnerTemp);
   const fixture = `import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -143,6 +153,9 @@ test("backend responds while the runner waits synchronously", async () => {
       TMPDIR: runnerTemp,
     };
     delete environment.GITHUB_OUTPUT;
+    delete environment.E2E_WHEEL_OUTPUT;
+    delete environment.E2E_WHEEL_INPUT;
+    delete environment.E2E_WHEEL_INPUT_SHA256;
     const run = spawnSync(process.execPath, [runner, fixtureName], {
       cwd: frontendRoot,
       encoding: "utf8",
@@ -182,4 +195,80 @@ test("backend responds while the runner waits synchronously", async () => {
     rmSync(fixturePath, { force: true });
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("runner retains one wheel and verifies a private copy for each fresh install", (t) => {
+  const storage = join(dirname(frontendRoot), "build", "e2e-wheels");
+  for (const directory of [dirname(storage), storage]) {
+    if (!existsSync(directory)) mkdirSync(directory);
+    assert.equal(realpathSync(directory), directory);
+  }
+  const root = mkdtempSync(join(storage, "runner-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const shimPath = join(root, "python-shim.mjs");
+  writeFileSync(shimPath, shim, { mode: 0o755 });
+  const wheel = join(root, "runner-fixture.whl");
+  const digest = createHash("sha256").update("fixture").digest("hex");
+  const reuse = { E2E_WHEEL_INPUT: wheel, E2E_WHEEL_INPUT_SHA256: digest };
+
+  function invoke(options, refusal) {
+    const run = spawnSync(process.execPath, [runner, "--list", "reference-import-recovery.spec.ts"], {
+      cwd: frontendRoot,
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH,
+        PYTHON: shimPath,
+        TMPDIR: root,
+        E2E_TEST_BACKEND_EXIT_MARKER: join(root, "backend-exit"),
+        ...options,
+      },
+      timeout: 30_000,
+    });
+    assert.ifError(run.error);
+    assert.equal(run.status, refusal ? 1 : 0, run.stdout + run.stderr);
+    assert.deepEqual(readdirSync(root).filter(name => name.startsWith("media-generation-installed-e2e-")), []);
+    if (refusal) {
+      assert.match(run.stderr, refusal);
+      assert.doesNotMatch(run.stdout, /shim install/);
+      return;
+    }
+    assert.ok(run.stdout.includes("static assets verified; wheel SHA-256 " + digest));
+    if (options.E2E_WHEEL_OUTPUT) assert.ok(run.stdout.includes("Retained wheel SHA-256 " + digest));
+    const install = run.stdout.match(/^shim install (.+)$/m)?.[1];
+    const data = run.stdout.match(/^shim data (.+)$/m)?.[1];
+    assert.ok(install && data, run.stdout);
+    assert.equal(dirname(install), dirname(data));
+    assert.equal(dirname(dirname(install)), root);
+    assert.equal(existsSync(dirname(install)), false);
+    return { install, data, built: run.stdout.includes("shim build") };
+  }
+
+  const first = invoke({ E2E_WHEEL_OUTPUT: wheel });
+  assert.ok(first.built);
+  assert.equal(statSync(wheel).mode & 0o222, 0);
+  const second = invoke(reuse);
+  assert.equal(second.built, false);
+  assert.notEqual(second.install, first.install);
+  assert.notEqual(second.data, first.data);
+  const retainedFiles = readdirSync(root);
+  invoke({ E2E_WHEEL_OUTPUT: wheel }, /EEXIST|already exists/);
+  assert.deepEqual(readdirSync(root), retainedFiles);
+  assert.equal(readFileSync(wheel, "utf8"), "fixture");
+  invoke({ E2E_WHEEL_INPUT: wheel }, /E2E_WHEEL_INPUT_SHA256/);
+  invoke({ ...reuse, E2E_WHEEL_OUTPUT: wheel }, /mutually exclusive/);
+  const outside = mkdtempSync(join(dirname(storage), "outside-wheels-"));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  symlinkSync(outside, join(root, "redirect"));
+  for (const dir of [outside, join(root, "redirect")]) {
+    const path = join(dir, "runner-fixture.whl");
+    invoke({ E2E_WHEEL_OUTPUT: path }, /build\/e2e-wheels/);
+    invoke({ ...reuse, E2E_WHEEL_INPUT: path }, /build\/e2e-wheels/);
+  }
+  assert.deepEqual(readdirSync(outside), []);
+  const link = join(root, "link.whl");
+  symlinkSync(wheel, link);
+  invoke({ ...reuse, E2E_WHEEL_INPUT: link }, /regular/);
+  chmodSync(wheel, 0o600);
+  writeFileSync(wheel, "tampered");
+  invoke(reuse, /digest mismatch/);
 });

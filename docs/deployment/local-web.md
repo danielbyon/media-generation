@@ -35,14 +35,20 @@ owner-controlled files. Pass all five explicitly:
 --workload-demand /absolute/path/to/issue-61-workload-demand.json
 ```
 
-The qualified identities are candidate
+The historical Issue #61 closeout records candidate
 `sha256:0a920a21d0faa744916ee0b49f8e1b2aff969c076c326c12e8efd2a4d6f578d6`,
 runtime `master-1171-f93d45b`, build
 `macos-arm64-relwithdebinfo-metal-embedded`, executable SHA-256
 `694e844f296c00bd867c97d540b7f7fd49009f094d27e232ec9e3e226c267c58`, and
-recipe `qwen-image-edit-2511-recipe`. The original Issue #61 qualification
-archive is unavailable; these identities are anchored to the accessible
-closeout report. Do not recreate its missing archive or checksum manifest.
+recipe `qwen-image-edit-2511-recipe`. The original qualification archive and
+checksum manifest are unavailable, so these remain historical identities
+recorded in the accessible closeout report.
+
+The current static T07 candidate is
+`sha256:8664546f4644fe339d11a1eb212a8d97cd027002749735fa88ef9f7cd6e9e6fd`.
+It retains the runtime, build, executable, and recipe identities listed above.
+Its static T07 readiness does not establish image execution qualification or
+transfer the historical Issue #61 qualification to this candidate.
 
 Build the frontend before starting the app from a source checkout:
 
@@ -142,6 +148,29 @@ in the qualification file must identify `character-analysis/v1` and its
 matching schema digest. The candidate and trusted-evidence files use the
 existing inference checks. Keep these inputs owner-controlled and preserve the
 existing model configuration and memory demand.
+
+Scene planning has its own optional TEXT bindings. Add all five options below
+to enable the authenticated planning endpoint; omit all five to leave planning
+disabled:
+
+```text
+--scene-planning-runtime-config /etc/media-generation/scene-planning-runtime.json
+--scene-planning-runtime-qualification /etc/media-generation/scene-planning-qualification.json
+--scene-planning-candidate /etc/media-generation/scene-planning-candidate.json
+--scene-planning-trusted-evidence /etc/media-generation/scene-planning-trusted-evidence.json
+--scene-planning-workload-demands /etc/media-generation/scene-planning-workload-demands.json
+```
+
+The runtime and workload demand must select TEXT. The SQLite database passed
+to `--db` must contain the completed calibration record for this exact
+`scene-planning/v1` binding. The runtime and evidence files alone do not qualify
+a fresh application database. Before admission, the inference service restores
+the matching record and checks its contract identity. A default TEXT receipt
+or a VISION receipt does not qualify. When character analysis is enabled too,
+the web process uses the TEXT and VISION bindings in one inference service.
+
+Planning starts only after an authenticated creator request. Accepting a
+proposal saves a SceneRevision; it does not start image generation.
 
 ## 2. Put an HTTPS proxy in front for LAN access
 

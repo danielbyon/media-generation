@@ -167,6 +167,28 @@ def _revision(
     )
 
 
+def _advance_character_head(
+    store: SQLiteStore, character: CharacterRevision
+) -> CharacterRevision:
+    revision = CharacterRevision(
+        revision_id="character-revision-2",
+        character_id=character.character_id,
+        revision_number=2,
+        predecessor_revision_id=character.revision_id,
+        creation_project_id=PROJECT_ID,
+        created_at=CREATED_AT,
+        attributes=character.attributes,
+        references=character.references,
+        snapshot_digest="c" * 64,
+        operation_key="character-revise-2",
+        operation_kind="revise",
+        mutation_request_digest="e" * 64,
+    )
+    return store.append_character_revision(
+        PROJECT_ID, character.character_id, character.revision_id, revision
+    )
+
+
 def _store(
     tmp_path,
     *,
@@ -303,6 +325,85 @@ def test_saved_scene_operation_replays_after_the_head_moves(tmp_path) -> None:
     store.append_scene_revision(PROJECT_ID, "scene-1", first.revision_id, second)
 
     assert store.get_scene_operation(PROJECT_ID, "scene-save-1") == first
+
+
+def test_planning_acceptance_replays_after_character_head_advances(tmp_path) -> None:
+    store, character = _store(tmp_path)
+    accepted = _revision(character, scene_id="scene-planned", operation_key="plan-1")
+    scene = Scene("scene-planned", PROJECT_ID, CREATED_AT, accepted.revision_id)
+
+    store.create_scene(
+        PROJECT_ID,
+        scene,
+        accepted,
+        expected_current_character_revision_id=character.revision_id,
+    )
+    _advance_character_head(store, character)
+
+    replay = store.create_scene(
+        PROJECT_ID,
+        scene,
+        accepted,
+        expected_current_character_revision_id=character.revision_id,
+    )
+
+    assert replay == accepted
+    assert store.list_project_scenes(PROJECT_ID) == (scene,)
+    assert store.list_scene_revisions(PROJECT_ID, scene.scene_id) == (accepted,)
+
+
+def test_new_planning_acceptance_rejects_stale_character_head_atomically(tmp_path) -> None:
+    store, character = _store(tmp_path)
+    _advance_character_head(store, character)
+    candidate = _revision(
+        character, scene_id="scene-stale-plan", operation_key="plan-stale"
+    )
+
+    with pytest.raises(SceneConflictError, match="CharacterRevision head"):
+        store.create_scene(
+            PROJECT_ID,
+            Scene("scene-stale-plan", PROJECT_ID, CREATED_AT, candidate.revision_id),
+            candidate,
+            expected_current_character_revision_id=character.revision_id,
+        )
+
+    assert store.list_project_scenes(PROJECT_ID) == ()
+    assert store.get_scene_operation(PROJECT_ID, "plan-stale") is None
+
+
+def test_manual_scene_creation_keeps_explicit_historical_character_revision(tmp_path) -> None:
+    store, character = _store(tmp_path)
+    _advance_character_head(store, character)
+    historical = _revision(
+        character, scene_id="scene-history", operation_key="manual-history"
+    )
+    scene = Scene("scene-history", PROJECT_ID, CREATED_AT, historical.revision_id)
+
+    assert store.create_scene(PROJECT_ID, scene, historical) == historical
+    assert store.get_scene(PROJECT_ID, scene.scene_id) == scene
+
+
+def test_planning_acceptance_uses_project_character_association(tmp_path) -> None:
+    store, character = _store(tmp_path)
+    store.create_project(Project(OTHER_PROJECT_ID, "Project B", CREATED_AT))
+    store.associate_character(OTHER_PROJECT_ID, character.character_id, CREATED_AT)
+    accepted = _revision(
+        character,
+        project_id=OTHER_PROJECT_ID,
+        scene_id="scene-linked-twice",
+        operation_key="plan-linked-twice",
+    )
+    scene = Scene("scene-linked-twice", OTHER_PROJECT_ID, CREATED_AT, accepted.revision_id)
+
+    assert (
+        store.create_scene(
+            OTHER_PROJECT_ID,
+            scene,
+            accepted,
+            expected_current_character_revision_id=character.revision_id,
+        )
+        == accepted
+    )
 
 
 def test_operation_key_cannot_be_reused_for_different_scene_content(tmp_path) -> None:

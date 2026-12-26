@@ -54,6 +54,11 @@ from .character_analysis import (
     analysis_reference_idempotency_key,
     validate_character_analysis_marker,
 )
+from .inference import InferenceKind, matches_stored_default_response_contract
+from .scene_planning import (
+    SCENE_PLANNING_MARKER_KEY,
+    validate_scene_planning_marker,
+)
 from .domain import (
     GenerationArtifact,
     ImportedArtifact,
@@ -117,6 +122,10 @@ _PUBLIC_INFERENCE_SECRET_KEYS = frozenset(
         "value",
     }
 )
+_PUBLIC_INFERENCE_PRIVATE_VALIDATION_KEYS = frozenset(
+    {"schema_failure_code", "schema_path_id"}
+)
+_PUBLIC_INFERENCE_PRIVATE_PLANNING_KEYS = frozenset({"creator_edits"})
 _MAX_INFERENCE_RESPONSE_BYTES = 1024 * 1024
 _REPAIRABLE_INFERENCE_CATEGORIES = frozenset(
     {
@@ -129,8 +138,13 @@ _REPAIRABLE_INFERENCE_CATEGORIES = frozenset(
 )
 
 
-def _public_inference_provenance(value: object) -> object:
-    """Remove private prompt, response, and local path data from provenance."""
+def _public_inference_provenance(
+    value: object,
+    *,
+    within_validation: bool = False,
+    path: tuple[str, ...] = (),
+) -> object:
+    """Remove private fields, local paths, and request edits from public provenance."""
     if isinstance(value, Mapping):
         result: dict[str, object] = {}
         for key, item in value.items():
@@ -140,12 +154,31 @@ def _public_inference_provenance(value: object) -> object:
             if (
                 normalized in _PUBLIC_INFERENCE_SECRET_KEYS
                 or normalized.endswith("_path")
+                or (
+                    within_validation
+                    and normalized in _PUBLIC_INFERENCE_PRIVATE_VALIDATION_KEYS
+                )
+                or (
+                    path == ("request", "scene_planning")
+                    and normalized in _PUBLIC_INFERENCE_PRIVATE_PLANNING_KEYS
+                )
             ):
                 continue
-            result[key] = _public_inference_provenance(item)
+            result[key] = _public_inference_provenance(
+                item,
+                within_validation=(within_validation or normalized == "validation"),
+                path=(*path, normalized),
+            )
         return result
     if isinstance(value, (list, tuple)):
-        return [_public_inference_provenance(item) for item in value]
+        return [
+            _public_inference_provenance(
+                item,
+                within_validation=within_validation,
+                path=path,
+            )
+            for item in value
+        ]
     if value is None or isinstance(value, (int, float, bool, str)):
         return value
     return None
@@ -1480,9 +1513,14 @@ def _inference_calibration_identity(value: object) -> dict[str, str] | None:
     identity: dict[str, str] = {"kind": str(value["kind"])}
     digest_names = ["candidate_sha256", "configuration_sha256"]
     if marker_version == 2:
+        supported_contracts = {
+            ("vision", "character-analysis/v1"),
+            ("text", "scene-planning/v1"),
+        }
+        contract_id = value.get("response_contract_id")
         if (
-            value["kind"] != "vision"
-            or value["response_contract_id"] != "character-analysis/v1"
+            not isinstance(contract_id, str)
+            or (value["kind"], contract_id) not in supported_contracts
         ):
             raise ValueError("inference response contract identity is unsupported")
         identity["response_contract_id"] = str(value["response_contract_id"])
@@ -1497,6 +1535,18 @@ def _inference_calibration_identity(value: object) -> dict[str, str] | None:
             raise ValueError("inference calibration identity must use SHA-256 digests")
         identity[name] = digest
     return identity
+
+
+@dataclass(frozen=True, slots=True)
+class SceneCreateResult:
+    """Report the canonical first revision and transaction replay outcome."""
+
+    revision: SceneRevision
+    replayed: bool
+
+
+class SceneCreationNotAllowedError(RuntimeError):
+    """Raised when a transaction rejects a new Scene after receipt lookup."""
 
 
 class SQLiteStore:
@@ -2576,6 +2626,7 @@ END"""
             raise ValueError("inference request and adapter configuration must be objects")
         has_calibration_marker = "_calibration" in request_value
         analysis_marker = None
+        planning_marker = None
         if ANALYSIS_MARKER_KEY in request_value:
             if has_calibration_marker:
                 raise ValueError("calibration and character analysis markers cannot be combined")
@@ -2591,6 +2642,29 @@ END"""
                 != "character-analysis/v1"
             ):
                 raise ValueError("character analysis request contract is inconsistent")
+        if SCENE_PLANNING_MARKER_KEY in request_value:
+            if has_calibration_marker or analysis_marker is not None:
+                raise ValueError("planning and other inference markers cannot be combined")
+            planning_marker = validate_scene_planning_marker(
+                request_value[SCENE_PLANNING_MARKER_KEY]
+            )
+            response_contract_value = request_value.get("response_contract")
+            if (
+                request_value.get("kind") != "text"
+                or not isinstance(response_contract_value, Mapping)
+                or response_contract_value.get("contract_id") != "scene-planning/v1"
+                or planning_marker["operation_key_sha256"]
+                != hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
+            ):
+                raise ValueError("scene planning request identity is inconsistent")
+        elif (
+            request_value.get("kind") == "text"
+            and isinstance(request_value.get("response_contract"), Mapping)
+            and request_value["response_contract"].get("contract_id")
+            == "scene-planning/v1"
+            and not has_calibration_marker
+        ):
+            raise ValueError("scene planning contract requires its operation marker")
         if has_calibration_marker:
             _inference_calibration_identity(request_value["_calibration"])
         expected_attempts = 1 if has_calibration_marker or analysis_marker is not None else 2
@@ -3307,7 +3381,7 @@ END"""
     def fail_queued_inference_request(
         self, job_id: str, timestamp: str, reason_code: str
     ) -> bool:
-        """Settle a known request-local rejection before any attempt is claimed."""
+        """Settle a request-local failure without claiming its attempt."""
         request_local_reasons = {
             "request_deadline_expired",
             "request_image_changed",
@@ -3315,6 +3389,12 @@ END"""
             "request_image_invalid",
             "request_context_exceeded",
             "character_analysis_configuration_changed",
+            "scene_planning_context_exceeded",
+            "scene_planning_context_configuration_invalid",
+            "scene_planning_repair_context_configuration_invalid",
+            "scene_planning_token_counter_failed",
+            "scene_planning_repair_context_exceeded",
+            "scene_planning_repair_token_counter_failed",
         }
         if reason_code not in request_local_reasons:
             raise ValueError("request-local failure reason is unsupported")
@@ -3335,7 +3415,29 @@ END"""
                 or row["status"] != "queued"
                 or row["workload_kind"] != "inference"
                 or row["decision"] != "queued"
-                or int(row["attempt_count"]) != 0
+            ):
+                return False
+            attempt_count = int(row["attempt_count"])
+            if reason_code == "request_deadline_expired" and attempt_count == 1:
+                # The claim deadline can pass after a successful repair preflight.
+                expired_repair = connection.execute(
+                    """SELECT 1 FROM inference_requests AS requests
+                       JOIN execution_jobs AS jobs ON jobs.job_id = requests.job_id
+                       JOIN execution_attempts AS attempts
+                         ON attempts.attempt_id = jobs.current_attempt_id
+                        AND attempts.job_id = jobs.job_id
+                       JOIN inference_attempt_results AS results
+                         ON results.job_id = jobs.job_id
+                        AND results.attempt_id = jobs.current_attempt_id
+                       WHERE jobs.job_id = ? AND requests.deadline_at <= ?
+                         AND attempts.attempt_number = 1
+                         AND results.repair_eligible = 1""",
+                    (job_id, timestamp),
+                ).fetchone()
+                if expired_repair is None:
+                    return False
+            elif attempt_count != (
+                1 if reason_code.startswith("scene_planning_repair_") else 0
             ):
                 return False
             failure_message = f"request preflight failed: {reason_code}"
@@ -5472,15 +5574,14 @@ END"""
             raise ValueError("invalid-output category is not recognized")
         if outcome == "repair_exhausted" and category not in _REPAIRABLE_INFERENCE_CATEGORIES:
             raise ValueError("repair-exhausted category is not recognized")
+        result_value: dict[str, object] | None = None
         if outcome in {"succeeded", "refused"}:
             if result_json is None:
                 raise ValueError("successful and refused outcomes require a result")
-            result_value = json.loads(result_json)
-            if not isinstance(result_value, dict):
+            decoded_result = json.loads(result_json)
+            if not isinstance(decoded_result, dict):
                 raise ValueError("inference result must be a JSON object")
-            expected_status = "ok" if outcome == "succeeded" else "refused"
-            if result_value.get("status") != expected_status:
-                raise ValueError("inference result status does not match its outcome")
+            result_value = decoded_result
         elif outcome == "calibration_succeeded":
             if result_json is not None:
                 raise ValueError("calibration outcomes cannot publish a result")
@@ -5658,10 +5759,24 @@ END"""
                 if outcome in {"succeeded", "refused", "calibration_succeeded"}
                 else "failed"
             )
-            if outcome == "succeeded":
+            if outcome == "refused":
+                if result_value is None or result_value.get("status") != "refused":
+                    raise ValueError("refused result must have status refused")
+            elif outcome == "succeeded":
                 result_value = json.loads(str(result_json))
-                if result_value.get("status") != "ok":
-                    raise ValueError("successful result must have status ok")
+                contract = request_document.get("response_contract")
+                contract_id = (
+                    contract.get("contract_id")
+                    if isinstance(contract, dict)
+                    else None
+                )
+                allowed_statuses = (
+                    {"clarification", "proposals", "refinement"}
+                    if contract_id == "scene-planning/v1"
+                    else {"ok"}
+                )
+                if result_value.get("status") not in allowed_statuses:
+                    raise ValueError("successful result status does not match its response contract")
             cursor = connection.execute(
                 """INSERT INTO inference_attempt_results
                    (attempt_id,job_id,outcome,completion_reason,response_bytes,
@@ -6829,8 +6944,11 @@ resource.reason AS resource_reason
         ):
             raise ValueError("calibration identity is malformed")
         if set(identity) == contract_identity_keys and (
-            identity.get("kind") != "vision"
-            or identity.get("response_contract_id") != "character-analysis/v1"
+            (identity.get("kind"), identity.get("response_contract_id"))
+            not in {
+                ("vision", "character-analysis/v1"),
+                ("text", "scene-planning/v1"),
+            }
         ):
             raise ValueError("calibration response contract identity is unsupported")
         for name in ("candidate_sha256", "configuration_sha256"):
@@ -7043,6 +7161,185 @@ resource.reason AS resource_reason
             "request": request,
         }
 
+    def get_scene_planning_operation(
+        self, idempotency_key: str
+    ) -> dict[str, object] | None:
+        """Load a planning operation only when its saved pin remains Project-linked."""
+        if (
+            not isinstance(idempotency_key, str)
+            or not idempotency_key
+            or len(idempotency_key.encode("utf-8")) > 255
+        ):
+            raise ValueError("planning operation key is invalid")
+        # Pin the result to the same snapshot as its job and revision association.
+        with self._connection(read_transaction=True) as connection:
+            row = connection.execute(
+                """SELECT requests.job_id, requests.request_digest,
+                          requests.idempotency_key, requests.request_json,
+                          jobs.status, jobs.max_attempts, jobs.retry_eligible,
+                          admission.decision AS admission_decision,
+                          results.validation_json, results.result_json,
+                          (SELECT cancellations.state
+                           FROM execution_cancellations AS cancellations
+                           WHERE cancellations.job_id = jobs.job_id
+                           ORDER BY cancellations.claim_epoch DESC
+                           LIMIT 1) AS cancellation_state
+                   FROM inference_requests AS requests
+                   JOIN execution_jobs AS jobs ON jobs.job_id = requests.job_id
+                   LEFT JOIN inference_attempt_results AS results
+                     ON results.job_id = jobs.job_id
+                    AND results.attempt_id = jobs.current_attempt_id
+                   LEFT JOIN execution_admissions AS admission
+                     ON admission.job_id = jobs.job_id
+                   WHERE requests.idempotency_key = ?
+                     AND jobs.workload_kind = 'inference'""",
+                (idempotency_key,),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                request = json.loads(str(row["request_json"]))
+            except (TypeError, ValueError, json.JSONDecodeError) as error:
+                raise BackendEvidenceError(
+                    "stored scene planning request is malformed"
+                ) from error
+            if not isinstance(request, Mapping):
+                raise BackendEvidenceError(
+                    "stored scene planning request is malformed"
+                )
+            if SCENE_PLANNING_MARKER_KEY not in request:
+                contract = request.get("response_contract")
+                if contract is not None and not isinstance(contract, Mapping):
+                    raise BackendEvidenceError(
+                        "stored inference response contract is malformed"
+                    )
+                contract_id = (
+                    contract.get("contract_id")
+                    if isinstance(contract, Mapping)
+                    else None
+                )
+                if "_calibration" in request:
+                    try:
+                        calibration = _inference_calibration_identity(
+                            request["_calibration"]
+                        )
+                    except (TypeError, ValueError) as error:
+                        raise BackendEvidenceError(
+                            "stored inference calibration identity is malformed"
+                        ) from error
+                    if (
+                        request.get("kind") != calibration["kind"]
+                        or int(row["max_attempts"]) != 1
+                        or ANALYSIS_MARKER_KEY in request
+                    ):
+                        raise BackendEvidenceError(
+                            "stored inference calibration identity is inconsistent"
+                        )
+                    calibration_contract_id = calibration.get(
+                        "response_contract_id"
+                    )
+                    if calibration_contract_id is None:
+                        if (
+                            "response_contract" in request
+                            and not matches_stored_default_response_contract(
+                                InferenceKind(calibration["kind"]), contract
+                            )
+                        ):
+                            raise BackendEvidenceError(
+                                "stored calibration response contract is not identity-bound"
+                            )
+                    elif (
+                        not isinstance(contract, Mapping)
+                        or contract.get("contract_id") != calibration_contract_id
+                        or hashlib.sha256(
+                            backend_canonical_json(contract).encode("utf-8")
+                        ).hexdigest()
+                        != calibration["response_contract_identity_sha256"]
+                    ):
+                        raise BackendEvidenceError(
+                            "stored calibration response contract does not match its identity"
+                        )
+                    return None
+                if contract_id == "scene-planning/v1":
+                    raise BackendEvidenceError(
+                        "stored scene planning identity is missing"
+                    )
+                if request.get("kind") not in {"text", "vision"}:
+                    raise BackendEvidenceError(
+                        "stored inference request kind is malformed"
+                    )
+                return None
+            try:
+                marker = validate_scene_planning_marker(
+                    request.get(SCENE_PLANNING_MARKER_KEY)
+                )
+            except (TypeError, ValueError) as error:
+                raise BackendEvidenceError(
+                    "stored scene planning identity is malformed"
+                ) from error
+            contract = request.get("response_contract")
+            if (
+                str(row["idempotency_key"]) != idempotency_key
+                or marker["operation_key_sha256"]
+                != hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
+                or request.get("kind") != "text"
+                or not isinstance(contract, Mapping)
+                or contract.get("contract_id") != "scene-planning/v1"
+                or int(row["max_attempts"]) != 2
+                or "_calibration" in request
+                or ANALYSIS_MARKER_KEY in request
+            ):
+                raise BackendEvidenceError(
+                    "stored scene planning operation identity is inconsistent"
+                )
+            revision = connection.execute(
+                """SELECT revisions.snapshot_digest
+                   FROM project_characters AS links
+                   JOIN character_revisions AS revisions
+                     ON revisions.character_id = links.character_id
+                   WHERE links.project_id = ? AND links.character_id = ?
+                     AND revisions.revision_id = ?""",
+                (
+                    marker["project_id"],
+                    marker["character_id"],
+                    marker["character_revision_id"],
+                ),
+            ).fetchone()
+            if (
+                revision is None
+                or str(revision["snapshot_digest"])
+                != marker["character_revision_digest"]
+            ):
+                raise BackendEvidenceError(
+                    "stored scene planning CharacterRevision association is invalid"
+                )
+            operation = {
+                "job_id": str(row["job_id"]),
+                "status": (
+                    "blocked"
+                    if row["status"] == "queued"
+                    and row["admission_decision"] in {"blocked", "denied"}
+                    else str(row["status"])
+                ),
+                "max_attempts": int(row["max_attempts"]),
+                "retry_eligible": bool(row["retry_eligible"]),
+                "request_digest": str(row["request_digest"]),
+                "marker": marker,
+            }
+            if row["result_json"] is not None:
+                operation["result"] = {
+                    "validation": json.loads(str(row["validation_json"])),
+                    "value": json.loads(str(row["result_json"])),
+                }
+            cancellation_state = row["cancellation_state"]
+            if cancellation_state is not None:
+                if cancellation_state not in {"requested", "acknowledged", "too_late"}:
+                    raise BackendEvidenceError(
+                        "stored scene planning cancellation state is malformed"
+                    )
+                operation["cancellation_state"] = str(cancellation_state)
+            return operation
+
     def list_character_analysis_requests(
         self, start_key_sha256: str
     ) -> list[dict[str, object]]:
@@ -7189,7 +7486,7 @@ resource.reason AS resource_reason
             row = connection.execute(
                 """SELECT execution.*, requests.request_json,
                           requests.request_digest, requests.deadline_at,
-                          requests.adapter_id,
+                          requests.adapter_id, requests.idempotency_key,
                           requests.adapter_configuration_json,
                           resource.state AS resource_state,
                           resource.job_id AS resource_job_id,
@@ -7207,6 +7504,22 @@ resource.reason AS resource_reason
             if row is None:
                 raise RecordNotFoundError(f"inference job not found: {job_id}")
             request = json.loads(str(row["request_json"]))
+            planning_marker = None
+            if SCENE_PLANNING_MARKER_KEY in request:
+                try:
+                    planning_marker = validate_scene_planning_marker(
+                        request[SCENE_PLANNING_MARKER_KEY]
+                    )
+                except (TypeError, ValueError) as error:
+                    raise BackendEvidenceError(
+                        "stored scene planning identity is malformed"
+                    ) from error
+                if planning_marker["operation_key_sha256"] != hashlib.sha256(
+                    str(row["idempotency_key"]).encode("utf-8")
+                ).hexdigest():
+                    raise BackendEvidenceError(
+                        "stored scene planning operation key is inconsistent"
+                    )
             prompt_value = request.get("prompt", "")
             prompt_digest = hashlib.sha256(
                 prompt_value.encode("utf-8") if isinstance(prompt_value, str) else b""
@@ -7280,6 +7593,11 @@ resource.reason AS resource_reason
                     "request_digest": str(row["request_digest"]),
                     "deadline_at": str(row["deadline_at"]),
                     "response_contract": request.get("response_contract"),
+                    **(
+                        {}
+                        if planning_marker is None
+                        else {"scene_planning": planning_marker}
+                    ),
                 },
                 "adapter_id": str(row["adapter_id"]),
                 "adapter_configuration": json.loads(
@@ -7673,10 +7991,45 @@ resource.reason AS resource_reason
         return revision
 
     def create_scene(
-        self, project_id: str, scene: Scene, revision: SceneRevision
+        self,
+        project_id: str,
+        scene: Scene,
+        revision: SceneRevision,
+        *,
+        expected_current_character_revision_id: str | None = None,
     ) -> SceneRevision:
-        """Create a Project-owned Scene and its first revision atomically."""
+        """Create a Scene and return its first revision as before."""
+        return self.create_scene_with_replay(
+            project_id,
+            scene,
+            revision,
+            expected_current_character_revision_id=(
+                expected_current_character_revision_id
+            ),
+        ).revision
+
+    def create_scene_with_replay(
+        self,
+        project_id: str,
+        scene: Scene,
+        revision: SceneRevision,
+        *,
+        expected_current_character_revision_id: str | None = None,
+        allow_new_scene: bool = True,
+    ) -> SceneCreateResult:
+        """Create a Project-owned Scene and its first revision atomically.
+
+        Existing operation keys replay before ``allow_new_scene`` is checked.
+        """
         self._validate_scene_revision(scene, project_id, revision, first=True)
+        if (
+            expected_current_character_revision_id is not None
+            and expected_current_character_revision_id
+            != revision.character_binding.revision_id
+        ):
+            raise ValueError(
+                "planning acceptance must pin its expected CharacterRevision"
+            )
         with self._connection(transaction=True) as connection:
             project = connection.execute(
                 "SELECT 1 FROM projects WHERE project_id = ?", (project_id,)
@@ -7685,10 +8038,20 @@ resource.reason AS resource_reason
                 raise SceneNotFoundError("Project was not found")
             existing = self._find_scene_operation(connection, revision.operation_key)
             if existing is not None:
-                return self._replay_scene_operation(existing, revision)
+                return SceneCreateResult(
+                    revision=self._replay_scene_operation(existing, revision),
+                    replayed=True,
+                )
             self._validate_scene_character_binding(
-                connection, project_id, revision.character_binding
+                connection,
+                project_id,
+                revision.character_binding,
+                expected_current_revision_id=expected_current_character_revision_id,
             )
+            if not allow_new_scene:
+                raise SceneCreationNotAllowedError(
+                    "scene planning is not configured"
+                )
             connection.execute(
                 "INSERT INTO scenes (scene_id, project_id, created_at, current_revision_id) "
                 "VALUES (?, ?, ?, ?)",
@@ -7698,7 +8061,7 @@ resource.reason AS resource_reason
             self._validate_current_scene_hierarchy(
                 connection, project_id, scene.scene_id
             )
-        return revision
+        return SceneCreateResult(revision=revision, replayed=False)
 
     def append_scene_revision(
         self,
@@ -8002,12 +8365,15 @@ resource.reason AS resource_reason
         connection: sqlite3.Connection,
         project_id: str,
         binding: CharacterRevisionBinding,
+        *,
+        expected_current_revision_id: str | None = None,
     ) -> None:
         row = connection.execute(
-            """SELECT revisions.snapshot_digest
+            """SELECT revisions.snapshot_digest, characters.current_revision_id
                FROM project_characters AS links
                JOIN character_revisions AS revisions
                  ON revisions.character_id = links.character_id
+               JOIN characters ON characters.character_id = links.character_id
                WHERE links.project_id = ? AND links.character_id = ?
                  AND revisions.revision_id = ?""",
             (project_id, binding.character_id, binding.revision_id),
@@ -8018,6 +8384,11 @@ resource.reason AS resource_reason
             )
         if str(row["snapshot_digest"]) != binding.revision_digest:
             raise ValueError("SceneRevision CharacterRevision digest does not match")
+        if (
+            expected_current_revision_id is not None
+            and str(row["current_revision_id"]) != expected_current_revision_id
+        ):
+            raise SceneConflictError("CharacterRevision head has changed")
 
     @staticmethod
     def _find_scene_operation(

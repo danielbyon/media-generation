@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
+import hashlib
+import json
+import sqlite3
 import threading
 import time
 from dataclasses import replace
+from urllib.parse import quote
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
+
 import media_generation.web as web
 from media_generation.adapters import DeterministicCpuAdapter
 from media_generation.domain import (
@@ -15,11 +22,28 @@ from media_generation.domain import (
     SceneRevisionBinding,
 )
 from media_generation.errors import BackendEvidenceError, GenerationError
+from media_generation.inference import InferenceKind
+from media_generation.inference_service import InferenceService
+from media_generation.llama_cpp import LlamaCppComponent, LlamaCppConfiguration
+from media_generation.scene_planning import (
+    ScenePlanningContextOverflow,
+    ScenePlanningPrompt,
+    build_scene_planning_prompt,
+    make_scene_planning_marker,
+    scene_planning_intent_sha256,
+    validate_scene_planning_turns,
+)
 from media_generation.scene_service import SceneService
 from media_generation.service import GenerationService
 from media_generation.scenes import SceneFieldState
 from media_generation.store import SQLiteStore
-from test_web_api import ORIGIN, _client, _login, _png_bytes
+from test_web_api import (
+    ORIGIN,
+    _client,
+    _login,
+    _png_bytes,
+    _wait_for_startup_reconciliation,
+)
 
 
 def _project_and_character(client, csrf: str) -> tuple[dict, dict]:
@@ -27,6 +51,7 @@ def _project_and_character(client, csrf: str) -> tuple[dict, dict]:
     project = client.post(
         "/api/projects", headers=headers, json={"name": "Scene project"}
     ).json()
+    _wait_for_startup_reconciliation(client)
     uploaded = client.post(
         f"/api/projects/{project['project_id']}/reference-imports",
         headers={**headers, "X-Reference-Import-ID": str(uuid4())},
@@ -44,6 +69,136 @@ def _project_and_character(client, csrf: str) -> tuple[dict, dict]:
     )
     assert character_response.status_code == 201
     return project, character_response.json()
+
+
+def _synthetic_runtime_configuration(root, name: str) -> LlamaCppConfiguration:
+    runtime_root = root / f"{name}-runtime"
+    runtime_root.mkdir(mode=0o700, exist_ok=True)
+    executable = runtime_root / "llama-cli"
+    model = runtime_root / "model.gguf"
+    projector = runtime_root / "projector.gguf"
+    executable.write_bytes(b"synthetic runtime executable")
+    executable.chmod(0o700)
+    model.write_bytes(b"synthetic model component")
+    projector.write_bytes(b"synthetic projector component")
+    return LlamaCppConfiguration(
+        executable_path=executable,
+        model_component=LlamaCppComponent(
+            role="checkpoint",
+            path=model,
+            sha256=hashlib.sha256(model.read_bytes()).hexdigest(),
+        ),
+        projector_component=LlamaCppComponent(
+            role="vision_encoder",
+            path=projector,
+            sha256=hashlib.sha256(projector.read_bytes()).hexdigest(),
+        ),
+        max_tokens=32,
+    )
+
+
+def _planning_service_factory(
+    operations: dict,
+    enqueue_calls: list,
+    *,
+    runtime_kind: InferenceKind = InferenceKind.TEXT,
+    prompt_calls: list | None = None,
+):
+    def factory(database_path, root):
+        staging = root / "staging"
+        staging.mkdir(mode=0o700, exist_ok=True)
+        staging.chmod(0o700)
+        inference = InferenceService(
+            database_path=database_path,
+            output_directory=staging,
+            configurations_by_kind={
+                runtime_kind: _synthetic_runtime_configuration(root, runtime_kind.value)
+            },
+        )
+
+        def build_prompt(**values):
+            if prompt_calls is not None:
+                prompt_calls.append(values)
+            turns = tuple(dict(turn) for turn in values["turns"])
+            validate_scene_planning_turns([dict(turn) for turn in turns])
+            return ScenePlanningPrompt(
+                prompt='{"mode":"' + values["mode"] + '"}',
+                turns=turns,
+                trimmed_pairs=0,
+                input_tokens=32,
+            )
+
+        def enqueue(operation_key, request, *, scene_planning_marker):
+            enqueue_calls.append((operation_key, request.prompt))
+            operations[operation_key] = {
+                "job_id": f"planning-job-{len(enqueue_calls)}",
+                "status": "queued",
+                "max_attempts": 2,
+                "retry_eligible": False,
+                "request_digest": "d" * 64,
+                "marker": dict(scene_planning_marker),
+                "response": None,
+            }
+            return {"status": "queued", "job_id": operations[operation_key]["job_id"]}
+
+        inference.build_scene_planning_prompt = build_prompt
+        inference.enqueue = enqueue
+        inference.scene_planning_operation = lambda key: operations.get(key)
+        return inference
+
+    return factory
+
+
+def test_scene_planning_without_text_binding_rejects_new_turn_without_enqueue(
+    tmp_path,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    prompt_calls: list[dict] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(
+            operations,
+            enqueue_calls,
+            runtime_kind=InferenceKind.VISION,
+            prompt_calls=prompt_calls,
+        ),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision = created_character["revision"]
+        inference = client.app.state.inference_service
+        assert InferenceKind.VISION in inference.configurations_by_kind
+        assert not inference.has_scene_planning_text_binding
+        runtime = client.get(f"/api/projects/{project_id}/scene-runtime").json()
+        assert runtime["scene_planning_enabled"] is False
+
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        body = {
+            "character_revision_id": revision["revision_id"],
+            "mode": "director",
+            "original_brief": "A quiet scene beside a mountain lake.",
+            "turns": [],
+            "active_proposal": None,
+            "creator_edits": {},
+        }
+
+        rejected = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": "no-text-binding"},
+            json=body,
+        )
+        assert rejected.status_code == 503
+        assert rejected.json() == {"detail": "scene planning is not configured"}
+        assert inference.scene_planning_operation("no-text-binding") is None
+        assert inference._store.get_scene_planning_operation("no-text-binding") is None
+        assert prompt_calls == []
+        assert enqueue_calls == []
 
 
 def _wait_for_generation_operation(
@@ -231,17 +386,2300 @@ def test_generation_admission_returns_before_the_lifespan_worker_finishes(
             finally:
                 release.set()
 
-        deadline = time.monotonic() + 3
-        operation = None
-        while time.monotonic() < deadline:
-            operation = client.get(
-                f"/api/projects/{project['project_id']}/generation-operations/{operation_key}"
-            ).json()
-            if operation.get("execution_status") == "succeeded":
-                break
-            time.sleep(0.02)
-        assert operation is not None
-        assert operation["execution_status"] == "succeeded"
+            deadline = time.monotonic() + 3
+            operation = None
+            while time.monotonic() < deadline:
+                operation = client.get(
+                    f"/api/projects/{project['project_id']}/generation-operations/{operation_key}"
+                ).json()
+                if operation.get("execution_status") == "succeeded":
+                    break
+                time.sleep(0.02)
+            assert operation is not None
+            assert operation["execution_status"] == "succeeded"
+
+
+@pytest.mark.parametrize("key, neighbor", [(".", "..."), ("..", ".scene")])
+def test_scene_planning_dot_segments_reject_only_new_starts(
+    tmp_path, key, neighbor,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    prompt_calls: list[dict] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(
+            operations, enqueue_calls, prompt_calls=prompt_calls
+        ),
+    ) as client:
+        csrf = _login(client)
+        project, character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = character["character"]["character_id"]
+        revision = character["revision"]
+        endpoint = f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf, "Idempotency-Key": key}
+        body = {
+            "character_revision_id": revision["revision_id"],
+            "mode": "director",
+            "original_brief": "A quiet scene at dawn.",
+        }
+
+        rejected = client.post(endpoint, headers=headers, json=body)
+        assert rejected.status_code == 422
+        assert rejected.json() == {"detail": "scene planning operation key invalid"}
+        assert operations == {}
+
+        # An older client could already have a receipt under this exact key.
+        operations[key] = {
+            "job_id": "prior-planning-job",
+            "status": "queued",
+            "max_attempts": 2,
+            "retry_eligible": False,
+            "request_digest": "d" * 64,
+            "marker": make_scene_planning_marker(
+                project_id=project_id,
+                character_id=character_id,
+                character_revision_id=revision["revision_id"],
+                character_revision_digest=revision["snapshot_digest"],
+                mode=body["mode"],
+                idempotency_key=key,
+                intent_sha256=scene_planning_intent_sha256(
+                    **body,
+                    character_revision_digest=revision["snapshot_digest"],
+                    turns=(),
+                    active_proposal=None,
+                    creator_edits={},
+                ),
+            ),
+            "response": None,
+        }
+        replay = client.post(endpoint, headers=headers, json=body)
+        assert replay.status_code == 200
+        assert replay.json()["replayed"] is True
+        assert replay.json()["operation"]["job_id"] == "prior-planning-job"
+        conflict = client.post(
+            endpoint, headers=headers, json={**body, "original_brief": "A new scene."}
+        )
+        assert conflict.status_code == 409
+        assert conflict.json()["accepted"] is False
+        assert prompt_calls == []
+        assert enqueue_calls == []
+
+        created = client.post(
+            endpoint, headers={**headers, "Idempotency-Key": neighbor}, json=body
+        )
+        assert created.status_code == 202
+        assert [k for k, _ in enqueue_calls] == [neighbor]
+
+
+def test_scene_planning_enqueue_replays_after_character_head_advances(
+    tmp_path,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision_id = created_character["revision"]["revision_id"]
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf, "Idempotency-Key": "turn-1"}
+        body = {
+            "character_revision_id": revision_id,
+            "mode": "director",
+            "original_brief": "A quiet scene at dawn.",
+            "turns": [],
+            "active_proposal": None,
+            "creator_edits": {},
+        }
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+
+        first = client.post(endpoint, headers=headers, json=body)
+        assert first.status_code == 202
+        marker = first.json()["operation"]["marker"]
+        assert marker["character_revision_id"] == revision_id
+
+        advanced = client.post(
+            f"/api/projects/{project_id}/characters/{character_id}/revisions",
+            headers={**headers, "Idempotency-Key": "character-revision-2"},
+            json={
+                "expected_current_revision_id": revision_id,
+                "attributes": [
+                    {"key": "species", "value": "fox", "locked": True}
+                ],
+            },
+        )
+        assert advanced.status_code == 201
+
+        rejected = client.post(
+            endpoint, headers={**headers, "Idempotency-Key": "stale-new-turn"}, json=body
+        )
+        assert rejected.status_code == 409
+        assert rejected.json() == {
+            "accepted": False,
+            "reason": "scene_planning_character_revision_stale",
+            "detail": "character revision changed; refresh before planning",
+        }
+        absent = client.get(f"{endpoint}/operations/stale-new-turn")
+        assert absent.status_code == 404
+        assert absent.json() == {"detail": "scene planning operation not found"}
+        assert "stale-new-turn" not in operations
+
+        replay = client.post(endpoint, headers=headers, json=body)
+        assert replay.status_code == 200
+        assert replay.json()["replayed"] is True
+        assert replay.json()["operation"]["marker"] == marker
+        assert len(enqueue_calls) == 1
+
+
+def test_scene_planning_rejects_malformed_history_before_consuming_operation_key(
+    tmp_path,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision_id = created_character["revision"]["revision_id"]
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        body = {
+            "character_revision_id": revision_id,
+            "mode": "assisted",
+            "original_brief": "Plan a quiet forest scene.",
+            "turns": [],
+            "active_proposal": None,
+            "creator_edits": {},
+        }
+        operation_headers = {**headers, "Idempotency-Key": "valid-after-invalid"}
+
+        odd_history = client.post(
+            endpoint,
+            headers=operation_headers,
+            json={
+                **body,
+                "turns": [{"role": "assistant", "content": "previous result"}],
+            },
+        )
+        assistant = {"role": "assistant", "content": "Which view?"}
+        creator = {"role": "creator", "content": "Please change the camera."}
+        creator_operation_metadata = client.post(
+            endpoint,
+            headers=operation_headers,
+            json={
+                **body,
+                "turns": [assistant, {**creator, "operation_key": "forbidden-creator-key"}],
+            },
+        )
+
+        assert odd_history.status_code == 422
+        assert creator_operation_metadata.status_code == 422
+        assert enqueue_calls == []
+        assert "valid-after-invalid" not in operations
+
+        valid = client.post(
+            endpoint, headers=operation_headers, json={**body, "turns": [assistant, creator]}
+        )
+
+        assert valid.status_code == 202
+        assert len(enqueue_calls) == 1
+        assert "valid-after-invalid" in operations
+
+
+def test_scene_planning_rejects_non_finite_nested_values_without_echo_or_enqueue(
+    tmp_path,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = character["character"]["character_id"]
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        body = {
+            "character_revision_id": character["revision"]["revision_id"],
+            "mode": "assisted",
+            "original_brief": "Plan a quiet forest scene.",
+            "turns": [],
+            "active_proposal": None,
+            "creator_edits": {},
+        }
+        invalid_body = json.dumps({
+            **body,
+            "active_proposal": {"unexpected": {"numeric_value": "FINITE_VALUE"}},
+        }).replace(
+            '"numeric_value": "FINITE_VALUE"',
+            '"numeric_value": 1e400',
+        )
+
+        new_start = client.post(
+            endpoint,
+            headers={
+                **headers,
+                "Content-Type": "application/json",
+                "Idempotency-Key": "non-finite-new-start",
+            },
+            content=invalid_body,
+        )
+        assert new_start.status_code == 422
+        assert new_start.json() == {
+            "detail": "scene planning input contains non-finite numbers"
+        }
+        assert "Infinity" not in new_start.text
+        assert operations == {}
+        assert enqueue_calls == []
+
+        operation_key = "non-finite-replay"
+        accepted = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": operation_key},
+            json=body,
+        )
+        assert accepted.status_code == 202
+        assert operation_key in operations
+        assert len(enqueue_calls) == 1
+
+        invalid_replay = client.post(
+            endpoint,
+            headers={
+                **headers,
+                "Content-Type": "application/json",
+                "Idempotency-Key": operation_key,
+            },
+            content=invalid_body,
+        )
+        assert invalid_replay.status_code == 422
+        assert invalid_replay.json() == {
+            "detail": "scene planning input contains non-finite numbers"
+        }
+        assert "Infinity" not in invalid_replay.text
+        assert set(operations) == {operation_key}
+        assert len(enqueue_calls) == 1
+
+        acceptance_endpoint = f"/api/projects/{project_id}/scene-planning/accept"
+        acceptance_body = {
+            **body,
+            "character_id": character_id,
+            "source_operation_key": operation_key,
+            "proposal_index": 0,
+            "activity": "FINITE_VALUE",
+            "location": "a quiet trail",
+            "camera": "wide view",
+            "lighting": "soft morning light",
+            "mood": "calm",
+        }
+        invalid_acceptance_body = json.dumps(acceptance_body).replace(
+            '"activity": "FINITE_VALUE"',
+            '"activity": 1e400',
+        )
+        assert '"activity": 1e400' in invalid_acceptance_body
+        invalid_acceptance = client.post(
+            acceptance_endpoint,
+            headers={
+                **headers,
+                "Content-Type": "application/json",
+                "Idempotency-Key": "non-finite-acceptance",
+            },
+            content=invalid_acceptance_body,
+        )
+        assert invalid_acceptance.status_code == 422
+        assert invalid_acceptance.json() == {
+            "detail": "scene planning input contains non-finite numbers"
+        }
+        assert "Infinity" not in invalid_acceptance.text
+        assert client.app.state.scene_profiles.list_scenes(project_id) == ()
+        assert set(operations) == {operation_key}
+        assert len(enqueue_calls) == 1
+
+
+def test_scene_planning_rejects_boolean_proposal_indices_at_api_boundary(tmp_path) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision = created_character["revision"]
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        refinement = _start_refinable_proposal(
+            client, endpoint, headers, revision, operations, index=1
+        )
+        refinement_headers = {**headers, "Idempotency-Key": "boolean-refinement-index"}
+        start = client.post(
+            endpoint, headers=refinement_headers, json={**refinement, "proposal_index": True}
+        )
+        acceptance_endpoint = f"/api/projects/{project_id}/scene-planning/accept"
+        acceptance_headers = {**headers, "Idempotency-Key": "boolean-acceptance-index"}
+        acceptance_body = {
+            "character_id": character_id,
+            "character_revision_id": revision["revision_id"],
+            "source_operation_key": refinement["proposal_source_operation_key"],
+            "proposal_index": refinement["proposal_index"],
+            **{
+                key: refinement["active_proposal"][key]
+                for key in ("activity", "location", "camera", "lighting", "mood")
+            },
+        }
+        acceptance = client.post(
+            acceptance_endpoint,
+            headers=acceptance_headers,
+            json={**acceptance_body, "proposal_index": True},
+        )
+
+        assert start.status_code == 422
+        assert acceptance.status_code == 422
+        assert len(enqueue_calls) == 1
+        assert set(operations) == {refinement["proposal_source_operation_key"]}
+        assert client.post(endpoint, headers=refinement_headers, json=refinement).status_code == 202
+        assert client.post(
+            acceptance_endpoint, headers=acceptance_headers, json=acceptance_body
+        ).status_code == 201
+
+
+def _start_refinable_proposal(client, endpoint, headers, revision, operations, *, index=0):
+    source_key = "refinement-source"
+    source = client.post(
+        endpoint,
+        headers={**headers, "Idempotency-Key": source_key},
+        json={
+            "character_revision_id": revision["revision_id"],
+            "mode": "assisted",
+            "original_brief": "Plan a quiet forest scene.",
+            "turns": [],
+            "active_proposal": None,
+            "creator_edits": {},
+        },
+    )
+    assert source.status_code == 202
+    proposal = {
+        "title": "Forest pause",
+        "summary": "A quiet pause among the trees.",
+        "theme": None,
+        "fields": {
+            "activity": "standing",
+            "location": "forest",
+            "camera": "wide view",
+            "lighting": "soft light",
+            "mood": "calm",
+        },
+    }
+    proposal_response = {
+        "status": "proposals",
+        "message": "Choose a direction.",
+        "proposals": [proposal, {**proposal, "title": "Forest lookout"}],
+    }
+    operations[source_key].update(
+        status="succeeded",
+        response=proposal_response,
+    )
+
+    selected = proposal_response["proposals"][index]
+    return {
+        "character_revision_id": revision["revision_id"],
+        "mode": "assisted",
+        "original_brief": "Plan a quiet forest scene.",
+        "turns": [
+            {
+                "role": "assistant",
+                "content": json.dumps(proposal_response),
+                "operation_key": source_key,
+            },
+            {"role": "creator", "content": "Move the camera closer."},
+        ],
+        "active_proposal": {
+            **selected["fields"],
+            "title": selected["title"],
+            "summary": selected["summary"],
+            "theme": selected["theme"],
+        },
+        "proposal_source_operation_key": source_key,
+        "proposal_index": index,
+        "allowed_fields": ["camera"],
+        "creator_edits": {},
+    }
+
+
+def test_scene_planning_replay_binds_refinement_target_and_allowlist(tmp_path) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision = created_character["revision"]
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        refinement = _start_refinable_proposal(client, endpoint, headers, revision, operations)
+        first = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": "refinement-turn"},
+            json=refinement,
+        )
+
+        tampered_fields = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": "tampered-fields"},
+            json={
+                **refinement,
+                "active_proposal": {
+                    **refinement["active_proposal"],
+                    "location": "beach",
+                },
+            },
+        )
+
+        changed_target = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": "refinement-turn"},
+            json={**refinement, "proposal_index": 1},
+        )
+        changed_allowlist = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": "refinement-turn"},
+            json={**refinement, "allowed_fields": ["lighting"]},
+        )
+
+        assert first.status_code == 202
+        assert tampered_fields.status_code == 409
+        assert tampered_fields.json()["detail"] == (
+            "Planning history was rejected before enqueue."
+        )
+        assert changed_target.status_code == 409
+        assert changed_allowlist.status_code == 409
+        assert len(enqueue_calls) == 2
+
+
+@pytest.mark.parametrize(
+    "status, mismatch",
+    [(status, None) for status in (
+        "queued", "blocked", "running", "succeeded", "failed", "canceled", "ambiguous"
+    )] + [("running", "intent_sha256"), ("running", "job_id")],
+)
+def test_scene_planning_duplicate_at_admission_returns_stored_receipt(
+    tmp_path, status, mismatch
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, character = _project_and_character(client, csrf)
+        endpoint = (
+            f"/api/projects/{project['project_id']}/characters/"
+            f"{character['character']['character_id']}/scene-planning"
+        )
+        key = "overlapping-planning-start"
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf, "Idempotency-Key": key}
+        body = {
+            "character_revision_id": character["revision"]["revision_id"],
+            "mode": "director",
+            "original_brief": "A quiet scene at dawn.",
+        }
+        inference = client.app.state.inference_service
+        create = inference.enqueue
+
+        def concurrent_start(operation_key, request, *, scene_planning_marker):
+            # The other start won after this request's initial lookup.
+            create(operation_key, request, scene_planning_marker=scene_planning_marker)
+            operation = operations[operation_key]
+            operation["status"] = status
+            if status == "succeeded":
+                operation["response"] = {"status": "refused", "reason": "Revise the brief."}
+            if mismatch == "intent_sha256":
+                operation["marker"]["intent_sha256"] = "f" * 64
+            job_id = "other-job" if mismatch == "job_id" else operation["job_id"]
+            return {"created": False, "job_id": job_id, "status": status}
+
+        inference.enqueue = concurrent_start
+        replay = client.post(endpoint, headers=headers, json=body)
+        assert len(enqueue_calls) == 1
+        if mismatch:
+            assert replay.status_code == 409
+            assert replay.json()["accepted"] is False
+            assert "operation" not in replay.json()
+            return
+        receipt = client.get(f"{endpoint}/operations/{key}")
+        assert replay.status_code == receipt.status_code == 200
+        assert replay.json() == {
+            "accepted": True,
+            "replayed": True,
+            "operation": receipt.json()["operation"],
+        }
+        assert replay.json()["operation"]["status"] == status
+
+
+def test_scene_planning_enqueue_idempotency_conflict_returns_409(tmp_path) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        inference = client.app.state.inference_service
+
+        def enqueue_conflict(_key, _request, *, scene_planning_marker):
+            return {"status": "preflight_blocked", "reason": "idempotency_conflict"}
+
+        inference.enqueue = enqueue_conflict
+        response = client.post(
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning",
+            headers={
+                "Origin": ORIGIN,
+                "X-CSRF-Token": csrf,
+                "Idempotency-Key": "conflicting-turn-key",
+            },
+            json={
+                "character_revision_id": created_character["revision"]["revision_id"],
+                "mode": "assisted",
+                "original_brief": "Plan a quiet forest scene.",
+                "turns": [],
+                "active_proposal": None,
+                "creator_edits": {},
+            },
+        )
+
+        assert response.status_code == 409
+        assert response.json() == {
+            "accepted": False,
+            "reason": "idempotency_conflict",
+        }
+        assert operations == {}
+        assert enqueue_calls == []
+
+
+def test_scene_planning_refinement_replays_authorized_changes_and_creator_edits(
+    tmp_path,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision = created_character["revision"]
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        brief = "Plan a quiet forest scene."
+        source_key = "proposal-source"
+        source = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": source_key},
+            json={
+                "character_revision_id": revision["revision_id"],
+                "mode": "assisted",
+                "original_brief": brief,
+                "turns": [],
+                "active_proposal": None,
+                "creator_edits": {},
+            },
+        )
+        assert source.status_code == 202
+        proposal_response = {
+            "status": "proposals",
+            "message": "Choose a direction.",
+            "proposals": [
+                {
+                    "title": "Forest pause",
+                    "summary": "A quiet pause among the trees.",
+                    "theme": None,
+                    "fields": {
+                        "activity": "standing",
+                        "location": "forest",
+                        "camera": "wide view",
+                        "lighting": "soft light",
+                        "mood": "calm",
+                    },
+                }
+            ],
+        }
+        operations[source_key].update(
+            status="succeeded",
+            response=proposal_response,
+        )
+        proposal = proposal_response["proposals"][0]
+        fields = proposal["fields"]
+        first_refinement_key = "camera-refinement"
+        first_turn = {
+            "character_revision_id": revision["revision_id"],
+            "mode": "assisted",
+            "original_brief": brief,
+            "turns": [
+                {
+                    "role": "assistant",
+                    "content": json.dumps(proposal_response),
+                    "operation_key": source_key,
+                },
+                {"role": "creator", "content": "Bring the camera closer."},
+            ],
+            "active_proposal": {
+                **fields,
+                "title": proposal["title"],
+                "summary": proposal["summary"],
+                "theme": proposal["theme"],
+            },
+            "proposal_source_operation_key": source_key,
+            "proposal_index": 0,
+            "allowed_fields": ["camera"],
+            "creator_edits": {"location": "woodland clearing"},
+        }
+        first = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": first_refinement_key},
+            json=first_turn,
+        )
+        assert first.status_code == 202
+        first_response = {
+            "status": "refinement",
+            "message": "Camera updated.",
+            "changes": {"camera": "medium close-up"},
+        }
+        operations[first_refinement_key].update(
+            status="succeeded",
+            response=first_response,
+        )
+
+        second_turn = {
+            **first_turn,
+            "turns": [
+                first_turn["turns"][0],
+                first_turn["turns"][1],
+                {
+                    "role": "assistant",
+                    "content": json.dumps(first_response),
+                    "operation_key": first_refinement_key,
+                },
+                {"role": "creator", "content": "Keep the light soft."},
+            ],
+            "active_proposal": {
+                **first_turn["active_proposal"],
+                "location": "woodland clearing",
+                "camera": "medium close-up",
+            },
+            "allowed_fields": ["lighting"],
+            "creator_edits": {
+                "location": "woodland clearing",
+                "mood": "a quiet sense of discovery",
+            },
+        }
+        operations[source_key]["status"] = "queued"
+        pending_history = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": "pending-history-refinement"},
+            json=second_turn,
+        )
+        assert pending_history.status_code == 409
+        assert pending_history.json() == {
+            "reason": "scene_planning_history_unavailable",
+            "detail": "Planning history is not yet available; reconcile before retrying.",
+        }
+        assert "accepted" not in pending_history.json()
+        assert "pending-history-refinement" not in operations
+        assert len(enqueue_calls) == 2
+
+        operations[source_key]["status"] = "succeeded"
+        pending_history_replay = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": "pending-history-refinement"},
+            json=second_turn,
+        )
+        assert pending_history_replay.status_code == 202
+        assert pending_history_replay.json()["accepted"] is True
+        assert len(enqueue_calls) == 3
+
+        invalid_after_reload = {
+            **second_turn,
+            "active_proposal": {
+                **second_turn["active_proposal"],
+                "mood": "a quiet sense of discovery",
+            },
+        }
+        invalid = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": "lighting-refinement"},
+            json=invalid_after_reload,
+        )
+
+        assert invalid.status_code == 409
+        assert invalid.json() == {
+            "accepted": False,
+            "reason": "scene_planning_history_rejected",
+            "detail": "Planning history was rejected before enqueue.",
+        }
+        first_marker = first.json()["operation"]["marker"]
+        assert "creator_edits" not in first_marker
+        assert operations[first_refinement_key]["marker"]["creator_edits"] == {
+            "location": "woodland clearing"
+        }
+        assert "lighting-refinement" not in operations
+        assert len(enqueue_calls) == 3
+
+        second = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": "lighting-refinement"},
+            json=second_turn,
+        )
+
+        assert second.status_code == 202
+        assert operations[first_refinement_key]["marker"]["creator_edits"] == {
+            "location": "woodland clearing"
+        }
+        assert operations["lighting-refinement"]["marker"]["creator_edits"] == {
+            "location": "woodland clearing",
+            "mood": "a quiet sense of discovery",
+        }
+        assert len(enqueue_calls) == 4
+
+        # A committed exact-key replay resolves before history reconstruction.
+        operations.pop(source_key)
+        replay = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": "lighting-refinement"},
+            json=second_turn,
+        )
+        assert replay.status_code == 200
+        assert replay.json()["replayed"] is True
+        assert len(enqueue_calls) == 4
+
+
+def test_failed_planning_turn_can_be_followed_by_backend_valid_creator_turn(
+    tmp_path,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision = created_character["revision"]
+        inference = client.app.state.inference_service
+        inference.build_scene_planning_prompt = lambda **values: build_scene_planning_prompt(
+            **values,
+            count_rendered_tokens=lambda prompts: tuple(32 for _prompt in prompts),
+            context_tokens=4096,
+            output_tokens=512,
+        )
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        original_brief = "Plan a quiet fox scene beside a trail."
+        source_key = "failed-turn-source"
+        source = {
+            "status": "proposals",
+            "message": "Choose a scene direction.",
+            "proposals": [{
+                "title": "Woodland pause",
+                "summary": "The fox pauses beside the path.",
+                "theme": "Quiet focus",
+                "fields": {
+                    "activity": "watching the trail",
+                    "location": "woodland path",
+                    "camera": "wide view",
+                    "lighting": "soft afternoon light",
+                    "mood": "calm",
+                },
+            }],
+        }
+        initial = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": source_key},
+            json={
+                "character_revision_id": revision["revision_id"],
+                "mode": "assisted",
+                "original_brief": original_brief,
+                "turns": [],
+                "active_proposal": None,
+                "creator_edits": {},
+            },
+        )
+        assert initial.status_code == 202
+        operations[source_key].update(status="succeeded", response=source)
+        active_proposal = {
+            **source["proposals"][0]["fields"],
+            "title": source["proposals"][0]["title"],
+            "summary": source["proposals"][0]["summary"],
+            "theme": source["proposals"][0]["theme"],
+        }
+        failed_instruction = "Put the fox beside the old stone marker."
+        failed_body = {
+            "character_revision_id": revision["revision_id"],
+            "mode": "assisted",
+            "original_brief": original_brief,
+            "turns": [
+                {"role": "assistant", "content": json.dumps(source), "operation_key": source_key},
+                {"role": "creator", "content": failed_instruction},
+            ],
+            "active_proposal": active_proposal,
+            "proposal_source_operation_key": source_key,
+            "proposal_index": 0,
+            "allowed_fields": ["camera"],
+            "creator_edits": {"camera": "creator framing"},
+        }
+        failed = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": "failed-turn-operation"},
+            json=failed_body,
+        )
+        assert failed.status_code == 202
+        operations["failed-turn-operation"].update(
+            status="failed",
+            reason="runtime_failed",
+            response=None,
+        )
+
+        follow_up_instruction = "Keep the camera low and the scene quiet."
+        recovered_body = {
+            **failed_body,
+            "turns": [
+                failed_body["turns"][0],
+                {"role": "creator", "content": follow_up_instruction},
+            ],
+        }
+        recovered = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": "valid-follow-up"},
+            json=recovered_body,
+        )
+
+        assert recovered.status_code == 202
+        assert [key for key, _prompt in enqueue_calls] == [
+            source_key,
+            "failed-turn-operation",
+            "valid-follow-up",
+        ]
+        prompt = json.loads(enqueue_calls[-1][1])
+        assert prompt["turns"][-1] == {
+            "role": "creator",
+            "content": follow_up_instruction,
+        }
+        assert all(turn["content"] != failed_instruction for turn in prompt["turns"])
+        assert prompt["active_proposal"]["title"] == "Woodland pause"
+        assert prompt["creator_edits"] == {"camera": "creator framing"}
+
+
+def test_scene_planning_persisted_blocked_enqueue_has_replayable_acceptance(
+    tmp_path, monkeypatch,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision = created_character["revision"]
+        inference = client.app.state.inference_service
+
+        def enqueue_blocked(operation_key, request, *, scene_planning_marker):
+            enqueue_calls.append((operation_key, request.prompt))
+            operations[operation_key] = {
+                "job_id": "blocked-planning-job",
+                "status": "blocked",
+                "reason": "admission_blocked",
+                "max_attempts": 2,
+                "retry_eligible": False,
+                "request_digest": "c" * 64,
+                "marker": dict(scene_planning_marker),
+                "response": None,
+            }
+            return {
+                "status": "blocked",
+                "reason": "admission_blocked",
+                "job_id": "blocked-planning-job",
+                "created": True,
+            }
+
+        monkeypatch.setattr(inference, "enqueue", enqueue_blocked)
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        headers = {
+            "Origin": ORIGIN,
+            "X-CSRF-Token": csrf,
+            "Idempotency-Key": "blocked-planning-turn",
+        }
+        body = {
+            "character_revision_id": revision["revision_id"],
+            "mode": "assisted",
+            "original_brief": "Plan a quiet forest scene.",
+            "turns": [],
+            "active_proposal": None,
+            "creator_edits": {},
+        }
+
+        first = client.post(endpoint, headers=headers, json=body)
+        replay = client.post(endpoint, headers=headers, json=body)
+
+        assert first.status_code == 202
+        assert first.json()["accepted"] is True
+        assert first.json()["operation"]["status"] == "blocked"
+        assert replay.status_code == 200
+        assert replay.json()["accepted"] is True
+        assert replay.json()["replayed"] is True
+        assert replay.json()["operation"]["status"] == "blocked"
+        assert len(enqueue_calls) == 1
+
+
+def test_scene_planning_denied_admission_replays_without_text_binding(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from media_generation.admission import evaluate_admission
+    from media_generation.admission_store import PendingAdmission
+    from media_generation.llama_cpp import InferenceKind
+    from media_generation import inference_service as inference_service_module
+    from test_inference_service import _admission, _configuration
+
+    profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
+    denied = PendingAdmission(
+        profile=profile,
+        demand=demand,
+        decision="denied",
+        reason="capacity_denied",
+        required_bytes=evaluate_admission(profile, demand).required_bytes,
+    )
+    dispatches: list[str] = []
+
+    def factory(database_path, root):
+        staging = root / "staging"
+        staging.mkdir(mode=0o700, exist_ok=True)
+        staging.chmod(0o700)
+        planning_configuration = replace(
+            _configuration(root / "runtime", profile), max_tokens=512
+        )
+        service = InferenceService(
+            database_path=database_path,
+            output_directory=staging,
+            configurations_by_kind={
+                InferenceKind.TEXT: planning_configuration
+            },
+            admission_profile=profile,
+            workload_demand={InferenceKind.TEXT: demand},
+        )
+        monkeypatch.setattr(
+            service,
+            "build_scene_planning_prompt",
+            lambda **values: ScenePlanningPrompt(
+                prompt="synthetic planning input",
+                turns=tuple(dict(turn) for turn in values["turns"]),
+                trimmed_pairs=0,
+                input_tokens=1,
+            ),
+        )
+        monkeypatch.setattr(
+            service,
+            "_admission_for",
+            lambda *_args, **_kwargs: denied,
+        )
+        return service
+
+    monkeypatch.setattr(
+        inference_service_module,
+        "count_scene_planning_token_batch",
+        lambda *_args, **_kwargs: [1],
+    )
+    monkeypatch.setattr(
+        inference_service_module,
+        "execute_invocation",
+        lambda *_args, **_kwargs: dispatches.append("unexpected dispatch"),
+    )
+
+    with _client(tmp_path, inference_service_factory=factory) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision = created_character["revision"]
+        inference = client.app.state.inference_service
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        operation_key = "persisted-denied-planning-turn"
+        headers = {
+            "Origin": ORIGIN,
+            "X-CSRF-Token": csrf,
+            "Idempotency-Key": operation_key,
+        }
+        body = {
+            "character_revision_id": revision["revision_id"],
+            "mode": "assisted",
+            "original_brief": "Plan a quiet forest scene.",
+            "turns": [],
+            "active_proposal": None,
+            "creator_edits": {},
+        }
+
+        first = client.post(endpoint, headers=headers, json=body)
+        assert first.status_code == 202
+        assert first.json()["operation"]["status"] == "blocked"
+
+        inference.configurations_by_kind = {
+            InferenceKind.VISION: _synthetic_runtime_configuration(
+                tmp_path, "vision-only"
+            )
+        }
+        assert InferenceKind.VISION in inference.configurations_by_kind
+        assert not inference.has_scene_planning_text_binding
+
+        fresh_headers = {**headers, "Idempotency-Key": "new-turn-without-text"}
+        fresh = client.post(endpoint, headers=fresh_headers, json=body)
+        replay = client.post(endpoint, headers=headers, json=body)
+        status = client.get(
+            f"{endpoint}/operations/{operation_key}",
+        )
+        intent_conflict = client.post(
+            endpoint,
+            headers=headers,
+            json={**body, "original_brief": "A different synthetic brief."},
+        )
+
+        assert fresh.status_code == 503
+        assert fresh.json() == {"detail": "scene planning is not configured"}
+        assert inference._store.get_scene_planning_operation(
+            "new-turn-without-text"
+        ) is None
+        assert replay.status_code == 200
+        assert replay.json()["replayed"] is True
+        assert replay.json()["operation"]["status"] == "blocked"
+        assert status.status_code == 200
+        assert status.json()["operation"]["status"] == "blocked"
+        assert intent_conflict.status_code == 409
+        assert intent_conflict.json()["accepted"] is False
+        stored = inference._store.get_scene_planning_operation(operation_key)
+        assert stored is not None
+        admission = inference._store.inspect_admission(stored["job_id"])
+        assert admission is not None
+        assert admission.admission.decision == "denied"
+
+    assert dispatches == []
+
+
+@pytest.mark.parametrize("operation_key", ["queued-cancel-operation", "plan/1", "plan/1/retry"])
+def test_scene_planning_cancel_route_returns_persisted_state_for_queued_operation(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, operation_key: str
+) -> None:
+    from media_generation.admission import evaluate_admission
+    from media_generation.admission_store import PendingAdmission
+    from media_generation.llama_cpp import InferenceKind
+    from media_generation import inference_service as inference_service_module
+    from test_inference_service import _admission, _configuration
+
+    profile, demand = _admission(InferenceKind.TEXT, inventory_mode="local")
+    queued = PendingAdmission(
+        profile=profile,
+        demand=demand,
+        decision="queued",
+        reason="synthetic capacity available",
+        required_bytes=evaluate_admission(profile, demand).required_bytes,
+    )
+    cancel_calls: list[str] = []
+    dispatches: list[str] = []
+
+    def factory(database_path, root):
+        staging = root / "staging"
+        staging.mkdir(mode=0o700, exist_ok=True)
+        staging.chmod(0o700)
+        planning_configuration = replace(
+            _configuration(root / "runtime", profile), max_tokens=512
+        )
+        service = InferenceService(
+            database_path=database_path,
+            output_directory=staging,
+            configurations_by_kind={
+                InferenceKind.TEXT: planning_configuration
+            },
+            admission_profile=profile,
+            workload_demand={InferenceKind.TEXT: demand},
+        )
+        monkeypatch.setattr(
+            service,
+            "build_scene_planning_prompt",
+            lambda **values: ScenePlanningPrompt(
+                prompt="synthetic planning input",
+                turns=tuple(dict(turn) for turn in values["turns"]),
+                trimmed_pairs=0,
+                input_tokens=1,
+            ),
+        )
+        monkeypatch.setattr(
+            service, "_admission_for", lambda *_args, **_kwargs: queued
+        )
+        original_cancel = service.cancel
+
+        def record_cancel(job_id: str) -> dict[str, object]:
+            cancel_calls.append(job_id)
+            return original_cancel(job_id)
+
+        service.cancel = record_cancel
+        return service
+
+    monkeypatch.setattr(
+        inference_service_module,
+        "count_scene_planning_token_batch",
+        lambda *_args, **_kwargs: [1],
+    )
+    monkeypatch.setattr(
+        inference_service_module,
+        "execute_invocation",
+        lambda *_args, **_kwargs: dispatches.append("unexpected dispatch"),
+    )
+
+    with _client(tmp_path, inference_service_factory=factory) as client:
+        csrf = _login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision = created_character["revision"]
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        headers["Idempotency-Key"] = operation_key
+        body = {
+            "character_revision_id": revision["revision_id"],
+            "mode": "assisted",
+            "original_brief": "Plan a quiet forest scene.",
+            "turns": [],
+            "active_proposal": None,
+            "creator_edits": {"camera": "Keep the ridge in frame."},
+        }
+
+        accepted = client.post(endpoint, headers=headers, json=body)
+        assert accepted.status_code == 202
+        assert accepted.json()["operation"]["status"] == "queued"
+
+        operation_path = f"{endpoint}/operations/{quote(operation_key, safe='')}"
+        assert client.get(operation_path).json()["operation"] == accepted.json()["operation"]
+        retry = client.post(f"{operation_path}/retry", headers=headers)
+        assert retry.status_code == 409
+        assert retry.json()["detail"] == "scene planning operation is not retryable"
+        canceled = client.post(f"{operation_path}/cancel", headers=headers)
+        assert canceled.status_code == 200
+        canceled_operation = canceled.json()["operation"]
+        assert canceled_operation["job_id"] == accepted.json()["operation"]["job_id"]
+        assert canceled_operation["status"] == "canceled"
+        assert canceled_operation["cancellation_state"] == "acknowledged"
+        assert "creator_edits" not in canceled_operation["marker"]
+        assert client.get(operation_path).json()["operation"] == canceled_operation
+
+        repeated_cancel = client.post(f"{operation_path}/cancel", headers=headers)
+        assert repeated_cancel.status_code == 200
+        assert repeated_cancel.json()["operation"] == canceled_operation
+        assert cancel_calls == [canceled_operation["job_id"]] * 2
+        assert dispatches == []
+
+
+def test_scene_planning_context_overflow_prevents_enqueue(tmp_path, monkeypatch) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        inference = client.app.state.inference_service
+
+        def overflow(**_values):
+            raise ScenePlanningContextOverflow(input_tokens=3585, input_limit=3584)
+
+        monkeypatch.setattr(inference, "build_scene_planning_prompt", overflow)
+        response = client.post(
+            f"/api/projects/{project['project_id']}/characters/"
+            f"{created_character['character']['character_id']}/scene-planning",
+            headers={
+                "Origin": ORIGIN,
+                "X-CSRF-Token": csrf,
+                "Idempotency-Key": "overflow-before-enqueue",
+            },
+            json={
+                "character_revision_id": created_character["revision"]["revision_id"],
+                "mode": "assisted",
+                "original_brief": "Keep the scene quiet.",
+                "turns": [],
+                "active_proposal": None,
+                "creator_edits": {},
+            },
+        )
+
+        assert response.status_code == 422
+        assert response.json()["reason"] == "scene_planning_context_exceeded"
+        assert enqueue_calls == []
+
+
+def test_failed_planning_turn_can_be_followed_by_valid_creator_turn(tmp_path) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision = created_character["revision"]
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        base_body = {
+            "character_revision_id": revision["revision_id"],
+            "mode": "assisted",
+            "original_brief": "Plan a quiet forest scene.",
+            "turns": [],
+            "active_proposal": None,
+            "creator_edits": {},
+        }
+        first = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": "initial-plan"},
+            json=base_body,
+        )
+        assert first.status_code == 202
+        source_marker = first.json()["operation"]["marker"]
+        proposal_response = {
+            "status": "proposals",
+            "message": "Choose a direction.",
+            "proposals": [
+                {
+                    "title": "Forest pause",
+                    "summary": "A quiet pause among the trees.",
+                    "theme": None,
+                    "fields": {
+                        "activity": "standing",
+                        "location": "forest",
+                        "camera": "wide view",
+                        "lighting": "soft light",
+                        "mood": "calm",
+                    },
+                }
+            ],
+        }
+        operations["initial-plan"].update(
+            status="succeeded",
+            response=proposal_response,
+        )
+        target = {
+            "character_revision_id": revision["revision_id"],
+            "mode": "assisted",
+            "original_brief": base_body["original_brief"],
+            "turns": [
+                {
+                    "role": "assistant",
+                    "content": json.dumps(proposal_response),
+                    "operation_key": "initial-plan",
+                },
+                {"role": "creator", "content": "This request failed."},
+            ],
+            "active_proposal": {
+                "title": "Forest pause",
+                "summary": "A quiet pause among the trees.",
+                "theme": None,
+                "activity": "standing",
+                "location": "forest",
+                "camera": "wide view",
+                "lighting": "soft light",
+                "mood": "calm",
+            },
+            "proposal_source_operation_key": "initial-plan",
+            "proposal_index": 0,
+            "allowed_fields": ["camera"],
+            "creator_edits": {},
+        }
+        failed = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": "failed-turn"},
+            json=target,
+        )
+        assert failed.status_code == 202
+        operations["failed-turn"].update(status="failed", response=None)
+        recovered = {
+            **target,
+            "turns": [
+                target["turns"][0],
+                {"role": "creator", "content": "A shorter new instruction."},
+            ],
+        }
+
+        next_turn = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": "turn-after-failure"},
+            json=recovered,
+        )
+
+        assert next_turn.status_code == 202
+        assert len(enqueue_calls) == 3
+        stored_source_marker = operations["initial-plan"]["marker"]
+        assert "creator_edits" not in source_marker
+        assert stored_source_marker["creator_edits"] == {}
+        assert {
+            key: value
+            for key, value in stored_source_marker.items()
+            if key != "creator_edits"
+        } == source_marker
+
+
+def test_refinement_output_cannot_change_fields_outside_submitted_allowlist(
+    tmp_path,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision = created_character["revision"]
+        source_key = "proposal-source"
+        source_proposal = {
+            "title": "Forest pause",
+            "summary": "A quiet pause among the trees.",
+            "theme": None,
+            "fields": {
+                "activity": "standing",
+                "location": "forest",
+                "camera": "wide view",
+                "lighting": "soft light",
+                "mood": "calm",
+            },
+        }
+        source_response = {
+            "status": "proposals",
+            "message": "Choose a direction.",
+            "proposals": [source_proposal],
+        }
+        operations[source_key] = {
+            "job_id": "proposal-job",
+            "status": "succeeded",
+            "max_attempts": 2,
+            "retry_eligible": False,
+            "request_digest": "a" * 64,
+            "marker": make_scene_planning_marker(
+                project_id=project_id,
+                character_id=character_id,
+                character_revision_id=revision["revision_id"],
+                character_revision_digest=revision["snapshot_digest"],
+                mode="assisted",
+                idempotency_key=source_key,
+                intent_sha256="b" * 64,
+            ),
+            "response": source_response,
+        }
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        headers = {
+            "Origin": ORIGIN,
+            "X-CSRF-Token": csrf,
+            "Idempotency-Key": "refinement-turn",
+        }
+        body = {
+            "character_revision_id": revision["revision_id"],
+            "mode": "assisted",
+            "original_brief": "Plan a quiet forest scene.",
+            "turns": [
+                {
+                    "role": "assistant",
+                    "content": json.dumps(source_response),
+                    "operation_key": source_key,
+                },
+                {"role": "creator", "content": "Change the camera."},
+            ],
+            "active_proposal": {
+                "title": "Forest pause",
+                "summary": "A quiet pause among the trees.",
+                "theme": None,
+                "activity": "standing",
+                "location": "forest",
+                "camera": "wide view",
+                "lighting": "soft light",
+                "mood": "calm",
+            },
+            "proposal_source_operation_key": source_key,
+            "proposal_index": 0,
+            "allowed_fields": ["camera"],
+            "creator_edits": {},
+        }
+        mismatched_target = {
+            **body,
+            "active_proposal": {**body["active_proposal"], "title": "Different scene"},
+        }
+        rejected_target = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": "wrong-proposal-target"},
+            json=mismatched_target,
+        )
+        assert rejected_target.status_code == 409
+        assert rejected_target.json()["detail"] == "Planning history was rejected before enqueue."
+        assert enqueue_calls == []
+
+        missing_target = {**body, "proposal_source_operation_key": None}
+        rejected = client.post(endpoint, headers=headers, json=missing_target)
+        assert rejected.status_code == 422
+
+        accepted = client.post(endpoint, headers=headers, json=body)
+        assert accepted.status_code == 202
+        operations["refinement-turn"].update(
+            status="succeeded",
+            response={
+                "status": "refinement",
+                "message": "Changed more than allowed.",
+                "changes": {"camera": "close view", "location": "clearing"},
+            },
+        )
+        receipt = client.get(
+            f"{endpoint}/operations/refinement-turn",
+            headers={"Origin": ORIGIN},
+        )
+
+        assert receipt.status_code == 200
+        assert receipt.json()["operation"]["status"] == "failed"
+        assert receipt.json()["operation"]["response"] is None
+        assert receipt.json()["operation"]["reason"] == "scene_planning_refinement_not_authorized"
+
+
+@pytest.mark.parametrize(
+    "source_key",
+    [".", "..", "plan source", "plan-雪", "p" * 200, "é" * 127 + "a"],
+)
+def test_scene_planning_acceptance_replay_after_head_advance_and_no_dispatch(
+    tmp_path, monkeypatch, source_key,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision_id = created_character["revision"]["revision_id"]
+        revision_digest = created_character["revision"]["snapshot_digest"]
+        operations[source_key] = {
+            "job_id": "planning-job-source",
+            "status": "succeeded",
+            "max_attempts": 2,
+            "retry_eligible": False,
+            "request_digest": "f" * 64,
+            "marker": make_scene_planning_marker(
+                project_id=project_id,
+                character_id=character_id,
+                character_revision_id=revision_id,
+                character_revision_digest=revision_digest,
+                mode="director",
+                idempotency_key=source_key,
+                intent_sha256="e" * 64,
+            ),
+            "response": {
+                "status": "proposals",
+                "proposals": [{"title": "Pause"}, {"title": "Alternate pause"}],
+            },
+        }
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf, "Idempotency-Key": "accept-1"}
+        body = {
+            "character_id": character_id,
+            "character_revision_id": revision_id,
+            "source_operation_key": source_key,
+            "proposal_index": 0,
+            "activity": "x" * 4000,
+            "location": "a quiet ridge",
+            "camera": "wide view",
+            "lighting": "soft gold dawn",
+            "mood": "calm anticipation",
+        }
+        endpoint = f"/api/projects/{project_id}/scene-planning/accept"
+
+        scene_profiles = client.app.state.scene_profiles
+        over_limit = client.post(
+            endpoint,
+            headers=headers,
+            json={**body, "activity": "x" * 4001},
+        )
+        assert over_limit.status_code == 422
+        assert scene_profiles.list_scenes(project_id) == ()
+        assert scene_profiles.get_operation(project_id, "accept-1") is None
+        for invalid_source_key in ("p" * 201, "é" * 128):
+            invalid_source_key_header = f"reject-source-{len(invalid_source_key)}"
+            invalid_source_key_response = client.post(
+                endpoint,
+                headers={**headers, "Idempotency-Key": invalid_source_key_header},
+                json={**body, "source_operation_key": invalid_source_key},
+            )
+            assert invalid_source_key_response.status_code == 422
+            assert scene_profiles.get_operation(project_id, invalid_source_key_header) is None
+            assert scene_profiles.list_scenes(project_id) == ()
+
+        create_scene = scene_profiles.create_scene_with_replay
+        lose_acknowledgment = True
+
+        def commit_then_lose_response(**values):
+            nonlocal lose_acknowledgment
+            result = create_scene(**values)
+            if values["operation_key"] == "accept-1" and lose_acknowledgment:
+                lose_acknowledgment = False
+                raise web.HTTPException(
+                    status_code=503, detail="simulated lost acceptance response"
+                )
+            return result
+
+        monkeypatch.setattr(
+            scene_profiles,
+            "create_scene_with_replay",
+            commit_then_lose_response,
+        )
+        lost_response = client.post(endpoint, headers=headers, json=body)
+        assert lost_response.status_code == 503
+        committed_scenes = scene_profiles.list_scenes(project_id)
+        assert len(committed_scenes) == 1
+        scene_id = committed_scenes[0].scene_id
+        committed_revisions = scene_profiles.list_revisions(project_id, scene_id)
+        assert len(committed_revisions) == 1
+        revision_scene_id = committed_revisions[0].revision_id
+
+        alternate_body = {
+            **body,
+            "proposal_index": 1,
+            "activity": "watching the valley",
+            "location": "a sheltered valley",
+        }
+        alternate_headers = {**headers, "Idempotency-Key": "accept-2"}
+        alternate_acceptance = client.post(
+            endpoint, headers=alternate_headers, json=alternate_body
+        )
+        assert alternate_acceptance.status_code == 201
+        assert alternate_acceptance.json()["replayed"] is False
+        alternate_scene_id = alternate_acceptance.json()["scene"]["scene_id"]
+        alternate_revision_id = alternate_acceptance.json()["revision"]["revision_id"]
+        alternate_replay = client.post(
+            endpoint, headers=alternate_headers, json=alternate_body
+        )
+        assert alternate_replay.status_code == 200
+        assert alternate_replay.json()["replayed"] is True
+        assert alternate_replay.json()["scene"]["scene_id"] == alternate_scene_id
+        assert alternate_replay.json()["revision"]["revision_id"] == alternate_revision_id
+
+        inference = client.app.state.inference_service
+        inference.configurations_by_kind = {
+            InferenceKind.VISION: _synthetic_runtime_configuration(
+                tmp_path, "vision-only-acceptance"
+            )
+        }
+        assert not inference.has_scene_planning_text_binding
+        unavailable_headers = {**headers, "Idempotency-Key": "accept-without-text"}
+        unavailable = client.post(
+            endpoint, headers=unavailable_headers, json=body
+        )
+        assert unavailable.status_code == 503
+        assert unavailable.json() == {"detail": "scene planning is not configured"}
+        assert scene_profiles.get_operation(project_id, "accept-without-text") is None
+        assert len(scene_profiles.list_scenes(project_id)) == 2
+
+        advanced = client.post(
+            f"/api/projects/{project_id}/characters/{character_id}/revisions",
+            headers={**headers, "Idempotency-Key": "character-revision-2"},
+            json={
+                "expected_current_revision_id": revision_id,
+                "attributes": [
+                    {"key": "species", "value": "fox", "locked": True}
+                ],
+            },
+        )
+        assert advanced.status_code == 201
+
+        replay = client.post(endpoint, headers=headers, json=body)
+        assert replay.status_code == 200
+        assert replay.json()["replayed"] is True
+        assert replay.json()["scene"]["scene_id"] == scene_id
+        assert replay.json()["revision"]["revision_id"] == revision_scene_id
+
+        alternate_replay_after_advance = client.post(
+            endpoint, headers=alternate_headers, json=alternate_body
+        )
+        assert alternate_replay_after_advance.status_code == 200
+        assert alternate_replay_after_advance.json()["replayed"] is True
+        assert alternate_replay_after_advance.json()["scene"]["scene_id"] == alternate_scene_id
+        assert alternate_replay_after_advance.json()["revision"]["revision_id"] == alternate_revision_id
+        persisted_alternate_revisions = scene_profiles.list_revisions(
+            project_id, alternate_scene_id
+        )
+        assert len(persisted_alternate_revisions) == 1
+        persisted_alternate_revision = persisted_alternate_revisions[0]
+        assert (
+            persisted_alternate_revision.activity,
+            persisted_alternate_revision.location,
+            persisted_alternate_revision.camera,
+            persisted_alternate_revision.lighting,
+            persisted_alternate_revision.mood,
+        ) == tuple(
+            alternate_body[field]
+            for field in ("activity", "location", "camera", "lighting", "mood")
+        )
+        assert persisted_alternate_revision.character_binding.to_dict() == {
+            "project_id": project_id,
+            "character_id": character_id,
+            "revision_id": revision_id,
+            "revision_digest": revision_digest,
+        }
+        locked_species = next(
+            attribute
+            for attribute in created_character["revision"]["attributes"]
+            if attribute["key"] == "species"
+        )
+        assert locked_species == {"key": "species", "value": "fox", "locked": True}
+
+        changed_proposal_identity = client.post(
+            endpoint,
+            headers=headers,
+            json={**body, "proposal_index": 1},
+        )
+        assert changed_proposal_identity.status_code == 409
+        stale_new = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": "accept-3"},
+            json=body,
+        )
+        assert stale_new.status_code == 409
+        scenes = client.app.state.scene_profiles.list_scenes(project_id)
+        assert len(scenes) == 2
+        assert {scene.scene_id for scene in scenes} == {scene_id, alternate_scene_id}
+        assert client.app.state.service.list_scene_generations(project_id, scene_id) == ()
+        assert client.app.state.service.list_scene_generations(project_id, alternate_scene_id) == ()
+
+
+@pytest.mark.parametrize(
+    ("transition", "expected_status"),
+    [
+        ("running", 200),
+        ("succeeded", 200),
+        ("ambiguous", 200),
+        ("not_found", 404),
+        ("missing_receipt", 404),
+        ("changed_scope", 404),
+        ("changed_job", 409),
+        ("wrong_ack_job", 409),
+        ("unknown_ack", 503),
+    ],
+)
+def test_scene_planning_retry_requires_the_same_persisted_operation(
+    tmp_path, monkeypatch, transition, expected_status,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, character = _project_and_character(client, csrf)
+        endpoint = (
+            f"/api/projects/{project['project_id']}/characters/"
+            f"{character['character']['character_id']}/scene-planning"
+        )
+        key = "retry-turn"
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        start = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": key},
+            json={
+                "character_revision_id": character["revision"]["revision_id"],
+                "mode": "director",
+                "original_brief": "A quiet morning.",
+            },
+        )
+        assert start.status_code == 202
+        operation = operations[key]
+        operation.update(status="failed", retry_eligible=True)
+        job_id = operation["job_id"]
+        retries = []
+
+        def retry(operation_key):
+            retries.append(operation_key)
+            if transition == "not_found":
+                return {"status": "not_found"}
+            if transition == "unknown_ack":
+                return {"status": "unknown", "job_id": job_id}
+            if transition == "wrong_ack_job":
+                return {"status": "queued", "job_id": "other-job"}
+            if transition == "missing_receipt":
+                del operations[key]
+            elif transition == "changed_scope":
+                operations[key] = {
+                    **operation,
+                    "marker": {**operation["marker"], "project_id": "other-project"},
+                }
+            elif transition == "changed_job":
+                operations[key] = {**operation, "job_id": "other-job"}
+            else:
+                # The worker may advance the job before the web route reads it.
+                operations[key] = {**operation, "status": transition, "retry_eligible": False}
+                if transition == "succeeded":
+                    operations[key]["response"] = {
+                        "status": "clarification", "question": "Where is the scene?",
+                    }
+            return {"status": "queued", "job_id": job_id}
+
+        monkeypatch.setattr(
+            client.app.state.inference_service, "retry_scene_planning_operation", retry
+        )
+        path = f"{endpoint}/operations/{key}"
+        result = client.post(f"{path}/retry", headers=headers)
+        assert result.status_code == expected_status
+        if expected_status == 200:
+            assert result.json() == client.get(path).json()
+            assert result.json()["operation"]["status"] == transition
+        else:
+            assert "operation" not in result.json()
+        assert retries == [key]
+        assert len(enqueue_calls) == 1
+
+
+@pytest.mark.parametrize("operation_key", ["project-a-planning-operation", "plan/1/cancel"])
+def test_scene_planning_operation_routes_enforce_project_and_character_association(
+    tmp_path, monkeypatch, operation_key: str,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    retry_calls: list[str] = []
+    cancel_calls: list[str] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        project_a, created_character = _project_and_character(client, csrf)
+        project_b = client.post(
+            "/api/projects", headers=headers, json={"name": "Second scene project"}
+        ).json()
+        character_id = created_character["character"]["character_id"]
+        revision = created_character["revision"]
+        linked = client.post(
+            f"/api/projects/{project_b['project_id']}/characters/{character_id}/association",
+            headers=headers,
+        )
+        assert linked.status_code == 200
+
+        operations[operation_key] = {
+            "job_id": "project-a-planning-job",
+            "status": "failed",
+            "max_attempts": 2,
+            "retry_eligible": True,
+            "request_digest": "d" * 64,
+            "marker": make_scene_planning_marker(
+                project_id=project_a["project_id"],
+                character_id=character_id,
+                character_revision_id=revision["revision_id"],
+                character_revision_digest=revision["snapshot_digest"],
+                mode="assisted",
+                idempotency_key=operation_key,
+                intent_sha256="e" * 64,
+                creator_edits={"camera": "Synthetic creator framing."},
+            ),
+            "response": None,
+        }
+        inference = client.app.state.inference_service
+
+        def retry_lookup(key: str) -> dict:
+            retry_calls.append(key)
+            return operations[key]
+
+        def retry_execution(job_id, timestamp):
+            assert job_id == operations[operation_key]["job_id"]
+            operations[operation_key] = {
+                **operations[operation_key], "status": "queued", "retry_eligible": False,
+            }
+            return True
+
+        def cancel(job_id: str) -> dict:
+            cancel_calls.append(job_id)
+            return {"job_id": job_id, "status": "canceled"}
+
+        monkeypatch.setattr(inference._store, "get_scene_planning_operation", retry_lookup)
+        monkeypatch.setattr(inference._store, "retry_execution", retry_execution)
+        monkeypatch.setattr(inference, "cancel", cancel)
+
+        path_a = (
+            f"/api/projects/{project_a['project_id']}/characters/{character_id}"
+            f"/scene-planning/operations/{quote(operation_key, safe='')}"
+        )
+        path_b = (
+            f"/api/projects/{project_b['project_id']}/characters/{character_id}"
+            f"/scene-planning/operations/{quote(operation_key, safe='')}"
+        )
+        status_operation = client.get(path_a).json()["operation"]
+        assert "creator_edits" not in status_operation["marker"]
+        retry = client.post(f"{path_a}/retry", headers=headers)
+        assert retry.status_code == 200
+        retry_operation = retry.json()["operation"]
+        assert retry_operation == client.get(path_a).json()["operation"]
+        assert retry_operation == {**status_operation, "status": "queued", "retry_eligible": False}
+        assert "creator_edits" not in retry_operation["marker"]
+        cancel_operation = client.post(f"{path_a}/cancel", headers=headers).json()["operation"]
+        assert "creator_edits" not in cancel_operation.get("marker", {})
+        assert operations[operation_key]["marker"]["creator_edits"] == {
+            "camera": "Synthetic creator framing."
+        }
+        assert retry_calls == [operation_key]
+        assert cancel_calls == [operations[operation_key]["job_id"]]
+        assert client.get(path_b).status_code == 404
+        assert client.post(f"{path_b}/retry", headers=headers).status_code == 404
+        assert client.post(f"{path_b}/cancel", headers=headers).status_code == 404
+        assert retry_calls == [operation_key]
+        assert cancel_calls == [operations[operation_key]["job_id"]]
+
+
+def test_scene_planning_operation_key_body_fields_enforce_utf8_byte_limit() -> None:
+    valid_ascii_key = "k" * 200
+    invalid_ascii_key = "k" * 201
+    valid_multibyte_key = "é" * 127 + "a"
+    invalid_multibyte_key = "é" * 128
+    valid_untrimmed_key = " \tkey "
+    assert len(valid_multibyte_key.encode("utf-8")) == 255
+    assert len(invalid_multibyte_key.encode("utf-8")) == 256
+
+    model_inputs = (
+        (
+            web._ScenePlanningTurnBody,
+            {"role": "assistant", "content": "Synthetic proposal."},
+            "operation_key",
+        ),
+        (
+            web._ScenePlanningStartBody,
+            {
+                "character_revision_id": "revision-1",
+                "mode": "assisted",
+                "original_brief": "Synthetic brief.",
+            },
+            "proposal_source_operation_key",
+        ),
+        (
+            web._ScenePlanningAcceptBody,
+            {
+                "character_id": "character-1",
+                "character_revision_id": "revision-1",
+                "proposal_index": 0,
+                "activity": None,
+                "location": None,
+                "camera": None,
+                "lighting": None,
+                "mood": None,
+            },
+            "source_operation_key",
+        ),
+    )
+
+    for model, base, field_name in model_inputs:
+        for key in (valid_ascii_key, valid_multibyte_key, valid_untrimmed_key):
+            body = model.model_validate({**base, field_name: key})
+            assert getattr(body, field_name) == key
+        for key in (invalid_ascii_key, invalid_multibyte_key):
+            with pytest.raises(ValidationError):
+                model.model_validate({**base, field_name: key})
+
+
+def test_scene_planning_operation_routes_enforce_utf8_byte_limit(
+    tmp_path, monkeypatch,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    retry_calls: list[str] = []
+    cancel_calls: list[str] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision_id = created_character["revision"]["revision_id"]
+        base_headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        body = {
+            "character_revision_id": revision_id,
+            "mode": "assisted",
+            "original_brief": "A synthetic scene at dusk.",
+            "turns": [],
+            "active_proposal": None,
+            "creator_edits": {},
+        }
+        boundary_key = "k" * 200
+        invalid_header_key = "h" * 201
+        invalid_path_key = "k" * 256
+        invalid_multibyte_key = "é" * 128
+
+        created = client.post(
+            endpoint,
+            headers={**base_headers, "Idempotency-Key": boundary_key},
+            json=body,
+        )
+        assert created.status_code == 202
+        assert len(enqueue_calls) == 1
+
+        status_path = f"{endpoint}/operations/{boundary_key}"
+        assert client.get(status_path).status_code == 200
+        untrimmed_key = " planning-key "
+        operations[untrimmed_key] = {
+            "job_id": "planning-job-untrimmed-key",
+            "status": "queued",
+            "max_attempts": 2,
+            "retry_eligible": False,
+            "request_digest": "d" * 64,
+            "marker": make_scene_planning_marker(
+                project_id=project_id,
+                character_id=character_id,
+                character_revision_id=revision_id,
+                character_revision_digest=created_character["revision"][
+                    "snapshot_digest"
+                ],
+                mode="assisted",
+                idempotency_key=untrimmed_key,
+                intent_sha256="e" * 64,
+                creator_edits={},
+            ),
+            "response": None,
+        }
+        assert (
+            client.get(f"{endpoint}/operations/%20planning-key%20").status_code
+            == 200
+        )
+        response = client.post(
+            endpoint,
+            headers={**base_headers, "Idempotency-Key": invalid_header_key},
+            json=body,
+        )
+        assert response.status_code == 422
+        assert client.get(f"{endpoint}/operations/{'u' * 255}").status_code == 404
+        invalid_body_references = (
+            {
+                "turns": [
+                    {
+                        "role": "assistant",
+                        "content": "Synthetic prior proposal.",
+                        "operation_key": invalid_multibyte_key,
+                    }
+                ]
+            },
+            {"proposal_source_operation_key": invalid_multibyte_key},
+        )
+        for index, invalid_reference in enumerate(invalid_body_references):
+            operation_key = f"invalid-body-reference-{index}"
+            response = client.post(
+                endpoint,
+                headers={
+                    **base_headers,
+                    "Idempotency-Key": operation_key,
+                },
+                json={**body, **invalid_reference},
+            )
+            assert response.status_code == 422
+            assert operation_key not in operations
+
+        inference = client.app.state.inference_service
+
+        def retry(key: str) -> dict:
+            retry_calls.append(key)
+            return operations[key]
+
+        def cancel(job_id: str) -> dict:
+            cancel_calls.append(job_id)
+            return {"job_id": job_id, "status": "canceled"}
+
+        monkeypatch.setattr(inference, "retry_scene_planning_operation", retry)
+        monkeypatch.setattr(inference, "cancel", cancel)
+        for route in (
+            "",
+            "/retry",
+            "/cancel",
+        ):
+            for invalid_key in (invalid_path_key, invalid_multibyte_key):
+                path = f"{endpoint}/operations/{invalid_key}{route}"
+                response = (
+                    client.get(path)
+                    if not route
+                    else client.post(path, headers=base_headers)
+                )
+                assert response.status_code == 422
+        assert retry_calls == []
+        assert cancel_calls == []
+        assert len(enqueue_calls) == 1
+
+
+@pytest.mark.parametrize("brief", ["", " \t\n", "\u2003"])
+def test_scene_planning_rejects_blank_brief_before_enqueue(tmp_path, brief: str) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        response = client.post(
+            endpoint,
+            headers={
+                "Origin": ORIGIN,
+                "X-CSRF-Token": csrf,
+                "Idempotency-Key": "blank-brief",
+            },
+            json={
+                "character_revision_id": created_character["revision"]["revision_id"],
+                "mode": "assisted",
+                "original_brief": brief,
+            },
+        )
+        assert response.status_code == 422
+        assert enqueue_calls == []
+        assert operations == {}
+
+
+@pytest.mark.parametrize("error_type", ["string_unicode", "value_error"])
+def test_scene_acceptance_validation_does_not_echo_invalid_text(tmp_path, error_type) -> None:
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project, _ = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        request = web.Request({
+            "type": "http", "method": "POST", "headers": [],
+            "path": f"/api/projects/{project_id}/scene-planning/accept",
+        })
+        issue = {
+            "type": error_type, "loc": ("body", "activity"),
+            "input": "synthetic field", "msg": "synthetic validation error",
+        }
+        if error_type == "value_error":
+            issue["ctx"] = {"error": UnicodeEncodeError("utf-8", "x", 0, 1, "fixture")}
+        handler = client.app.exception_handlers[web.RequestValidationError]
+        response = asyncio.run(handler(request, web.RequestValidationError([issue])))
+        assert response.status_code == 422
+        assert json.loads(response.body) == {"detail": "invalid scene planning text"}
+        assert client.app.state.scene_profiles.list_scenes(project_id) == ()
+
+
+def test_scene_planning_rejects_unencodable_text_before_enqueue_and_replay(tmp_path) -> None:
+    operations: dict[str, dict] = {}
+    calls = []
+    with _client(tmp_path, inference_service_factory=_planning_service_factory(operations, calls)) as client:
+        csrf = _login(client)
+        project, character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = character["character"]["character_id"]
+        path = f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        headers = {
+            "Origin": ORIGIN, "X-CSRF-Token": csrf, "Content-Type": "application/json",
+            "Idempotency-Key": "planning-text",
+        }
+        body = {
+            "character_revision_id": character["revision"]["revision_id"],
+            "mode": "director",
+            "original_brief": "A quiet forest 🦊",
+        }
+        invalid = "synthetic-invalid-\ud800"
+        for expected_status in (202, 200):
+            for change in (
+                {"original_brief": invalid},
+                {"turns": [{"role": "assistant", "content": "Where?"},
+                           {"role": "creator", "content": invalid}]},
+                {"creator_edits": {"camera": invalid}},
+            ):
+                rejected = client.post(path, headers=headers, content=json.dumps({**body, **change}))
+                assert rejected.status_code == 422
+                assert "synthetic-invalid-" not in rejected.text
+            assert len(calls) == (0 if expected_status == 202 else 1)
+            assert client.post(path, headers=headers, json=body).status_code == expected_status
+        assert len(calls) == 1
+
+
+def test_scene_planning_preserves_nonblank_brief_for_replay_identity(
+    tmp_path, monkeypatch,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        headers = {
+            "Origin": ORIGIN,
+            "X-CSRF-Token": csrf,
+            "Idempotency-Key": "exact-brief-replay",
+        }
+        original_brief = "  A synthetic scene at dusk.  "
+        runtime = client.get(f"/api/projects/{project_id}/scene-runtime").json()
+        assert runtime["scene_planning_enabled"] is True
+        body = {
+            "character_revision_id": created_character["revision"]["revision_id"],
+            "mode": "director",
+            "original_brief": original_brief,
+        }
+        inference = client.app.state.inference_service
+        observed_briefs: list[str] = []
+        original_builder = inference.build_scene_planning_prompt
+
+        def record_brief(**values):
+            observed_briefs.append(values["original_brief"])
+            return original_builder(**values)
+
+        monkeypatch.setattr(inference, "build_scene_planning_prompt", record_brief)
+
+        first = client.post(endpoint, headers=headers, json=body)
+        replay = client.post(endpoint, headers=headers, json=body)
+        changed = client.post(
+            endpoint,
+            headers=headers,
+            json={**body, "original_brief": original_brief.strip()},
+        )
+
+        assert first.status_code == 202
+        assert replay.status_code == 200
+        assert changed.status_code == 409
+        assert observed_briefs == [original_brief]
+        assert len(enqueue_calls) == 1
+
+
+def test_scene_planning_acceptance_rejects_locked_field_conflict_before_publication(
+    tmp_path,
+) -> None:
+    operations: dict[str, dict] = {}
+    enqueue_calls: list[tuple[str, str]] = []
+    with _client(
+        tmp_path,
+        inference_service_factory=_planning_service_factory(operations, enqueue_calls),
+    ) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        original_revision = created_character["revision"]["revision_id"]
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        revised = client.post(
+            f"/api/projects/{project_id}/characters/{character_id}/revisions",
+            headers={**headers, "Idempotency-Key": "lock-location-revision"},
+            json={
+                "expected_current_revision_id": original_revision,
+                "attributes": [
+                    {"key": "species", "value": "fox", "locked": True},
+                    {"key": "location", "value": "forest", "locked": True},
+                ],
+            },
+        )
+        assert revised.status_code == 201
+        character_revision = revised.json()["revision"]
+
+        source_key = "locked-field-planning-source"
+        operations[source_key] = {
+            "job_id": "locked-field-planning-job",
+            "status": "succeeded",
+            "max_attempts": 2,
+            "retry_eligible": False,
+            "request_digest": "d" * 64,
+            "marker": make_scene_planning_marker(
+                project_id=project_id,
+                character_id=character_id,
+                character_revision_id=character_revision["revision_id"],
+                character_revision_digest=character_revision["snapshot_digest"],
+                mode="assisted",
+                idempotency_key=source_key,
+                intent_sha256="e" * 64,
+            ),
+            "response": {
+                "status": "proposals",
+                "proposals": [{"title": "Beach visit"}],
+            },
+        }
+        accepted = client.post(
+            f"/api/projects/{project_id}/scene-planning/accept",
+            headers={**headers, "Idempotency-Key": "locked-field-acceptance"},
+            json={
+                "character_id": character_id,
+                "character_revision_id": character_revision["revision_id"],
+                "source_operation_key": source_key,
+                "proposal_index": 0,
+                "activity": "walking",
+                "location": "beach",
+                "camera": "wide view",
+                "lighting": "morning sun",
+                "mood": "curious",
+            },
+        )
+
+        assert accepted.status_code == 409
+        assert client.app.state.scene_profiles.list_scenes(project_id) == ()
+        assert client.app.state.scene_profiles.get_operation(
+            project_id, "locked-field-acceptance"
+        ) is None
+        assert enqueue_calls == []
 
 
 def test_generation_receipt_recovers_when_enqueue_raises_after_durable_admission(
@@ -897,6 +3335,61 @@ def test_scene_reads_require_authentication_and_saves_require_origin_and_csrf(tm
         assert client.get(endpoint).json() == []
 
 
+def test_scene_planning_requires_auth_and_stays_unpersisted_without_service(
+    tmp_path,
+) -> None:
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project, created_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        character_id = created_character["character"]["character_id"]
+        revision_id = created_character["revision"]["revision_id"]
+        operation_key = "planning-disabled-operation"
+        endpoint = (
+            f"/api/projects/{project_id}/characters/{character_id}/scene-planning"
+        )
+        body = {
+            "character_revision_id": revision_id,
+            "mode": "assisted",
+            "original_brief": "A quiet scene at dawn.",
+            "turns": [],
+            "active_proposal": None,
+            "creator_edits": {},
+        }
+        database = tmp_path / "application" / "studio.sqlite3"
+
+        def inference_request_count() -> int:
+            with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+                return int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM inference_requests"
+                    ).fetchone()[0]
+                )
+
+        before = inference_request_count()
+
+        client.cookies.clear()
+        unauthenticated = client.post(
+            endpoint,
+            headers={"Origin": ORIGIN, "Idempotency-Key": operation_key},
+            json=body,
+        )
+        assert unauthenticated.status_code == 401
+
+        csrf = _login(client)
+        unavailable = client.post(
+            endpoint,
+            headers={
+                "Origin": ORIGIN,
+                "X-CSRF-Token": csrf,
+                "Idempotency-Key": operation_key,
+            },
+            json=body,
+        )
+        assert unavailable.status_code == 503
+        assert inference_request_count() == before
+
+
 def test_scene_runtime_exposes_only_safe_adapter_identity(tmp_path) -> None:
     with _client(tmp_path) as client:
         project, _character = _project_and_character(client, _login(client))
@@ -906,6 +3399,7 @@ def test_scene_runtime_exposes_only_safe_adapter_identity(tmp_path) -> None:
         assert response.status_code == 200
         runtime = response.json()
         assert runtime == {
+            "scene_planning_enabled": False,
             "adapter_id": "deterministic-cpu-png-v1",
             "display_name": "Deterministic CPU test adapter",
             "backend_prompt_template": "none",

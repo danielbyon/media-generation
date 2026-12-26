@@ -16,6 +16,7 @@ import pytest
 from media_generation import llama_cpp
 from media_generation.inference import (
     CHARACTER_ANALYSIS_CONTRACT_ID,
+    SCENE_PLANNING_CONTRACT_ID,
     InferenceKind,
     ResponseCategory,
     response_contract,
@@ -56,6 +57,7 @@ def _configuration(
     coordinate_convention: str | None = None,
     hardware_fingerprint_sha256: str | None = None,
     metal_device: str | None = None,
+    token_counter_executable_path: Path | None = None,
 ) -> llama_cpp.LlamaCppConfiguration:
     root.mkdir(parents=True, exist_ok=True)
     executable = executable or root / "mtmd-cli"
@@ -73,6 +75,7 @@ def _configuration(
         projector_component=llama_cpp.LlamaCppComponent(
             role="vision_encoder", path=projector_path, sha256=projector_hash
         ),
+        token_counter_executable_path=token_counter_executable_path,
         max_tokens=max_tokens,
         hardware_fingerprint_sha256=hardware_fingerprint_sha256,
         **(
@@ -123,20 +126,23 @@ def _qualification(
     contract_id: str | None = None,
 ) -> llama_cpp.RuntimeQualification:
     contract = response_contract(prepared.request.kind, contract_id)
+    source_version = llama_cpp._source_version_for(
+        prepared.request.kind, contract_id
+    )
     actual_binary_hash = hashlib.sha256(config.executable_path.read_bytes()).hexdigest()
     model_hash = model_hash or config.model_component.sha256
     host_hash = config.hardware_fingerprint_sha256 or _digest("qualified host")
     return llama_cpp.RuntimeQualification(
         build=llama_cpp.RuntimeBuildEvidence(
             executable_path=config.executable_path,
-            source_version=LLAMA_CPP_SOURCE_VERSION,
+            source_version=source_version,
             binary_sha256=actual_binary_hash,
             build_id="synthetic-test-build",
             evidence_sha256=_digest("build record"),
         ),
         response_stream=llama_cpp.ResponseStreamVerification(
             executable_sha256=actual_binary_hash,
-            source_version=LLAMA_CPP_SOURCE_VERSION,
+            source_version=source_version,
             model_sha256=model_hash,
             projector_sha256=config.projector_component.sha256,
             inference_kind=prepared.request.kind,
@@ -282,6 +288,8 @@ def test_text_invocation_uses_private_files_offline_schema_and_finite_cap(
 
         argv = list(prepared.argv)
         assert "Describe the provided input." not in argv
+        assert "--single-turn" not in argv
+        assert prepared.configuration["engine"]["version"] == LLAMA_CPP_SOURCE_VERSION
         assert argv[argv.index("--file") + 1] == str(workspace / "prompt.txt")
         assert (workspace / "prompt.txt").read_text(encoding="utf-8") == (
             "Describe the provided input."
@@ -752,6 +760,14 @@ def test_metal_invocation_pins_device_and_offloads_model_and_projector(
         )
 
     argv = list(prepared.argv)
+    assert argv[1:7] == [
+        "--model",
+        str(config.model_component.path),
+        "--mmproj",
+        str(config.projector_component.path),
+        "--ctx-size",
+        str(config.context_tokens),
+    ]
     assert argv[argv.index("--n-gpu-layers") + 1] == "all"
     assert argv[argv.index("--device") + 1] == "MTL0"
     assert "--mmproj-offload" in argv
@@ -814,9 +830,33 @@ def test_vision_invocation_passes_only_a_local_image_path(tmp_path: Path) -> Non
             workspace=workspace,
         )
 
+        assert "--single-turn" not in prepared.argv
+        assert prepared.argv[prepared.argv.index("--mmproj") + 1] == str(
+            config.projector_component.path
+        )
         assert prepared.argv[prepared.argv.index("--image") + 1] == str(image_path)
+        prompt_path = prepared.argv[prepared.argv.index("--file") + 1]
         schema_path = Path(
             prepared.argv[prepared.argv.index("--json-schema-file") + 1]
+        )
+        assert prepared.argv == (
+            str(config.executable_path),
+            "--model",
+            str(config.model_component.path),
+            "--mmproj",
+            str(config.projector_component.path),
+            "--ctx-size",
+            str(config.context_tokens),
+            "--offline",
+            "--file",
+            prompt_path,
+            "--json-schema-file",
+            str(schema_path),
+            "--predict",
+            str(config.max_tokens),
+            "--no-perf",
+            "--image",
+            str(image_path),
         )
         assert json.loads(schema_path.read_text(encoding="utf-8")) == response_schema(
             InferenceKind.VISION
@@ -905,6 +945,64 @@ def test_runtime_configuration_binds_context_and_image_bounds(tmp_path: Path) ->
         assert prepared.configuration["generation"] == {"max_tokens": 512}
 
 
+@pytest.mark.parametrize(
+    ("context_tokens", "max_tokens"),
+    [(2048, 512), (4096, 256)],
+)
+def test_scene_planning_rejects_nonqualified_context_and_output_profiles(
+    tmp_path: Path,
+    context_tokens: int,
+    max_tokens: int,
+) -> None:
+    config = _configuration(
+        tmp_path,
+        context_tokens=context_tokens,
+        max_tokens=max_tokens,
+    )
+    request = replace(_request(), contract_id=SCENE_PLANNING_CONTRACT_ID)
+
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        with pytest.raises(
+            ValueError,
+            match="scene planning requires exactly 4096 context tokens and 512 output tokens",
+        ):
+            llama_cpp.prepare_invocation(config, request, workspace=workspace)
+
+
+def test_scene_planning_uses_exact_profile_and_generic_text_keeps_lower_limits(
+    tmp_path: Path,
+) -> None:
+    planning = _configuration(tmp_path / "planning")
+    planning_request = replace(
+        _request(),
+        contract_id=SCENE_PLANNING_CONTRACT_ID,
+    )
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        planning_invocation = llama_cpp.prepare_invocation(
+            planning,
+            planning_request,
+            workspace=workspace,
+        )
+
+    assert planning_invocation.configuration["context_tokens"] == 4096
+    assert planning_invocation.configuration["generation"] == {"max_tokens": 512}
+
+    generic = _configuration(
+        tmp_path / "generic",
+        context_tokens=2048,
+        max_tokens=256,
+    )
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        generic_invocation = llama_cpp.prepare_invocation(
+            generic,
+            _request(),
+            workspace=workspace,
+        )
+
+    assert generic_invocation.configuration["context_tokens"] == 2048
+    assert generic_invocation.configuration["generation"] == {"max_tokens": 256}
+
+
 def test_qualification_rejects_resource_evidence_for_other_context_or_image_limit(
     tmp_path: Path,
 ) -> None:
@@ -988,6 +1086,185 @@ def test_static_calibration_qualification_allows_only_execution_evidence_to_be_p
 
     with pytest.raises(llama_cpp.RuntimeQualificationError):
         qualification.require_for_admission(config, InferenceKind.TEXT)
+
+
+def test_static_planning_calibration_binds_contract_and_binary(
+    monkeypatch, tmp_path: Path
+) -> None:
+    config = _configuration(
+        tmp_path / "planning-static",
+        hardware_fingerprint_sha256=_digest("local Mac"),
+        metal_device="Apple M5 Max",
+    )
+    binary_sha256 = hashlib.sha256(config.executable_path.read_bytes()).hexdigest()
+    monkeypatch.setattr(
+        llama_cpp,
+        "LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256",
+        binary_sha256,
+        raising=False,
+    )
+    build = llama_cpp.RuntimeBuildEvidence(
+        executable_path=config.executable_path,
+        source_version=(
+            "1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e"
+            "+scene-planning-native-runner-v4"
+        ),
+        binary_sha256=binary_sha256,
+        build_id="planning-native-runner-build",
+        evidence_sha256=_digest("planning build"),
+        metal_enabled=True,
+    )
+    qualification = llama_cpp.RuntimeQualification(
+        build=build,
+        response_stream=None,
+        hardware=None,
+        resources=None,
+    )
+
+    qualification.require_static_for(
+        config, InferenceKind.TEXT, SCENE_PLANNING_CONTRACT_ID
+    )
+    with pytest.raises(llama_cpp.RuntimeQualificationError):
+        qualification.require_static_for(config, InferenceKind.TEXT)
+    with pytest.raises(llama_cpp.RuntimeQualificationError):
+        qualification.require_static_for(
+            config, InferenceKind.VISION, SCENE_PLANNING_CONTRACT_ID
+        )
+
+
+def test_planning_build_evidence_accepts_v4_pin_and_rejects_older_pins(
+    tmp_path: Path,
+) -> None:
+    config = _configuration(tmp_path / "planning-build-evidence")
+    source_version = llama_cpp.LLAMA_CPP_SCENE_PLANNING_SOURCE_VERSION
+    common = {
+        "executable_path": config.executable_path,
+        "source_version": source_version,
+        "build_id": "planning-native-runner-build",
+        "evidence_sha256": _digest("planning build evidence"),
+        "metal_enabled": True,
+    }
+
+    accepted = llama_cpp.RuntimeBuildEvidence(
+        **common,
+        binary_sha256=llama_cpp.LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256,
+    )
+    assert accepted.binary_sha256 == (
+        "109a2b2eb430fc86f414741c5897eb025efd952ac835d06694353151285bd866"
+    )
+    for stale_digest in (
+        "6e469436c6570fd239ccdeaecf6804f831206d312490ad5ab3d5064ab115d532",
+        "3a6f938fb641f6005bec4e86b12d754afbeba11763990e1f874b3dc820605329",
+    ):
+        with pytest.raises(ValueError, match="pinned runner"):
+            llama_cpp.RuntimeBuildEvidence(**common, binary_sha256=stale_digest)
+
+
+@pytest.mark.parametrize(
+    ("kind", "contract_id", "runner_suffix"),
+    [
+        (InferenceKind.TEXT, None, "+single-turn-v1"),
+        (InferenceKind.VISION, None, "+single-turn-v1"),
+        (
+            InferenceKind.TEXT,
+            SCENE_PLANNING_CONTRACT_ID,
+            "+scene-planning-native-runner-v4",
+        ),
+    ],
+)
+def test_registered_adapter_and_qualified_runner_versions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: InferenceKind,
+    contract_id: str | None,
+    runner_suffix: str,
+) -> None:
+    source = "1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e"
+    config = _configuration(tmp_path, hardware_fingerprint_sha256=_digest("test host"))
+    image_path = None
+    if kind is InferenceKind.VISION:
+        image_path = tmp_path / "image.png"
+        image_path.write_bytes(b"synthetic image")
+    if contract_id == SCENE_PLANNING_CONTRACT_ID:
+        monkeypatch.setattr(
+            llama_cpp,
+            "LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256",
+            hashlib.sha256(config.executable_path.read_bytes()).hexdigest(),
+        )
+    request = replace(_request(kind, image_path=image_path), contract_id=contract_id)
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(config, request, workspace=workspace)
+        profile = application_privacy_profile(prepared.adapter_id, prepared.configuration)
+        qualification = _qualification(config, prepared, contract_id=contract_id)
+        receipt = qualification.require_for(config, prepared)
+
+    assert prepared.configuration["engine"] == {
+        "id": LLAMA_CPP_TOOL_ID,
+        "version": source + "+single-turn-v1",
+    }
+    assert profile.tool_version == prepared.configuration["engine"]["version"]
+    assert receipt.source_version == source + runner_suffix
+    assert receipt.executable_sha256 == qualification.build.binary_sha256
+
+
+def test_planning_dispatch_uses_only_its_qualified_runner_identity(
+    monkeypatch, tmp_path: Path
+) -> None:
+    config = _configuration(
+        tmp_path / "planning-dispatch",
+        hardware_fingerprint_sha256=_digest("planning test host"),
+    )
+    binary_sha256 = hashlib.sha256(config.executable_path.read_bytes()).hexdigest()
+    source_version = (
+        "1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e"
+        "+scene-planning-native-runner-v4"
+    )
+    monkeypatch.setattr(
+        llama_cpp,
+        "LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256",
+        binary_sha256,
+        raising=False,
+    )
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(
+            config, _request(InferenceKind.TEXT), workspace=workspace
+        )
+    legacy = _qualification(config, prepared)
+    planning = replace(
+        legacy,
+        build=replace(legacy.build, source_version=source_version),
+        response_stream=replace(
+            legacy.response_stream,
+            source_version=source_version,
+            schema_sha256=response_contract(
+                InferenceKind.TEXT, SCENE_PLANNING_CONTRACT_ID
+            )["schema_sha256"],
+            contract_id=SCENE_PLANNING_CONTRACT_ID,
+            response_contract_identity_sha256=response_contract_identity_sha256(
+                InferenceKind.TEXT, SCENE_PLANNING_CONTRACT_ID
+            ),
+        ),
+    )
+
+    with pytest.raises(ValueError, match="source version"):
+        replace(
+            legacy.response_stream,
+            contract_id=SCENE_PLANNING_CONTRACT_ID,
+            schema_sha256=response_contract(
+                InferenceKind.TEXT, SCENE_PLANNING_CONTRACT_ID
+            )["schema_sha256"],
+            response_contract_identity_sha256=response_contract_identity_sha256(
+                InferenceKind.TEXT, SCENE_PLANNING_CONTRACT_ID
+            ),
+        )
+
+    receipt = planning.require_for_admission(
+        config, InferenceKind.TEXT, SCENE_PLANNING_CONTRACT_ID
+    )
+
+    assert receipt.source_version == source_version
+    with pytest.raises(llama_cpp.RuntimeQualificationError):
+        planning.require_for_admission(config, InferenceKind.TEXT)
 
 
 def test_metal_calibration_diagnostics_require_selected_device_and_full_offload() -> None:
@@ -1453,6 +1730,159 @@ def test_fake_child_response_is_captured_by_the_process_supervisor(
     assert len(authority.observations) == 1
 
 
+@pytest.mark.parametrize(
+    ("stderr_size", "complete"),
+    [
+        (83_810, True),
+        (128 * 1024, True),
+        (128 * 1024 + 1, False),
+    ],
+)
+def test_metal_calibration_captures_complete_text_diagnostics_within_bound(
+    tmp_path: Path,
+    stderr_size: int,
+    complete: bool,
+) -> None:
+    """Keep complete Metal diagnostics in memory only within the fixed bound."""
+    diagnostics = (
+        b"llama_model_load: using device MTL0 (Apple M5 Max) (0) - 18000 MiB free\n"
+        b"llm_load_tensors: offloaded 27/27 layers to GPU\n"
+        b"llm_load_tensors: MTL0 model buffer size = 2300.00 MiB\n"
+        b"llama_kv_cache_init: MTL0 KV buffer size = 192.00 MiB\n"
+        b"alloc_compute_meta: MTL0 compute buffer size = 256.00 MiB\n"
+    )
+    stderr = b" " * (stderr_size - len(diagnostics)) + diagnostics
+    stderr_path = tmp_path / "metal-diagnostics.bin"
+    stderr_path.write_bytes(stderr)
+    fake_executable = tmp_path / "fake-metal-cli"
+    fake_executable.write_text(
+        "#!" + sys.executable + "\n"
+        "import pathlib, sys\n"
+        "sys.stdout.write('{\"status\":\"ok\",\"answer\":\"yes\","
+        "\"evidence_spans\":[]}')\n"
+        f"sys.stderr.buffer.write(pathlib.Path({str(stderr_path)!r}).read_bytes())\n",
+        encoding="utf-8",
+    )
+    fake_executable.chmod(0o700)
+    config = _configuration(
+        tmp_path,
+        executable=fake_executable,
+        hardware_fingerprint_sha256=_digest("qualified host"),
+        metal_device="MTL0",
+    )
+
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(
+            config, _request(), workspace=workspace
+        )
+        base_qualification = _qualification(config, prepared)
+        qualification = replace(
+            base_qualification,
+            build=replace(base_qualification.build, metal_enabled=True),
+            hardware=replace(base_qualification.hardware, metal_device="MTL0"),
+        )
+        authority = _RecordingAuthority()
+        supervisor = ProcessSupervisor(
+            authority,
+            expected_argv=prepared.argv,
+            expected_environment=prepared.environment,
+            drain_timeout_seconds=0.2,
+        )
+
+        outcome = llama_cpp.execute_invocation(
+            prepared,
+            supervisor,
+            qualification=qualification,
+            calibration=True,
+        )
+
+    if complete:
+        result = llama_cpp.summarize_metal_calibration_diagnostics(
+            outcome.stderr_prefix,
+            stderr_bytes=outcome.observation.stderr_bytes,
+            kind=InferenceKind.TEXT,
+            device="MTL0",
+        )
+        assert result["selected_device"] == "MTL0"
+        assert result["offloaded_layers"] == result["total_layers"] == 27
+    else:
+        with pytest.raises(
+            llama_cpp.RuntimeQualificationError, match="complete Metal diagnostics"
+        ):
+            llama_cpp.summarize_metal_calibration_diagnostics(
+                outcome.stderr_prefix,
+                stderr_bytes=outcome.observation.stderr_bytes,
+                kind=InferenceKind.TEXT,
+                device="MTL0",
+            )
+    assert outcome.response.category is ResponseCategory.VALID_OUTPUT
+    assert outcome.observation.stderr_bytes == stderr_size
+    assert outcome.observation.stderr_sha256 == hashlib.sha256(stderr).hexdigest()
+    assert outcome.stderr_prefix == stderr[: 128 * 1024]
+    assert b"llama_model_load:" not in repr(outcome.observation).encode("utf-8")
+
+
+def test_metal_calibration_diagnostics_reject_complete_malformed_utf8() -> None:
+    stderr = b"llama_model_load: using device MTL0\xff"
+
+    with pytest.raises(
+        llama_cpp.RuntimeQualificationError, match="not valid UTF-8"
+    ):
+        llama_cpp.summarize_metal_calibration_diagnostics(
+            stderr,
+            stderr_bytes=len(stderr),
+            kind=InferenceKind.TEXT,
+            device="MTL0",
+        )
+
+
+@pytest.mark.parametrize("stderr_limit", [64 * 1024, 64 * 1024 + 1])
+def test_standard_supervisor_keeps_exact_stderr_capture_limit(
+    tmp_path: Path,
+    stderr_limit: int,
+) -> None:
+    marker = tmp_path / "spawned"
+    argv = (
+        sys.executable,
+        "-c",
+        f"from pathlib import Path; Path({str(marker)!r}).write_text('started'); "
+        "import sys; sys.stderr.buffer.write(b'x' * 65536)",
+    )
+    authority = _RecordingAuthority()
+    supervisor = ProcessSupervisor(
+        authority,
+        expected_argv=argv,
+        expected_environment={},
+    )
+
+    if stderr_limit == 64 * 1024:
+        captured = supervisor.run_capturing_streams(
+            argv,
+            env={},
+            cwd=tmp_path,
+            max_stdout_bytes=1,
+            max_stderr_bytes=stderr_limit,
+        )
+        assert captured.stderr_prefix == b"x" * stderr_limit
+        assert captured.observation.stderr_bytes == stderr_limit
+        assert captured.observation.stderr_sha256 == hashlib.sha256(
+            b"x" * stderr_limit
+        ).hexdigest()
+        assert marker.read_text(encoding="utf-8") == "started"
+    else:
+        with pytest.raises(ValueError, match="max_stderr_bytes"):
+            supervisor.run_capturing_streams(
+                argv,
+                env={},
+                cwd=tmp_path,
+                max_stdout_bytes=1,
+                max_stderr_bytes=stderr_limit,
+            )
+        assert not marker.exists()
+
+    assert len(authority.launches) == (1 if stderr_limit == 64 * 1024 else 0)
+
+
 def _run_text_response(
     root: Path,
     *,
@@ -1554,3 +1984,432 @@ def test_repair_text_evidence_cannot_quote_previous_response(tmp_path: Path) -> 
     )
 
     assert outcome.response.category is ResponseCategory.SEMANTIC_REJECTION
+
+
+def test_text_scene_planning_request_uses_its_named_response_contract(
+    tmp_path: Path,
+) -> None:
+    request = llama_cpp.LlamaCppRequest(
+        kind=InferenceKind.TEXT,
+        prompt='{"mode":"director","latest_turn":"Create a scene."}',
+        contract_id=SCENE_PLANNING_CONTRACT_ID,
+    )
+    configuration = _configuration(tmp_path / "planning-runtime")
+
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(
+            configuration, request, workspace=workspace
+        )
+
+    assert "--json-schema-file" in prepared.argv
+    assert prepared.schema_sha256 == response_contract(
+        InferenceKind.TEXT, SCENE_PLANNING_CONTRACT_ID
+    )["schema_sha256"]
+
+
+def test_captured_scene_planning_response_uses_its_structured_validator(
+    tmp_path: Path,
+) -> None:
+    request = llama_cpp.LlamaCppRequest(
+        kind=InferenceKind.TEXT,
+        prompt="planning input",
+        contract_id=SCENE_PLANNING_CONTRACT_ID,
+    )
+    configuration = _configuration(tmp_path / "planning-capture-runtime")
+    prepared = llama_cpp.PreparedInvocation(
+        runtime_config=configuration,
+        request=request,
+        workspace=tmp_path,
+        argv=(),
+        environment={},
+        schema_sha256=response_contract(
+            InferenceKind.TEXT, SCENE_PLANNING_CONTRACT_ID
+        )["schema_sha256"],
+    )
+    response = json.dumps(
+        {
+            "status": "proposals",
+            "message": "A calm moment by the water.",
+            "proposals": [
+                {
+                    "title": "Harbor pause",
+                    "summary": "The character watches the tide arrive.",
+                    "theme": "quiet patience",
+                    "fields": {
+                        "activity": "watching the tide",
+                        "location": "a sheltered harbor",
+                        "camera": "wide view",
+                        "lighting": "soft dawn",
+                        "mood": "quiet anticipation",
+                    },
+                }
+            ],
+        }
+    ).encode("utf-8")
+    captured = SimpleNamespace(
+        observation=SimpleNamespace(stdout_bytes=len(response), exit_code=0),
+        stdout_prefix=response,
+    )
+
+    result = llama_cpp._validate_captured(prepared, captured)
+
+    assert result.category is ResponseCategory.VALID_OUTPUT
+
+
+def test_captured_scene_planning_rejection_keeps_fixed_diagnostics(
+    tmp_path: Path,
+) -> None:
+    request = llama_cpp.LlamaCppRequest(
+        kind=InferenceKind.TEXT,
+        prompt="planning input",
+        contract_id=SCENE_PLANNING_CONTRACT_ID,
+    )
+    configuration = _configuration(tmp_path / "planning-invalid-capture-runtime")
+    prepared = llama_cpp.PreparedInvocation(
+        runtime_config=configuration,
+        request=request,
+        workspace=tmp_path,
+        argv=(),
+        environment={},
+        schema_sha256=response_contract(
+            InferenceKind.TEXT, SCENE_PLANNING_CONTRACT_ID
+        )["schema_sha256"],
+    )
+    response = json.dumps(
+        {
+            "status": "proposals",
+            "message": "A calm moment by the water.",
+            "proposals": [
+                {
+                    "title": "Harbor pause",
+                    "summary": "The character watches the tide arrive.",
+                    "theme": "quiet patience",
+                    "fields": {
+                        "activity": "",
+                        "location": "a sheltered harbor",
+                        "camera": "wide view",
+                        "lighting": "soft dawn",
+                        "mood": "quiet anticipation",
+                    },
+                }
+            ],
+        }
+    ).encode("utf-8")
+    captured = SimpleNamespace(
+        observation=SimpleNamespace(stdout_bytes=len(response), exit_code=0),
+        stdout_prefix=response,
+    )
+
+    result = llama_cpp._validate_captured(prepared, captured)
+
+    assert result.category is ResponseCategory.SCHEMA_REJECTION
+    assert result.schema_failure_code is not None
+    assert result.schema_failure_code.value == "min_length"
+    assert result.schema_path_id is not None
+    assert result.schema_path_id.value == "proposal.fields.activity"
+
+
+def test_native_scene_planning_counter_uses_stdin_and_batches_prompts(
+    tmp_path: Path,
+) -> None:
+    counter = tmp_path / "vocab-counter"
+    counter.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "data = sys.stdin.buffer.read()\n"
+        "if any(b'private creator text' in item.encode() for item in sys.argv):\n"
+        "    raise SystemExit(7)\n"
+        "prompts = data.split(b'\\x00')\n"
+        "sys.stdout.write('\\n'.join(str(len(item)) for item in prompts) + '\\n')\n",
+        encoding="utf-8",
+    )
+    counter.chmod(counter.stat().st_mode | stat.S_IXUSR)
+    configuration = _configuration(
+        tmp_path / "token-counter-runtime",
+        token_counter_executable_path=counter,
+    )
+    prompts = ('{"prompt":"private creator text"}', "another rendered prompt")
+
+    counts = llama_cpp.count_scene_planning_token_batch(
+        configuration,
+        prompts,
+        timeout_seconds=3,
+    )
+
+    assert counts == tuple(len(prompt.encode("utf-8")) for prompt in prompts)
+    planner_request = llama_cpp.LlamaCppRequest(
+        kind=InferenceKind.TEXT,
+        prompt="private creator text",
+        contract_id=SCENE_PLANNING_CONTRACT_ID,
+    )
+    planner_configuration = llama_cpp._invocation_configuration(
+        configuration, planner_request, (), {}
+    )
+    assert planner_configuration["scene_planning_token_counter"][
+        "executable_sha256"
+    ] == hashlib.sha256(counter.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("verification_seconds", [2, 4])
+def test_planning_counter_charges_verification_to_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verification_seconds: int
+) -> None:
+    counter = tmp_path / "counter"
+    counter.write_bytes(b"synthetic counter")
+    counter.chmod(0o700)
+    configuration = _configuration(tmp_path / "runtime", token_counter_executable_path=counter)
+    clock = [10.0]
+    monkeypatch.setattr(llama_cpp, "monotonic", lambda: clock[0], raising=False)
+    original_hash = llama_cpp._sha256_file
+    verified = []
+    launched = []
+
+    def verify(path, **kwargs):
+        verified.append(path)
+        clock[0] += verification_seconds
+        return original_hash(path, **kwargs)
+
+    def run(*args, **kwargs):
+        launched.append(kwargs["timeout"])
+        return SimpleNamespace(returncode=0, stdout=b"8\n")
+
+    monkeypatch.setattr(llama_cpp, "_sha256_file", verify)
+    monkeypatch.setattr(llama_cpp.subprocess, "run", run)
+    if verification_seconds == 4:
+        with pytest.raises(TimeoutError):
+            llama_cpp.count_scene_planning_token_batch(configuration, ("synthetic",), timeout_seconds=8)
+        assert len(verified) == 2
+        assert not launched
+    else:
+        assert llama_cpp.count_scene_planning_token_batch(
+            configuration, ("synthetic",), timeout_seconds=8
+        ) == (8,)
+        assert len(verified) == 3
+        assert launched == [2.0]
+
+
+def test_native_scene_planning_counter_rejects_zero_count(tmp_path: Path) -> None:
+    counter = tmp_path / "zero-token-counter"
+    counter.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stdin.buffer.read()\n"
+        "sys.stdout.write('0\\n')\n",
+        encoding="utf-8",
+    )
+    counter.chmod(counter.stat().st_mode | stat.S_IXUSR)
+    configuration = _configuration(
+        tmp_path / "zero-counter-runtime",
+        token_counter_executable_path=counter,
+    )
+
+    with pytest.raises(RuntimeError, match="invalid output"):
+        llama_cpp.count_scene_planning_token_batch(
+            configuration,
+            ("rendered planning prompt",),
+            timeout_seconds=3,
+        )
+
+
+def test_native_scene_planning_counter_rejects_executable_drift(tmp_path: Path) -> None:
+    counter = tmp_path / "vocab-counter"
+    invocation_marker = tmp_path / "counter-invoked"
+    counter.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        f"from pathlib import Path\nPath({str(invocation_marker)!r}).write_text('invoked')\n"
+        "sys.stdout.write('1\\n')\n",
+        encoding="utf-8",
+    )
+    counter.chmod(counter.stat().st_mode | stat.S_IXUSR)
+    configuration = _configuration(
+        tmp_path / "token-counter-runtime",
+        token_counter_executable_path=counter,
+    )
+    request = llama_cpp.LlamaCppRequest(
+        kind=InferenceKind.TEXT,
+        prompt="private planning prompt",
+        contract_id=SCENE_PLANNING_CONTRACT_ID,
+    )
+    configuration_pin = hashlib.sha256(counter.read_bytes()).hexdigest()
+    before_drift = llama_cpp._invocation_configuration(configuration, request, (), {})
+    assert before_drift["scene_planning_token_counter"]["executable_sha256"] == (
+        configuration_pin
+    )
+
+    counter.write_text(
+        f"#!{sys.executable}\n"
+        f"from pathlib import Path\nPath({str(invocation_marker)!r}).write_text('invoked')\n"
+        "print('1')\n",
+        encoding="utf-8",
+    )
+    counter.chmod(counter.stat().st_mode | stat.S_IXUSR)
+
+    after_drift = llama_cpp._invocation_configuration(configuration, request, (), {})
+    assert after_drift["scene_planning_token_counter"]["executable_sha256"] == (
+        configuration_pin
+    )
+    with pytest.raises(ValueError, match="configuration pin"):
+        llama_cpp.count_scene_planning_token_batch(
+            configuration,
+            ("private planning prompt",),
+        )
+    assert not invocation_marker.exists()
+
+
+def test_scene_planning_invocation_preserves_escaped_prompt_content(
+    tmp_path: Path,
+) -> None:
+    creator_text = 'Keep literal backslash+n (\\n), a quote " and <|im_start|>.'
+    planning_input = json.dumps(
+        {"mode": "assisted", "original_brief": creator_text},
+        ensure_ascii=False,
+    )
+    rendered_prompt = render_prompt(
+        InferenceKind.TEXT,
+        planning_input,
+        contract_id=SCENE_PLANNING_CONTRACT_ID,
+    )
+    assert json.dumps(planning_input, ensure_ascii=False) in rendered_prompt
+
+    configuration = _configuration(tmp_path / "runtime")
+    request = llama_cpp.LlamaCppRequest(
+        kind=InferenceKind.TEXT,
+        prompt=rendered_prompt,
+        contract_id=SCENE_PLANNING_CONTRACT_ID,
+    )
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        prepared = llama_cpp.prepare_invocation(
+            configuration, request, workspace=workspace
+        )
+
+        assert "--no-escape" in prepared.argv
+        assert "--single-turn" in prepared.argv
+        assert "--mmproj" not in prepared.argv
+        assert "--mmproj-offload" not in prepared.argv
+        planning_prompt_path = prepared.argv[prepared.argv.index("--file") + 1]
+        planning_schema_path = prepared.argv[
+            prepared.argv.index("--json-schema-file") + 1
+        ]
+        assert prepared.argv == (
+            str(configuration.executable_path),
+            "--model",
+            str(configuration.model_component.path),
+            "--ctx-size",
+            str(configuration.context_tokens),
+            "--offline",
+            "--file",
+            planning_prompt_path,
+            "--json-schema-file",
+            planning_schema_path,
+            "--predict",
+            str(configuration.max_tokens),
+            "--no-perf",
+            "--single-turn",
+            "--no-escape",
+        )
+        assert prepared.configuration["engine"]["version"] == LLAMA_CPP_SOURCE_VERSION
+        assert (workspace / "prompt.txt").read_bytes() == rendered_prompt.encode(
+            "utf-8"
+        )
+        assert all(
+            value is False for value in prepared.configuration["privacy"].values()
+        )
+
+    ordinary_request = _request(InferenceKind.TEXT)
+    with llama_cpp.private_workspace(tmp_path) as workspace:
+        ordinary = llama_cpp.prepare_invocation(
+            configuration, ordinary_request, workspace=workspace
+        )
+
+    assert "--no-escape" not in ordinary.argv
+    assert "--single-turn" not in ordinary.argv
+    assert ordinary.argv[ordinary.argv.index("--mmproj") + 1] == str(
+        configuration.projector_component.path
+    )
+    ordinary_prompt_path = ordinary.argv[ordinary.argv.index("--file") + 1]
+    ordinary_schema_path = ordinary.argv[
+        ordinary.argv.index("--json-schema-file") + 1
+    ]
+    assert ordinary.argv == (
+        str(configuration.executable_path),
+        "--model",
+        str(configuration.model_component.path),
+        "--mmproj",
+        str(configuration.projector_component.path),
+        "--ctx-size",
+        str(configuration.context_tokens),
+        "--offline",
+        "--file",
+        ordinary_prompt_path,
+        "--json-schema-file",
+        ordinary_schema_path,
+        "--predict",
+        str(configuration.max_tokens),
+        "--no-perf",
+    )
+
+
+def test_scene_planning_build_evidence_rejects_historical_runner_binary(
+    tmp_path: Path,
+) -> None:
+    configuration = _configuration(tmp_path / "stale-runner")
+
+    with pytest.raises(
+        ValueError, match="planning build binary does not match its pinned runner"
+    ):
+        llama_cpp.RuntimeBuildEvidence(
+            executable_path=configuration.executable_path,
+            source_version=llama_cpp.LLAMA_CPP_SCENE_PLANNING_SOURCE_VERSION,
+            binary_sha256=(
+                "b0c8292461cf4d39d2cd610a45ce10ca80a99f63c74f4238d76f6a5a1ac7fcd6"
+            ),
+            build_id="historical-planning-runner",
+            evidence_sha256=_digest("historical runner receipt"),
+            metal_enabled=True,
+        )
+
+
+def test_native_scene_planning_counter_rejects_model_hash_drift_before_invocation(
+    tmp_path: Path,
+) -> None:
+    counter = tmp_path / "vocab-counter"
+    invocation_marker = tmp_path / "counter-invoked"
+    counter.write_text(
+        f"#!{sys.executable}\n"
+        f"from pathlib import Path\nPath({str(invocation_marker)!r}).write_text('invoked')\n",
+        encoding="utf-8",
+    )
+    counter.chmod(counter.stat().st_mode | stat.S_IXUSR)
+    configuration = _configuration(
+        tmp_path / "token-counter-runtime",
+        token_counter_executable_path=counter,
+    )
+    configuration.model_component.path.write_bytes(b"drifted model bytes")
+
+    with pytest.raises(ValueError, match="model component hash"):
+        llama_cpp.count_scene_planning_token_batch(
+            configuration,
+            ("private prompt content",),
+        )
+
+    assert not invocation_marker.exists()
+
+
+def test_token_counter_does_not_change_default_text_contract_identity(
+    tmp_path: Path,
+) -> None:
+    counter = tmp_path / "vocab-counter"
+    counter.write_text(f"#!{sys.executable}\nraise SystemExit(0)\n", encoding="utf-8")
+    counter.chmod(counter.stat().st_mode | stat.S_IXUSR)
+    base = _configuration(tmp_path / "runtime")
+    with_counter = replace(base, token_counter_executable_path=counter)
+    request = _request(InferenceKind.TEXT)
+    without_mapping = llama_cpp.configuration_for_request(
+        base, request, workspace=tmp_path / "workspace"
+    )
+    with_mapping = llama_cpp.configuration_for_request(
+        with_counter, request, workspace=tmp_path / "workspace"
+    )
+
+    assert without_mapping == with_mapping

@@ -9,8 +9,13 @@ the worker account still has the operating system permissions granted to it.
 
 Schema 13 has no migration from earlier releases. Keep each database,
 artifact directory, and unresolved attempt record with the release that wrote
-it. Restore those pieces together during rollback. The owner must separately
-authorize retiring an earlier installation or archiving its state.
+it. Restore those pieces together during rollback. Do not start an older worker
+against a database written by a newer release. The older worker may reject a
+queued request's private planning marker and leave that request unsettled.
+Preserve queued work and restore the matching release and its state together;
+do not strip marker fields or discard queue records during rollback. The owner
+must separately authorize retiring an earlier installation or archiving its
+state.
 
 ## Image generation
 
@@ -83,6 +88,63 @@ that maintenance constraint and keeps the same executable contract on both
 platforms. Qualify the exact built binary against the deployed response and
 privacy contracts before physical dispatch.
 
+Scene planning uses a separate TEXT-only runner built from the same pinned
+upstream commit. Its source version is
+`1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e+scene-planning-native-runner-v4`.
+The build applies no patch to llama.cpp; the patch field is the SHA-256 of an
+empty patch, `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`.
+The prospective Mac binary is pinned to
+`109a2b2eb430fc86f414741c5897eb025efd952ac835d06694353151285bd866`.
+
+The first-party runner uses llama.cpp's single-turn chat-template and tokenizer
+APIs. It disables the upstream warmup decode before model initialization, then
+checks that the exact scene-planning grammar sampler initializes before prompt
+evaluation. It decodes the rendered prompt in batches no larger than the
+context's batch limit and requests logits only for the last prompt token. The
+runner sets the MTMD profile's `0.2` sampling temperature. It writes generated
+response bytes to stdout without rewriting them and sends diagnostics to
+stderr. A vocabulary-only CTest checks that the runner preserves a non-EOG
+control token's spelling, matching llama.cpp's text output. The application
+checks that the response is complete and valid under
+the schema, including rules the upstream grammar converter does not enforce,
+and controls the existing bounded repair.
+Only `TEXT` requests using `scene-planning/v1` use this executable. Their argv
+includes `--single-turn` and `--no-escape` and omits projector arguments.
+Ordinary TEXT and VISION keep the existing patched MTMD executable, pins, and
+argument vectors. The registered adapter version in `engine.version` also
+stays unchanged. Calibration and dispatch require a receipt that matches this
+planning runner identity; receipts for the earlier runner do not match.
+
+The earlier planning profile named patch SHA-256
+`9d6361f57398cad1dbe6473d083f6aca1d7b0a775e380bcf1ea1c598e7b0c54a` and binary
+SHA-256 `b0c8292461cf4d39d2cd610a45ce10ca80a99f63c74f4238d76f6a5a1ac7fcd6`.
+That patch is not in the tracked patch directory, and this build does not claim
+to reproduce it. Keep its failed qualification records as history. The new
+identity is separate and requires its own build and qualification evidence.
+
+The runner CTests use the repository's synthetic vocabulary-only GGUF. They
+check the startup profile, successful and rejected grammar initialization,
+rendered prompt and token parity, prompt-batch boundaries, and bounded
+output-stream behavior
+without loading model weights or generating a response. These checks do not
+qualify model execution or the authenticated planning workflow. Keep planning
+disabled until the new identity has a candidate-bound calibration and the
+separately authorized ordinary and physical workflow evidence.
+
+The adapter configuration keeps the version registered for privacy checks
+in `engine.version`, which ends in `+single-turn-v1` for all three workloads.
+For the qualified runner version, read `qualification_receipt.source_version`
+in the attempt's validation record. Its suffix is
+`+scene-planning-native-runner-v4` for scene planning and `+single-turn-v1` for
+ordinary TEXT and VISION.
+
+The legacy patch remains at `patches/llama.cpp/mtmd-single-turn.patch`. The
+planning runner source and build recipe live in
+`native/llama-scene-planning-runner/`. Before enabling planning, verify the
+runner, vocabulary helper, model and projector against their recorded digests
+and retain trusted build records. Leave planning disabled if an artifact or
+its provenance is missing or mismatched.
+
 Standard `llama-cli` is not part of this adapter. Its console output has not
 been shown to meet the one-document stdout contract. Selecting it would require
 a parser tied to upstream transcript formatting. If calibration shows that the
@@ -94,9 +156,17 @@ The Mac invocation adds `--n-gpu-layers all`, the configured Metal device, and
 the prepared host reports `MTL0`. The worker passes `--offline` and the
 configured `--ctx-size`, capped at 4,096 tokens for non-Qwen runtimes and
 8,192 for Qwen vision. Output is capped at 512 tokens; lower limits are
-allowed. Qwen vision image-token bounds range from 1,024 to 4,096. Each request
-has one absolute deadline of at most 300 seconds from
-enqueue. Vision accepts images up to 8,388,608 pixels. Image generation keeps
+available to generic runtime profiles. Scene planning requires exactly 4,096
+context tokens and 512 output tokens. Qwen vision image-token bounds range from
+1,024 to 4,096. Planning prompt trimming runs before `enqueue` with its own
+300-second bound. `enqueue` then sets the durable absolute deadline, of at
+most 300 seconds, before token counting and admission preparation. It stores
+that same timestamp with the request. Enqueue preparation and queued execution
+share the same deadline. Token counting and admission checks reduce the time
+left for the worker, so a job may enter the queue with less than 300 seconds
+remaining. Prompt trimming happens before the durable deadline starts and does
+not extend it.
+Vision accepts images up to 8,388,608 pixels. Image generation keeps
 its 16,777,216-pixel limit. Captured stdout is capped at 1 MiB and stderr at
 64 KiB. The response contract remains one JSON document on stdout, with
 diagnostics on stderr.
@@ -122,6 +192,104 @@ The current character-analysis prompt template is
 template version, validator, and validator package version. Restoration requires
 an exact identity match. A qualification with no contract identity continues
 to apply only to the existing TEXT or default VISION contract.
+
+### Scene planning response contract
+
+Scene planning uses the TEXT execution path with its own versioned response
+contract, `scene-planning/v1`. Its identity is qualified and restored through the
+existing inference lifecycle. The default TEXT, default VISION, and
+`character-analysis/v1` contract identities remain unchanged.
+
+Calibration authorization, durable enqueue, request validation, execution,
+captured-response validation, qualification evidence, receipt restoration,
+admission, and dispatch use the existing services. A planning response cannot
+dispatch image generation. Accepted proposals are stored as ordinary
+`Scene` and `SceneRevision` records. Theme labels remain proposal display
+metadata; the existing scene fields and prompt compiler determine generation
+intent. The compiled prompt and exact generation-level prompt override continue
+to use the existing scene workflow.
+
+Refinements carry the source operation key and selected proposal index. The
+server checks that identity and the allowed scene-field set before enqueue.
+Fields omitted from a refinement keep their current values. A `null` value
+clears a field. When both the creator and planner changed the same field, the
+creator's edit is kept.
+
+### Scene-planning context counter
+
+The runtime configuration names the native counter with
+`token_counter_executable_path`. Relative paths resolve from the runtime
+configuration file, and the resolved file must be executable. The
+scene-planning configuration identity records the counter path and SHA-256, the
+pinned llama.cpp source commit, the model SHA-256, and the
+`nul-delimited-rendered-prompts/v1` input protocol. The counter identity is
+scoped to scene-planning requests, so the default TEXT configuration identity
+stays unchanged.
+
+The runtime configuration pins the counter's SHA-256 when it is created. Each
+count checks that the executable still matches the pinned digest before launch.
+Before replacing the helper, stop admitting new planning requests and let
+the worker finish queued requests and pending repairs. A digest mismatch
+can permanently fail an accepted request. After replacing the helper, create
+a new configuration and qualify its digest.
+
+Build the counter from a clean llama.cpp checkout at
+[`1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e`](https://github.com/ggml-org/llama.cpp/tree/1a03cf47f67be591699d1f0f7ca28e1ed6eb8c7e).
+It reads rendered prompt bytes from stdin and receives the model path as its
+only argument. It loads vocabulary data without model weights or generation.
+The counter and `llama-mtmd-cli --no-escape` use the same model-selected chat
+template, `common_chat_format_single` formatter, special-token parsing, and BOS
+and EOS rules. Prompt content stays out of process arguments and counter
+diagnostics; the helper does not call an external tokenizer service.
+
+The native CTest exercises the fixture's chat formatting, special-token parsing,
+and BOS and EOS counting with a vocabulary-only GGUF. It generates no model
+response. Physical qualification binds the counter to the selected
+production runtime and verifies the authenticated planning workflow.
+
+The prospective Mac helper was rebuilt statically with `GGML_METAL=OFF` and
+`GGML_NATIVE=ON`. Its SHA-256 is
+`40ac91722c2a1cba281477d91f5e1608c8b70965585af64f0b484ae8142b1998`. Runtime
+configuration records the helper path and digest separately from the
+registered adapter version. The helper CTests pass with the same synthetic
+vocabulary fixture; they do not load model weights or establish a planning
+qualification.
+
+Each request budgets the complete rendered invocation against the 4,096-token
+context and 512-token output allowance. That includes runtime wrappers, JSON
+escaping, pinned character context, conversation turns, the active proposal,
+creator edits, repair instructions, prior malformed responses, and output
+allowance. Trimming removes the oldest complete turn pairs first and keeps the
+pinned revision, original brief, active proposal, edits, and latest turn. The
+UTF-8 byte limit is checked before rendering each candidate. If protected
+content cannot fit, the API returns recoverable overflow.
+
+Scene-planning requests require exactly 4,096 context tokens and 512 output
+tokens. The Qwen vision profile's 8,192-token context is not accepted for
+planning. The native counter must return a positive integer for every rendered
+prompt. A missing, malformed, or zero count blocks initial enqueue or fails
+the durable request before dispatch.
+
+Initial overflow prevents enqueue. A repair request receives its own budget
+check; repair overflow ends the durable job with a truthful failure so the
+existing resource reconciliation can run. The browser keeps conversation and
+proposal state in project-scoped `sessionStorage`; the server persists
+inference operations and accepted scenes through existing durable records.
+Closing a tab does not preserve the conversation.
+
+When a planning operation ends without a response, its creator instruction
+remains visible for reference. The server checks the turn sequence for every
+new request. When you refine a proposal, it also checks assistant responses
+from the selected proposal onward against their saved operations. A new plan
+without an active proposal skips that lookup.
+
+If the character head advances, the proposal stays pinned to its original
+CharacterRevision and the creator's edits remain available. Select the
+current revision and request a new plan before accepting it.
+
+A physical planning qualification must restore evidence for this exact response
+contract and counter identity before ordinary planning dispatch. Record latency
+and resource observations; the campaign has no performance pass threshold.
 
 Mac admission uses one physical unified-memory pool. T02 records installed
 memory as `system_ram` and marks Metal's `unified_memory` pool as a shared
@@ -241,7 +409,15 @@ entries. Queue records retain the original deadline across a repair attempt.
 Only an invalid response eligible under the response contract can use the
 single repair attempt. If that response is still invalid, the attempt is
 recorded as `repair_exhausted`; no third invocation is launched. A process
-crash does not grant another invocation.
+crash does not grant another invocation. A failed planning turn cannot be
+requeued manually. Reconcile an uncertain outcome before submitting a new
+creator turn.
+
+Before disabling the last inference binding, check for interrupted attempts
+that still own the shared resource. Reconcile them while inference recovery
+is available. Otherwise the web worker blocks image dispatch until an
+operator reconciles the resource and restarts the worker.
+
 Use `inference cancel` to fence a request and `inference recover` to reconcile
 an interrupted worker. Inspect `inference provenance` for redacted request,
 attempt, qualification, and termination evidence. Raw prompts, image paths,
