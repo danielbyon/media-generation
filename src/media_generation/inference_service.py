@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import sys
+from time import monotonic
 from typing import Protocol
 import uuid
 
@@ -45,11 +46,22 @@ from .inference import (
     InferenceKind,
     ResponseCategory,
     ResponseResult,
+    ScenePlanningSchemaFailureCode,
+    ScenePlanningSchemaPathId,
+    SCENE_PLANNING_CONTRACT_ID,
     render_prompt,
     response_contract,
     response_contract_identity_sha256,
 )
+from .scene_planning import (
+    SCENE_PLANNING_MARKER_KEY,
+    ScenePlanningPrompt,
+    build_scene_planning_prompt as _build_scene_planning_prompt,
+    validate_scene_planning_marker,
+    validate_scene_planning_refinement_fields,
+)
 from .llama_cpp import (
+    MAX_CONTEXT_TOKENS,
     MAX_INFERENCE_IMAGE_PIXELS,
     DispatchQualificationReceipt,
     HardwareCompatibilityEvidence,
@@ -62,6 +74,7 @@ from .llama_cpp import (
     RuntimeQualification,
     RuntimeQualificationError,
     configuration_for_request,
+    count_scene_planning_token_batch,
     execute_invocation,
     prepare_invocation,
     private_workspace,
@@ -207,11 +220,16 @@ def _calibration_marker(document: Mapping[str, object]) -> dict[str, str] | None
         InferenceKind.VISION.value,
     }:
         raise _PreflightBlocked("calibration_marker_invalid")
-    if marker_version == 2 and (
-        kind != InferenceKind.VISION.value
-        or value.get("response_contract_id") != CHARACTER_ANALYSIS_CONTRACT_ID
-    ):
-        raise _PreflightBlocked("calibration_marker_invalid")
+    supported_versioned_contracts = {
+        (InferenceKind.VISION.value, CHARACTER_ANALYSIS_CONTRACT_ID),
+        (InferenceKind.TEXT.value, SCENE_PLANNING_CONTRACT_ID),
+    }
+    if marker_version == 2:
+        contract_id = value.get("response_contract_id")
+        if not isinstance(contract_id, str) or (kind, contract_id) not in (
+            supported_versioned_contracts
+        ):
+            raise _PreflightBlocked("calibration_marker_invalid")
     identity = {"kind": str(kind)}
     if marker_version == 2:
         identity["response_contract_id"] = str(value["response_contract_id"])
@@ -232,7 +250,7 @@ def _calibration_marker(document: Mapping[str, object]) -> dict[str, str] | None
 
 @dataclass(frozen=True, slots=True)
 class _PreparedRequest:
-    """Hold validated dispatch inputs that are safe to persist or inspect."""
+    """Hold validated dispatch inputs and planning context for response checks."""
 
     request: LlamaCppRequest
     invocation: PreparedInvocation
@@ -240,6 +258,7 @@ class _PreparedRequest:
     privacy: PrivacyComplianceResult
     admission: PendingAdmission
     image_pixel_count: int | None = None
+    scene_planning_marker: dict[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -452,11 +471,13 @@ def _normal_fingerprint(value: object) -> str | None:
     return normalized
 
 
-def _hash_regular_file(path: Path) -> tuple[int, str]:
+def _hash_regular_file(path: Path, *, deadline: float | None = None) -> tuple[int, str]:
     digest = hashlib.sha256()
     size = 0
     with open_regular(path) as source:
         while True:
+            if deadline is not None and monotonic() >= deadline:
+                raise TimeoutError("planning verification deadline expired")
             block = source.read(64 * 1024)
             if not block:
                 break
@@ -507,6 +528,103 @@ class _InferenceExecutionAuthority(ExecutionEvidenceAuthority):
             record=fact.to_mapping(),
             timestamp=_timestamp(_utc_now()),
         )
+
+
+def _scene_planning_schema_diagnostic_fields(
+    kind: InferenceKind,
+    contract_id: str | None,
+    response: ResponseResult,
+) -> dict[str, str]:
+    """Return fixed diagnostic IDs for a planning schema rejection."""
+    if (
+        kind is not InferenceKind.TEXT
+        or contract_id != SCENE_PLANNING_CONTRACT_ID
+        or response.category is not ResponseCategory.SCHEMA_REJECTION
+    ):
+        return {}
+    failure_code = response.schema_failure_code
+    path_id = response.schema_path_id
+    return {
+        "schema_failure_code": (
+            failure_code.value
+            if isinstance(failure_code, ScenePlanningSchemaFailureCode)
+            else ScenePlanningSchemaFailureCode.UNKNOWN.value
+        ),
+        "schema_path_id": (
+            path_id.value
+            if isinstance(path_id, ScenePlanningSchemaPathId)
+            else ScenePlanningSchemaPathId.UNKNOWN.value
+        ),
+    }
+
+
+def _enqueue_deadlines(
+    request: LlamaCppRequest, deadline_seconds: float
+) -> tuple[datetime, str, float | None]:
+    """Give planning preflight and the queued job the same expiry, including timestamp rounding."""
+    started = monotonic()
+    now = _utc_now()
+    deadline_at = _timestamp(now + timedelta(seconds=deadline_seconds))
+    planning_deadline = None
+    if request.contract_id == SCENE_PLANNING_CONTRACT_ID:
+        planning_deadline = started + (_parse_timestamp(deadline_at) - now).total_seconds()
+    return now, deadline_at, planning_deadline
+
+
+def _prepare_enqueue_invocation(
+    configuration: LlamaCppConfiguration,
+    request: LlamaCppRequest,
+    workspace: Path,
+    deadline: float | None,
+) -> PreparedInvocation:
+    try:
+        return prepare_invocation(
+            configuration, request, workspace=workspace, verification_deadline=deadline
+        )
+    except TimeoutError as error:
+        if deadline is not None and monotonic() >= deadline:
+            raise _PreflightBlocked("request_deadline_expired") from error
+        raise
+
+
+def _scene_planning_context_failure(
+    request: LlamaCppRequest,
+    configuration: LlamaCppConfiguration,
+    *,
+    deadline: float | None,
+) -> str | None:
+    """Check the rendered planning prompt against the context and output budgets."""
+    if request.contract_id != SCENE_PLANNING_CONTRACT_ID:
+        return None
+    try:
+        rendered = render_prompt(
+            InferenceKind.TEXT,
+            request.prompt,
+            contract_id=SCENE_PLANNING_CONTRACT_ID,
+        )
+        if deadline is not None and monotonic() >= deadline:
+            return "request_deadline_expired"
+        input_tokens = count_scene_planning_token_batch(
+            configuration, (rendered,), deadline=deadline
+        )[0]
+    except (OSError, RuntimeError, TypeError, ValueError):
+        if deadline is not None and monotonic() >= deadline:
+            return "request_deadline_expired"
+        return "scene_planning_token_counter_failed"
+    if deadline is not None and monotonic() >= deadline:
+        return "request_deadline_expired"
+    if (
+        isinstance(input_tokens, bool)
+        or not isinstance(input_tokens, int)
+        or input_tokens <= 0
+    ):
+        return "scene_planning_token_counter_failed"
+    input_limit = min(configuration.context_tokens, MAX_CONTEXT_TOKENS) - min(
+        configuration.max_tokens, 512
+    )
+    if input_tokens > input_limit:
+        return "scene_planning_context_exceeded"
+    return None
 
 
 class InferenceService:
@@ -581,6 +699,62 @@ class InferenceService:
     ) -> LlamaCppConfiguration | None:
         """Return the runtime selected for one inference kind."""
         return self.configurations_by_kind.get(kind, self.configuration)
+
+    @property
+    def has_scene_planning_text_binding(self) -> bool:
+        """Return whether scene planning has its own explicit TEXT runtime.
+
+        The web launcher binds planning inputs under the per-kind TEXT entry.
+        A VISION-only service or a shared default runtime does not enable new
+        scene-planning turns.
+        """
+        return InferenceKind.TEXT in self.configurations_by_kind
+
+    def build_scene_planning_prompt(
+        self,
+        *,
+        mode: str,
+        character_context: Mapping[str, object],
+        original_brief: str,
+        turns: tuple[Mapping[str, str], ...],
+        active_proposal: Mapping[str, object] | None,
+        creator_edits: Mapping[str, str | None],
+        proposal_source_operation_key: str | None,
+        proposal_index: int | None,
+        allowed_fields: Sequence[str],
+        timeout_seconds: float = _MAX_DEADLINE_SECONDS,
+    ) -> ScenePlanningPrompt:
+        """Build a bounded planner prompt using the configured model vocabulary."""
+        configuration = self._configuration_for(InferenceKind.TEXT)
+        if configuration is None:
+            raise RuntimeError("scene planning text runtime is not configured")
+        if configuration.token_counter_executable_path is None:
+            raise RuntimeError("scene planning native token counter is not configured")
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+        ):
+            raise ValueError("planning timeout must be positive")
+        deadline = monotonic() + timeout_seconds
+
+        return _build_scene_planning_prompt(
+            mode=mode,
+            character_context=character_context,
+            original_brief=original_brief,
+            turns=turns,
+            active_proposal=active_proposal,
+            creator_edits=creator_edits,
+            proposal_source_operation_key=proposal_source_operation_key,
+            proposal_index=proposal_index,
+            allowed_fields=allowed_fields,
+            count_rendered_tokens=lambda prompts: count_scene_planning_token_batch(
+                configuration, prompts, deadline=deadline
+            ),
+            context_tokens=min(configuration.context_tokens, MAX_CONTEXT_TOKENS),
+            output_tokens=configuration.max_tokens,
+        )
 
     def _candidate_inputs_for(
         self, kind: InferenceKind
@@ -1272,6 +1446,7 @@ class InferenceService:
         deadline_seconds: float = 300.0,
         *,
         analysis_marker: Mapping[str, object] | None = None,
+        scene_planning_marker: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         """Persist a request with an absolute deadline and stable retry identity."""
         configuration = (
@@ -1286,6 +1461,14 @@ class InferenceService:
             }
         if not isinstance(request, LlamaCppRequest):
             return {"status": "preflight_blocked", "reason": "request_type_invalid"}
+        if (
+            request.contract_id == SCENE_PLANNING_CONTRACT_ID
+            and configuration.context_tokens > MAX_CONTEXT_TOKENS
+        ):
+            return {
+                "status": "preflight_blocked",
+                "reason": "scene_planning_context_configuration_invalid",
+            }
         if analysis_marker is not None:
             try:
                 analysis_marker = validate_character_analysis_marker(analysis_marker)
@@ -1294,14 +1477,44 @@ class InferenceService:
                     "status": "preflight_blocked",
                     "reason": "character_analysis_marker_invalid",
                 }
+        if scene_planning_marker is not None:
+            try:
+                scene_planning_marker = validate_scene_planning_marker(
+                    scene_planning_marker
+                )
+            except (TypeError, ValueError):
+                return {
+                    "status": "preflight_blocked",
+                    "reason": "scene_planning_marker_invalid",
+                }
             if (
-                request.kind is not InferenceKind.VISION
-                or request.contract_id != CHARACTER_ANALYSIS_CONTRACT_ID
+                analysis_marker is not None
+                or request.kind is not InferenceKind.TEXT
+                or request.contract_id != SCENE_PLANNING_CONTRACT_ID
+                or not isinstance(idempotency_key, str)
+                or scene_planning_marker["operation_key_sha256"]
+                != hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
             ):
                 return {
                     "status": "preflight_blocked",
-                    "reason": "character_analysis_contract_mismatch",
+                    "reason": "scene_planning_contract_mismatch",
                 }
+        elif (
+            isinstance(request, LlamaCppRequest)
+            and request.contract_id == SCENE_PLANNING_CONTRACT_ID
+        ):
+            return {
+                "status": "preflight_blocked",
+                "reason": "scene_planning_marker_missing",
+            }
+        if analysis_marker is not None and (
+            request.kind is not InferenceKind.VISION
+            or request.contract_id != CHARACTER_ANALYSIS_CONTRACT_ID
+        ):
+            return {
+                "status": "preflight_blocked",
+                "reason": "character_analysis_contract_mismatch",
+            }
         if (
             isinstance(deadline_seconds, bool)
             or not isinstance(deadline_seconds, (int, float))
@@ -1310,8 +1523,14 @@ class InferenceService:
         ):
             return {"status": "preflight_blocked", "reason": "deadline_invalid"}
         try:
-            now = _utc_now()
-            deadline_at = _timestamp(now + timedelta(seconds=float(deadline_seconds)))
+            now, deadline_at, planning_deadline = _enqueue_deadlines(
+                request, float(deadline_seconds)
+            )
+            context_failure = _scene_planning_context_failure(
+                request, configuration, deadline=planning_deadline
+            )
+            if context_failure is not None:
+                return {"status": "preflight_blocked", "reason": context_failure}
             request_value = self._request_document(
                 request, deadline_at, float(deadline_seconds)
             )
@@ -1337,13 +1556,18 @@ class InferenceService:
                         "reason": "character_analysis_reference_changed",
                     }
                 request_value[ANALYSIS_MARKER_KEY] = dict(analysis_marker)
+            if scene_planning_marker is not None:
+                request_value[SCENE_PLANNING_MARKER_KEY] = dict(
+                    scene_planning_marker
+                )
             request_json = _canonical_json(request_value)
             request_digest = _request_digest(request_value)
             with private_workspace(self.output_directory) as workspace:
-                prepared = prepare_invocation(
+                prepared = _prepare_enqueue_invocation(
                     configuration,
                     self._execution_request(request, request_value),
                     workspace=workspace,
+                    deadline=planning_deadline,
                 )
                 if analysis_marker is not None and self._character_analysis_configuration_fingerprint(
                     prepared.configuration
@@ -1359,6 +1583,7 @@ class InferenceService:
                 privacy,
                 configuration_mapping=prepared.configuration,
                 contract_id=request.contract_id,
+                deadline=planning_deadline,
             )
             if pending is None:
                 return {
@@ -1371,6 +1596,8 @@ class InferenceService:
                     "reason": pending.reason or "admission_blocked",
                 }
             privacy_json = _canonical_json(privacy.to_dict())
+            if planning_deadline is not None and monotonic() >= planning_deadline:
+                raise _PreflightBlocked("request_deadline_expired")
             queued = self._store.create_queued_inference(
                 request_json=request_json,
                 request_digest=request_digest,
@@ -1579,7 +1806,10 @@ class InferenceService:
         confirmation: str,
         deadline_seconds: float = _MAX_DEADLINE_SECONDS,
     ) -> dict[str, object]:
-        """Queue and immediately execute one explicitly authorized calibration."""
+        """Run one confirmed calibration and return its settled outcome.
+
+        A durable request failure takes precedence over the worker summary.
+        """
         queued = self._enqueue_calibration(
             idempotency_key,
             request,
@@ -1602,7 +1832,12 @@ class InferenceService:
         )
         status = (
             item_status
-            if item_status in {"calibration_complete", "calibration_failed"}
+            if item_status
+            in {
+                "calibration_complete",
+                "calibration_failed",
+                "failed",
+            }
             else execution.get("status", "unknown")
         )
         return {"job_id": job_id, "status": status, "execution": execution}
@@ -1628,26 +1863,38 @@ class InferenceService:
         if not isinstance(request, LlamaCppRequest):
             return {"status": "preflight_blocked", "reason": "request_type_invalid"}
         if (
+            request.contract_id == SCENE_PLANNING_CONTRACT_ID
+            and configuration.context_tokens > MAX_CONTEXT_TOKENS
+        ):
+            return {
+                "status": "preflight_blocked",
+                "reason": "scene_planning_context_configuration_invalid",
+            }
+        if (
             isinstance(deadline_seconds, bool)
             or not isinstance(deadline_seconds, (int, float))
             or not math.isfinite(float(deadline_seconds))
             or not 0 < float(deadline_seconds) <= _MAX_DEADLINE_SECONDS
         ):
             return {"status": "preflight_blocked", "reason": "deadline_invalid"}
+        planning_deadline = None
         try:
-            now = _utc_now()
-            deadline_at = _timestamp(now + timedelta(seconds=float(deadline_seconds)))
+            now, deadline_at, planning_deadline = _enqueue_deadlines(
+                request, float(deadline_seconds)
+            )
             request_value = self._request_document(
                 request, deadline_at, float(deadline_seconds)
             )
             with private_workspace(self.output_directory) as workspace:
-                prepared = prepare_invocation(
+                prepared = _prepare_enqueue_invocation(
                     configuration,
                     self._execution_request(request, request_value),
                     workspace=workspace,
+                    deadline=planning_deadline,
                 )
                 identity = self._calibration_identity(
-                    request.kind, prepared.configuration, request.contract_id
+                    request.kind, prepared.configuration, request.contract_id,
+                    deadline=planning_deadline,
                 )
                 workload_sha256 = self._calibration_workload_sha256(
                     request, request_value, float(deadline_seconds)
@@ -1660,11 +1907,21 @@ class InferenceService:
                         "status": "preflight_blocked",
                         "reason": "calibration_not_authorized",
                     }
+                context_failure = _scene_planning_context_failure(
+                    request, configuration, deadline=planning_deadline
+                )
+                if context_failure is not None:
+                    return {
+                        "status": "preflight_blocked",
+                        "reason": context_failure,
+                    }
                 qualification = self.runtime_qualifications.get(request.kind)
                 if qualification is None:
                     raise _PreflightBlocked("runtime_qualification_missing")
-                qualification.require_static_for(configuration, request.kind)
-                self._verified_candidate(request.kind)
+                qualification.require_static_for(
+                    configuration, request.kind, request.contract_id, deadline=planning_deadline
+                )
+                self._verified_candidate(request.kind, planning_deadline)
                 privacy = self._privacy_result(prepared)
                 pending = self._admission_for(
                     request.kind,
@@ -1672,6 +1929,7 @@ class InferenceService:
                     calibration=True,
                     configuration_mapping=prepared.configuration,
                     contract_id=request.contract_id,
+                    deadline=planning_deadline,
                 )
                 if pending is None or pending.decision != "queued":
                     return {
@@ -1689,6 +1947,8 @@ class InferenceService:
                 request_digest = _request_digest(request_value)
                 privacy_json = _canonical_json(privacy.to_dict())
                 configuration_json = _canonical_json(prepared.configuration)
+            if planning_deadline is not None and monotonic() >= planning_deadline:
+                raise _PreflightBlocked("request_deadline_expired")
             queued = self._store.create_queued_inference(
                 request_json=request_json,
                 request_digest=request_digest,
@@ -1704,6 +1964,10 @@ class InferenceService:
                 admission=pending,
                 max_attempts=1,
             )
+        except TimeoutError:
+            if planning_deadline is not None and monotonic() >= planning_deadline:
+                return {"status": "preflight_blocked", "reason": "request_deadline_expired"}
+            return {"status": "preflight_blocked", "reason": "request_validation_failed"}
         except IdempotencyConflictError:
             return {"status": "preflight_blocked", "reason": "idempotency_conflict"}
         except _PreflightBlocked as error:
@@ -1723,13 +1987,17 @@ class InferenceService:
         kind: InferenceKind,
         configuration: Mapping[str, object],
         contract_id: str | None = None,
+        *,
+        deadline: float | None = None,
     ) -> dict[str, str]:
         candidate_path, trusted_evidence = self._candidate_inputs_for(kind)
         if candidate_path is None:
             raise _PreflightBlocked("candidate_missing")
         try:
-            candidate_size, candidate_digest = _hash_regular_file(candidate_path)
+            candidate_size, candidate_digest = _hash_regular_file(candidate_path, deadline=deadline)
         except Exception as error:
+            if isinstance(error, TimeoutError) and deadline is not None and monotonic() >= deadline:
+                raise
             raise _PreflightBlocked("candidate_verification_failed") from error
         evidence = [
             {
@@ -1770,14 +2038,21 @@ class InferenceService:
         kind: InferenceKind,
         configuration_mapping: Mapping[str, object],
         contract_id: str | None = None,
+        *,
+        deadline: float | None = None,
     ) -> RuntimeQualification | None:
-        """Restore qualification from the newest matching calibration request."""
+        """Restore matching evidence; planning requires its exact calibration."""
         configured = self.runtime_qualifications.get(kind)
         if configured is None:
             return configured
+        requires_exact_calibration = (
+            kind is InferenceKind.TEXT
+            and contract_id == SCENE_PLANNING_CONTRACT_ID
+        )
         contract = response_contract(kind, contract_id)
         if (
-            configured.response_stream is not None
+            not requires_exact_calibration
+            and configured.response_stream is not None
             and configured.response_stream.inference_kind is kind
             and configured.response_stream.contract_id == contract_id
             and configured.response_stream.schema_sha256 == contract["schema_sha256"]
@@ -1795,9 +2070,9 @@ class InferenceService:
             or profile is None
             or demand is None
         ):
-            return configured
+            return None if requires_exact_calibration else configured
         identity = self._calibration_identity(
-            kind, configuration_mapping, contract_id
+            kind, configuration_mapping, contract_id, deadline=deadline
         )
         try:
             calibration = self._store.get_completed_inference_calibration(
@@ -1807,7 +2082,7 @@ class InferenceService:
         except Exception as error:
             raise _PreflightBlocked("calibration_evidence_invalid") from error
         if calibration is None:
-            return configured
+            return None if requires_exact_calibration else configured
         evidence = calibration.get("validation", {}).get("calibration_evidence")
         observation = calibration.get("observation")
         if not isinstance(evidence, Mapping) or not isinstance(observation, Mapping):
@@ -2110,6 +2385,20 @@ class InferenceService:
         ):
             raise _PreflightBlocked("calibration_evidence_digest_mismatch")
 
+        resources = configured.resources
+        if (
+            requires_exact_calibration
+            and resources is not None
+            and measured_peak >= resources.measured_peak_bytes
+        ):
+            # Keep the configured binding checks and take the measurement, capacity
+            # and digest together from the higher (or equally high) planning receipt.
+            resources = replace(
+                resources,
+                measured_peak_bytes=measured_peak,
+                available_memory_bytes=pool.available_bytes,
+                evidence_sha256=resource_hash,
+            )
         return RuntimeQualification(
             build=configured.build,
             response_stream=ResponseStreamVerification(
@@ -2136,7 +2425,7 @@ class InferenceService:
                 evidence_sha256=hardware_hash,
                 metal_device=runtime.metal_device,
             ),
-            resources=configured.resources or ResourceDemandEvidence(
+            resources=resources or ResourceDemandEvidence(
                 executable_sha256=configured.build.binary_sha256,
                 model_sha256=runtime.model_component.sha256,
                 projector_sha256=runtime.projector_component.sha256,
@@ -2189,6 +2478,7 @@ class InferenceService:
         authorized_calibration_job_id: str | None,
         claim_control: _ExecutionClaimControl | None,
     ) -> dict[str, object]:
+        """Scan queued requests in order, leaving valid unconfigured kinds queued."""
         if (
             isinstance(limit, bool)
             or not isinstance(limit, int)
@@ -2339,6 +2629,48 @@ class InferenceService:
         except RecordNotFoundError:
             return {"job_id": job_id, "status": "not_found"}
         return {"job_id": job_id, "status": outcome}
+
+    def scene_planning_operation(
+        self, idempotency_key: str
+    ) -> dict[str, object] | None:
+        """Return one durable planning result without exposing its saved prompt."""
+        operation = self._store.get_scene_planning_operation(idempotency_key)
+        if operation is None:
+            return None
+        stored_result = operation.get("result")
+        response = None
+        if isinstance(stored_result, Mapping):
+            validation = stored_result.get("validation")
+            if isinstance(validation, Mapping) and validation.get("category") in {
+                ResponseCategory.VALID_OUTPUT.value,
+                ResponseCategory.REFUSAL.value,
+            }:
+                response = stored_result.get("value")
+        result = {
+            "job_id": operation["job_id"],
+            "status": operation["status"],
+            "max_attempts": operation["max_attempts"],
+            "retry_eligible": operation["retry_eligible"],
+            "request_digest": operation["request_digest"],
+            "marker": operation["marker"],
+            "response": response,
+        }
+        cancellation_state = operation.get("cancellation_state")
+        if cancellation_state is not None:
+            result["cancellation_state"] = cancellation_state
+        return result
+
+    def retry_scene_planning_operation(
+        self, idempotency_key: str
+    ) -> dict[str, object]:
+        """Requeue only the persisted planning request under its existing operation key."""
+        operation = self._store.get_scene_planning_operation(idempotency_key)
+        if operation is None:
+            return {"status": "not_found"}
+        job_id = str(operation["job_id"])
+        if not self._store.retry_execution(job_id, _timestamp(_utc_now())):
+            return {"job_id": job_id, "status": "not_retryable"}
+        return {"job_id": job_id, "status": "queued"}
 
     def cancel_claim(
         self, claim: InferenceExecutionClaim
@@ -2604,6 +2936,7 @@ class InferenceService:
         calibration: bool = False,
         configuration_mapping: Mapping[str, object] | None = None,
         contract_id: str | None = None,
+        deadline: float | None = None,
     ) -> PendingAdmission | None:
         profile = self.admission_profile
         demand = self.workload_demands.get(kind)
@@ -2669,13 +3002,18 @@ class InferenceService:
                     required_bytes=decision.required_bytes,
                     unknown_reasons=(reason,),
                 )
-        qualification = (
-            self.runtime_qualifications.get(kind)
-            if calibration or configuration_mapping is None
-            else self._runtime_qualification_for(
-                kind, configuration_mapping, contract_id
+        try:
+            qualification = (
+                self.runtime_qualifications.get(kind)
+                if calibration or configuration_mapping is None
+                else self._runtime_qualification_for(
+                    kind, configuration_mapping, contract_id, deadline=deadline
+                )
             )
-        )
+        except TimeoutError as error:
+            if deadline is not None and monotonic() >= deadline:
+                raise _PreflightBlocked("request_deadline_expired") from error
+            raise
         if qualification is None:
             return PendingAdmission(
                 profile=profile,
@@ -2687,12 +3025,14 @@ class InferenceService:
             )
         try:
             if calibration:
-                qualification.require_static_for(configuration, kind)
+                qualification.require_static_for(configuration, kind, contract_id, deadline=deadline)
             else:
                 qualification.require_for_admission(
-                    configuration, kind, contract_id
+                    configuration, kind, contract_id, deadline=deadline
                 )
-        except (RuntimeQualificationError, OSError, ValueError, TypeError):
+        except (RuntimeQualificationError, OSError, ValueError, TypeError) as error:
+            if isinstance(error, TimeoutError) and deadline is not None and monotonic() >= deadline:
+                raise _PreflightBlocked("request_deadline_expired") from error
             return PendingAdmission(
                 profile=profile,
                 demand=demand,
@@ -2789,6 +3129,7 @@ class InferenceService:
     ) -> dict[str, object]:
         calibration = False
         analysis_marker: dict[str, object] | None = None
+        planning_marker: dict[str, object] | None = None
         try:
             document = json.loads(
                 peek.request_json,
@@ -2815,12 +3156,35 @@ class InferenceService:
                     raise _PreflightBlocked(
                         "character_analysis_marker_invalid"
                     ) from error
+            if SCENE_PLANNING_MARKER_KEY in document:
+                if calibration or analysis_marker is not None:
+                    raise _PreflightBlocked("request_private_markers_conflict")
+                try:
+                    planning_marker = validate_scene_planning_marker(
+                        document[SCENE_PLANNING_MARKER_KEY]
+                    )
+                except (TypeError, ValueError) as error:
+                    raise _PreflightBlocked(
+                        "scene_planning_marker_invalid"
+                    ) from error
             request_document = {
                 key: value
                 for key, value in document.items()
-                if key not in {"_calibration", "_character_analysis"}
+                if key
+                not in {
+                    "_calibration",
+                    "_character_analysis",
+                    SCENE_PLANNING_MARKER_KEY,
+                }
             }
             request = self._request_from_document(request_document)
+            if request.contract_id == SCENE_PLANNING_CONTRACT_ID:
+                if not calibration and planning_marker is None:
+                    raise _PreflightBlocked("scene_planning_marker_missing")
+                if request.kind is not InferenceKind.TEXT:
+                    raise _PreflightBlocked("scene_planning_contract_mismatch")
+            elif planning_marker is not None:
+                raise _PreflightBlocked("scene_planning_contract_mismatch")
             if analysis_marker is not None:
                 references = analysis_marker.get("references")
                 image = request_document.get("image")
@@ -2930,6 +3294,37 @@ class InferenceService:
                         calibration=calibration,
                     )
                 except _PreflightBlocked as error:
+                    if error.reason == "runtime_configuration_missing" and not calibration:
+                        return {
+                            "job_id": peek.job_id,
+                            "status": "not_claimed",
+                            "reason": error.reason,
+                        }
+                    if (
+                        request.contract_id == SCENE_PLANNING_CONTRACT_ID
+                        and error.reason
+                        in {
+                            "scene_planning_context_exceeded",
+                            "scene_planning_token_counter_failed",
+                            "scene_planning_context_configuration_invalid",
+                            "scene_planning_repair_context_configuration_invalid",
+                            "scene_planning_repair_context_exceeded",
+                            "scene_planning_repair_token_counter_failed",
+                        }
+                        and error.scope == "request"
+                    ):
+                        settled = self._store.fail_queued_inference_request(
+                            peek.job_id,
+                            _timestamp(_utc_now()),
+                            error.reason,
+                        )
+                        if settled:
+                            return {
+                                "job_id": peek.job_id,
+                                "status": "failed",
+                                "reason": error.reason,
+                                "failure_scope": "request",
+                            }
                     return {
                         "job_id": peek.job_id,
                         "status": "preflight_blocked",
@@ -3137,6 +3532,23 @@ class InferenceService:
     ) -> _PreparedRequest:
         kind = request.kind
         marker = _calibration_marker(document)
+        planning_marker_value = document.get(SCENE_PLANNING_MARKER_KEY)
+        planning_marker: dict[str, object] | None = None
+        if planning_marker_value is not None:
+            try:
+                planning_marker = validate_scene_planning_marker(
+                    planning_marker_value
+                )
+            except (TypeError, ValueError) as error:
+                raise _PreflightBlocked(
+                    "scene_planning_marker_invalid", scope="request"
+                ) from error
+            if request.contract_id != SCENE_PLANNING_CONTRACT_ID:
+                raise _PreflightBlocked(
+                    "scene_planning_contract_mismatch", scope="request"
+                )
+        elif request.contract_id == SCENE_PLANNING_CONTRACT_ID and not calibration:
+            raise _PreflightBlocked("scene_planning_marker_missing", scope="request")
         if calibration != (marker is not None):
             raise _PreflightBlocked("calibration_authority_mismatch")
         if calibration and marker is not None and marker["kind"] != kind.value:
@@ -3146,13 +3558,27 @@ class InferenceService:
             if calibration
             else _request_image_pixel_count(document)
         )
-        configuration = self._configuration_for(kind)
-        if configuration is None:
-            raise _PreflightBlocked("runtime_configuration_missing")
         if document.get("response_contract") != response_contract(
             kind, request.contract_id
         ):
             raise _PreflightBlocked("response_contract_mismatch")
+        configuration = self._configuration_for(kind)
+        if configuration is None:
+            if kind is InferenceKind.VISION and not calibration:
+                self._revalidate_image(document, kind, workspace)
+            raise _PreflightBlocked("runtime_configuration_missing")
+        if (
+            request.contract_id == SCENE_PLANNING_CONTRACT_ID
+            and configuration.context_tokens > MAX_CONTEXT_TOKENS
+        ):
+            reason = (
+                "scene_planning_repair_context_configuration_invalid"
+                if repair is not None
+                else "scene_planning_context_configuration_invalid"
+            )
+            raise _PreflightBlocked(
+                reason, scope="request"
+            )
         qualification = self.runtime_qualifications.get(kind)
         if qualification is None:
             raise _PreflightBlocked("runtime_qualification_missing")
@@ -3188,7 +3614,25 @@ class InferenceService:
         decision = evaluate_admission(profile, demand)
         if decision.status != "queued":
             raise _PreflightBlocked("admission_not_ready")
-        self._verified_candidate(kind)
+        planning_deadline = None
+        # Repair settlement requires a reason bound to the existing first attempt.
+        expiry_reason = (
+            "scene_planning_repair_token_counter_failed"
+            if repair is not None else "request_deadline_expired"
+        )
+        if request.contract_id == SCENE_PLANNING_CONTRACT_ID:
+            started = monotonic()
+            remaining = min(
+                float(document["deadline_seconds"]),
+                (_parse_timestamp(peek.deadline_at) - _utc_now()).total_seconds(),
+            )
+            if remaining <= 0:
+                raise _PreflightBlocked(expiry_reason, scope="request")
+            planning_deadline = started + remaining
+        try:
+            self._verified_candidate(kind, planning_deadline)
+        except TimeoutError as error:
+            raise _PreflightBlocked(expiry_reason, scope="request") from error
         image_path = self._revalidate_image(document, kind, workspace)
         execution_request = self._execution_request(
             request,
@@ -3199,8 +3643,51 @@ class InferenceService:
         )
         try:
             invocation = prepare_invocation(
-                configuration, execution_request, workspace=workspace
+                configuration,
+                execution_request,
+                workspace=workspace,
+                verification_deadline=planning_deadline,
             )
+            if planning_deadline is not None:
+                repair_stage = repair is not None
+                if monotonic() >= planning_deadline:
+                    raise _PreflightBlocked(expiry_reason, scope="request")
+                try:
+                    input_tokens = count_scene_planning_token_batch(
+                        configuration,
+                        (invocation.request.prompt,),
+                        deadline=planning_deadline,
+                    )[0]
+                except (OSError, RuntimeError, TypeError, ValueError) as error:
+                    if monotonic() >= planning_deadline:
+                        raise _PreflightBlocked(expiry_reason, scope="request") from error
+                    reason = (
+                        "scene_planning_repair_token_counter_failed"
+                        if repair_stage
+                        else "scene_planning_token_counter_failed"
+                    )
+                    raise _PreflightBlocked(reason, scope="request") from error
+                if (
+                    isinstance(input_tokens, bool)
+                    or not isinstance(input_tokens, int)
+                    or input_tokens <= 0
+                ):
+                    reason = (
+                        "scene_planning_repair_token_counter_failed"
+                        if repair_stage
+                        else "scene_planning_token_counter_failed"
+                    )
+                    raise _PreflightBlocked(reason, scope="request")
+                input_limit = min(
+                    configuration.context_tokens, MAX_CONTEXT_TOKENS
+                ) - min(configuration.max_tokens, 512)
+                if input_tokens > input_limit:
+                    reason = (
+                        "scene_planning_repair_context_exceeded"
+                        if repair_stage
+                        else "scene_planning_context_exceeded"
+                    )
+                    raise _PreflightBlocked(reason, scope="request")
             analysis_marker_value = document.get(ANALYSIS_MARKER_KEY)
             if analysis_marker_value is not None:
                 analysis_marker = validate_character_analysis_marker(
@@ -3228,7 +3715,7 @@ class InferenceService:
                 self.runtime_qualifications.get(kind)
                 if calibration
                 else self._runtime_qualification_for(
-                    kind, invocation.configuration, request.contract_id
+                    kind, invocation.configuration, request.contract_id, deadline=planning_deadline
                 )
             )
             if qualification is None:
@@ -3243,16 +3730,24 @@ class InferenceService:
                 )
             if calibration:
                 expected_identity = self._calibration_identity(
-                    kind, invocation.configuration, request.contract_id
+                    kind, invocation.configuration, request.contract_id, deadline=planning_deadline
                 )
                 if marker != expected_identity:
                     raise RuntimeQualificationError(
                         "calibration identity does not match current configuration"
                     )
-                qualification.require_static_for(configuration, kind)
+                qualification.require_static_for(
+                    configuration, kind, request.contract_id, deadline=planning_deadline
+                )
             else:
                 qualification.require_for(configuration, invocation)
         except (RuntimeQualificationError, OSError, ValueError, TypeError) as error:
+            if (
+                isinstance(error, TimeoutError)
+                and planning_deadline is not None
+                and monotonic() >= planning_deadline
+            ):
+                raise _PreflightBlocked(expiry_reason, scope="request") from error
             raise _PreflightBlocked("runtime_qualification_mismatch") from error
         if not calibration and (
             qualification.resources is None
@@ -3280,6 +3775,7 @@ class InferenceService:
             privacy=privacy,
             admission=admission,
             image_pixel_count=image_pixel_count,
+            scene_planning_marker=planning_marker,
         )
 
     def _calibration_execution_evidence(
@@ -3571,7 +4067,7 @@ class InferenceService:
         return snapshot_path
 
     def _candidate_matches_configuration(
-        self, declaration: CandidateDeclaration, kind: InferenceKind
+        self, declaration: CandidateDeclaration, kind: InferenceKind, deadline: float | None = None
     ) -> bool:
         configuration = self._configuration_for(kind)
         if configuration is None:
@@ -3583,7 +4079,11 @@ class InferenceService:
             return False
         try:
             executable = engine.executable.resolved_path(declaration.root_index)
-            executable_size, executable_digest = _hash_regular_file(executable)
+            executable_size, executable_digest = _hash_regular_file(executable, deadline=deadline)
+        except TimeoutError:
+            if deadline is not None and monotonic() >= deadline:
+                raise
+            return False
         except (OSError, ValueError):
             return False
         if (
@@ -3608,7 +4108,11 @@ class InferenceService:
             declared = matches[0].artifact
             try:
                 path = declared.resolved_path(declaration.root_index)
-                size, digest = _hash_regular_file(path)
+                size, digest = _hash_regular_file(path, deadline=deadline)
+            except TimeoutError:
+                if deadline is not None and monotonic() >= deadline:
+                    raise
+                return False
             except (OSError, ValueError):
                 return False
             if (
@@ -3620,7 +4124,9 @@ class InferenceService:
                 return False
         return True
 
-    def _verified_candidate(self, kind: InferenceKind) -> CandidateDeclaration:
+    def _verified_candidate(
+        self, kind: InferenceKind, deadline: float | None = None
+    ) -> CandidateDeclaration:
         """Return the independently trusted candidate bound to this runtime."""
         candidate_path, trusted_evidence = self._candidate_inputs_for(kind)
         if candidate_path is None:
@@ -3631,8 +4137,11 @@ class InferenceService:
                 candidate_path,
                 trusted_evidence=trusted_evidence,
                 selected_backend_kind=LLAMA_CPP_BACKEND_KIND,
+                deadline=deadline,
             )
         except Exception as error:
+            if isinstance(error, TimeoutError) and deadline is not None and monotonic() >= deadline:
+                raise
             raise _PreflightBlocked("candidate_verification_failed") from error
         evidence = report.get("evidence") if isinstance(report, Mapping) else None
         if (
@@ -3642,7 +4151,7 @@ class InferenceService:
             or evidence.get("independent_evidence_authority") != "ready"
         ):
             raise _PreflightBlocked("candidate_not_ready")
-        if not self._candidate_matches_configuration(declaration, kind):
+        if not self._candidate_matches_configuration(declaration, kind, deadline):
             raise _PreflightBlocked("candidate_runtime_binding_mismatch")
         return declaration
 
@@ -3757,7 +4266,13 @@ class InferenceService:
                     )
         except Exception as caught:
             error = caught
-            if isinstance(caught, BackendPreparationError):
+            if (
+                isinstance(caught, TimeoutError)
+                and prepared.invocation.verification_deadline is not None
+                and monotonic() >= prepared.invocation.verification_deadline
+            ):
+                stop_reason[0] = "timeout"
+            elif isinstance(caught, BackendPreparationError):
                 if caught.code == "deadline":
                     stop_reason[0] = "timeout"
                 elif caught.code == "canceled":
@@ -3815,6 +4330,60 @@ class InferenceService:
                 )
             )
 
+        if (
+            outcome is not None
+            and stop_reason[0] is None
+            and not calibration
+            and kind is InferenceKind.TEXT
+            and prepared.request.contract_id == SCENE_PLANNING_CONTRACT_ID
+            and response.category is ResponseCategory.VALID_OUTPUT
+            and isinstance(response.value, Mapping)
+            and response.value.get("status") == "refinement"
+        ):
+            planning_marker = prepared.scene_planning_marker
+            if not isinstance(planning_marker, Mapping):
+                response = ResponseResult(
+                    ResponseCategory.SEMANTIC_REJECTION,
+                    detail="scene planning refinement target is missing",
+                )
+            else:
+                source_operation_digest = planning_marker.get(
+                    "proposal_source_operation_key_sha256"
+                )
+                proposal_index = planning_marker.get("proposal_index")
+                if (
+                    not isinstance(source_operation_digest, str)
+                    or not source_operation_digest
+                    or type(proposal_index) is not int
+                    or proposal_index < 0
+                ):
+                    response = ResponseResult(
+                        ResponseCategory.SEMANTIC_REJECTION,
+                        detail="scene planning refinement target is missing",
+                    )
+                else:
+                    changes = response.value.get("changes")
+                    allowed_fields = planning_marker.get("allowed_fields")
+                    if (
+                        not isinstance(changes, Mapping)
+                        or not isinstance(allowed_fields, Sequence)
+                        or isinstance(allowed_fields, (str, bytes))
+                    ):
+                        response = ResponseResult(
+                            ResponseCategory.SEMANTIC_REJECTION,
+                            detail="scene planning refinement exceeds submitted fields",
+                        )
+                    else:
+                        try:
+                            validate_scene_planning_refinement_fields(
+                                changes, allowed_fields
+                            )
+                        except (TypeError, ValueError):
+                            response = ResponseResult(
+                                ResponseCategory.SEMANTIC_REJECTION,
+                                detail="scene planning refinement exceeds submitted fields",
+                            )
+
         inference_outcome = self._outcome_name(response.category)
         calibration_evidence: dict[str, object] | None = None
         calibration_evidence_failure_stage: str | None = None
@@ -3871,6 +4440,13 @@ class InferenceService:
                 "hardware_evidence_sha256": receipt.hardware_evidence_sha256,
                 "resource_evidence_sha256": receipt.resource_evidence_sha256,
             }
+        planning_request = getattr(prepared, "request", None)
+        schema_diagnostic = _scene_planning_schema_diagnostic_fields(
+            kind,
+            getattr(planning_request, "contract_id", None),
+            response,
+        )
+
         validation_json = _canonical_json(
             {
                 "category": response.category.value,
@@ -3889,6 +4465,7 @@ class InferenceService:
                     else None
                 ),
                 "qualification_receipt": qualification_receipt,
+                **schema_diagnostic,
                 **(
                     {
                         "calibration_evidence_failure_stage": (

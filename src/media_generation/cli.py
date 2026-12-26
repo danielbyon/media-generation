@@ -68,6 +68,7 @@ from .inventory import (
     write_inventory,
 )
 from .inference import (
+    SCENE_PLANNING_CONTRACT_ID,
     InferenceKind,
     response_contract,
     response_contract_identity_sha256,
@@ -82,7 +83,13 @@ from .llama_cpp import (
     RuntimeBuildEvidence,
     RuntimeQualification,
 )
-from .privacy import LLAMA_CPP_PATCH_SHA256, LLAMA_CPP_SOURCE_VERSION
+from .privacy import (
+    LLAMA_CPP_PATCH_SHA256,
+    LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256,
+    LLAMA_CPP_SCENE_PLANNING_PATCH_SHA256,
+    LLAMA_CPP_SCENE_PLANNING_SOURCE_VERSION,
+    LLAMA_CPP_SOURCE_VERSION,
+)
 
 
 MAX_INFERENCE_REQUEST_FILE_BYTES = 128 * 1024
@@ -90,7 +97,7 @@ _MAX_INFERENCE_JSON_BYTES = 256 * 1024
 _MAX_RUNTIME_RESULT_BYTES = 1024 * 1024
 _MAX_RUNTIME_STDERR_BYTES = 64 * 1024
 _APPROVED_CANDIDATE_ID = (
-    "sha256:0a920a21d0faa744916ee0b49f8e1b2aff969c076c326c12e8efd2a4d6f578d6"
+    "sha256:8664546f4644fe339d11a1eb212a8d97cd027002749735fa88ef9f7cd6e9e6fd"
 )
 _APPROVED_ENGINE_VERSION = "master-1171-f93d45b"
 _APPROVED_ENGINE_BUILD = "macos-arm64-relwithdebinfo-metal-embedded"
@@ -387,6 +394,31 @@ def build_parser() -> argparse.ArgumentParser:
         "--character-analysis-workload-demands",
         type=Path,
         help="current VISION memory and context demand used for character analysis",
+    )
+    web.add_argument(
+        "--scene-planning-runtime-config",
+        type=Path,
+        help="TEXT runtime configuration used for scene planning",
+    )
+    web.add_argument(
+        "--scene-planning-runtime-qualification",
+        type=Path,
+        help="runtime qualification inputs used for scene planning",
+    )
+    web.add_argument(
+        "--scene-planning-candidate",
+        type=Path,
+        help="strict candidate declaration for scene-planning inference",
+    )
+    web.add_argument(
+        "--scene-planning-trusted-evidence",
+        type=Path,
+        help="host-owned trusted-evidence pins for scene-planning inference",
+    )
+    web.add_argument(
+        "--scene-planning-workload-demands",
+        type=Path,
+        help="current TEXT memory and context demand used for scene planning",
     )
 
     submit = commands.add_parser("submit", help="persist and execute one generation request")
@@ -1084,6 +1116,15 @@ def _run_web(options: argparse.Namespace) -> int:
         options.character_analysis_trusted_evidence,
         options.character_analysis_workload_demands,
     )
+    planning_options = (
+        options.scene_planning_runtime_config,
+        options.scene_planning_runtime_qualification,
+        options.scene_planning_candidate,
+        options.scene_planning_trusted_evidence,
+        options.scene_planning_workload_demands,
+    )
+    analysis_configured = any(value is not None for value in analysis_options)
+    planning_configured = any(value is not None for value in planning_options)
     from .web import WebSettings, create_app, prepare_web_storage_paths
 
     protected_qualification_paths = _protected_qualification_paths(options)
@@ -1095,53 +1136,135 @@ def _run_web(options: argparse.Namespace) -> int:
     )
 
     inference_service = None
-    if any(value is not None for value in analysis_options):
+    if analysis_configured:
         if any(value is None for value in analysis_options):
             raise InputValidationError(
                 "character analysis requires runtime, qualification, candidate, trusted evidence, and workload-demand inputs"
             )
+    if planning_configured:
+        if any(value is None for value in planning_options):
+            raise InputValidationError(
+                "scene planning requires runtime, qualification, candidate, trusted evidence, and workload-demand inputs"
+            )
+
+    if analysis_configured or planning_configured:
         from .inference_service import InferenceService
 
         from .candidate import parse_trusted_evidence
 
-        configuration = _load_llama_cpp_configuration(
-            options.character_analysis_runtime_config
-        )
-        runtime_qualifications = _load_runtime_qualifications(
-            options.character_analysis_runtime_qualification
-        )
-        demands = _load_inference_workload_demands(
-            options.character_analysis_workload_demands
-        )
-        if InferenceKind.VISION not in runtime_qualifications:
-            raise InputValidationError(
-                "character analysis requires the VISION runtime qualification"
+        configurations_by_kind = {}
+        runtime_qualifications_by_kind = {}
+        workload_demands_by_kind = {}
+        candidate_declarations_by_kind = {}
+        candidate_trusted_evidence_by_kind = {}
+
+        if analysis_configured:
+            analysis_configuration = _load_llama_cpp_configuration(
+                options.character_analysis_runtime_config
             )
-        if InferenceKind.VISION not in demands:
-            raise InputValidationError(
-                "character analysis requires the VISION workload demand"
+            analysis_qualifications = _load_runtime_qualifications(
+                options.character_analysis_runtime_qualification
             )
-        try:
-            trusted_evidence = parse_trusted_evidence(
-                options.character_analysis_trusted_evidence
+            analysis_demands = _load_inference_workload_demands(
+                options.character_analysis_workload_demands
             )
-        except (CandidateValidationError, OSError, UnicodeError, ValueError, TypeError) as error:
-            raise InputValidationError(
-                "character analysis trusted evidence is invalid"
-            ) from error
+            if InferenceKind.VISION not in analysis_qualifications:
+                raise InputValidationError(
+                    "character analysis requires the VISION runtime qualification"
+                )
+            if InferenceKind.VISION not in analysis_demands:
+                raise InputValidationError(
+                    "character analysis requires the VISION workload demand"
+                )
+            try:
+                analysis_trusted_evidence = parse_trusted_evidence(
+                    options.character_analysis_trusted_evidence
+                )
+            except (
+                CandidateValidationError,
+                OSError,
+                UnicodeError,
+                ValueError,
+                TypeError,
+            ) as error:
+                raise InputValidationError(
+                    "character analysis trusted evidence is invalid"
+                ) from error
+            configurations_by_kind[InferenceKind.VISION] = analysis_configuration
+            candidate_declarations_by_kind[InferenceKind.VISION] = (
+                options.character_analysis_candidate
+            )
+            candidate_trusted_evidence_by_kind[InferenceKind.VISION] = (
+                analysis_trusted_evidence
+            )
+            if planning_configured:
+                runtime_qualifications_by_kind[InferenceKind.VISION] = (
+                    analysis_qualifications[InferenceKind.VISION]
+                )
+                workload_demands_by_kind[InferenceKind.VISION] = (
+                    analysis_demands[InferenceKind.VISION]
+                )
+            else:
+                # Keep the existing VISION-only startup inputs unchanged.
+                runtime_qualifications_by_kind = analysis_qualifications
+                workload_demands_by_kind = analysis_demands
+
+        if planning_configured:
+            planning_configuration = _load_llama_cpp_configuration(
+                options.scene_planning_runtime_config
+            )
+            planning_qualifications = _load_runtime_qualifications(
+                options.scene_planning_runtime_qualification
+            )
+            planning_demands = _load_inference_workload_demands(
+                options.scene_planning_workload_demands
+            )
+            if InferenceKind.TEXT not in planning_qualifications:
+                raise InputValidationError(
+                    "scene planning requires the TEXT runtime qualification"
+                )
+            if InferenceKind.TEXT not in planning_demands:
+                raise InputValidationError(
+                    "scene planning requires the TEXT workload demand"
+                )
+            try:
+                planning_trusted_evidence = parse_trusted_evidence(
+                    options.scene_planning_trusted_evidence
+                )
+            except (
+                CandidateValidationError,
+                OSError,
+                UnicodeError,
+                ValueError,
+                TypeError,
+            ) as error:
+                raise InputValidationError(
+                    "scene-planning trusted evidence is invalid"
+                ) from error
+            configurations_by_kind[InferenceKind.TEXT] = planning_configuration
+            runtime_qualifications_by_kind[InferenceKind.TEXT] = (
+                planning_qualifications[InferenceKind.TEXT]
+            )
+            workload_demands_by_kind[InferenceKind.TEXT] = planning_demands[
+                InferenceKind.TEXT
+            ]
+            candidate_declarations_by_kind[InferenceKind.TEXT] = (
+                options.scene_planning_candidate
+            )
+            candidate_trusted_evidence_by_kind[InferenceKind.TEXT] = (
+                planning_trusted_evidence
+            )
+
+        # The service restores contract-specific calibration receipts when admitting each kind.
         inference_service = InferenceService(
             database_path=options.db,
             output_directory=options.staging_dir,
-            configurations_by_kind={InferenceKind.VISION: configuration},
-            runtime_qualification=runtime_qualifications,
+            configurations_by_kind=configurations_by_kind,
+            runtime_qualification=runtime_qualifications_by_kind,
             admission_profile=profile,
-            workload_demand=demands,
-            candidate_declarations_by_kind={
-                InferenceKind.VISION: options.character_analysis_candidate
-            },
-            candidate_trusted_evidence_by_kind={
-                InferenceKind.VISION: trusted_evidence
-            },
+            workload_demand=workload_demands_by_kind,
+            candidate_declarations_by_kind=candidate_declarations_by_kind,
+            candidate_trusted_evidence_by_kind=candidate_trusted_evidence_by_kind,
         )
 
     import uvicorn
@@ -1720,6 +1843,7 @@ def _load_llama_cpp_configuration(source: Path) -> LlamaCppConfiguration:
     payload = _load_inference_json_object(source, "runtime configuration")
     required = {"executable_path", "model_component", "projector_component"}
     optional = {
+        "token_counter_executable_path",
         "max_tokens",
         "hardware_fingerprint_sha256",
         "metal_device",
@@ -1740,10 +1864,19 @@ def _load_llama_cpp_configuration(source: Path) -> LlamaCppConfiguration:
             projector_component=_parse_llama_cpp_component(
                 payload["projector_component"], base, "projector_component"
             ),
+            **(
+                {
+                    "token_counter_executable_path": _relative_path(
+                        payload["token_counter_executable_path"], base
+                    )
+                }
+                if "token_counter_executable_path" in payload
+                else {}
+            ),
             **{
                 name: payload[name]
                 for name in optional
-                if name in payload
+                if name in payload and name != "token_counter_executable_path"
             },
         )
     except (TypeError, ValueError) as error:
@@ -1895,7 +2028,36 @@ def _verify_runtime_qualification_evidence(
     if not all(isinstance(value, dict) for value in (build_source, build_patch, build_executable, build_result)):
         raise InputValidationError("build evidence does not match runtime qualification")
     patch_sha256 = build_patch.get("sha256")
-    if patch_sha256 != LLAMA_CPP_PATCH_SHA256:
+    planning_profile = (
+        kind is InferenceKind.TEXT
+        and build.get("source_version") == LLAMA_CPP_SCENE_PLANNING_SOURCE_VERSION
+    )
+    if planning_profile:
+        if patch_sha256 != LLAMA_CPP_SCENE_PLANNING_PATCH_SHA256:
+            raise InputValidationError(
+                "build evidence does not match pinned scene-planning patch"
+            )
+        if contract_id not in {None, SCENE_PLANNING_CONTRACT_ID} or (
+            not deferred and contract_id != SCENE_PLANNING_CONTRACT_ID
+        ):
+            raise InputValidationError(
+                "scene-planning runtime evidence is bound to another contract"
+            )
+        expected_source_version = LLAMA_CPP_SCENE_PLANNING_SOURCE_VERSION
+    else:
+        if patch_sha256 != LLAMA_CPP_PATCH_SHA256:
+            raise InputValidationError("build evidence does not match pinned patch")
+        if contract_id == SCENE_PLANNING_CONTRACT_ID:
+            raise InputValidationError(
+                "scene-planning evidence requires its pinned runtime profile"
+            )
+        expected_source_version = LLAMA_CPP_SOURCE_VERSION
+    if (
+        not isinstance(patch_sha256, str)
+        or len(patch_sha256) != 64
+        or any(character not in "0123456789abcdef" for character in patch_sha256)
+    ):
+        raise InputValidationError("build evidence does not match runtime qualification")
         raise InputValidationError("build evidence does not match pinned patch")
     try:
         evidence_executable = Path(build_executable["path"]).expanduser().resolve(
@@ -1921,17 +2083,18 @@ def _verify_runtime_qualification_evidence(
         raise InputValidationError(
             "runtime executable bytes do not match runtime qualification"
         )
+    if planning_profile and actual_executable_sha256 != LLAMA_CPP_SCENE_PLANNING_BINARY_SHA256:
+        raise InputValidationError(
+            "scene-planning executable does not match its pinned runner"
+        )
     if stream is not None and stream.get("executable_sha256") != build.get("binary_sha256"):
         raise InputValidationError(
             "response stream executable does not match build evidence"
         )
     build_id = build.get("build_id")
     if (
-        build.get("source_version") != LLAMA_CPP_SOURCE_VERSION
+        build.get("source_version") != expected_source_version
         or build_source.get("commit") != source_commit
-        or not isinstance(patch_sha256, str)
-        or len(patch_sha256) != 64
-        or any(character not in "0123456789abcdef" for character in patch_sha256)
         or build_executable.get("sha256") != build.get("binary_sha256")
         or evidence_executable != qualified_executable
         or build.get("binary_sha256") != build_executable.get("sha256")
@@ -2185,6 +2348,9 @@ def _load_runtime_qualifications(
                 label=f"{name} resource evidence",
             )
         )
+        contract_id = None if stream_raw is None else stream_raw.get("contract_id")
+        if contract_id is not None and not isinstance(contract_id, str):
+            raise InputValidationError("response stream contract identity is invalid")
         _verify_runtime_qualification_evidence(
             kind,
             base,
@@ -2192,7 +2358,7 @@ def _load_runtime_qualifications(
             stream_raw,
             hardware_raw,
             resources_raw,
-            None if stream_raw is None else stream_raw.get("contract_id"),
+            contract_id,
         )
         try:
             build_values = {

@@ -181,6 +181,7 @@ export type SceneOperationReceipt =
     };
 
 export type SceneRuntimeInfo = {
+  scene_planning_enabled: boolean;
   adapter_id: string;
   display_name: string;
   backend_prompt_template: "none" | "adapter-managed";

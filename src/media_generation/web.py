@@ -25,7 +25,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic import StrictBool, StrictFloat, StrictInt
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -42,7 +42,11 @@ from .characters import (
     ImagePreprocessing,
     validate_character_attributes,
 )
-from .inference import CHARACTER_ANALYSIS_CONTRACT_ID
+from .inference import (
+    CHARACTER_ANALYSIS_CONTRACT_ID,
+    InferenceKind,
+    SCENE_PLANNING_CONTRACT_ID,
+)
 from .domain import (
     CharacterRevisionBinding,
     GenerationRequest,
@@ -68,11 +72,25 @@ from .service import (
     GenerationService,
 )
 from .inference_service import InferenceService, _PreflightBlocked
+from .llama_cpp import LlamaCppRequest
+from .scene_planning import (
+    ScenePlanningContextOverflow,
+    ScenePlanningHistoryPendingError,
+    make_scene_planning_marker,
+    scene_planning_intent_sha256,
+    validate_scene_planning_refinement_fields,
+    validate_scene_planning_refinement_history,
+    validate_scene_planning_turns,
+)
 from .adapters import GenerationAdapter
 from .admission import AdmissionProfile, WorkloadDemand
 from .scene_service import SceneService
 from .scenes import SceneConflictError, SceneNotFoundError
-from .store import InferenceExecutionClaim, SQLiteStore
+from .store import (
+    InferenceExecutionClaim,
+    SceneCreationNotAllowedError,
+    SQLiteStore,
+)
 from .web_auth import (
     AuthenticationRateLimited,
     AuthenticationRejected,
@@ -87,6 +105,8 @@ LOGGER = logging.getLogger(__name__)
 SESSION_COOKIE_NAME = "media_generation_session"
 MAX_MULTIPART_OVERHEAD = 64 * 1024
 MAX_SMALL_REQUEST_BYTES = 64 * 1024
+_SCENE_PLANNING_PATH = re.compile(r"/api/projects/[^/]+/characters/[^/]+/scene-planning")
+_SCENE_ACCEPTANCE_PATH = re.compile(r"/api/projects/[^/]+/scene-planning/accept")
 MAX_CONCURRENT_TRANSFERS = 2
 WEB_WORKER_RESCAN_SECONDS = 5.0
 WEB_SHUTDOWN_SETTLEMENT_SECONDS = 30.0
@@ -208,6 +228,130 @@ class _CharacterAnalysisStartBody(BaseModel):
     character_id: str | None = Field(default=None, max_length=200)
     expected_current_revision_id: str | None = Field(default=None, max_length=200)
     references: list[_CharacterAnalysisReferenceBody] = Field(min_length=1, max_length=32)
+
+
+def _validate_scene_planning_operation_key(value: str) -> str:
+    """Keep planning operation keys within durable storage's UTF-8 byte limit."""
+    if not isinstance(value, str):
+        raise ValueError("scene planning operation key is invalid")
+    try:
+        byte_length = len(value.encode("utf-8"))
+    except UnicodeEncodeError as error:
+        raise ValueError("scene planning operation key is invalid") from error
+    if not 1 <= byte_length <= 255:
+        raise ValueError("scene planning operation key is invalid")
+    return value
+
+
+class _ScenePlanningTurnBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["assistant", "creator"]
+    content: str = Field(min_length=1)
+    operation_key: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @field_validator("operation_key")
+    @classmethod
+    def _validate_operation_key(cls, value: str | None) -> str | None:
+        return None if value is None else _validate_scene_planning_operation_key(value)
+
+
+class _NonFiniteScenePlanningValueError(ValueError):
+    """Marks JSON numbers that cannot be represented as finite values."""
+
+
+class _ScenePlanningBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_planning_text(cls, value: Any) -> Any:
+        if isinstance(value, (dict, list, str)):
+            try:
+                json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            except UnicodeEncodeError:
+                raise
+            except ValueError as error:
+                raise _NonFiniteScenePlanningValueError from error
+        return value
+
+
+class _ScenePlanningStartBody(_ScenePlanningBody):
+    character_revision_id: str = Field(min_length=1, max_length=200)
+    mode: Literal["assisted", "director"]
+    original_brief: str = Field(min_length=1)
+    turns: list[_ScenePlanningTurnBody] = Field(default_factory=list)
+    active_proposal: dict[str, Any] | None = None
+    proposal_source_operation_key: str | None = Field(
+        default=None, min_length=1, max_length=200
+    )
+    proposal_index: int | None = Field(default=None, ge=0, strict=True)
+    allowed_fields: list[
+        Literal["activity", "location", "camera", "lighting", "mood"]
+    ] = Field(default_factory=list)
+    creator_edits: dict[str, str | None] = Field(default_factory=dict)
+
+    @field_validator("original_brief")
+    @classmethod
+    def _validate_original_brief(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("original brief must contain non-whitespace text")
+        return value
+
+    @field_validator("proposal_source_operation_key")
+    @classmethod
+    def _validate_proposal_source_operation_key(
+        cls, value: str | None
+    ) -> str | None:
+        return None if value is None else _validate_scene_planning_operation_key(value)
+
+    @field_validator("creator_edits")
+    @classmethod
+    def _validate_creator_edits(
+        cls, value: dict[str, str | None]
+    ) -> dict[str, str | None]:
+        allowed = {"activity", "location", "camera", "lighting", "mood"}
+        if set(value) - allowed:
+            raise ValueError("creator edits must use the structured scene fields")
+        if any(item is not None and not item.strip() for item in value.values()):
+            raise ValueError("blank creator edits must use null to clear a field")
+        return value
+
+    @field_validator("turns")
+    @classmethod
+    def _validate_turn_history(
+        cls, value: list[_ScenePlanningTurnBody]
+    ) -> list[_ScenePlanningTurnBody]:
+        validate_scene_planning_turns(
+            [turn.model_dump(exclude_none=True) for turn in value]
+        )
+        return value
+
+
+class _ScenePlanningAcceptBody(_ScenePlanningBody):
+    character_id: str = Field(min_length=1, max_length=200)
+    character_revision_id: str = Field(min_length=1, max_length=200)
+    source_operation_key: str = Field(min_length=1, max_length=200)
+    proposal_index: int = Field(ge=0, le=3, strict=True)
+    activity: str | None = Field(max_length=4000)
+    location: str | None = Field(max_length=4000)
+    camera: str | None = Field(max_length=4000)
+    lighting: str | None = Field(max_length=4000)
+    mood: str | None = Field(max_length=4000)
+
+    @field_validator("activity", "location", "camera", "lighting", "mood")
+    @classmethod
+    def _validate_scene_planning_text(cls, value: str | None) -> str | None:
+        if value is not None and "\x00" in value:
+            raise ValueError("scene fields must not contain NUL")
+        if value is not None and not value.strip():
+            return None
+        return value
+
+    @field_validator("source_operation_key")
+    @classmethod
+    def _validate_source_operation_key(cls, value: str) -> str:
+        return _validate_scene_planning_operation_key(value)
 
 
 class _SceneFieldsBody(BaseModel):
@@ -595,8 +739,9 @@ async def _send_boundary_error(
     status: int,
     *,
     extra_headers: tuple[tuple[bytes, bytes], ...] = (),
+    payload: dict[str, str | bool] | None = None,
 ) -> None:
-    body = b'{"detail":"request rejected"}'
+    body = json.dumps(payload or {"detail": "request rejected"}, separators=(",", ":")).encode()
     await send(
         {
             "type": "http.response.start",
@@ -665,7 +810,18 @@ class _WebBoundaryMiddleware:
                 await _send_boundary_error(send, 400)
                 return
             if int(value) > body_limit:
-                await _send_boundary_error(send, 413)
+                if method == "POST" and _SCENE_PLANNING_PATH.fullmatch(path):
+                    await _send_boundary_error(
+                        send,
+                        413,
+                        payload={
+                            "accepted": False,
+                            "reason": "scene_planning_request_too_large",
+                            "detail": "Planning request exceeded the accepted size limit.",
+                        },
+                    )
+                else:
+                    await _send_boundary_error(send, 413)
                 return
 
         slot_acquired = False
@@ -1417,6 +1573,31 @@ def create_app(
                 {"detail": "invalid login request"},
                 status_code=422,
             )
+        if request.method == "POST" and (
+            _SCENE_PLANNING_PATH.fullmatch(request.url.path)
+            or _SCENE_ACCEPTANCE_PATH.fullmatch(request.url.path)
+        ):
+            if (
+                _SCENE_PLANNING_PATH.fullmatch(request.url.path)
+                or _SCENE_ACCEPTANCE_PATH.fullmatch(request.url.path)
+            ) and any(
+                isinstance(
+                    (item.get("ctx") or {}).get("error"),
+                    _NonFiniteScenePlanningValueError,
+                )
+                for item in error.errors()
+            ):
+                return JSONResponse(
+                    {"detail": "scene planning input contains non-finite numbers"},
+                    status_code=422,
+                )
+            # FastAPI normally includes the rejected input, which cannot be encoded here.
+            if any(
+                item.get("type") == "string_unicode"
+                or isinstance(item.get("ctx", {}).get("error"), UnicodeEncodeError)
+                for item in error.errors()
+            ):
+                return JSONResponse({"detail": "invalid scene planning text"}, status_code=422)
         return await request_validation_exception_handler(request, error)
 
     def require_origin(request: Request) -> None:
@@ -2080,6 +2261,522 @@ def create_app(
             )
         return result
 
+    def require_scene_planning_operation_key(operation_key: str) -> str:
+        try:
+            return _validate_scene_planning_operation_key(operation_key)
+        except ValueError as error:
+            raise HTTPException(
+                status_code=422, detail="scene planning operation key is invalid"
+            ) from error
+
+    def load_scene_planning_operation(
+        project_id: str, character_id: str, operation_key: str
+    ) -> tuple[dict[str, object], dict[str, object]] | None:
+        operation_key = require_scene_planning_operation_key(operation_key)
+        if inference_service is None:
+            raise HTTPException(status_code=503, detail="scene planning is not configured")
+        operation = inference_service.scene_planning_operation(operation_key)
+        if operation is None:
+            return None
+        marker = operation.get("marker")
+        if (
+            not isinstance(marker, Mapping)
+            or marker.get("project_id") != project_id
+            or marker.get("character_id") != character_id
+        ):
+            return None
+        try:
+            character_profiles.get_character(project_id, character_id)
+            revision = character_profiles.get_revision(
+                project_id,
+                character_id,
+                str(marker["character_revision_id"]),
+            )
+        except (CharacterNotFoundError, RecordNotFoundError):
+            return None
+        if revision.snapshot_digest != marker.get("character_revision_digest"):
+            raise HTTPException(
+                status_code=409,
+                detail="pinned character revision no longer matches the planning operation",
+            )
+        return operation, dict(marker)
+
+    def scene_planning_operation_for_client(
+        operation: Mapping[str, object], marker: Mapping[str, object]
+    ) -> dict[str, object]:
+        """Return a client receipt without persisted creator edit values."""
+        result = dict(operation)
+        operation_marker = result.get("marker")
+        if isinstance(operation_marker, Mapping):
+            client_marker = dict(operation_marker)
+            client_marker.pop("creator_edits", None)
+            result["marker"] = client_marker
+        response = result.get("response")
+        if not isinstance(response, Mapping) or response.get("status") != "refinement":
+            return result
+        try:
+            changes = response.get("changes")
+            if not isinstance(changes, Mapping):
+                raise ValueError("refinement changes are not an object")
+            allowed_fields = marker.get("allowed_fields")
+            if not isinstance(allowed_fields, list):
+                raise ValueError("refinement allowlist is unavailable")
+            validate_scene_planning_refinement_fields(changes, allowed_fields)
+        except (TypeError, ValueError):
+            result.update(
+                status="failed",
+                response=None,
+                retry_eligible=False,
+                reason="scene_planning_refinement_not_authorized",
+            )
+        return result
+
+    @app.post(
+        "/api/projects/{project_id}/characters/{character_id}/scene-planning",
+        status_code=202,
+    )
+    def start_scene_planning(
+        project_id: str,
+        character_id: str,
+        body: _ScenePlanningStartBody,
+        operation_key: str = Header(
+            alias="Idempotency-Key", min_length=1, max_length=200
+        ),
+        _: dict[str, object] = Depends(mutation_session),
+    ) -> Response:
+        operation_key = require_scene_planning_operation_key(operation_key)
+        if inference_service is None:
+            raise HTTPException(status_code=503, detail="scene planning is not configured")
+        turns = tuple(turn.model_dump(exclude_none=True) for turn in body.turns)
+        if body.active_proposal is None:
+            if (
+                body.proposal_source_operation_key is not None
+                or body.proposal_index is not None
+                or body.allowed_fields
+            ):
+                raise HTTPException(status_code=422, detail="scene refinement target is incomplete")
+        elif body.proposal_source_operation_key is None or body.proposal_index is None:
+            raise HTTPException(status_code=422, detail="scene refinement requires a proposal target")
+        if len(set(body.allowed_fields)) != len(body.allowed_fields):
+            raise HTTPException(status_code=422, detail="scene refinement fields must be unique")
+        # Resolve durable idempotency before validating mutable conversation history.
+        existing = load_scene_planning_operation(
+            project_id, character_id, operation_key
+        )
+        if existing is not None:
+            operation, marker = existing
+            if (
+                marker.get("character_revision_id") != body.character_revision_id
+                or marker.get("mode") != body.mode
+            ):
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "accepted": False,
+                        "detail": "planning operation key is already bound to different input",
+                    },
+                )
+            revision = character_profiles.get_revision(
+                project_id, character_id, body.character_revision_id
+            )
+            expected_intent = scene_planning_intent_sha256(
+                mode=body.mode,
+                character_revision_id=body.character_revision_id,
+                character_revision_digest=revision.snapshot_digest,
+                original_brief=body.original_brief,
+                turns=turns,
+                active_proposal=body.active_proposal,
+                creator_edits=body.creator_edits,
+                proposal_source_operation_key=body.proposal_source_operation_key,
+                proposal_index=body.proposal_index,
+                allowed_fields=body.allowed_fields,
+            )
+            if (
+                marker.get("character_revision_id") != body.character_revision_id
+                or marker.get("character_revision_digest") != revision.snapshot_digest
+                or marker.get("mode") != body.mode
+                or marker.get("intent_sha256") != expected_intent
+            ):
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "accepted": False,
+                        "detail": "planning operation key is already bound to different input",
+                    },
+                )
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "accepted": True,
+                    "replayed": True,
+                    "operation": scene_planning_operation_for_client(operation, marker),
+                },
+            )
+
+        try:
+            character = character_profiles.get_character(project_id, character_id)
+            revision = character_profiles.get_revision(
+                project_id, character_id, body.character_revision_id
+            )
+        except (CharacterNotFoundError, RecordNotFoundError) as error:
+            raise HTTPException(status_code=404, detail="project character not found") from error
+        if character.current_revision_id != body.character_revision_id:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "accepted": False,
+                    "reason": "scene_planning_character_revision_stale",
+                    "detail": "character revision changed; refresh before planning",
+                },
+            )
+        if not inference_service.has_scene_planning_text_binding:
+            raise HTTPException(status_code=503, detail="scene planning is not configured")
+        # Browsers resolve these path segments before reaching the operation routes.
+        # Check only new starts so older keys can still replay their receipts above.
+        if operation_key in {".", ".."}:
+            raise HTTPException(status_code=422, detail="scene planning operation key invalid")
+        if body.active_proposal is not None:
+            try:
+                validate_scene_planning_refinement_history(
+                    turns=turns,
+                    active_proposal=body.active_proposal,
+                    proposal_source_operation_key=(
+                        body.proposal_source_operation_key or ""
+                    ),
+                    proposal_index=body.proposal_index or 0,
+                    character_revision_id=body.character_revision_id,
+                    character_revision_digest=revision.snapshot_digest,
+                    load_operation=lambda key: load_scene_planning_operation(
+                        project_id, character_id, key
+                    ),
+                )
+            except ScenePlanningHistoryPendingError:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "reason": "scene_planning_history_unavailable",
+                        "detail": "Planning history is not yet available; reconcile before retrying.",
+                    },
+                )
+            except ValueError:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "accepted": False,
+                        "reason": "scene_planning_history_rejected",
+                        "detail": "Planning history was rejected before enqueue.",
+                    },
+                )
+        intent_sha256 = scene_planning_intent_sha256(
+            mode=body.mode,
+            character_revision_id=revision.revision_id,
+            character_revision_digest=revision.snapshot_digest,
+            original_brief=body.original_brief,
+            turns=turns,
+            active_proposal=body.active_proposal,
+            creator_edits=body.creator_edits,
+            proposal_source_operation_key=body.proposal_source_operation_key,
+            proposal_index=body.proposal_index,
+            allowed_fields=body.allowed_fields,
+        )
+        character_context = {
+            "character_id": character_id,
+            "character_name": character.name,
+            "character_revision_id": revision.revision_id,
+            "character_revision_digest": revision.snapshot_digest,
+            "attributes": [
+                {"key": item.key, "value": item.value, "locked": item.locked}
+                for item in revision.attributes
+            ],
+            "references": [
+                {"label": item.label, "role": item.role}
+                for item in revision.references
+            ],
+        }
+        try:
+            planned = inference_service.build_scene_planning_prompt(
+                mode=body.mode,
+                character_context=character_context,
+                original_brief=body.original_brief,
+                turns=turns,
+                active_proposal=body.active_proposal,
+                creator_edits=body.creator_edits,
+                proposal_source_operation_key=body.proposal_source_operation_key,
+                proposal_index=body.proposal_index,
+                allowed_fields=body.allowed_fields,
+            )
+        except ScenePlanningContextOverflow as error:
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "accepted": False,
+                    "reason": "scene_planning_context_exceeded",
+                    "input_tokens": error.input_tokens,
+                    "input_limit": error.input_limit,
+                    "input_bytes": error.input_bytes,
+                    "input_byte_limit": error.input_byte_limit,
+                },
+            )
+        except (RuntimeError, OSError, TypeError, ValueError) as error:
+            raise HTTPException(
+                status_code=503,
+                detail="scene planning context could not be prepared",
+            ) from error
+        marker = make_scene_planning_marker(
+            project_id=project_id,
+            character_id=character_id,
+            character_revision_id=revision.revision_id,
+            character_revision_digest=revision.snapshot_digest,
+            mode=body.mode,
+            idempotency_key=operation_key,
+            intent_sha256=intent_sha256,
+            proposal_source_operation_key=body.proposal_source_operation_key,
+            proposal_index=body.proposal_index,
+            allowed_fields=body.allowed_fields,
+            creator_edits=body.creator_edits,
+        )
+        request = LlamaCppRequest(
+            kind=InferenceKind.TEXT,
+            prompt=planned.prompt,
+            contract_id=SCENE_PLANNING_CONTRACT_ID,
+        )
+        queued = inference_service.enqueue(
+            operation_key,
+            request,
+            scene_planning_marker=marker,
+        )
+        if queued.get("status") == "preflight_blocked":
+            reason = queued.get("reason", "scene_planning_request_rejected")
+            if reason == "scene_planning_context_exceeded":
+                status_code = 422
+            elif reason == "idempotency_conflict":
+                status_code = 409
+            else:
+                status_code = 503
+            return JSONResponse(
+                status_code=status_code,
+                content={"accepted": False, "reason": reason},
+            )
+        # Another start may have committed after the initial key lookup. Its
+        # execution status can already be running or terminal by admission.
+        duplicate = queued.get("created") is False and queued.get("status") in {
+            "queued", "blocked", "running", "succeeded", "failed", "canceled", "ambiguous",
+        }
+        if not duplicate and queued.get("status") not in {"queued", "blocked", "replayed"}:
+            return JSONResponse(
+                status_code=409
+                if queued.get("status") == "idempotency_conflict"
+                else 503,
+                content={
+                    "accepted": False,
+                    "reason": queued.get("reason", queued.get("status")),
+                },
+            )
+        operation = inference_service.scene_planning_operation(operation_key)
+        if operation is None:
+            raise HTTPException(
+                status_code=503, detail="scene planning operation was not persisted"
+            )
+        operation_marker = operation.get("marker")
+        if (
+            not isinstance(operation_marker, Mapping)
+            or (duplicate and operation.get("job_id") != queued.get("job_id"))
+            or operation_marker.get("project_id") != project_id
+            or operation_marker.get("character_id") != character_id
+            or operation_marker.get("character_revision_id") != revision.revision_id
+            or operation_marker.get("character_revision_digest")
+            != revision.snapshot_digest
+            or operation_marker.get("mode") != body.mode
+            or operation_marker.get("intent_sha256") != intent_sha256
+        ):
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "accepted": False,
+                    "detail": "planning operation key is already bound to different input",
+                },
+            )
+        receipt = {
+            "accepted": True,
+            "replayed": duplicate or queued.get("status") == "replayed",
+            "operation": scene_planning_operation_for_client(operation, operation_marker),
+        }
+        if duplicate:
+            return JSONResponse(status_code=200, content=receipt)
+        return JSONResponse(
+            status_code=202, content={**receipt, "trimmed_pairs": planned.trimmed_pairs}
+        )
+
+    @app.get(
+        "/api/projects/{project_id}/characters/{character_id}/scene-planning/operations/{operation_key:path}"
+    )
+    def get_scene_planning_operation(
+        project_id: str,
+        character_id: str,
+        operation_key: str,
+        _: dict[str, object] = Depends(current_session),
+    ) -> dict[str, object]:
+        loaded = load_scene_planning_operation(project_id, character_id, operation_key)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail="scene planning operation not found")
+        return {
+            "operation": scene_planning_operation_for_client(loaded[0], loaded[1])
+        }
+
+    @app.post(
+        "/api/projects/{project_id}/characters/{character_id}/scene-planning/operations/{operation_key:path}/retry"
+    )
+    def retry_scene_planning_operation(
+        project_id: str,
+        character_id: str,
+        operation_key: str,
+        _: dict[str, object] = Depends(mutation_session),
+    ) -> dict[str, object]:
+        loaded = load_scene_planning_operation(project_id, character_id, operation_key)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail="scene planning operation not found")
+        assert inference_service is not None
+        job_id = loaded[0]["job_id"]
+        outcome = inference_service.retry_scene_planning_operation(operation_key)
+        status = outcome.get("status")
+        if status == "not_retryable":
+            raise HTTPException(status_code=409, detail="scene planning operation is not retryable")
+        if status == "not_found":
+            raise HTTPException(status_code=404, detail="scene planning operation not found")
+        if status != "queued":
+            raise HTTPException(status_code=503, detail="scene planning retry could not be confirmed")
+        if outcome.get("job_id") != job_id:
+            raise HTTPException(status_code=409, detail="scene planning operation identity changed")
+
+        # The retry only acknowledges requeueing. The worker may already have advanced.
+        persisted = load_scene_planning_operation(project_id, character_id, operation_key)
+        if persisted is None:
+            raise HTTPException(status_code=404, detail="scene planning operation not found")
+        if persisted[0].get("job_id") != job_id:
+            raise HTTPException(status_code=409, detail="scene planning operation identity changed")
+        return {"operation": scene_planning_operation_for_client(*persisted)}
+
+    @app.post(
+        "/api/projects/{project_id}/characters/{character_id}/scene-planning/operations/{operation_key:path}/cancel"
+    )
+    def cancel_scene_planning_operation(
+        project_id: str,
+        character_id: str,
+        operation_key: str,
+        _: dict[str, object] = Depends(mutation_session),
+    ) -> dict[str, object]:
+        loaded = load_scene_planning_operation(project_id, character_id, operation_key)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail="scene planning operation not found")
+        assert inference_service is not None
+        operation, marker = loaded
+        inference_service.cancel(str(operation["job_id"]))
+        persisted = load_scene_planning_operation(
+            project_id, character_id, operation_key
+        )
+        if persisted is None:
+            raise HTTPException(
+                status_code=404, detail="scene planning operation not found"
+            )
+        persisted_operation, persisted_marker = persisted
+        if persisted_operation.get("job_id") != operation.get("job_id"):
+            raise HTTPException(
+                status_code=409, detail="scene planning operation identity changed"
+            )
+        return {
+            "operation": scene_planning_operation_for_client(
+                persisted_operation, persisted_marker
+            )
+        }
+
+    @app.post("/api/projects/{project_id}/scene-planning/accept", status_code=201)
+    def accept_scene_planning(
+        project_id: str,
+        body: _ScenePlanningAcceptBody,
+        operation_key: str = Header(
+            alias="Idempotency-Key", min_length=1, max_length=200
+        ),
+        _: dict[str, object] = Depends(mutation_session),
+    ) -> Response:
+        if inference_service is None:
+            raise HTTPException(status_code=503, detail="scene planning is not configured")
+        try:
+            character_profiles.get_character(project_id, body.character_id)
+        except CharacterNotFoundError as error:
+            raise HTTPException(status_code=404, detail="project character not found") from error
+        loaded = load_scene_planning_operation(
+            project_id, body.character_id, body.source_operation_key
+        )
+        if loaded is None:
+            raise HTTPException(status_code=404, detail="scene planning operation not found")
+        planning_operation, marker = loaded
+        if marker.get("character_revision_id") != body.character_revision_id:
+            raise HTTPException(status_code=409, detail="planning character revision changed")
+        if planning_operation.get("status") != "succeeded":
+            raise HTTPException(status_code=409, detail="scene planning result is not ready")
+        planning_result = planning_operation.get("response")
+        if not isinstance(planning_result, Mapping) or planning_result.get("status") != "proposals":
+            raise HTTPException(status_code=409, detail="scene planning did not return proposals")
+        proposals = planning_result.get("proposals")
+        if (
+            not isinstance(proposals, list)
+            or body.proposal_index >= len(proposals)
+            or not isinstance(proposals[body.proposal_index], Mapping)
+        ):
+            raise HTTPException(status_code=409, detail="selected scene proposal is unavailable")
+        try:
+            character_revision = character_profiles.get_revision(
+                project_id, body.character_id, body.character_revision_id
+            )
+        except RecordNotFoundError as error:
+            raise HTTPException(status_code=404, detail="pinned character revision not found") from error
+        if character_revision.snapshot_digest != marker.get("character_revision_digest"):
+            raise HTTPException(status_code=409, detail="pinned character revision changed")
+        field_values = {
+            "activity": body.activity,
+            "location": body.location,
+            "camera": body.camera,
+            "lighting": body.lighting,
+            "mood": body.mood,
+        }
+        try:
+            creation = scene_profiles.create_scene_with_replay(
+                project_id=project_id,
+                character_id=body.character_id,
+                character_revision_id=body.character_revision_id,
+                operation_key=operation_key,
+                allow_new_scene=inference_service.has_scene_planning_text_binding,
+                expected_current_character_revision_id=body.character_revision_id,
+                planning_operation_key=body.source_operation_key,
+                planning_proposal_index=body.proposal_index,
+                **field_values,
+                **{
+                    f"{name}_state": "clear" if value is None else "replace"
+                    for name, value in field_values.items()
+                },
+            )
+        except SceneCreationNotAllowedError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+        except (SceneConflictError, CharacterConflictError, IdempotencyConflictError) as error:
+            return JSONResponse(
+                status_code=409,
+                content={"accepted": False, "detail": str(error)},
+            )
+        revision = creation.revision
+        scene = scene_profiles.get_scene(project_id, revision.scene_id)
+        return JSONResponse(
+            status_code=200 if creation.replayed else 201,
+            content={
+                "accepted": True,
+                "replayed": creation.replayed,
+                "scene": scene.to_dict(),
+                "revision": revision.to_dict(),
+                **_scene_preview_fields(
+                    scene_profiles, project_id, revision.scene_id, revision.revision_id
+                ),
+            },
+        )
+
     @app.post("/api/projects/{project_id}/scenes", status_code=201)
     def create_scene(
         project_id: str,
@@ -2267,6 +2964,9 @@ def create_app(
                 for operation, roles in capabilities.operation_reference_roles.items()
             }
         return {
+            "scene_planning_enabled": (
+                inference_service is not None and inference_service.has_scene_planning_text_binding
+            ),
             "adapter_id": adapter_id,
             "display_name": (
                 "Deterministic CPU test adapter" if is_deterministic else adapter_id

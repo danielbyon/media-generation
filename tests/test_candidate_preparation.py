@@ -2737,6 +2737,16 @@ def test_post_parse_hardlink_alias_is_rejected(tmp_path: Path) -> None:
     assert alias["code"] == "physical_alias"
 
 
+def test_verification_stops_reading_at_the_supplied_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    declaration = _fixture(tmp_path)
+    ticks = iter([10.0, 11.0])
+    monkeypatch.setattr(candidate._evaluation, "monotonic", lambda: next(ticks))
+    with pytest.raises(TimeoutError):
+        candidate.verify_candidate(declaration, trusted_evidence=_trusted_evidence(), deadline=11.0)
+
+
 def test_default_verify_is_offline_and_non_mutating(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
