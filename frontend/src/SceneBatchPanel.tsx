@@ -80,6 +80,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
   }
 
   function accepted(batch: GenerationBatch, observedEpoch?: number) {
+    // A receipt read cannot replace history or control updates that arrived after it started.
     const current = observedEpoch !== undefined && observedEpoch !== epoch.current
       ? batchesRef.current.find((item) => item.batch_id === batch.batch_id) : undefined;
     epoch.current += 1;
@@ -144,9 +145,10 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
     } catch (cause) {
       if (!active.current) return;
       try {
+        const receiptEpoch = epoch.current;
         const receipt = await getGenerationBatchOperation(projectId, operation.operation_key);
         if (!active.current) return;
-        if (receipt) { accepted(receipt); return; }
+        if (receipt) { accepted(receipt, receiptEpoch); return; }
         setAbsent(true);
         // Validation rejection admits no prefix. Unknown outcomes retain their identity for reconciliation.
         const definitiveNonAdmission = cause instanceof SceneApiError && (
@@ -181,9 +183,10 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
         const input = inputs[id] ?? defaults;
         const width = Number(input.width), height = Number(input.height);
         const seed = input.seed === "" ? null : Number(input.seed);
-        if (!Number.isInteger(width) || width < 1 || !Number.isInteger(height) || height < 1 ||
+        if (!Number.isInteger(width) || width < 1 || width > 8192 ||
+            !Number.isInteger(height) || height < 1 || height > 8192 ||
             (seed !== null && (!Number.isSafeInteger(seed) || seed < 0 || seed > 4294967295))) {
-          throw new Error("Use positive whole-number dimensions and a seed from 0 to 4294967295, or leave seed blank.");
+          throw new Error("Use whole-number dimensions from 1 to 8192 and a seed from 0 to 4294967295, or leave seed blank.");
         }
         return { scene_id: card.revision.scene_id, scene_revision_id: id, preview_digest: card.preview_digest,
           prompt_override: input.override === "" ? null : input.override, seed, width, height };
@@ -209,9 +212,10 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
     setBusy(true);
     lock.current = true;
     try {
+      const receiptEpoch = epoch.current;
       const batch = await getGenerationBatchOperation(projectId, marker.operation_key);
       if (!active.current) return;
-      if (batch) accepted(batch);
+      if (batch) accepted(batch, receiptEpoch);
       else { setAbsent(true); setNotice("No accepted receipt is visible. Keep this operation identity until its outcome is resolved."); }
     } catch (cause) { if (active.current) setError(errorText(cause)); }
     finally { lock.current = false; if (active.current) setBusy(false); }
@@ -219,8 +223,10 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
 
   function updated(receipt: SceneGenerationReceipt) {
     epoch.current += 1;
-    setBatches((current) => current.map((batch) => ({ ...batch,
-      slots: batch.slots.map((slot) => slot.job_id === receipt.job_id ? { ...slot, ...receipt } : slot) })));
+    const next = batchesRef.current.map((batch) => ({ ...batch,
+      slots: batch.slots.map((slot) => slot.job_id === receipt.job_id ? { ...slot, ...receipt } : slot) }));
+    batchesRef.current = next;
+    setBatches(next);
   }
 
   const progress = batches.map((batch) => `${batch.batch_id}: ${batch.slots.map((slot) =>
@@ -278,18 +284,25 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
       {batches.map((batch) => <section key={batch.batch_id} aria-label={`Batch ${batch.batch_id}`}>
         <h4>Batch {batch.batch_id}</h4>
         <ol className="scene-generation-list">
-          {[...batch.slots].sort((a, b) => a.ordinal - b.ordinal).map((slot) => <li key={slot.slot_id} data-testid={`batch-slot-${slot.slot_id}`}>
-            <strong>Scene {slot.scene_id} · revision {slot.scene_revision_id} · position {slot.ordinal + 1}</strong>
+          {[...batch.slots].sort((a, b) => a.ordinal - b.ordinal).map((slot) => {
+            const hasSceneIdentity = typeof slot.scene_id === "string" && typeof slot.scene_revision_id === "string";
+            const prompt = slot.effective_prompt ?? slot.prompt_override ?? slot.compiled_prompt;
+            return <li key={slot.slot_id} data-testid={`batch-slot-${slot.slot_id}`}>
+            <strong>{hasSceneIdentity
+              ? `Scene ${slot.scene_id} · revision ${slot.scene_revision_id} · position ${slot.ordinal + 1}`
+              : `Position ${slot.ordinal + 1}`}</strong>
             <p data-testid={`batch-slot-status-${slot.slot_id}`}>{generationStatus(slot)}</p>
             {slot.receipt_unresolved && <p className="notice" role="status">This slot needs reconciliation. No control or output is available.</p>}
             <GenerationJobControls projectId={projectId} csrfToken={csrfToken} receipt={slot} onUpdated={updated} />
             {(slot.actionable_reason || slot.worker_actionable_reason) && <p className="notice">{slot.actionable_reason ?? slot.worker_actionable_reason}</p>}
-            <details><summary>Submitted prompt and inputs</summary><pre>{slot.effective_prompt ?? slot.prompt_override ?? slot.compiled_prompt}</pre>
-              <p>Seed {slot.seed ?? "automatic"} · {slot.width} × {slot.height}</p></details>
+            {prompt !== undefined && <details><summary>Submitted prompt</summary><pre>{prompt}</pre></details>}
+            {slot.seed !== undefined && <p>Seed {slot.seed ?? "automatic"}</p>}
+            {typeof slot.width === "number" && typeof slot.height === "number" &&
+              <p>Dimensions {slot.width} × {slot.height}</p>}
             {slot.artifact_id && slot.scene_id && <img loading="lazy"
               src={`/api/projects/${encodeURIComponent(projectId)}/scenes/${encodeURIComponent(slot.scene_id)}/artifacts/${encodeURIComponent(slot.artifact_id)}/image`}
               alt={`Generated output for Scene ${slot.scene_id} revision ${slot.scene_revision_id}`} />}
-          </li>)}
+          </li>;})}
         </ol>
       </section>)}
     </section>

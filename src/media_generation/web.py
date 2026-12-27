@@ -25,7 +25,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic import StrictBool, StrictFloat, StrictInt
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -1864,7 +1864,7 @@ def create_app(
         worker_status: dict[str, object],
         execution_provenance: dict[str, object],
     ) -> dict[str, object]:
-        """Reconcile a browser receipt against the durable job and artifact."""
+        """Return a receipt whose attempt provenance matches the durable controls."""
         try:
             controls = service.web_job_controls(job_id)
         except BackendEvidenceError as error:
@@ -1923,22 +1923,19 @@ def create_app(
             execution_status, public_dispatch
         )
 
-        attempts = execution_provenance.get("attempts")
-        current_attempt_id = controls["attempt_id"]
-        latest_attempt_id = (
-            attempts[-1].get("attempt_id")
-            if isinstance(attempts, list) and attempts and isinstance(attempts[-1], dict)
-            else None
-        )
-        if latest_attempt_id != current_attempt_id:
-            execution_provenance = scene_generation_provenance(job_id)
+        def provenance_matches_attempt() -> bool:
             attempts = execution_provenance.get("attempts")
-            latest_attempt_id = (
-                attempts[-1].get("attempt_id")
-                if isinstance(attempts, list) and attempts and isinstance(attempts[-1], dict)
-                else None
+            if not isinstance(attempts, list) or not attempts or not isinstance(attempts[-1], dict):
+                return controls["attempt_id"] is None and controls["attempt_status"] is None
+            current_attempt = attempts[-1]
+            return (
+                current_attempt.get("attempt_id") == controls["attempt_id"]
+                and current_attempt.get("status") == controls["attempt_status"]
             )
-            if latest_attempt_id != current_attempt_id:
+
+        if not provenance_matches_attempt():
+            execution_provenance = scene_generation_provenance(job_id)
+            if not provenance_matches_attempt():
                 raise generation_receipt_unreconciled()
         artifact_id = controls["artifact_id"]
         if execution_status == "succeeded":
@@ -3386,11 +3383,22 @@ def create_app(
     @app.post("/api/projects/{project_id}/generation-batches", status_code=202)
     async def generate_batch(
         project_id: str,
-        body: _GenerationBatchBody,
+        body: dict[str, Any],
         operation_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=200),
         _: dict[str, object] = Depends(mutation_session),
     ) -> dict[str, object]:
+        """Validate route input before recording an all-or-nothing batch admission."""
         service.get_project(project_id)
+        try:
+            validated_body = _GenerationBatchBody.model_validate(body)
+        except ValidationError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "generation_request_rejected",
+                    "message": "generation selection was rejected",
+                },
+            ) from error
 
         def build_request(item: dict[str, Any]) -> GenerationRequest:
             parsed = _GenerationBatchItem.model_validate(item)
@@ -3402,7 +3410,7 @@ def create_app(
                 service.enqueue_web_batch,
                 project_id,
                 operation_key,
-                [item.model_dump() for item in body.items],
+                [item.model_dump() for item in validated_body.items],
                 build_request,
                 workload_demand=workload_demand,
             )

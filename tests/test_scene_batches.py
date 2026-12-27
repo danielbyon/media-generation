@@ -565,7 +565,72 @@ def test_batch_receipt_keeps_readable_siblings_when_one_output_needs_reconciliat
         assert slots[1]["artifact_id"] is None
         assert slots[1]["can_cancel"] is False
         assert slots[1]["can_retry"] is False
+        for unavailable in (
+            "scene_id", "scene_revision_id", "seed", "width", "height",
+            "compiled_prompt", "prompt_override", "effective_prompt",
+        ):
+            assert unavailable not in slots[1]
         assert "private backend diagnostic" not in response.text
+
+
+def test_batch_route_returns_typed_dimension_rejection_without_admission(tmp_path):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project_id, documents = _scenes(client, csrf, 2)
+        operation_key = str(uuid4())
+        response = _submit(client, csrf, project_id, [
+            _item(documents[0]),
+            _item(documents[1], width=8193),
+        ], operation_key)
+
+        assert response.status_code == 422
+        assert response.json()["detail"]["code"] == "generation_request_rejected"
+        assert client.get(_endpoint(project_id)).json()["batches"] == []
+        operation = client.get(
+            f"{_endpoint(project_id)}/operations/{operation_key}"
+        )
+        assert operation.status_code == 200
+        assert operation.json() == {"status": "absent"}
+
+
+def test_receipt_refreshes_same_attempt_status_before_returning_failure(tmp_path, monkeypatch):
+    from media_generation.errors import RetryableGenerationError
+
+    adapter = DeterministicCpuAdapter()
+
+    def fail_generation(plan, destination):
+        raise RetryableGenerationError("controlled safe failure")
+
+    monkeypatch.setattr(adapter, "generate", fail_generation)
+    with _client(tmp_path, adapter=adapter) as client:
+        csrf = _login(client)
+        project_id, documents = _scenes(client, csrf, 1)
+        batch = _accepted(_submit(client, csrf, project_id, [
+            _item(documents[0], prompt_override="fail receipt coherence check"),
+        ]))
+        failed = _settled(client, project_id, batch["batch_id"])["slots"][0]
+        assert failed["execution_status"] == "failed"
+
+        original = GenerationService.get_scene_generation_provenance
+        target_reads = 0
+
+        def stale_running(service, job_id):
+            nonlocal target_reads
+            provenance = original(service, job_id)
+            if job_id == failed["job_id"]:
+                target_reads += 1
+                if target_reads == 1:
+                    provenance["attempts"][-1]["status"] = "running"
+            return provenance
+
+        monkeypatch.setattr(GenerationService, "get_scene_generation_provenance", stale_running)
+        response = client.get(f"{_endpoint(project_id)}/{batch['batch_id']}")
+        assert response.status_code == 200, response.text
+        reconciled = response.json()["slots"][0]
+        assert reconciled["attempt_id"] == failed["attempt_id"]
+        assert reconciled["execution_status"] == "failed"
+        assert reconciled["execution_provenance"]["attempts"][-1]["status"] == "failed"
+        assert target_reads == 2
 
 
 def test_receipt_uses_current_execution_and_admission_after_dispatch_race(tmp_path, monkeypatch):

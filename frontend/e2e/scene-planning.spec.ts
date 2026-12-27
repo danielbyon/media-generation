@@ -1018,7 +1018,26 @@ async function createRecoveryCharacter(page: Page, enabled = () => true) {
     mimeType: "image/png",
     buffer: readFileSync(join(process.env.E2E_DATA_ROOT!, "reference.png")),
   });
+  let uploadResponse = page.waitForResponse((response) =>
+    response.request().method() === "POST" &&
+    /\/api\/projects\/[^/]+\/reference-imports$/.test(new URL(response.url()).pathname),
+  );
   await page.getByRole("button", { name: "Upload reference" }).click();
+  let response = await uploadResponse;
+  if (response.status() === 503 && response.headers()["retry-after"] === "1") {
+    const checkStatus = page.getByRole("button", { name: "Check status" });
+    await expect(checkStatus).toBeEnabled();
+    await checkStatus.click();
+    const retryImport = page.getByRole("button", { name: "Retry import" });
+    await expect(retryImport).toBeEnabled();
+    uploadResponse = page.waitForResponse((item) =>
+      item.request().method() === "POST" &&
+      /\/api\/projects\/[^/]+\/reference-imports$/.test(new URL(item.url()).pathname),
+    );
+    await retryImport.click();
+    response = await uploadResponse;
+  }
+  expect(response.status()).toBe(201);
   await expect(page.getByRole("status")).toContainText(
     "Imported planning-recovery-reference.png.",
   );

@@ -109,6 +109,17 @@ function batchPath(projectId: string) {
   return `/api/projects/${projectId}/generation-batches`;
 }
 
+function queuedReceipt(batch: Batch): Batch {
+  const stale = structuredClone(batch);
+  for (const slot of stale.slots) {
+    Object.assign(slot, {
+      status: "queued", execution_status: "queued", dispatch_state: "waiting",
+      artifact_id: null, settled: false, failure: null, failure_class: null,
+    });
+  }
+  return stale;
+}
+
 async function admittedBatch(page: Page, projectId: string) {
   const response = page.waitForResponse((item) =>
     item.request().method() === "POST" &&
@@ -241,6 +252,151 @@ test("late queued admission response keeps the newer published receipt", async (
   for (const slot of submitted!.slots) {
     await expect(page.getByTestId(`batch-slot-${slot.slot_id}`)).toContainText(/succeeded/i);
   }
+});
+
+test("late post-error receipt lookup keeps the newer polled success", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  await selectCards(page, envelopes);
+  let showHistory = false;
+  let acceptedBatch: Batch | null = null;
+  let releaseReceipt = () => {};
+  let markReceiptReady = () => {};
+  const held = new Promise<void>((resolve) => { releaseReceipt = resolve; });
+  const receiptReady = new Promise<void>((resolve) => { markReceiptReady = resolve; });
+  await page.route(`**${batchPath(projectId)}`, async (route) => {
+    if (route.request().method() === "POST") {
+      const response = await route.fetch();
+      expect(response.status()).toBe(202);
+      acceptedBatch = await response.json() as Batch;
+      return route.fulfill({ status: 503, json: { detail: "admission receipt delayed" } });
+    }
+    if (!showHistory) return route.fulfill({ json: { batches: [] } });
+    return route.continue();
+  });
+  await page.route(`**${batchPath(projectId)}/operations/**`, async (route) => {
+    const response = await route.fetch();
+    const stale = queuedReceipt(await response.json() as Batch);
+    showHistory = true;
+    markReceiptReady();
+    await held;
+    return route.fulfill({ response, json: stale });
+  });
+
+  await page.getByTestId("batch-submit").click();
+  await receiptReady;
+  const slot = acceptedBatch!.slots[0];
+  await expect.poll(async () => {
+    const current = await page.request.get(`${batchPath(projectId)}/${acceptedBatch!.batch_id}`);
+    return ((await current.json()) as Batch).slots[0].execution_status;
+  }, { timeout: 15_000 }).toBe("succeeded");
+  await expect(page.getByTestId(`batch-slot-status-${slot.slot_id}`)).toContainText(/succeeded/i);
+  releaseReceipt();
+  await expect(page.getByTestId(`batch-slot-status-${slot.slot_id}`)).toContainText(/succeeded/i);
+  await expect(page.getByTestId(`batch-slot-${slot.slot_id}`).getByRole("img")).toBeVisible();
+});
+
+test("late manual reconciliation keeps the newer polled success", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  await selectCards(page, envelopes);
+  const { batch } = await admittedBatch(page, projectId);
+  await expect.poll(async () => {
+    const response = await page.request.get(`${batchPath(projectId)}/${batch.batch_id}`);
+    return ((await response.json()) as Batch).slots[0].execution_status;
+  }, { timeout: 15_000 }).toBe("succeeded");
+  const markerKey = `media-generation.batch-operation.${projectId}`;
+  await page.evaluate(({ key, value }) => localStorage.setItem(key, JSON.stringify(value)), {
+    key: markerKey, value: { project_id: projectId, operation_key: batch.operation_key },
+  });
+
+  let showHistory = false;
+  let operationReads = 0;
+  let releaseReceipt = () => {};
+  let markReceiptReady = () => {};
+  const held = new Promise<void>((resolve) => { releaseReceipt = resolve; });
+  const receiptReady = new Promise<void>((resolve) => { markReceiptReady = resolve; });
+  await page.route(`**${batchPath(projectId)}`, async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    if (!showHistory) return route.fulfill({ json: { batches: [] } });
+    return route.continue();
+  });
+  await page.route(`**${batchPath(projectId)}/operations/**`, async (route) => {
+    operationReads += 1;
+    if (operationReads === 1) return route.fulfill({ json: { status: "absent" } });
+    const response = await route.fetch();
+    const stale = queuedReceipt(await response.json() as Batch);
+    showHistory = true;
+    markReceiptReady();
+    await held;
+    return route.fulfill({ response, json: stale });
+  });
+
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Check batch receipt" })).toBeVisible();
+  await page.getByRole("button", { name: "Check batch receipt" }).click();
+  await receiptReady;
+  const slot = batch.slots[0];
+  await expect(page.getByTestId(`batch-slot-status-${slot.slot_id}`)).toContainText(/succeeded/i);
+  releaseReceipt();
+  await expect(page.getByTestId(`batch-slot-status-${slot.slot_id}`)).toContainText(/succeeded/i);
+  await expect(page.getByTestId(`batch-slot-${slot.slot_id}`).getByRole("img")).toBeVisible();
+});
+
+test("out-of-range dimensions are rejected before a batch marker is created", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  const selected = envelopes[0];
+  await selectCards(page, [selected]);
+  await page.getByTestId(`batch-width-${selected.revision.revision_id}`).fill("8193");
+  let submissions = 0;
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === batchPath(projectId)) {
+      submissions += 1;
+    }
+  });
+  await page.getByTestId("batch-submit").click();
+  await expect(page.getByRole("alert")).toContainText("1 to 8192");
+  await expect(page.getByTestId(`batch-select-${selected.revision.revision_id}`)).toBeChecked();
+  expect(await page.evaluate((key) => localStorage.getItem(key),
+    `media-generation.batch-operation.${projectId}`)).toBeNull();
+  expect(submissions).toBe(0);
+});
+
+test("unresolved slots omit unavailable details and keep healthy sibling output", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  await selectCards(page, envelopes);
+  const { batch } = await admittedBatch(page, projectId);
+  await expect.poll(async () => {
+    const response = await page.request.get(`${batchPath(projectId)}/${batch.batch_id}`);
+    return ((await response.json()) as Batch).slots.every((slot) => slot.execution_status === "succeeded");
+  }, { timeout: 15_000 }).toBe(true);
+  const healthy = batch.slots[0];
+  const unresolved = batch.slots[1];
+  const degraded: Slot = {
+    slot_id: unresolved.slot_id, ordinal: unresolved.ordinal, job_id: unresolved.job_id,
+    attempt_id: null, status: "unresolved", execution_status: "unresolved",
+    durable_admission: true, project_id: projectId, operation_key: unresolved.operation_key,
+    receipt_unresolved: true, can_cancel: false, can_retry: false, can_prioritize: false,
+    control_reason: "This slot receipt needs reconciliation.",
+    actionable_reason: "Refresh this batch receipt after reconciliation.",
+  };
+  await page.route(`**${batchPath(projectId)}`, async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    const response = await route.fetch();
+    const value = await response.json() as { batches: Batch[] };
+    const current = value.batches.find((candidate) => candidate.batch_id === batch.batch_id)!;
+    current.slots[1] = degraded;
+    return route.fulfill({ response, json: value });
+  });
+  await page.reload();
+  const healthyRow = page.getByTestId(`batch-slot-${healthy.slot_id}`);
+  await expect(healthyRow).toContainText(/succeeded/i);
+  await expect(healthyRow.getByRole("img")).toBeVisible();
+  const unresolvedRow = page.getByTestId(`batch-slot-${unresolved.slot_id}`);
+  await expect(unresolvedRow).toContainText("Position 2");
+  await expect(unresolvedRow).toContainText("needs reconciliation");
+  await expect(unresolvedRow).not.toContainText("undefined");
+  await expect(unresolvedRow).not.toContainText("Seed automatic");
+  await expect(unresolvedRow).not.toContainText("Dimensions");
+  await expect(unresolvedRow.locator("details")).toHaveCount(0);
 });
 
 test("untyped rejection keeps the operation marker locked for reconciliation", async ({ page }) => {

@@ -3829,6 +3829,7 @@ END"""
         return row
 
     def web_job_controls(self, job_id: str, targeted: bool) -> dict:
+        """Read execution controls and current attempt state from one ledger snapshot."""
         with self._connection(read_transaction=True) as db:
             row = self._control_row(db, job_id)
             recovery = self._decode_recovery_evidence(db, row)
@@ -3867,6 +3868,7 @@ END"""
             "output_slot_id": row["output_slot_id"],
             "artifact_id": row["artifact_id"],
             "admission_decision": row["admission_decision"],
+            "attempt_status": row["attempt_status"],
             "failure_class": row["failure_class"] if status == "failed" else None,
             "attempt_count": count, "max_attempts": row["max_attempts"],
             "attempt_id": row["current_attempt_id"], "can_retry": retry,
