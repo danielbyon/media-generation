@@ -28,6 +28,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
   const [absent, setAbsent] = useState(false);
   const [loading, setLoading] = useState(true);
   const pendingRef = useRef<Pending | null>(null);
+  const batchesRef = useRef<GenerationBatch[]>([]);
   const lock = useRef(false);
   const epoch = useRef(0);
   const active = useRef(true);
@@ -73,12 +74,20 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
   }, [projectId, sceneVersion]);
 
   function record(batch: GenerationBatch) {
-    setBatches((current) => [batch, ...current.filter((item) => item.batch_id !== batch.batch_id)]);
+    const next = [batch, ...batchesRef.current.filter((item) => item.batch_id !== batch.batch_id)];
+    batchesRef.current = next;
+    setBatches(next);
   }
 
-  function accepted(batch: GenerationBatch) {
+  function accepted(batch: GenerationBatch, observedEpoch?: number) {
+    const current = observedEpoch !== undefined && observedEpoch !== epoch.current
+      ? batchesRef.current.find((item) => item.batch_id === batch.batch_id) : undefined;
     epoch.current += 1;
-    record(batch);
+    const acceptedBatch = current ? { ...batch, slots: batch.slots.map((slot) => {
+      const visible = current.slots.find((item) => item.job_id === slot.job_id);
+      return visible ? { ...slot, ...visible } : slot;
+    }) } : batch;
+    record(acceptedBatch);
     // Remove only this operation's marker; another tab may have submitted a different batch.
     const raw = localStorage.getItem(storageKey);
     if (raw && (JSON.parse(raw) as Marker).operation_key === batch.operation_key) localStorage.removeItem(storageKey);
@@ -97,13 +106,18 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
       try {
         const history = await listGenerationBatches(projectId);
         if (!current) return;
-        if (observedEpoch === epoch.current) setBatches(history);
+        if (observedEpoch === epoch.current) {
+          epoch.current += 1;
+          batchesRef.current = history;
+          setBatches(history);
+        }
         setHistoryError("");
         const marker = pendingRef.current;
         if (marker && !lock.current) {
+          const operationEpoch = epoch.current;
           const batch = await getGenerationBatchOperation(projectId, marker.operation_key);
           if (!current || pendingRef.current?.operation_key !== marker.operation_key) return;
-          if (batch) accepted(batch);
+          if (batch) accepted(batch, operationEpoch);
           else setAbsent(true);
         }
       } catch (cause) { if (current) setHistoryError(errorText(cause)); }
@@ -123,9 +137,10 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
     setError("");
     setAbsent(false);
     epoch.current += 1;
+    const submittedEpoch = epoch.current;
     try {
       const batch = await submitGenerationBatch(projectId, csrfToken, operation.operation_key, operation.body);
-      if (active.current) accepted(batch);
+      if (active.current) accepted(batch, submittedEpoch);
     } catch (cause) {
       if (!active.current) return;
       try {
@@ -134,8 +149,11 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
         if (receipt) { accepted(receipt); return; }
         setAbsent(true);
         // Validation rejection admits no prefix. Unknown outcomes retain their identity for reconciliation.
-        if (cause instanceof SceneApiError && ([400, 413, 422].includes(cause.status) ||
-            (cause.status === 409 && cause.code === "scene_preview_stale"))) {
+        const definitiveNonAdmission = cause instanceof SceneApiError && (
+          ((cause.status === 413 || cause.status === 422) && cause.code === "generation_request_rejected") ||
+          (cause.status === 409 && cause.code === "scene_preview_stale")
+        );
+        if (definitiveNonAdmission) {
           const saved = localStorage.getItem(storageKey);
           if (saved && (JSON.parse(saved) as Marker).operation_key === operation.operation_key) localStorage.removeItem(storageKey);
           pendingRef.current = null;

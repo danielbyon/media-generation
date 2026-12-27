@@ -13,6 +13,7 @@ import pytest
 
 from media_generation.adapters import DeterministicCpuAdapter
 from media_generation.batch_execution import _service_idempotency_key
+from media_generation.errors import BackendEvidenceError
 from media_generation.scene_service import SceneService
 from media_generation.scenes import SceneFieldState
 from media_generation.service import GenerationService
@@ -540,23 +541,72 @@ def test_batch_receipt_keeps_readable_siblings_when_one_output_needs_reconciliat
         final = _settled(client, project_id, batch["batch_id"])
         target_job = final["slots"][1]["job_id"]
         original = GenerationService.get_scene_generation_provenance
+        target_reads = 0
 
         def mismatched_output(service, job_id):
+            nonlocal target_reads
             provenance = original(service, job_id)
             if job_id == target_job:
-                provenance["output"] = {"artifact_id": "unverified-output"}
+                target_reads += 1
+                if target_reads == 1:
+                    provenance["output"] = {"artifact_id": "unverified-output"}
+                else:
+                    raise BackendEvidenceError("private backend diagnostic")
             return provenance
 
         monkeypatch.setattr(GenerationService, "get_scene_generation_provenance", mismatched_output)
         response = client.get(f"{_endpoint(project_id)}/{batch['batch_id']}")
         assert response.status_code == 200, response.text
         slots = response.json()["slots"]
+        assert slots[0]["artifact_id"] == final["slots"][0]["artifact_id"]
         assert slots[0].get("receipt_unresolved") is not True
         assert slots[0]["can_cancel"] in (True, False)
         assert slots[1]["receipt_unresolved"] is True
         assert slots[1]["artifact_id"] is None
         assert slots[1]["can_cancel"] is False
         assert slots[1]["can_retry"] is False
+        assert "private backend diagnostic" not in response.text
+
+
+def test_receipt_uses_current_execution_and_admission_after_dispatch_race(tmp_path, monkeypatch):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project_id, documents = _scenes(client, csrf, 1)
+        batch = _accepted(_submit(client, csrf, project_id, [_item(documents[0])]))
+        final = _settled(client, project_id, batch["batch_id"])["slots"][0]
+        service = client.app.state.service
+        controls = service.web_job_controls(final["job_id"])
+        assert controls["execution_status"] == "succeeded"
+        original = service.web_dispatch_snapshot
+
+        def stale_dispatch(job_id, workload_demand):
+            if job_id != final["job_id"]:
+                return original(job_id, workload_demand)
+            return "queued", {
+                "dispatch_state": "waiting",
+                "admission_decision": "queued",
+                "resource_state": "available",
+                "reason_code": "resource_busy",
+                "reason": "stale queue view",
+                "actionable_reason": "stale queue view",
+                "operator_action_required": False,
+                "_receipt_observation": {
+                    "execution_status": "queued",
+                    "attempt_id": None,
+                    "admission_decision": "queued",
+                    "resource_state": "available",
+                },
+            }
+
+        monkeypatch.setattr(service, "web_dispatch_snapshot", stale_dispatch)
+        response = client.get(f"{_endpoint(project_id)}/{batch['batch_id']}")
+        assert response.status_code == 200, response.text
+        slot = response.json()["slots"][0]
+        assert slot["execution_status"] == "succeeded"
+        assert slot["dispatch_state"] == "terminal"
+        assert slot["admission_decision"] == controls["admission_decision"]
+        assert slot["resource_state"] == controls["resource_state"]
+        assert slot["artifact_id"] == final["artifact_id"]
 
 
 @pytest.mark.parametrize("streamed", [False, True])
@@ -704,6 +754,8 @@ def test_canceling_a_queued_retry_is_acknowledged_without_another_claim(tmp_path
             ]))
             failed = _settled(client, project_id, retry_batch["batch_id"])["slots"][0]
             assert failed["execution_status"] == "failed"
+            assert failed["failure_class"] == "retryable"
+            assert failed["failure"] == "Generation failed."
             assert failed["can_retry"] is True
             assert failed["attempt_count"] == 1
             assert worker_paused.wait(timeout=3)

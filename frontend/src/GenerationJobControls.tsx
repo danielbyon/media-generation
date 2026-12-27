@@ -46,6 +46,7 @@ export function GenerationJobControls({ projectId, csrfToken, receipt, onUpdated
     <p>Priority: {receipt.priority ?? "normal"} · Attempts: {receipt.attempt_count ?? 0}/{receipt.max_attempts ?? 2}</p>
     {receipt.cancellation_state && <p>Cancellation: {receipt.cancellation_state} · {receipt.settled === true ? "Settled" : "Not settled"}</p>}
     {receipt.failure && <p className="notice error">{receipt.failure}</p>}
+    {receipt.failure_class && <p>Failure category: {receipt.failure_class}</p>}
     <div className="scene-actions">
       <button type="button" data-testid={`job-cancel-${job}`} aria-label={`Cancel job ${job}`}
         aria-describedby={reasonId} aria-disabled={busy || !allowed.cancel}

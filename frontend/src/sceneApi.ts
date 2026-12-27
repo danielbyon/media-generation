@@ -107,6 +107,7 @@ export type GenerationControls = {
   settled?: boolean;
   failure?: string | null;
   receipt_unresolved?: boolean;
+  failure_class?: "retryable" | "terminal" | "crash" | "canceled" | "ambiguous" | null;
 };
 export type SceneGenerationReceipt = GenerationControls & {
   durable_admission?: boolean;
@@ -358,12 +359,13 @@ function scenePreviewFields(value: Record<string, unknown>): Pick<
 async function requestJson(path: string, init: RequestInit = {}): Promise<unknown> {
   const response = await fetch(path, { credentials: "same-origin", ...init });
   if (!response.ok) {
-    const body = (await response.json().catch(() => null)) as { detail?: unknown } | null;
+    const body = (await response.json().catch(() => null)) as { detail?: unknown; code?: unknown } | null;
     const detail = isRecord(body?.detail) ? body.detail : null;
     throw new SceneApiError(
       typeof body?.detail === "string" ? body.detail
         : typeof detail?.message === "string" ? detail.message : `Request failed (${response.status})`,
-      response.status, typeof detail?.code === "string" ? detail.code : undefined,
+      response.status, typeof detail?.code === "string" ? detail.code
+        : typeof body?.code === "string" ? body.code : undefined,
     );
   }
   if (response.status === 204) return null;

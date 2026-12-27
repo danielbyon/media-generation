@@ -3802,7 +3802,9 @@ END"""
             """SELECT j.job_id, j.output_slot_id, j.web_owned, j.web_operation_key,
                       j.elevated, b.project_id,
                       e.status, e.current_attempt_id, e.retry_eligible, e.max_attempts,
-                      a.owner_id, a.claim_epoch, a.termination_proven, a.failure_class,
+                      admission.decision AS admission_decision,
+                      a.attempt_id AS attempt_id, a.owner_id, a.claim_epoch,
+                      a.termination_proven, a.failure_class,
                       a.recovery_evidence_json, artifacts.artifact_id,
                       a.status AS attempt_status, a.attempt_number, r.state AS resource_state,
                       r.job_id AS held_job, r.attempt_id AS held_attempt,
@@ -3817,7 +3819,9 @@ END"""
                LEFT JOIN generation_scene_bindings b ON b.request_id=j.request_id
                LEFT JOIN execution_attempts a ON a.job_id=e.job_id AND a.attempt_id=e.current_attempt_id
                LEFT JOIN generation_artifacts artifacts ON artifacts.job_id=j.job_id
-               JOIN execution_resource r ON r.id=1 WHERE j.job_id=?""",
+               JOIN execution_resource r ON r.id=1
+               LEFT JOIN execution_admissions admission ON admission.job_id=e.job_id
+               WHERE j.job_id=?""",
             (job_id,),
         ).fetchone()
         if row is None:
@@ -3862,6 +3866,8 @@ END"""
             "job_id": row["job_id"],
             "output_slot_id": row["output_slot_id"],
             "artifact_id": row["artifact_id"],
+            "admission_decision": row["admission_decision"],
+            "failure_class": row["failure_class"] if status == "failed" else None,
             "attempt_count": count, "max_attempts": row["max_attempts"],
             "attempt_id": row["current_attempt_id"], "can_retry": retry,
             "can_prioritize": owned and status == "queued",
@@ -4220,6 +4226,7 @@ END"""
                 """SELECT jobs.*, jobs.status AS generation_status,
                           execution.status AS execution_status,
                           execution.workload_kind AS execution_workload_kind,
+                          execution.current_attempt_id AS receipt_attempt_id,
                           execution.containment_contract,
                           execution.privacy_compliance_json,
                           requests.canonical_json AS request_canonical_json,
@@ -4279,14 +4286,23 @@ END"""
             ).fetchone()
             resource_state = None if resource is None else str(resource["state"])
             status["resource_state"] = resource_state
+            status["_receipt_observation"] = {
+                "execution_status": execution_status,
+                "attempt_id": row["receipt_attempt_id"],
+                "admission_decision": row["admission_decision"],
+                "resource_state": resource_state,
+            }
             if status["dispatch_state"] == "waiting":
                 if resource_state == "quarantined":
-                    return execution_status, _claim_attention_status(
+                    return execution_status, {
+                        **_claim_attention_status(
                         "resource_quarantined",
                         "Resolve the quarantined execution and reconcile its journal before dispatching.",
                         admission_decision=status["admission_decision"],
                         resource_state=resource_state,
-                    )
+                        ),
+                        "_receipt_observation": status["_receipt_observation"],
+                    }
                 if resource_state == "claimed":
                     return execution_status, {
                         **status,
@@ -4296,12 +4312,15 @@ END"""
                         "operator_action_required": False,
                     }
                 if resource_state != "available":
-                    return execution_status, _claim_attention_status(
+                    return execution_status, {
+                        **_claim_attention_status(
                         "execution_resource_unavailable",
                         "Inspect and reconcile the execution resource state before dispatching.",
                         admission_decision=status["admission_decision"],
                         resource_state=resource_state,
-                    )
+                        ),
+                        "_receipt_observation": status["_receipt_observation"],
+                    }
             if not row["web_owned"] and status["dispatch_state"] == "waiting":
                 status = {
                     **status,

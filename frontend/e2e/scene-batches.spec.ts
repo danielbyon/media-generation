@@ -197,6 +197,73 @@ test("manual selection publishes independent outputs and reloads durable batch h
   }
 });
 
+test("late queued admission response keeps the newer published receipt", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  await selectCards(page, envelopes);
+  let releaseResponse = () => {};
+  let markResponseReady = () => {};
+  const held = new Promise<void>((resolve) => { releaseResponse = resolve; });
+  const responseReady = new Promise<void>((resolve) => { markResponseReady = resolve; });
+  let staleReceipt: Batch | null = null;
+  await page.route(`**${batchPath(projectId)}`, async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    const response = await route.fetch();
+    staleReceipt = await response.json() as Batch;
+    markResponseReady();
+    await held;
+    const stale = JSON.parse(JSON.stringify(staleReceipt)) as Batch;
+    for (const slot of stale.slots) {
+      Object.assign(slot, {
+        status: "queued", execution_status: "queued", dispatch_state: "waiting",
+        artifact_id: null, settled: false, failure: null, failure_class: null,
+      });
+    }
+    await route.fulfill({ response, body: JSON.stringify(stale) });
+  });
+
+  const posted = page.waitForResponse((response) =>
+    response.request().method() === "POST" &&
+    new URL(response.url()).pathname === batchPath(projectId));
+  await page.getByTestId("batch-submit").click();
+  await responseReady;
+  const submitted = staleReceipt;
+  expect(submitted?.slots).toHaveLength(2);
+  try {
+    for (const slot of submitted!.slots) {
+      await expect(page.getByTestId(`batch-slot-${slot.slot_id}`))
+        .toContainText(/succeeded/i, { timeout: 20_000 });
+    }
+  } finally {
+    releaseResponse();
+  }
+  const latePost = await posted;
+  expect(latePost.status()).toBe(202);
+  for (const slot of submitted!.slots) {
+    await expect(page.getByTestId(`batch-slot-${slot.slot_id}`)).toContainText(/succeeded/i);
+  }
+});
+
+test("untyped rejection keeps the operation marker locked for reconciliation", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  await selectCards(page, envelopes);
+  await page.route(`**${batchPath(projectId)}`, async (route) => {
+    if (route.request().method() === "POST") {
+      return route.fulfill({ status: 422, json: { detail: "generic validation response" } });
+    }
+    return route.continue();
+  });
+  await page.route(`**/generation-batches/operations/**`, async (route) =>
+    route.fulfill({ status: 404, json: { status: "absent" } }));
+
+  await page.getByTestId("batch-submit").click();
+  await expect(page.getByRole("alert")).toContainText("generic validation response");
+  const markerKey = `media-generation.batch-operation.${projectId}`;
+  expect(await page.evaluate((key) => localStorage.getItem(key), markerKey)).not.toBeNull();
+  await page.reload();
+  expect(await page.evaluate((key) => localStorage.getItem(key), markerKey)).not.toBeNull();
+  await expect(page.getByTestId("batch-submit")).toBeDisabled();
+});
+
 test("encoded aggregate overflow admits nothing and preserves edits for a smaller submission", async ({ page }) => {
   const { projectId, envelopes } = await manualScenes(page);
   await selectCards(page, envelopes);
@@ -317,8 +384,10 @@ test("priority and explicit retry send attempt-fenced actions and retain keyboar
   const failed = batch.slots[1];
   Object.assign(failed, { status: "failed", execution_status: "failed", attempt_id: "failed-attempt",
     attempt_count: 1, can_retry: true, can_cancel: false, can_prioritize: false,
-    settled: true, failure: "Controlled safe failure" });
+    settled: true, failure: "Generation failed.", failure_class: "retryable" });
   await page.reload();
+  await expect(page.getByTestId(`batch-slot-${failed.slot_id}`))
+    .toContainText("Failure category: retryable");
   const priority = page.getByTestId(`job-priority-${queued.job_id}`);
   await expect(priority).toHaveAccessibleName(`Set elevated priority for job ${queued.job_id}`);
   await priority.focus();

@@ -56,6 +56,7 @@ from .domain import (
     SceneRevisionBinding,
 )
 from .errors import (
+    BackendEvidenceError,
     InputValidationError,
     PublicationError,
     RecordNotFoundError,
@@ -819,6 +820,7 @@ class _WebBoundaryMiddleware:
         batch_size_error = {
             "accepted": False,
             "reason": "generation_batch_request_too_large",
+            "code": "generation_request_rejected",
             "detail": "Selection exceeds the 64 KiB request limit. Keep your edits and submit fewer scenes or shorter overrides.",
         }
         is_reference_upload = method == "POST" and _REFERENCE_UPLOAD_PATH.fullmatch(path)
@@ -1767,6 +1769,7 @@ def create_app(
                 "actionable_reason",
                 "operator_action_required",
                 "resource_state",
+                "failure_class",
                 "shutdown_state",
             )
         }
@@ -1823,9 +1826,32 @@ def create_app(
         snapshot_status, dispatch_status = service.web_dispatch_snapshot(
             job_id, workload_demand
         )
-        return scene_generation_dispatch_projection(
+        projected_status, projected_dispatch = scene_generation_dispatch_projection(
             snapshot_status or execution_status, dispatch_status
         )
+        observation = dispatch_status.get("_receipt_observation")
+        if isinstance(observation, dict):
+            projected_dispatch = {
+                **projected_dispatch,
+                "_receipt_observation": observation,
+            }
+        return projected_status, projected_dispatch
+
+    def generation_receipt_unreconciled() -> HTTPException:
+        return HTTPException(
+            status_code=503,
+            detail={
+                "code": "generation_receipt_unreconciled",
+                "message": "generation receipt could not be reconciled",
+            },
+        )
+
+    def scene_generation_provenance(job_id: str) -> dict[str, object]:
+        """Translate known journal failures without exposing stored diagnostics."""
+        try:
+            return service.get_scene_generation_provenance(job_id)
+        except BackendEvidenceError as error:
+            raise generation_receipt_unreconciled() from error
 
     def scene_generation_receipt(
         request: GenerationRequest,
@@ -1833,16 +1859,87 @@ def create_app(
         operation_key: str,
         request_id: str,
         job_id: str,
+        dispatch_execution_status: str,
         dispatch_status: dict[str, object],
         worker_status: dict[str, object],
         execution_provenance: dict[str, object],
     ) -> dict[str, object]:
         """Reconcile a browser receipt against the durable job and artifact."""
-        controls = service.web_job_controls(job_id)
+        try:
+            controls = service.web_job_controls(job_id)
+        except BackendEvidenceError as error:
+            raise generation_receipt_unreconciled() from error
         execution_status = str(controls["execution_status"])
-        execution_status, receipt_dispatch_status = scene_generation_dispatch_projection(
-            execution_status, dispatch_status
+
+        observed = dispatch_status.get("_receipt_observation")
+        observed_matches = isinstance(observed, dict) and (
+            dispatch_execution_status == execution_status
+            and observed.get("execution_status") == execution_status
+            and observed.get("attempt_id") == controls["attempt_id"]
+            and observed.get("admission_decision") == controls["admission_decision"]
+            and observed.get("resource_state") == controls["resource_state"]
         )
+        public_dispatch = {
+            key: value for key, value in dispatch_status.items()
+            if key != "_receipt_observation"
+        }
+        if execution_status == "running":
+            public_dispatch = {
+                "dispatch_state": "active",
+                "admission_decision": controls["admission_decision"],
+                "resource_state": controls["resource_state"],
+                "reason_code": None,
+                "reason": None,
+                "actionable_reason": None,
+                "operator_action_required": False,
+            }
+        elif execution_status in {"succeeded", "failed", "canceled"}:
+            public_dispatch = {
+                "dispatch_state": "terminal",
+                "admission_decision": controls["admission_decision"],
+                "resource_state": controls["resource_state"],
+                "reason_code": None,
+                "reason": None,
+                "actionable_reason": None,
+                "operator_action_required": False,
+            }
+        elif observed_matches:
+            public_dispatch["admission_decision"] = controls["admission_decision"]
+            public_dispatch["resource_state"] = controls["resource_state"]
+        elif not isinstance(observed, dict) and public_dispatch.get("dispatch_state") == "attention_required":
+            public_dispatch["admission_decision"] = controls["admission_decision"]
+            public_dispatch["resource_state"] = controls["resource_state"]
+        else:
+            public_dispatch = {
+                "dispatch_state": "attention_required",
+                "admission_decision": controls["admission_decision"],
+                "resource_state": controls["resource_state"],
+                "reason_code": "execution_snapshot_changed",
+                "reason": "The execution changed while its receipt was being read.",
+                "actionable_reason": "Refresh the receipt before acting on this generation.",
+                "operator_action_required": False,
+            }
+        execution_status, receipt_dispatch_status = scene_generation_dispatch_projection(
+            execution_status, public_dispatch
+        )
+
+        attempts = execution_provenance.get("attempts")
+        current_attempt_id = controls["attempt_id"]
+        latest_attempt_id = (
+            attempts[-1].get("attempt_id")
+            if isinstance(attempts, list) and attempts and isinstance(attempts[-1], dict)
+            else None
+        )
+        if latest_attempt_id != current_attempt_id:
+            execution_provenance = scene_generation_provenance(job_id)
+            attempts = execution_provenance.get("attempts")
+            latest_attempt_id = (
+                attempts[-1].get("attempt_id")
+                if isinstance(attempts, list) and attempts and isinstance(attempts[-1], dict)
+                else None
+            )
+            if latest_attempt_id != current_attempt_id:
+                raise generation_receipt_unreconciled()
         artifact_id = controls["artifact_id"]
         if execution_status == "succeeded":
             if not isinstance(artifact_id, str) or not artifact_id:
@@ -1855,7 +1952,7 @@ def create_app(
                 output.get("artifact_id") if isinstance(output, dict) else None
             )
             if output_artifact_id != artifact_id:
-                execution_provenance = service.get_scene_generation_provenance(job_id)
+                execution_provenance = scene_generation_provenance(job_id)
                 output = execution_provenance.get("output")
                 output_artifact_id = (
                     output.get("artifact_id") if isinstance(output, dict) else None
@@ -1898,7 +1995,7 @@ def create_app(
                 "priority", "attempt_count", "max_attempts", "attempt_id",
                 "can_retry", "can_cancel", "can_prioritize", "control_reason",
                 "cancellation_state", "settled", "failure",
-                "resource_state",
+                "resource_state", "failure_class",
             )
         })
         return response
@@ -3149,13 +3246,13 @@ def create_app(
                     ) from error
                 request_record, job = receipt
                 worker_wakeup.set()
-                _, dispatch_status = await run_in_threadpool(
+                dispatch_execution_status, dispatch_status = await run_in_threadpool(
                     scene_generation_dispatch_status,
                     job.job_id,
                     job.execution_status or job.status,
                 )
                 execution_provenance = await run_in_threadpool(
-                    service.get_scene_generation_provenance,
+                    scene_generation_provenance,
                     job.job_id,
                 )
                 receipt_body = await run_in_threadpool(
@@ -3164,6 +3261,7 @@ def create_app(
                     operation_key=operation_key,
                     request_id=request_record.request_id,
                     job_id=job.job_id,
+                    dispatch_execution_status=dispatch_execution_status,
                     dispatch_status=dispatch_status,
                     worker_status=scene_worker_status(),
                     execution_provenance=execution_provenance,
@@ -3182,19 +3280,19 @@ def create_app(
                 (InputValidationError, PrivacyComplianceError, UnsupportedCapabilityError),
             ):
                 raise HTTPException(
-                    status_code=422, detail="generation request was rejected"
+                    status_code=422, detail={"code": "generation_request_rejected", "message": "generation request was rejected"}
                 ) from error
             raise HTTPException(
                 status_code=503,
                 detail="generation admission could not be confirmed; check its receipt",
             ) from error
-        _, dispatch_status = await run_in_threadpool(
+        dispatch_execution_status, dispatch_status = await run_in_threadpool(
             scene_generation_dispatch_status,
             submission.job_id,
             submission.status,
         )
         execution_provenance = await run_in_threadpool(
-            service.get_scene_generation_provenance,
+            scene_generation_provenance,
             submission.job_id,
         )
         accepted_receipt = await run_in_threadpool(
@@ -3214,6 +3312,7 @@ def create_app(
             operation_key=operation_key,
             request_id=request_record.request_id,
             job_id=accepted_job.job_id,
+            dispatch_execution_status=dispatch_execution_status,
             dispatch_status=dispatch_status,
             worker_status=scene_worker_status(),
             execution_provenance=execution_provenance,
@@ -3234,17 +3333,19 @@ def create_app(
                 "message": "generation receipt could not be reconciled",
             })
         request_record, job = operation
-        _, dispatch_status = scene_generation_dispatch_status(
+        dispatch_execution_status, dispatch_status = scene_generation_dispatch_status(
             job.job_id, job.execution_status or job.status
         )
+        provenance = scene_generation_provenance(job.job_id)
         return scene_generation_receipt(
             request_record.request,
             operation_key=operation_key,
             request_id=request_record.request_id,
             job_id=job.job_id,
+            dispatch_execution_status=dispatch_execution_status,
             dispatch_status=dispatch_status,
             worker_status=scene_worker_status(),
-            execution_provenance=service.get_scene_generation_provenance(job.job_id),
+            execution_provenance=provenance,
         )
 
     def generation_batch_receipt(batch: dict[str, Any]) -> dict[str, object]:
@@ -3318,7 +3419,7 @@ def create_app(
                 detail="Scene preview or operation key conflicts with accepted intent",
             ) from error
         except (InputValidationError, PrivacyComplianceError, UnsupportedCapabilityError) as error:
-            raise HTTPException(status_code=422, detail="generation selection was rejected") from error
+            raise HTTPException(status_code=422, detail={"code": "generation_request_rejected", "message": "generation selection was rejected"}) from error
         except GenerationError as error:
             raise HTTPException(
                 status_code=503,
@@ -3403,7 +3504,7 @@ def create_app(
         if receipt is None:
             return {"status": "absent"}
         request_record, job = receipt
-        _, dispatch_status = scene_generation_dispatch_status(
+        dispatch_execution_status, dispatch_status = scene_generation_dispatch_status(
             job.job_id, job.execution_status or job.status
         )
         return scene_generation_receipt(
@@ -3411,9 +3512,10 @@ def create_app(
             operation_key=operation_key,
             request_id=request_record.request_id,
             job_id=job.job_id,
+            dispatch_execution_status=dispatch_execution_status,
             dispatch_status=dispatch_status,
             worker_status=scene_worker_status(),
-            execution_provenance=service.get_scene_generation_provenance(job.job_id),
+            execution_provenance=scene_generation_provenance(job.job_id),
         )
 
     @app.get("/api/projects/{project_id}/scenes/{scene_id}/generations")
@@ -3427,7 +3529,7 @@ def create_app(
         for request_record, job in service.list_scene_generations(
             project_id, scene_id
         ):
-            _, dispatch_status = scene_generation_dispatch_status(
+            dispatch_execution_status, dispatch_status = scene_generation_dispatch_status(
                 job.job_id, job.execution_status or job.status
             )
             responses.append(scene_generation_receipt(
@@ -3435,9 +3537,10 @@ def create_app(
                 operation_key=service.get_scene_generation_operation_key(job.job_id),
                 request_id=request_record.request_id,
                 job_id=job.job_id,
+                dispatch_execution_status=dispatch_execution_status,
                 dispatch_status=dispatch_status,
                 worker_status=scene_worker_status(),
-                execution_provenance=service.get_scene_generation_provenance(job.job_id),
+                execution_provenance=scene_generation_provenance(job.job_id),
             ))
         return responses
 
