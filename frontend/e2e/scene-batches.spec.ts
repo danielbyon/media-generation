@@ -224,24 +224,23 @@ test("late queued admission response keeps the newer published receipt", async (
       const response = await route.fetch();
       if (!staleReceipt) return route.fulfill({ response });
       if (newerHistorySeen) {
-        const history = await response.json() as { batches: Batch[] };
-        const current = history.batches.find((item) => item.batch_id === staleReceipt?.batch_id);
-        if (current?.slots[0]?.execution_status === "succeeded") await laterHistoryHeld;
+        await laterHistoryHeld;
         return route.fulfill({ response });
       }
       const history = await response.json() as { batches: Batch[] };
       const current = history.batches.find((item) => item.batch_id === staleReceipt?.batch_id);
-      if (current?.slots[1]) {
-        const visible = current.slots[1];
-        current.slots[1] = {
-          slot_id: visible.slot_id, ordinal: visible.ordinal, job_id: visible.job_id,
-          attempt_id: null, status: "unresolved", execution_status: "unresolved",
-          durable_admission: true, project_id: projectId, operation_key: visible.operation_key,
-          receipt_unresolved: true, can_cancel: false, can_retry: false, can_prioritize: false,
-          control_reason: "This slot receipt needs reconciliation.",
-          actionable_reason: "Refresh this batch receipt after reconciliation.",
-        };
+      if (!current || current.slots[0]?.execution_status !== "succeeded" || !current.slots[1]) {
+        return route.fulfill({ response });
       }
+      const visible = current.slots[1];
+      current.slots[1] = {
+        slot_id: visible.slot_id, ordinal: visible.ordinal, job_id: visible.job_id,
+        attempt_id: null, status: "unresolved", execution_status: "unresolved",
+        durable_admission: true, project_id: projectId, operation_key: visible.operation_key,
+        receipt_unresolved: true, can_cancel: false, can_retry: false, can_prioritize: false,
+        control_reason: "This slot receipt needs reconciliation.",
+        actionable_reason: "Refresh this batch receipt after reconciliation.",
+      };
       newerHistorySeen = true;
       return route.fulfill({ response, json: history });
     }
@@ -280,7 +279,8 @@ test("late queued admission response keeps the newer published receipt", async (
     .toContainText(/succeeded/i, { timeout: 20_000 });
   await expect(page.getByTestId(`batch-slot-status-${unresolved.slot_id}`))
     .toContainText(/unresolved/i, { timeout: 20_000 });
-  await expect(unresolvedRow).toContainText(`Position ${unresolved.ordinal + 1}`);
+  await expect(unresolvedRow.locator("strong").first())
+    .toHaveText(`Position ${unresolved.ordinal + 1}`);
   await expect(page.getByTestId(`batch-slot-${healthy.slot_id}`).getByRole("img")).toBeVisible();
   await expect(unresolvedRow).toContainText("needs reconciliation");
   await expect(unresolvedRow).not.toContainText("Seed automatic");
@@ -298,7 +298,8 @@ test("late queued admission response keeps the newer published receipt", async (
     await expect(page.getByTestId(`batch-slot-status-${unresolved.slot_id}`)).toContainText(/unresolved/i);
     await expect(healthyRow.getByRole("img")).toBeVisible();
     await expect(healthyRow).not.toContainText("needs reconciliation");
-    await expect(unresolvedRow).toContainText(`Position ${unresolved.ordinal + 1}`);
+    await expect(unresolvedRow.locator("strong").first())
+      .toHaveText(`Position ${unresolved.ordinal + 1}`);
     await expect(unresolvedRow).toContainText("needs reconciliation");
     await expect(unresolvedRow).not.toContainText("Priority: normal");
     await expect(unresolvedRow).not.toContainText("Attempts: 0/2");
