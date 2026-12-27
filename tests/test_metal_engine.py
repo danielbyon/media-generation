@@ -134,6 +134,26 @@ def test_metal_input_envelope_accepts_exact_ascii_byte_limit() -> None:
     )
 
 
+def test_metal_input_envelope_scene_controls() -> None:
+    for prompt in (
+        "Character: Hair - Short curls",
+        "Activity: Standing Location: Train station",
+        "a" * 512,
+    ):
+        assert prompt.isascii() and prompt.isprintable() and prompt.strip()
+        engine.validate_metal_inputs(
+            prompt=prompt, width=512, height=512, reference_roles=("reference",)
+        )
+
+    for prompt in ("   ", "a" * 513):
+        with pytest.raises(BackendPreparationError) as error:
+            engine.validate_metal_inputs(
+                prompt=prompt, width=512, height=512, reference_roles=("reference",)
+            )
+        assert error.value.code == "operation_unsupported"
+        assert "printable ASCII" in str(error)
+
+
 @pytest.mark.parametrize("operation", ["generate", "edit"])
 def test_metal_candidate_requires_zero_conditioning_in_both_operations(
     tmp_path: Path, operation: str
