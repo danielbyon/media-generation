@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import string
 
 import pytest
 
 from media_generation.characters import CharacterAttribute, CharacterRevision
 from media_generation.domain import CharacterRevisionBinding
+from media_generation.engine import validate_metal_inputs
+from media_generation.errors import BackendPreparationError
 from media_generation.scenes import (
     Scene,
     SceneFieldState,
@@ -259,10 +262,57 @@ def test_compiler_accepts_a_shared_character_revision_in_an_associated_project()
     revision = _scene_revision(
         character, project_id=OTHER_PROJECT_ID, activity="walking"
     )
-
     assert compile_scene_prompt(character, revision) == (
         "Character: species — fox\nActivity: walking"
     )
+
+
+@pytest.mark.parametrize(
+    ("case", "attributes", "fields", "expected", "accepted"),
+    [
+        ("A", (), {"activity": "Standing"}, "Activity: Standing", True),
+        ("B", (CharacterAttribute("Hair", "Short curls"),), {}, "Character: Hair — Short curls", False),
+        ("C", (), {"activity": "Standing", "location": "Train station"}, "Activity: Standing\nLocation: Train station", False),
+        ("D", (), {"activity": "a" * 502}, "Activity: " + "a" * 502, True),
+        ("E", (), {"activity": "a" * 503}, "Activity: " + "a" * 503, False),
+        ("F", (), {}, "", False),
+        ("G", (), {"activity": "A<B"}, "Activity: A<B", False),
+        ("H", (), {"activity": "A>B"}, "Activity: A>B", False),
+        ("I", (), {"activity": "Café"}, "Activity: Café", False),
+        ("J", (), {"activity": "Wait\nhere"}, "Activity: Wait\nhere", False),
+    ],
+)
+def test_scene_metal_compiled_prompt(case, attributes, fields, expected, accepted) -> None:
+    character = _character_revision(attributes)
+    revision = _scene_revision(character, **fields)
+
+    compiled = compile_scene_prompt(character, revision)
+
+    assert compiled == expected
+    assert len(compiled.encode("utf-8")) == len(expected.encode("utf-8"))
+    if case == "B":
+        authored = "".join(attribute.key + attribute.value for attribute in attributes)
+        assert authored.isascii() and all(character in string.printable for character in authored)
+        assert "<" not in authored and ">" not in authored and "\n" not in authored
+        assert compiled.count("—") == 1 and compiled.count("\n") == 0
+        assert "U+2014" in [f"U+{ord(char):04X}" for char in compiled]
+    if case == "C":
+        authored = "StandingTrain station"
+        assert authored.isascii() and all(character in string.printable for character in authored)
+        assert "<" not in authored and ">" not in authored
+        assert compiled.count("\n") == 1 and "—" not in compiled
+        assert "U+000A" in [f"U+{ord(char):04X}" for char in compiled]
+
+    try:
+        validate_metal_inputs(
+            prompt=compiled, width=512, height=512, reference_roles=("reference",)
+        )
+    except BackendPreparationError as error:
+        assert not accepted, case
+        assert error.code == "operation_unsupported"
+        assert "printable ASCII" in str(error)
+    else:
+        assert accepted, case
 
 
 def test_scene_identity_has_a_stable_project_and_revision_head() -> None:

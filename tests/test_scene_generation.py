@@ -10,19 +10,27 @@ from PIL import Image
 
 import pytest
 
-from media_generation.characters import CharacterRevision, CharacterRevisionReference
+from media_generation.characters import (
+    CharacterAttribute,
+    CharacterReferenceSelection,
+    CharacterRevision,
+    CharacterRevisionReference,
+)
 from media_generation.domain import (
     CharacterRevisionBinding,
     GenerationRequest,
     SceneRevisionBinding,
 )
 from media_generation.errors import (
+    BackendPreparationError,
     InputValidationError,
     ScenePreviewStaleError,
 )
+from media_generation.engine import validate_metal_inputs
 from media_generation.scene_service import SceneService
 from media_generation.service import GenerationService, Project
 from media_generation.scenes import (
+    SceneLockedFieldConflictError,
     SceneFieldState,
     SceneHierarchyCycleError,
     SceneNotFoundError,
@@ -30,12 +38,12 @@ from media_generation.scenes import (
 from test_scene_store import CREATED_AT, PROJECT_ID, _character, _store
 
 
-def _store_with_published_reference(tmp_path):
+def _store_with_published_reference(tmp_path, image_size=(1, 1)):
     """Create a stored Character whose reference bytes pass publication checks."""
     service = GenerationService(tmp_path / "scene.sqlite3", tmp_path / "images")
     service._store.create_project(Project(PROJECT_ID, "Project A", CREATED_AT))
     image = BytesIO()
-    Image.new("RGB", (1, 1), (24, 48, 72)).save(image, format="PNG")
+    Image.new("RGB", image_size, (24, 48, 72)).save(image, format="PNG")
     imported = service.import_project_reference(
         PROJECT_ID, str(uuid.uuid4()), BytesIO(image.getvalue())
     ).artifact
@@ -313,6 +321,114 @@ def test_new_generation_rejects_a_stale_effective_preview(tmp_path) -> None:
         service.enqueue("stale-preview-operation", request)
 
     assert store.list_scene_generations(PROJECT_ID, child.scene_id) == ()
+
+
+def test_scene_metal_exact_override(tmp_path) -> None:
+    service, store, character = _store_with_published_reference(
+        tmp_path, image_size=(512, 512)
+    )
+    imported = store.get_artifact(character.references[0].artifact_id)
+    assert (imported.width, imported.height) == (512, 512)
+    assert len(character.references) == 1
+    assert character.references[0].role == "reference"
+    scenes = SceneService(store)
+    revision = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="metal-exact-override-scene",
+        activity="Standing",
+    )
+    snapshot, prompt = scenes.preview(PROJECT_ID, revision.scene_id, revision.revision_id)
+    request = replace(
+        _scene_request(character, revision, prompt=prompt),
+        scene_preview_digest=snapshot.snapshot_digest,
+        prompt_override="  Stand on platform.  ",
+        width=512,
+        height=512,
+    )
+    request = replace(
+        request, scene_authored_intent_digest=request.authored_scene_intent_digest()
+    )
+
+    assert request.prompt == "Character: species — fox\nActivity: Standing"
+    assert request.effective_prompt.encode("ascii") == b"  Stand on platform.  "
+    assert len(request.effective_prompt.encode("ascii")) == 22
+    assert request.width == request.height == 512
+    assert _effective_reference_roles(request) == ("reference",)
+    assert snapshot.activity == "Standing"
+    assert store.get_scene_revision(PROJECT_ID, revision.scene_id, revision.revision_id) == revision
+    with pytest.raises(BackendPreparationError) as error:
+        validate_metal_inputs(
+            prompt=request.prompt,
+            width=request.width,
+            height=request.height,
+            reference_roles=_effective_reference_roles(request),
+        )
+    assert error.value.code == "operation_unsupported"
+    assert "printable ASCII" in str(error)
+    validate_metal_inputs(
+        prompt=request.effective_prompt,
+        width=request.width,
+        height=request.height,
+        reference_roles=_effective_reference_roles(request),
+    )
+
+
+def test_scene_metal_locked_location_before_admission(tmp_path, monkeypatch) -> None:
+    service, store, character = _store_with_published_reference(
+        tmp_path, image_size=(512, 512)
+    )
+    characters = service.character_profiles
+    locked = characters.revise_character(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        expected_current_revision_id=character.revision_id,
+        attributes=(CharacterAttribute("species", "fox"), CharacterAttribute("LOCATION", "Cabin", locked=True)),
+        references=tuple(CharacterReferenceSelection(item.artifact_id) for item in character.references),
+        operation_key="metal-lock-character-revision",
+    )
+    scenes = SceneService(store)
+    matching = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=locked.revision_id,
+        operation_key="metal-lock-matching-scene",
+        location="Cabin",
+    )
+    matching_snapshot, matching_prompt = scenes.preview(
+        PROJECT_ID, matching.scene_id, matching.revision_id
+    )
+    assert matching_snapshot.location == "Cabin"
+    assert matching_prompt == (
+        "Character: species — fox; LOCATION — Cabin\nLocation: Cabin"
+    )
+    conflicting = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=locked.revision_id,
+        operation_key="metal-lock-conflicting-scene",
+        location="Train station",
+    )
+    request = replace(
+        _scene_request(character, conflicting, prompt="scene prompt", character_revision=locked),
+        prompt_override="  Stand on platform.  ",
+        width=512,
+        height=512,
+    )
+    admission_calls = []
+
+    def fail_if_admitted(*_args, **_kwargs):
+        admission_calls.append(True)
+        raise AssertionError("canonical admission must not be reached")
+
+    monkeypatch.setattr(service, "_admit_canonical_request", fail_if_admitted)
+    with pytest.raises(SceneLockedFieldConflictError, match="location"):
+        service.enqueue("metal-lock-conflict-operation", request)
+
+    assert admission_calls == []
+    assert service.get_scene_generation_operation(PROJECT_ID, "metal-lock-conflict-operation") is None
+    assert service.list_scene_generations(PROJECT_ID, conflicting.scene_id) == ()
 
 
 def test_accepted_generation_replays_its_snapshot_after_hierarchy_cycles(tmp_path) -> None:
