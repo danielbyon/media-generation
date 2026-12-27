@@ -211,7 +211,14 @@ test("encoded aggregate overflow admits nothing and preserves edits for a smalle
   expect(Buffer.byteLength(JSON.stringify({ items: bodies.slice(0, 1) }))).toBeLessThan(65_536);
   expect(JSON.stringify({ items: bodies }).length).toBeLessThan(65_536);
   for (const envelope of envelopes) {
-    await page.getByTestId(`batch-override-${envelope.revision.revision_id}`).fill(override);
+    const field = page.getByTestId(`batch-override-${envelope.revision.revision_id}`);
+    await field.evaluate((element, value) => {
+      const textarea = element as HTMLTextAreaElement;
+      const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      setValue?.call(textarea, value);
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    }, override);
+    await expect(field).toHaveValue(override);
   }
   await page.getByTestId("batch-submit").click();
   await expect(page.getByRole("alert").filter({ hasText: /smaller|reduce/i })).toBeVisible();
