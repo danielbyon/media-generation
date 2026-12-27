@@ -58,6 +58,13 @@ npm ci
 npm run build
 ```
 
+The existing Studio opens at `/`. The opt-in Projects view opens at
+`/?workspace=creator` in the same tab and returns to Studio through **Back to
+Studio**. It reads the current session and Project list without changing the
+active Project. Removing the query returns to Studio; opening the URL does not
+create or select a Project. Opening the Creator view performs a full-page
+navigation, so unsaved Studio edits may be discarded.
+
 The build writes static files into the Python package. A wheel built from the
 repository includes those files. The server exits at startup if the compiled
 frontend is missing.

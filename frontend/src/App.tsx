@@ -3,20 +3,12 @@ import type { FormEvent } from "react";
 import { CharacterWorkspace } from "./CharacterWorkspace";
 import { SceneWorkspace } from "./SceneWorkspace";
 import type { ProjectReference } from "./characterApi";
+import { apiFetch, responseError } from "./webApi";
+import type { Project, SessionResponse } from "./webApi";
+import "./styles.css";
 
 // Reject oversized files before sending them to the server.
 const MAX_REFERENCE_IMAGE_BYTES = 32 * 1024 * 1024;
-
-type Project = {
-  project_id: string;
-  name: string;
-  created_at: string;
-};
-
-type SessionResponse = {
-  authenticated: boolean;
-  csrf_token?: string;
-};
 
 type StoredOperation = {
   operationId: string;
@@ -25,13 +17,6 @@ type StoredOperation = {
 type ImportState = "committed" | "abandoned" | "pending" | "unresolved" | "absent";
 
 const SELECTED_PROJECT_STORAGE_KEY = "media-generation.selected-project-id";
-
-async function responseError(response: Response): Promise<Error> {
-  const body = (await response.json().catch(() => null)) as
-    | { detail?: string }
-    | null;
-  return new Error(body?.detail ?? `Request failed (${response.status})`);
-}
 
 async function referenceImportState(response: Response, allowAbsent = false): Promise<ImportState> {
   if (allowAbsent && response.status === 404) return "absent";
@@ -130,7 +115,7 @@ function App() {
   }, []);
 
   const loadSession = useCallback(async () => {
-    const response = await fetch("/api/auth/session", {
+    const response = await apiFetch("/api/auth/session", {
       credentials: "same-origin",
     });
     if (!response.ok) throw await responseError(response);
@@ -145,7 +130,7 @@ function App() {
     const isCurrent = () =>
       request === projectListRequest.current && mutation === projectMutation.current;
     try {
-      const response = await fetch("/api/projects", { credentials: "same-origin" });
+      const response = await apiFetch("/api/projects");
       if (!isCurrent()) return;
       if (!response.ok) throw await responseError(response);
       const nextProjects = (await response.json()) as Project[];
@@ -168,7 +153,7 @@ function App() {
   const loadReferences = useCallback(async (projectId: string) => {
     if (!projectId || selectedProjectIdRef.current !== projectId) return;
     const request = ++referenceRequest.current;
-    const response = await fetch(
+    const response = await apiFetch(
       `/api/projects/${encodeURIComponent(projectId)}/references`,
       { credentials: "same-origin" },
     );
@@ -203,7 +188,7 @@ function App() {
   }, [loadReferences]);
 
   const recoverOperation = useCallback(async (projectId: string, outstanding: StoredOperation) => {
-    const response = await fetch(
+    const response = await apiFetch(
       `/api/projects/${encodeURIComponent(projectId)}/reference-imports/${encodeURIComponent(outstanding.operationId)}`,
       { credentials: "same-origin" },
     );
@@ -267,7 +252,7 @@ function App() {
     setBusy(true);
     setError("");
     try {
-      const response = await fetch("/api/auth/login", {
+      const response = await apiFetch("/api/auth/login", {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
@@ -288,7 +273,7 @@ function App() {
     setBusy(true);
     setError("");
     try {
-      const response = await fetch("/api/projects", {
+      const response = await apiFetch("/api/projects", {
         method: "POST",
         credentials: "same-origin",
         headers: {
@@ -347,7 +332,7 @@ function App() {
       setOperationState("pending");
       const form = new FormData();
       form.append("file", file);
-      const response = await fetch(
+      const response = await apiFetch(
         `/api/projects/${encodeURIComponent(projectId)}/reference-imports`,
         {
           method: "POST",
@@ -389,7 +374,7 @@ function App() {
     setBusy(true);
     setError("");
     try {
-      const response = await fetch("/api/auth/logout", {
+      const response = await apiFetch("/api/auth/logout", {
         method: "POST",
         credentials: "same-origin",
         headers: { "X-CSRF-Token": csrfToken },
