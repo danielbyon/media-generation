@@ -77,6 +77,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
   }
 
   function accepted(batch: GenerationBatch) {
+    epoch.current += 1;
     record(batch);
     // Remove only this operation's marker; another tab may have submitted a different batch.
     const raw = localStorage.getItem(storageKey);
@@ -133,7 +134,8 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
         if (receipt) { accepted(receipt); return; }
         setAbsent(true);
         // Validation rejection admits no prefix. Unknown outcomes retain their identity for reconciliation.
-        if (cause instanceof SceneApiError && [400, 413, 422].includes(cause.status)) {
+        if (cause instanceof SceneApiError && ([400, 413, 422].includes(cause.status) ||
+            (cause.status === 409 && cause.code === "scene_preview_stale"))) {
           const saved = localStorage.getItem(storageKey);
           if (saved && (JSON.parse(saved) as Marker).operation_key === operation.operation_key) localStorage.removeItem(storageKey);
           pendingRef.current = null;
@@ -261,6 +263,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
           {[...batch.slots].sort((a, b) => a.ordinal - b.ordinal).map((slot) => <li key={slot.slot_id} data-testid={`batch-slot-${slot.slot_id}`}>
             <strong>Scene {slot.scene_id} · revision {slot.scene_revision_id} · position {slot.ordinal + 1}</strong>
             <p data-testid={`batch-slot-status-${slot.slot_id}`}>{generationStatus(slot)}</p>
+            {slot.receipt_unresolved && <p className="notice" role="status">This slot needs reconciliation. No control or output is available.</p>}
             <GenerationJobControls projectId={projectId} csrfToken={csrfToken} receipt={slot} onUpdated={updated} />
             {(slot.actionable_reason || slot.worker_actionable_reason) && <p className="notice">{slot.actionable_reason ?? slot.worker_actionable_reason}</p>}
             <details><summary>Submitted prompt and inputs</summary><pre>{slot.effective_prompt ?? slot.prompt_override ?? slot.compiled_prompt}</pre>

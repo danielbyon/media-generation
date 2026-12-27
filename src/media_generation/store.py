@@ -3235,7 +3235,9 @@ END"""
                 WHERE execution.status = 'queued'
                   AND execution.workload_kind = 'generation'"""
             parameters: list[object] = []
-            if not web_selection:
+            if web_selection:
+                query += " AND jobs.web_owned = 1"
+            else:
                 query += """ AND jobs.web_owned = 0 AND jobs.adapter_id = ?
                   AND execution.containment_contract IS ?
                   AND (
@@ -3797,9 +3799,11 @@ END"""
     @staticmethod
     def _control_row(db: sqlite3.Connection, job_id: str) -> sqlite3.Row:
         row = db.execute(
-            """SELECT j.web_owned, j.web_operation_key, j.elevated, b.project_id,
+            """SELECT j.job_id, j.output_slot_id, j.web_owned, j.web_operation_key,
+                      j.elevated, b.project_id,
                       e.status, e.current_attempt_id, e.retry_eligible, e.max_attempts,
                       a.owner_id, a.claim_epoch, a.termination_proven, a.failure_class,
+                      a.recovery_evidence_json, artifacts.artifact_id,
                       a.status AS attempt_status, a.attempt_number, r.state AS resource_state,
                       r.job_id AS held_job, r.attempt_id AS held_attempt,
                       (SELECT state FROM execution_cancellations
@@ -3812,6 +3816,7 @@ END"""
                FROM generation_jobs j JOIN execution_jobs e ON e.job_id=j.job_id
                LEFT JOIN generation_scene_bindings b ON b.request_id=j.request_id
                LEFT JOIN execution_attempts a ON a.job_id=e.job_id AND a.attempt_id=e.current_attempt_id
+               LEFT JOIN generation_artifacts artifacts ON artifacts.job_id=j.job_id
                JOIN execution_resource r ON r.id=1 WHERE j.job_id=?""",
             (job_id,),
         ).fetchone()
@@ -3822,6 +3827,7 @@ END"""
     def web_job_controls(self, job_id: str, targeted: bool) -> dict:
         with self._connection(read_transaction=True) as db:
             row = self._control_row(db, job_id)
+            recovery = self._decode_recovery_evidence(db, row)
         status = row["status"]
         cancel = row["cancellation"]
         count = row["attempt_number"] or 0
@@ -3830,7 +3836,7 @@ END"""
             status == "succeeded"
             or (status == "failed" and released)
             or (status == "canceled" and cancel == "acknowledged" and (
-                released and (not count or row["termination_proven"])
+                released and (not count or row["termination_proven"] or recovery is not None)
             ))
         )
         owned = bool(row["web_owned"])
@@ -3852,6 +3858,10 @@ END"""
             reason = "This generation is controlled by its headless worker."
         return {
             "priority": "elevated" if row["elevated"] else "normal",
+            "execution_status": status,
+            "job_id": row["job_id"],
+            "output_slot_id": row["output_slot_id"],
+            "artifact_id": row["artifact_id"],
             "attempt_count": count, "max_attempts": row["max_attempts"],
             "attempt_id": row["current_attempt_id"], "can_retry": retry,
             "can_prioritize": owned and status == "queued",
@@ -4055,7 +4065,7 @@ END"""
         """Acknowledge an eligible bounded retry, requeueing it only if needed."""
         with self._connection(transaction=True) as connection:
             row = connection.execute(
-                """SELECT jobs.web_owned, execution.current_attempt_id,
+                """SELECT jobs.web_owned, jobs.adapter_id, execution.current_attempt_id,
                           execution.workload_kind, execution.status, execution.retry_eligible,
                           execution.max_attempts, resource.state AS resource_state,
                           admission.decision AS admission_decision,
@@ -4109,7 +4119,23 @@ END"""
                     "UPDATE generation_jobs SET status = 'running', updated_at = ? WHERE job_id = ?",
                     (timestamp, job_id),
                 )
-                if row["admission_decision"] != "not_required" and not AdmissionPersistence.requeue_after_safe_retry(
+                if row["admission_decision"] == "released":
+                    admission = AdmissionPersistence.snapshot(connection, job_id)
+                    if admission is None:
+                        raise RuntimeError("retry admission evidence is missing")
+                    if (is_lightweight_cpu_adapter_id(row["adapter_id"])
+                            and not admission.has_capacity_evidence):
+                        transitioned = AdmissionPersistence.finish(
+                            connection, job_id, decision="not_required",
+                            reason="safe_retry_eligible", timestamp=timestamp,
+                        )
+                    else:
+                        transitioned = AdmissionPersistence.requeue_after_safe_retry(
+                            connection, job_id, timestamp
+                        )
+                    if not transitioned:
+                        raise RuntimeError("admission retry transition was rejected")
+                elif row["admission_decision"] != "not_required" and not AdmissionPersistence.requeue_after_safe_retry(
                     connection, job_id, timestamp
                 ):
                     raise RuntimeError("admission retry transition was rejected")
@@ -6906,6 +6932,7 @@ END"""
                 admission_state = "quarantined"
             elif retry:
                 admission_state = (
+                    "released" if explicit else
                     "not_required"
                     if is_lightweight_cpu_adapter_id(job["adapter_id"])
                     and not admission_before_finalize.has_capacity_evidence

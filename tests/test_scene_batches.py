@@ -521,11 +521,42 @@ def test_invalid_final_item_rejects_entire_batch_without_runnable_prefix(tmp_pat
         key = str(uuid4())
         response = _submit(client, csrf, project_id, items, key)
         assert response.status_code in {404, 409, 422}, response.text
+        if invalid == "stale_preview":
+            assert response.json()["detail"]["code"] == "scene_preview_stale"
         assert client.get(_endpoint(project_id)).json()["batches"] == []
         assert client.get(f"{_endpoint(project_id)}/operations/{key}").json() == {"status": "absent"}
         assert all(_history(client, project_id, d) == [] for d in documents)
         repaired = _accepted(_submit(client, csrf, project_id, [_item(d) for d in documents], key))
         assert len(repaired["slots"]) == 2
+
+
+def test_batch_receipt_keeps_readable_siblings_when_one_output_needs_reconciliation(
+    tmp_path, monkeypatch,
+):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project_id, documents = _scenes(client, csrf, 2)
+        batch = _accepted(_submit(client, csrf, project_id, [_item(d) for d in documents]))
+        final = _settled(client, project_id, batch["batch_id"])
+        target_job = final["slots"][1]["job_id"]
+        original = GenerationService.get_scene_generation_provenance
+
+        def mismatched_output(service, job_id):
+            provenance = original(service, job_id)
+            if job_id == target_job:
+                provenance["output"] = {"artifact_id": "unverified-output"}
+            return provenance
+
+        monkeypatch.setattr(GenerationService, "get_scene_generation_provenance", mismatched_output)
+        response = client.get(f"{_endpoint(project_id)}/{batch['batch_id']}")
+        assert response.status_code == 200, response.text
+        slots = response.json()["slots"]
+        assert slots[0].get("receipt_unresolved") is not True
+        assert slots[0]["can_cancel"] in (True, False)
+        assert slots[1]["receipt_unresolved"] is True
+        assert slots[1]["artifact_id"] is None
+        assert slots[1]["can_cancel"] is False
+        assert slots[1]["can_retry"] is False
 
 
 @pytest.mark.parametrize("streamed", [False, True])

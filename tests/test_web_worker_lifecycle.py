@@ -706,17 +706,15 @@ def test_web_worker_fails_closed_on_malformed_incompatible_admission(tmp_path) -
         )
 
     assert web_service.web_dispatch_state(incompatible.job_id, _demand()) == "attention_required"
-    try:
-        web_service.work_web_queue(
-            workload_demand=_demand(),
-            claim_control=ExecutionClaimControl(),
-        )
-    except RuntimeError:
-        pass
-    else:
-        raise AssertionError("malformed authoritative admission evidence was skipped")
-
-    assert web_service.get_provenance(compatible.job_id)["status"] == "queued"
+    web_service.work_web_queue(
+        workload_demand=_demand(),
+        claim_control=ExecutionClaimControl(),
+    )
+    assert web_service.get_provenance(compatible.job_id)["status"] == "succeeded"
+    with web_service._store._connection() as connection:
+        assert connection.execute(
+            "SELECT status FROM execution_jobs WHERE job_id = ?", (incompatible.job_id,)
+        ).fetchone()["status"] == "queued"
 
 
 @pytest.mark.parametrize(
@@ -763,13 +761,15 @@ def test_web_worker_fails_closed_on_malformed_request_before_skipping_incompatib
     assert status["dispatch_state"] == "attention_required"
     assert status["reason_code"] == "claim_evidence_malformed"
 
-    with pytest.raises(RuntimeError, match="web queue claim evidence is malformed"):
-        web_service.work_web_queue(
-            workload_demand=_demand(),
-            claim_control=ExecutionClaimControl(),
-        )
-
-    assert web_service.get_provenance(compatible.job_id)["status"] == "queued"
+    web_service.work_web_queue(
+        workload_demand=_demand(),
+        claim_control=ExecutionClaimControl(),
+    )
+    assert web_service.get_provenance(compatible.job_id)["status"] == "succeeded"
+    with web_service._store._connection() as connection:
+        assert connection.execute(
+            "SELECT status FROM execution_jobs WHERE job_id = ?", (incompatible.job_id,)
+        ).fetchone()["status"] == "queued"
 
 
 def test_web_dispatch_and_claim_inputs_fail_closed(tmp_path, monkeypatch) -> None:

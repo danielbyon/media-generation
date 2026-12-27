@@ -1838,17 +1838,17 @@ def create_app(
         execution_provenance: dict[str, object],
     ) -> dict[str, object]:
         """Reconcile a browser receipt against the durable job and artifact."""
-        job = service.get_job(job_id)
-        execution_status = job.execution_status or job.status
+        controls = service.web_job_controls(job_id)
+        execution_status = str(controls["execution_status"])
         execution_status, receipt_dispatch_status = scene_generation_dispatch_projection(
             execution_status, dispatch_status
         )
-        artifact_id = job.artifact_id
+        artifact_id = controls["artifact_id"]
         if execution_status == "succeeded":
             if not isinstance(artifact_id, str) or not artifact_id:
                 raise HTTPException(
                     status_code=503,
-                    detail="generation receipt is not reconciled",
+                    detail={"code": "generation_receipt_unreconciled", "message": "generation receipt is not reconciled"},
                 )
             output = execution_provenance.get("output")
             output_artifact_id = (
@@ -1863,9 +1863,8 @@ def create_app(
                 if output_artifact_id != artifact_id:
                     raise HTTPException(
                         status_code=503,
-                        detail="generation receipt is not reconciled",
+                        detail={"code": "generation_receipt_unreconciled", "message": "generation receipt is not reconciled"},
                     )
-        controls = service.web_job_controls(job_id)
         cancellation_pending = (
             execution_status == "canceled"
             and controls["cancellation_state"] == "requested"
@@ -1884,12 +1883,12 @@ def create_app(
             request,
             operation_key=operation_key,
             request_id=request_id,
-            job_id=job.job_id,
+            job_id=controls["job_id"],
             execution_status=execution_status,
             dispatch_status=receipt_dispatch_status,
             worker_status=worker_status,
             execution_provenance=execution_provenance,
-            output_slot_id=job.output_slot_id,
+            output_slot_id=controls["output_slot_id"],
             artifact_id=artifact_id,
         )
 
@@ -3230,7 +3229,10 @@ def create_app(
         """Read a project-scoped operation through the common receipt projection."""
         operation = service.get_scene_generation_operation(project_id, operation_key)
         if operation is None:
-            raise HTTPException(status_code=503, detail="generation receipt could not be reconciled")
+            raise HTTPException(status_code=503, detail={
+                "code": "generation_receipt_unreconciled",
+                "message": "generation receipt could not be reconciled",
+            })
         request_record, job = operation
         _, dispatch_status = scene_generation_dispatch_status(
             job.job_id, job.execution_status or job.status
@@ -3249,10 +3251,30 @@ def create_app(
         """Project durable slots without maintaining a separate batch status."""
         slots = []
         for slot in batch["slots"]:
-            receipt = generation_operation_receipt(batch["project_id"], slot["operation_key"])
-            if receipt["job_id"] != slot["job_id"]:
-                raise HTTPException(status_code=503, detail="batch receipt could not be reconciled")
-            slots.append({**receipt, "slot_id": slot["slot_id"], "ordinal": slot["ordinal"]})
+            try:
+                receipt = generation_operation_receipt(batch["project_id"], slot["operation_key"])
+                if receipt["job_id"] != slot["job_id"]:
+                    raise HTTPException(status_code=503, detail={
+                        "code": "generation_receipt_unreconciled",
+                        "message": "batch receipt could not be reconciled",
+                    })
+                slots.append({**receipt, "slot_id": slot["slot_id"], "ordinal": slot["ordinal"]})
+            except HTTPException as error:
+                if (error.status_code != 503 or not isinstance(error.detail, dict) or
+                        error.detail.get("code") != "generation_receipt_unreconciled"):
+                    raise
+                slots.append({
+                    "durable_admission": True, "status": "unresolved",
+                    "execution_status": "unresolved", "project_id": batch["project_id"],
+                    "operation_key": slot["operation_key"], "job_id": slot["job_id"],
+                    "artifact_id": None,
+                    "can_retry": False, "can_cancel": False, "can_prioritize": False,
+                    "control_reason": "This slot receipt needs reconciliation.",
+                    "actionable_reason": "Refresh this batch receipt after reconciliation.",
+                    "operator_action_required": True,
+                    "slot_id": slot["slot_id"], "ordinal": slot["ordinal"],
+                    "receipt_unresolved": True,
+                })
         return {
             "batch_id": batch["batch_id"],
             "project_id": batch["project_id"],
@@ -3285,7 +3307,12 @@ def create_app(
             )
         except RecordNotFoundError:
             raise
-        except (IdempotencyConflictError, ScenePreviewStaleError) as error:
+        except ScenePreviewStaleError as error:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "scene_preview_stale", "message": "Scene preview is stale"},
+            ) from error
+        except IdempotencyConflictError as error:
             raise HTTPException(
                 status_code=409,
                 detail="Scene preview or operation key conflicts with accepted intent",

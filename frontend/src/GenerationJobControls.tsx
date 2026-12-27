@@ -15,6 +15,8 @@ export function GenerationJobControls({ projectId, csrfToken, receipt, onUpdated
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const inFlight = useRef(false);
+  const latestReceipt = useRef(receipt);
+  latestReceipt.current = receipt;
   const job = receipt.job_id ?? "pending";
   const reasonId = useId();
   const priority = receipt.priority === "elevated" ? "normal" : "elevated";
@@ -24,11 +26,13 @@ export function GenerationJobControls({ projectId, csrfToken, receipt, onUpdated
   async function act(action: "cancel" | "retry" | "priority") {
     if (inFlight.current || !allowed[action] || !receipt.job_id) return;
     inFlight.current = true;
+    const actionReceipt = receipt;
     setBusy(true);
     setError("");
     try {
-      onUpdated(await controlGenerationJob(projectId, csrfToken, receipt, action,
-        action === "priority" ? priority : undefined));
+      const updated = await controlGenerationJob(projectId, csrfToken, actionReceipt, action,
+        action === "priority" ? priority : undefined);
+      if (latestReceipt.current === actionReceipt) onUpdated(updated);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not update the job. Check its current state before trying again.");
     } finally {

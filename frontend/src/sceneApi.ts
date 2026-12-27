@@ -106,6 +106,7 @@ export type GenerationControls = {
   cancellation_state?: string | null;
   settled?: boolean;
   failure?: string | null;
+  receipt_unresolved?: boolean;
 };
 export type SceneGenerationReceipt = GenerationControls & {
   durable_admission?: boolean;
@@ -265,7 +266,7 @@ const SCENE_TAB_HEARTBEAT_INTERVAL_MS = 15_000;
 const SCENE_TAB_LEASE_MS = 60_000;
 
 export class SceneApiError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly code?: string) {
     super(message);
     this.name = "SceneApiError";
   }
@@ -357,8 +358,13 @@ function scenePreviewFields(value: Record<string, unknown>): Pick<
 async function requestJson(path: string, init: RequestInit = {}): Promise<unknown> {
   const response = await fetch(path, { credentials: "same-origin", ...init });
   if (!response.ok) {
-    const body = (await response.json().catch(() => null)) as { detail?: string } | null;
-    throw new SceneApiError(body?.detail ?? `Request failed (${response.status})`, response.status);
+    const body = (await response.json().catch(() => null)) as { detail?: unknown } | null;
+    const detail = isRecord(body?.detail) ? body.detail : null;
+    throw new SceneApiError(
+      typeof body?.detail === "string" ? body.detail
+        : typeof detail?.message === "string" ? detail.message : `Request failed (${response.status})`,
+      response.status, typeof detail?.code === "string" ? detail.code : undefined,
+    );
   }
   if (response.status === 204) return null;
   return response.json();

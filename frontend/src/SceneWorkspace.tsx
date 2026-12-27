@@ -204,6 +204,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     receipt: SceneGenerationReceipt;
     restoreInputs: boolean;
   }>>([]);
+  const generationHistoryEpochRef = useRef(0);
   currentProjectIdRef.current = projectId;
 
   // History polling also follows explicit retries after the admission marker has been cleared.
@@ -213,9 +214,10 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     async function pollHistory() {
+      const observedEpoch = generationHistoryEpochRef.current;
       try {
         const receipts = await listSceneGenerations(projectId, sceneId!);
-        if (active) setHistory(receipts);
+        if (active && observedEpoch === generationHistoryEpochRef.current) setHistory(receipts);
       } catch {
         // Keep the last receipt visible; recovery and action errors report failed requests.
       } finally {
@@ -244,6 +246,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
       return;
     }
     setHistory((current) => upsertGeneration(current, receipt));
+    generationHistoryEpochRef.current += 1;
     if (restoreInputs && receipt.scene_revision_id === selectedRevisionIdRef.current) {
       applyGenerationInputs(receipt);
     }
@@ -1256,7 +1259,10 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
                   </div>
                   <GenerationJobControls projectId={projectId} csrfToken={csrfToken} receipt={item}
                     showStatus={false}
-                    onUpdated={(receipt) => setHistory((current) => current.map((entry) => entry.job_id === receipt.job_id ? receipt : entry))} />
+                  onUpdated={(receipt) => {
+                    generationHistoryEpochRef.current += 1;
+                    setHistory((current) => current.map((entry) => entry.job_id === receipt.job_id ? receipt : entry));
+                  }} />
                   {(item.dispatch_state || item.worker_state) && (
                     <p className="muted">
                       Dispatch {item.dispatch_state ?? "unknown"}
