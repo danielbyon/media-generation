@@ -426,7 +426,9 @@ class GenerationService:
         privacy_policy: PrivacyCompliancePolicy | None = None,
         require_privacy_pass: bool = False,
         admission_profile: AdmissionProfile | None = None,
+        web_owned: bool = False,
     ) -> None:
+        self._web_owned = web_owned
         if lease_seconds <= 0 or heartbeat_seconds <= 0 or heartbeat_seconds >= lease_seconds:
             raise ValueError("heartbeat interval must be positive and shorter than the lease")
         self.adapter: GenerationAdapter = (
@@ -524,6 +526,107 @@ class GenerationService:
             workload_demand=workload_demand,
         )
         return self._submission_for_job(queued.job_id)
+
+    def enqueue_web_single(
+        self, key: str, request: GenerationRequest, *, workload_demand: WorkloadDemand | None
+    ) -> SubmissionResult:
+        """Keep a single user operation separate from server-generated slot keys."""
+        if not self._web_owned or _validate_idempotency_key(key).startswith("web-slot-"):
+            raise IdempotencyConflictError("reserved operation identity")
+        return self.enqueue(key, request, max_attempts=2, workload_demand=workload_demand)
+
+    def enqueue_web_batch(
+        self, project_id: str, key: str, items: list[dict],
+        build_request: Callable[[dict], GenerationRequest], *,
+        workload_demand: WorkloadDemand | None,
+    ) -> dict:
+        """Reconcile authored intent before consulting mutable Scene ancestry."""
+        from .batch_execution import GenerationBatchService
+
+        key = _validate_idempotency_key(key)
+        if not self._web_owned or not items or len({
+            (item["scene_id"], item["scene_revision_id"]) for item in items
+        }) != len(items):
+            raise InputValidationError("select distinct saved revisions")
+        digest = hashlib.sha256(_canonical_json(items).encode()).hexdigest()
+        batch_key = "web-selection:" + hashlib.sha256(
+            _canonical_json([project_id, key]).encode()
+        ).hexdigest()
+
+        def accepted() -> dict | None:
+            return self._store.web_batch(project_id, operation_key=key, intent_digest=digest)
+
+        existing = accepted()
+        if existing is not None:
+            return existing
+        try:
+            requests = []
+            for ordinal, item in enumerate(items):
+                request = replace(build_request(item), output_slot=f"card-{ordinal}")
+                binding = request.scene_revision_binding
+                if binding is None or binding.project_id != project_id:
+                    raise InputValidationError("invalid project binding")
+                requests.append(self._resolve_scene_request(request))
+            demands = None if workload_demand is None else {
+                request.output_slot: workload_demand for request in requests
+            }
+            with self._store.selection_transaction() as connection:
+                existing = accepted()
+                if existing is not None:
+                    return existing
+                batch_id, _ = GenerationBatchService(self).prepare(
+                    batch_key, requests, workload_demands=demands, max_attempts=2,
+                    web_identity=(project_id, key, digest),
+                )
+                for slot, request in zip(
+                    self._store.get_generation_batch_slots(batch_id), requests, strict=True
+                ):
+                    # Store admission checks the pinned ancestry again under the writer.
+                    job = self._admit_canonical_request(
+                        str(slot["idempotency_key"]), request, max_attempts=2,
+                        workload_demand=workload_demand,
+                    )
+                    if not job.created:
+                        raise IdempotencyConflictError("slot already owned")
+                    connection.execute(
+                        """UPDATE generation_batch_slots
+                           SET service_job_id=?, service_request_id=?, output_slot_id=?,
+                               coordinator_state='accepted' WHERE slot_id=?""",
+                        (job.job_id, job.request_id, job.output_slot_id, slot["slot_id"]),
+                    )
+        except (GenerationError, sqlite3.Error):
+            existing = accepted()
+            if existing is None:
+                raise
+            return existing
+        result = accepted()
+        if result is None:
+            raise GenerationError("accepted selection cannot be reconciled")
+        return result
+
+    def web_batch(self, project_id: str, **identity) -> dict | None:
+        return self._store.web_batch(project_id, **identity)
+
+    def web_batches(self, project_id: str) -> list[dict]:
+        return self._store.web_batches(project_id)
+
+    def supports_targeted_cancellation(self) -> bool:
+        """Only the isolated native worker and bundled CPU path support scoped stop."""
+        return is_lightweight_cpu_adapter(self.adapter) or self._uses_metal()
+
+    def web_job_controls(self, job_id: str) -> dict:
+        return self._store.web_job_controls(job_id, self.supports_targeted_cancellation())
+
+    def control_web_job(
+        self, project_id: str, job_id: str, action: str, *,
+        attempt_id: str | None, execution_status: str, priority: str | None = None,
+    ) -> str:
+        if not self._web_owned:
+            raise GenerationError("web generation owner required")
+        return self._store.control_web_job(
+            project_id, job_id, action, attempt_id, execution_status, priority,
+            self.supports_targeted_cancellation(), _now(),
+        )
 
     def _current_privacy_snapshot(
         self,
@@ -788,7 +891,19 @@ class GenerationService:
             required_bytes=dict(decision.required_bytes),
             unknown_reasons=decision.unknown_reasons,
         )
+        public_key = None
+        if self._web_owned:
+            public_key = key
+            if not key.startswith("web-slot-"):
+                project = request.scene_revision_binding.project_id if request.scene_revision_binding else ""
+                key = "web-single-" + hashlib.sha256(
+                    _canonical_json([project, key]).encode()
+                ).hexdigest()
+        elif key.startswith(("web-slot-", "web-single-")):
+            raise InputValidationError("reserved web generation key")
         queued = self._store.create_queued_execution(
+            web_owned=self._web_owned,
+            web_operation_key=public_key,
             request=request,
             request_digest=request_digest,
             idempotency_key=key,
@@ -2455,7 +2570,7 @@ class GenerationService:
         self, project_id: str, operation_key: str
     ) -> tuple[GenerationRequestRecord, GenerationJob] | None:
         """Read a generation receipt only through its saved scene Project binding."""
-        return self._store.get_scene_generation_operation(project_id, operation_key)
+        return self._store.get_scene_generation_operation(project_id, operation_key, web_owned=self._web_owned)
 
     def get_scene_generation_operation_key(self, job_id: str) -> str:
         """Return the operation identity bound to a persisted generation job."""

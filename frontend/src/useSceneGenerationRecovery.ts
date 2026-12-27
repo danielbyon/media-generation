@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import {
   SceneApiError,
+  generationStatus,
   clearSceneGenerationPayload,
   clearSceneGenerationOperation,
   getSceneGenerationOperation,
@@ -69,9 +70,18 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
   }
 
   function receiptIsTerminal(receipt: SceneGenerationReceipt): boolean {
-    return ["succeeded", "failed", "canceled"].includes(
+    if (receiptExecutionStatus(receipt) === "canceled") return receipt.settled === true;
+    return ["succeeded", "failed"].includes(
       receiptExecutionStatus(receipt),
     );
+  }
+
+  function receiptAwaitsCancellationSettlement(receipt: SceneGenerationReceipt): boolean {
+    return receiptExecutionStatus(receipt) === "canceled" &&
+      receipt.settled !== true &&
+      receipt.cancellation_state === "requested" &&
+      receipt.resource_state === "claimed" &&
+      !receiptNeedsOperatorAction(receipt);
   }
 
   function pauseForAuthentication(cause: unknown): boolean {
@@ -249,6 +259,16 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
       return true;
     }
     setOperationMarker(admittedMarker);
+    if (receiptAwaitsCancellationSettlement(receipt)) {
+      setRecoveryState("polling");
+      if (callbacks.projectId === marker.project_id) {
+        callbacks.onGenerationAccepted(receipt);
+        callbacks.setMessage(
+          `Generation: ${generationStatus(receipt)}; waiting for settlement.`,
+        );
+      }
+      return true;
+    }
     if (receiptNeedsOperatorAction(receipt)) {
       const status = receiptExecutionStatus(receipt);
       const nextState = status === "ambiguous"
@@ -271,7 +291,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
     if (!isCurrent) return true;
     callbacks.onGenerationAccepted(receipt);
     callbacks.setMessage(
-      `Generation was durably admitted and is ${receiptExecutionStatus(receipt)}.`,
+      `Generation was durably admitted: ${generationStatus(receipt)}.`,
     );
     return true;
   }
@@ -593,7 +613,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
               await acceptReceipt(currentMarker, receipt, stored);
               return;
             }
-            if (receiptNeedsOperatorAction(receipt)) {
+            if (!receiptAwaitsCancellationSettlement(receipt) && receiptNeedsOperatorAction(receipt)) {
               await acceptReceipt(currentMarker, receipt, stored);
               return;
             }
@@ -605,7 +625,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
               lastObservedStatus = executionStatus;
               callbacksRef.current.onGenerationAccepted(receipt);
               callbacksRef.current.setMessage(
-                `Generation is ${executionStatus}; waiting for a terminal result.`,
+                `Generation: ${generationStatus(receipt)}; waiting for a terminal result.`,
               );
             }
           }

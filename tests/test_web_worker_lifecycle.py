@@ -403,6 +403,7 @@ def test_web_worker_skips_valid_incompatible_admission_and_claims_next(tmp_path)
         adapter,
         admission_profile=web_profile,
     )
+    web_service._web_owned = True
     incompatible = _queue_generation(earlier, "earlier-profile")
     compatible = _queue_generation(web_service, "web-profile")
     control = ExecutionClaimControl()
@@ -438,6 +439,7 @@ def test_web_worker_skips_valid_incompatible_adapter_configuration(tmp_path) -> 
         DeterministicCpuAdapter(),
         admission_profile=profile,
     )
+    selected._web_owned = True
     incompatible = _queue_generation(earlier, "different-adapter-configuration")
     compatible = _queue_generation(selected, "selected-adapter-configuration")
 
@@ -476,6 +478,7 @@ def test_web_worker_skips_valid_incompatible_adapter_identity(tmp_path) -> None:
         DeterministicCpuAdapter(),
         admission_profile=profile,
     )
+    selected._web_owned = True
     incompatible = _queue_generation(earlier, "different-adapter-identity")
     compatible = _queue_generation(selected, "selected-adapter-identity")
 
@@ -519,6 +522,7 @@ def test_web_worker_skips_valid_incompatible_privacy_evidence(tmp_path) -> None:
         DeterministicCpuAdapter(),
         admission_profile=_admission_profile(8 * GIB),
     )
+    selected._web_owned = True
     incompatible = _queue_generation(earlier, "different-privacy-evidence")
     compatible = _queue_generation(selected, "selected-privacy-evidence")
 
@@ -550,6 +554,7 @@ def test_web_worker_skips_valid_incompatible_containment_contract(tmp_path) -> N
         database, tmp_path / "media", DeterministicCpuAdapter(),
         admission_profile=profile,
     )
+    selected._web_owned = True
     incompatible = _queue_generation(earlier, "different-containment")
     compatible = _queue_generation(selected, "selected-containment")
 
@@ -578,6 +583,7 @@ def test_web_worker_skips_valid_incompatible_output_directory(tmp_path) -> None:
         database, tmp_path / "media-selected", DeterministicCpuAdapter(),
         admission_profile=profile,
     )
+    selected._web_owned = True
     incompatible = _queue_generation(earlier, "different-output-directory")
     compatible = _queue_generation(selected, "selected-output-directory")
 
@@ -608,6 +614,7 @@ def test_web_dispatch_status_reports_admission_and_actionable_reason(tmp_path) -
         DeterministicCpuAdapter(),
         admission_profile=_admission_profile(8 * GIB),
     )
+    selected._web_owned = True
     incompatible = _queue_generation(earlier, "different-admission-profile")
 
     status = selected.web_dispatch_status(incompatible.job_id, _demand())
@@ -689,6 +696,7 @@ def test_web_worker_fails_closed_on_malformed_incompatible_admission(tmp_path) -
         adapter,
         admission_profile=_admission_profile(8 * GIB),
     )
+    web_service._web_owned = True
     incompatible = _queue_generation(earlier, "malformed-earlier")
     compatible = _queue_generation(web_service, "later-compatible")
     with web_service._store._connection(transaction=True) as connection:
@@ -734,6 +742,7 @@ def test_web_worker_fails_closed_on_malformed_request_before_skipping_incompatib
         DeterministicCpuAdapter(),
         admission_profile=profile,
     )
+    web_service._web_owned = True
     incompatible = _queue_generation(earlier, "malformed-incompatible-request")
     compatible = _queue_generation(web_service, "valid-compatible-request")
 
@@ -769,6 +778,7 @@ def test_web_dispatch_and_claim_inputs_fail_closed(tmp_path, monkeypatch) -> Non
         tmp_path / "cpu-media",
         DeterministicCpuAdapter(),
     )
+    cpu_service._web_owned = True
     control = ExecutionClaimControl()
 
     assert cpu_service.web_dispatch_state("missing", None) == "waiting"
@@ -784,6 +794,7 @@ def test_web_dispatch_and_claim_inputs_fail_closed(tmp_path, monkeypatch) -> Non
         DeterministicCpuAdapter(),
         admission_profile=_admission_profile(8 * GIB),
     )
+    profiled_service._web_owned = True
     assert profiled_service.web_dispatch_state("missing", None) == "attention_required"
     assert profiled_service.web_dispatch_state("missing", _demand()) == "attention_required"
 

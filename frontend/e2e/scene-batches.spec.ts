@@ -1,0 +1,380 @@
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, test, type Page } from "@playwright/test";
+import type { SceneEnvelope, SceneGenerationReceipt } from "../src/sceneApi";
+
+type Slot = SceneGenerationReceipt & {
+  slot_id: string;
+  ordinal: number;
+  job_id: string;
+  attempt_id: string | null;
+};
+test.beforeEach(async ({ page, baseURL }) => {
+  const origin = new URL(baseURL!).origin;
+  await page.route("**/*", async (route) => {
+    if (new URL(route.request().url()).origin !== origin) return route.abort("blockedbyclient");
+    await route.continue();
+  });
+});
+
+type Batch = {
+  batch_id: string;
+  project_id: string;
+  operation_key: string;
+  slots: Slot[];
+};
+
+async function manualScenes(page: Page) {
+  await page.goto("/");
+  await page.getByLabel("Owner password").fill(process.env.E2E_OWNER_PASSWORD!);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  const name = `Manual batch ${randomUUID()}`;
+  await page.getByLabel("Project name").fill(name);
+  const created = page.waitForResponse((response) =>
+    response.request().method() === "POST" && new URL(response.url()).pathname === "/api/projects");
+  await page.getByRole("button", { name: "Create Project" }).click();
+  const project = await (await created).json() as { project_id: string };
+  await expect(page.getByRole("heading", { name })).toBeVisible();
+
+  const characterName = `Mew ${randomUUID()}`;
+  await page.getByLabel("Character name").fill(characterName);
+  await page.getByRole("button", { name: "Add attribute" }).click();
+  await page.getByLabel("Attribute key 1").fill("Species");
+  await page.getByLabel("Attribute value 1").fill("Fox");
+  await page.getByLabel("Choose image").setInputFiles({
+    name: "batch-reference.png", mimeType: "image/png",
+    buffer: readFileSync(join(process.env.E2E_DATA_ROOT!, "reference.png")),
+  });
+  let uploadResponse = page.waitForResponse((response) =>
+    response.request().method() === "POST" &&
+    new URL(response.url()).pathname === `/api/projects/${project.project_id}/reference-imports`,
+  );
+  await page.getByRole("button", { name: "Upload reference" }).click();
+  let response = await uploadResponse;
+  if (response.status() === 503 && response.headers()["retry-after"] === "1") {
+    const checkStatus = page.getByRole("button", { name: "Check status" });
+    await expect(checkStatus).toBeEnabled();
+    await checkStatus.click();
+    await expect(page.getByRole("button", { name: "Retry import" })).toBeEnabled();
+    uploadResponse = page.waitForResponse((item) =>
+      item.request().method() === "POST" &&
+      new URL(item.url()).pathname === `/api/projects/${project.project_id}/reference-imports`,
+    );
+    await page.getByRole("button", { name: "Retry import" }).click();
+    response = await uploadResponse;
+  }
+  expect(response.status()).toBe(201);
+  await expect(page.getByRole("status").filter({ hasText: "Imported batch-reference.png." })).toBeVisible();
+  await page.locator('input[aria-label^="Use reference "]').first().check();
+  await page.locator('input[aria-label^="Use reference "]').first().check();
+  await page.getByRole("button", { name: "Create character" }).click();
+  await expect(page.getByRole("region", { name: characterName })
+    .getByRole("button", { name: "Save new revision" })).toBeVisible();
+
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await scenes.getByRole("combobox", { name: "Character", exact: true })
+    .selectOption({ label: characterName });
+  const envelopes: SceneEnvelope[] = [];
+  for (const activity of ["walking beside a river", "resting under a tree"]) {
+    if (envelopes.length) {
+      await page.getByRole("complementary", { name: "Saved Scenes" })
+        .getByLabel("Saved Scenes").selectOption("");
+    }
+    await scenes.getByLabel("Activity", { exact: true }).fill(activity);
+    const saved = page.waitForResponse((response) =>
+      response.request().method() === "POST" &&
+      /\/api\/projects\/[^/]+\/scenes$/.test(new URL(response.url()).pathname));
+    await scenes.getByRole("button", { name: "Save Revision" }).click();
+    const response = await saved;
+    expect(response.status()).toBe(201);
+    envelopes.push(await response.json() as SceneEnvelope);
+  }
+  return { projectId: project.project_id, envelopes };
+}
+
+async function selectCards(page: Page, envelopes: SceneEnvelope[]) {
+  for (const { revision } of envelopes) {
+    const checkbox = page.getByTestId(`batch-select-${revision.revision_id}`);
+    await expect(checkbox).toHaveAccessibleName(`Select Scene ${revision.scene_id} revision ${revision.revision_number}`);
+    await expect(checkbox).not.toBeChecked();
+    await checkbox.focus();
+    await page.keyboard.press("Space");
+    await expect(checkbox).toBeChecked();
+    await expect(checkbox).toBeFocused();
+  }
+}
+
+function batchPath(projectId: string) {
+  return `/api/projects/${projectId}/generation-batches`;
+}
+
+async function admittedBatch(page: Page, projectId: string) {
+  const response = page.waitForResponse((item) =>
+    item.request().method() === "POST" &&
+    new URL(item.url()).pathname === batchPath(projectId));
+  await page.getByTestId("batch-submit").click();
+  const accepted = await response;
+  expect(accepted.ok()).toBe(true);
+  expect(accepted.request().headers()["idempotency-key"]).toBeTruthy();
+  return { batch: await accepted.json() as Batch, request: accepted.request() };
+}
+
+test("manual selection publishes independent outputs and reloads durable batch history", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  let submissions = 0;
+  let sceneMutations = 0;
+  page.on("request", (request) => {
+    if (request.method() !== "POST") return;
+    const path = new URL(request.url()).pathname;
+    if (path === batchPath(projectId)) submissions += 1;
+    if (/\/scenes(?:\/[^/]+\/revisions)?$/.test(path)) sceneMutations += 1;
+  });
+  await selectCards(page, envelopes);
+  const exactPrompt = 'Manual batch: Café 雪\n"river" \\ path';
+  await page.getByTestId(`batch-override-${envelopes[0].revision.revision_id}`).fill(exactPrompt);
+  const { batch, request } = await admittedBatch(page, projectId);
+  expect(request.postDataJSON().items).toEqual(envelopes.map((envelope, ordinal) => ({
+    scene_id: envelope.scene.scene_id,
+    scene_revision_id: envelope.revision.revision_id,
+    preview_digest: envelope.preview_digest,
+    prompt_override: ordinal === 0 ? exactPrompt : null,
+    seed: null, width: 64, height: 64,
+  })));
+  expect(batch.slots).toHaveLength(2);
+  expect(batch.slots.map((slot) => slot.ordinal)).toEqual(
+    [...batch.slots.map((slot) => slot.ordinal)].sort((a, b) => a - b),
+  );
+  const history = page.getByTestId("batch-history");
+  await expect(history).toBeVisible();
+  const liveStatus = history.getByTestId("batch-live-status");
+  await expect(liveStatus).toHaveAttribute("aria-live", "polite");
+  await expect(liveStatus).toHaveAttribute("aria-atomic", "true");
+  for (const slot of batch.slots) {
+    const card = page.getByTestId(`batch-slot-${slot.slot_id}`);
+    await expect(card).toContainText(/succeeded/i);
+    const image = card.getByRole("img");
+    await expect(image).toBeVisible();
+    await expect.poll(() => image.evaluate((element) =>
+      (element as HTMLImageElement).complete && (element as HTMLImageElement).naturalWidth > 0,
+    )).toBe(true);
+    await expect(card.getByTestId(`job-cancel-${slot.job_id}`)).toBeDisabled();
+  }
+  const beforeReload = await page.request.get(`${batchPath(projectId)}/${batch.batch_id}`);
+  expect(beforeReload.ok()).toBe(true);
+  const published = await beforeReload.json() as Batch;
+  expect(published.slots.every((slot) => slot.artifact_id && slot.settled)).toBe(true);
+  await page.reload();
+  for (const slot of published.slots) {
+    await expect(page.getByTestId(`batch-slot-${slot.slot_id}`)).toContainText(/succeeded/i);
+  }
+  expect(submissions).toBe(1);
+  expect(sceneMutations).toBe(0);
+  const session = await (await page.request.get("/api/auth/session")).json();
+  // Publication wins the cancellation race; a direct call must preserve its output.
+  for (const slot of published.slots) {
+    const response = await page.request.post(
+      `/api/projects/${projectId}/generation-jobs/${slot.job_id}/cancel`, {
+        headers: { Origin: new URL(page.url()).origin, "X-CSRF-Token": session.csrf_token },
+        data: { attempt_id: slot.attempt_id, execution_status: slot.execution_status },
+      });
+    expect(response.status()).toBe(200);
+    const cancellation = await response.json() as SceneGenerationReceipt;
+    expect(cancellation.execution_status).toBe("succeeded");
+    expect(cancellation.cancellation_state).toBe("too_late");
+    expect(cancellation.artifact_id).toBe(slot.artifact_id);
+  }
+  const afterCancel = await (await page.request.get(
+    `${batchPath(projectId)}/${batch.batch_id}`,
+  )).json() as Batch;
+  expect(afterCancel.slots.map((slot) => [slot.job_id, slot.artifact_id, slot.execution_status]))
+    .toEqual(published.slots.map((slot) => [slot.job_id, slot.artifact_id, slot.execution_status]));
+  for (const envelope of envelopes) {
+    const current = await (await page.request.get(
+      `/api/projects/${projectId}/scenes/${envelope.scene.scene_id}`,
+    )).json() as SceneEnvelope;
+    expect(current.revision).toEqual(envelope.revision);
+  }
+});
+
+test("encoded aggregate overflow admits nothing and preserves edits for a smaller submission", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  await selectCards(page, envelopes);
+  // Each prompt is valid alone. UTF-8 and JSON escaping push their combined body over 64 KiB.
+  const override = '雪"\\\n'.repeat(3_800);
+  const bodies = envelopes.map((envelope) => ({
+    scene_id: envelope.scene.scene_id, scene_revision_id: envelope.revision.revision_id,
+    preview_digest: envelope.preview_digest, prompt_override: override,
+    seed: null, width: 64, height: 64,
+  }));
+  expect(Buffer.byteLength(JSON.stringify({ items: bodies }))).toBeGreaterThan(65_536);
+  expect(Buffer.byteLength(JSON.stringify({ items: bodies.slice(0, 1) }))).toBeLessThan(65_536);
+  expect(JSON.stringify({ items: bodies }).length).toBeLessThan(65_536);
+  for (const envelope of envelopes) {
+    await page.getByTestId(`batch-override-${envelope.revision.revision_id}`).fill(override);
+  }
+  await page.getByTestId("batch-submit").click();
+  await expect(page.getByRole("alert").filter({ hasText: /smaller|reduce/i })).toBeVisible();
+  for (const envelope of envelopes) {
+    await expect(page.getByTestId(`batch-select-${envelope.revision.revision_id}`)).toBeChecked();
+    await expect(page.getByTestId(`batch-override-${envelope.revision.revision_id}`)).toHaveValue(override);
+  }
+  const session = await (await page.request.get("/api/auth/session")).json();
+  const rejected = await page.request.post(batchPath(projectId), {
+    headers: { "X-CSRF-Token": session.csrf_token, "Idempotency-Key": randomUUID() },
+    data: { items: bodies },
+  });
+  expect(rejected.status()).toBe(413);
+  const list = await (await page.request.get(batchPath(projectId))).json();
+  expect(list.batches).toEqual([]);
+  for (const envelope of envelopes) {
+    const receipts = await (await page.request.get(
+      `/api/projects/${projectId}/scenes/${envelope.scene.scene_id}/generations`,
+    )).json();
+    expect(receipts).toEqual([]);
+  }
+  await page.getByTestId(`batch-select-${envelopes[1].revision.revision_id}`).uncheck();
+  const { batch } = await admittedBatch(page, projectId);
+  expect(batch.slots).toHaveLength(1);
+  expect(batch.slots[0].scene_revision_id).toBe(envelopes[0].revision.revision_id);
+  await expect.poll(async () => {
+    const receipt = await page.request.get(`${batchPath(projectId)}/${batch.batch_id}`);
+    expect(receipt.ok()).toBe(true);
+    const current = await receipt.json() as Batch;
+    return current.slots[0].execution_status;
+  }, { timeout: 15_000 }).toBe("succeeded");
+  await expect(page.getByTestId(`batch-slot-${batch.slots[0].slot_id}`)).toContainText(/succeeded/i);
+});
+
+async function controlledBatch(page: Page) {
+  const { projectId, envelopes } = await manualScenes(page);
+  const batch: Batch = {
+    batch_id: randomUUID(), project_id: projectId, operation_key: randomUUID(),
+    slots: envelopes.map((envelope, ordinal) => ({
+      effective_scene_snapshot: envelope.effective_scene_snapshot ?? undefined,
+      slot_id: `slot-${ordinal}`, ordinal,
+      status: "queued", execution_status: "queued", dispatch_state: "waiting",
+      durable_admission: true, project_id: projectId,
+      scene_id: envelope.scene.scene_id, scene_revision_id: envelope.revision.revision_id,
+      operation_key: `fixture-operation-${ordinal}`,
+      job_id: `fixture-job-${ordinal}`, request_id: `fixture-request-${ordinal}`,
+      request_digest: "d".repeat(64), preview_digest: envelope.preview_digest!,
+      compiled_prompt: envelope.compiled_prompt!, effective_prompt: envelope.compiled_prompt!,
+      prompt_override: null, seed: null, width: 64, height: 64,
+      artifact_id: null, priority: "normal", attempt_id: null, attempt_count: 0,
+      max_attempts: 2, can_retry: false, can_cancel: true, can_prioritize: true,
+      control_reason: null, cancellation_state: null, settled: false, failure: null,
+    })),
+  };
+  const mutations: Array<{ job: string; action: string; body: unknown }> = [];
+  await page.route(`**${batchPath(projectId)}**`, async (route) => {
+    if (route.request().method() !== "GET") throw new Error("Unexpected batch admission in control fixture");
+    const path = new URL(route.request().url()).pathname;
+    await route.fulfill({ json: path === batchPath(projectId) ? { batches: [batch] } : batch });
+  });
+  await page.route(`**/api/projects/${projectId}/generation-jobs/*/*`, async (route) => {
+    const request = route.request();
+    const segments = new URL(request.url()).pathname.split("/");
+    const job = segments.at(-2)!;
+    const action = segments.at(-1)!;
+    const slot = batch.slots.find((item) => item.job_id === job)!;
+    const body = request.postDataJSON();
+    mutations.push({ job, action, body });
+    expect(request.method()).toBe("POST");
+    expect(request.headers()["x-csrf-token"]).toBeTruthy();
+    expect(body.attempt_id).toBe(slot.attempt_id);
+    expect(body.execution_status).toBe(slot.execution_status);
+    if (action === "priority") {
+      expect(slot.can_prioritize).toBe(true);
+      slot.priority = body.priority;
+    } else if (action === "retry") {
+      expect(slot.can_retry).toBe(true);
+      Object.assign(slot, { status: "queued", execution_status: "queued", can_retry: false,
+        settled: false, can_cancel: true, can_prioritize: true, failure: null });
+    } else if (action === "cancel") {
+      expect(slot.can_cancel).toBe(true);
+      const queued = slot.execution_status === "queued";
+      Object.assign(slot, { status: "canceled", execution_status: "canceled",
+        can_cancel: false, can_prioritize: false, settled: queued,
+        cancellation_state: queued ? "acknowledged" : "requested",
+        control_reason: queued ? null : "Cancellation requested; waiting for resource settlement." });
+    } else throw new Error(`Unexpected action ${action}`);
+    await route.fulfill({ json: slot });
+  });
+  return { batch, mutations };
+}
+
+test("priority and explicit retry send attempt-fenced actions and retain keyboard focus", async ({ page }) => {
+  const { batch, mutations } = await controlledBatch(page);
+  const queued = batch.slots[0];
+  const failed = batch.slots[1];
+  Object.assign(failed, { status: "failed", execution_status: "failed", attempt_id: "failed-attempt",
+    attempt_count: 1, can_retry: true, can_cancel: false, can_prioritize: false,
+    settled: true, failure: "Controlled safe failure" });
+  await page.reload();
+  const priority = page.getByTestId(`job-priority-${queued.job_id}`);
+  await expect(priority).toHaveAccessibleName(`Set elevated priority for job ${queued.job_id}`);
+  await priority.focus();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => queued.priority).toBe("elevated");
+  await expect(priority).toBeFocused();
+  const retry = page.getByTestId(`job-retry-${failed.job_id}`);
+  await expect(retry).toHaveAccessibleName(`Retry job ${failed.job_id}`);
+  await retry.click();
+  await expect.poll(() => mutations.length).toBe(2);
+  expect(mutations.map((item) => item.action)).toEqual(["priority", "retry"]);
+  await expect(page.getByTestId(`batch-slot-${failed.slot_id}`)).toContainText(/queued/i);
+  await expect(retry).toBeDisabled();
+  expect(failed.request_id).toBe("fixture-request-1");
+  expect(failed.attempt_count).toBe(1);
+  expect(queued.execution_status).toBe("queued");
+});
+
+test("queued cancellation settles while active cancellation keeps polling through reload", async ({ page }) => {
+  const { batch, mutations } = await controlledBatch(page);
+  const queued = batch.slots[0];
+  const active = batch.slots[1];
+  Object.assign(active, { status: "running", execution_status: "running",
+    attempt_id: "active-attempt", attempt_count: 1, can_prioritize: false });
+  await page.reload();
+  await page.getByTestId(`job-cancel-${queued.job_id}`).click();
+  await expect(page.getByTestId(`batch-slot-${queued.slot_id}`)).toContainText(/canceled/i);
+  expect(queued.settled).toBe(true);
+  const cancel = page.getByTestId(`job-cancel-${active.job_id}`);
+  await expect(cancel).toHaveAccessibleName(`Cancel job ${active.job_id}`);
+  await cancel.click();
+  const activeCard = page.getByTestId(`batch-slot-${active.slot_id}`);
+  await expect(activeCard).toContainText(/waiting|requested|pending/i);
+  expect(active.settled).toBe(false);
+  await page.reload();
+  await expect(activeCard).toContainText(/waiting|requested|pending/i);
+  Object.assign(active, { settled: true, cancellation_state: "acknowledged",
+    resource_state: "released", control_reason: null });
+  await expect(activeCard.getByTestId(`batch-slot-status-${active.slot_id}`)).toHaveText("canceled");
+  await expect(page.getByTestId("batch-live-status")).not.toContainText(/waiting|requested|pending/i);
+  await expect(activeCard).toContainText("Settled");
+  await expect(activeCard).toContainText(/canceled/i);
+  expect(mutations.map((item) => item.action)).toEqual(["cancel", "cancel"]);
+});
+
+test("unsupported cancellation explains its unavailability without sending a mutation", async ({ page }) => {
+  const { batch, mutations } = await controlledBatch(page);
+  const unsupported = batch.slots[0];
+  Object.assign(unsupported, { status: "running", execution_status: "running",
+    attempt_id: "unsupported-attempt", attempt_count: 1, can_cancel: false,
+    can_prioritize: false, control_reason: "This adapter does not support safe targeted cancellation." });
+  const siblingBefore = JSON.stringify(batch.slots[1]);
+  await page.reload();
+  const cancel = page.getByTestId(`job-cancel-${unsupported.job_id}`);
+  await expect(cancel).toBeDisabled();
+  await expect(cancel).toHaveAccessibleName(`Cancel job ${unsupported.job_id}`);
+  await expect(cancel).toHaveAccessibleDescription(/does not support safe targeted cancellation/);
+  await cancel.dispatchEvent("click");
+  await expect(page.getByTestId(`batch-slot-${unsupported.slot_id}`))
+    .toContainText("This adapter does not support safe targeted cancellation.");
+  await page.getByTestId(`job-priority-${batch.slots[1].job_id}`).focus();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Shift+Tab");
+  expect(mutations).toEqual([]);
+  expect(JSON.stringify(batch.slots[1])).toBe(siblingBefore);
+});

@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import type { CharacterRevision, CharacterSummary } from "./characterApi";
+import { SceneBatchPanel } from "./SceneBatchPanel";
+import { GenerationJobControls } from "./GenerationJobControls";
+import { generationStatus } from "./sceneApi";
 import { ScenePlanningPanel } from "./ScenePlanningPanel";
 import {
   getSceneRuntimeInfo,
@@ -202,6 +205,26 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     restoreInputs: boolean;
   }>>([]);
   currentProjectIdRef.current = projectId;
+
+  // History polling also follows explicit retries after the admission marker has been cleared.
+  useEffect(() => {
+    const sceneId = sceneEnvelope?.scene.scene_id;
+    if (!sceneId) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function pollHistory() {
+      try {
+        const receipts = await listSceneGenerations(projectId, sceneId!);
+        if (active) setHistory(receipts);
+      } catch {
+        // Keep the last receipt visible; recovery and action errors report failed requests.
+      } finally {
+        if (active) timer = setTimeout(() => { void pollHistory(); }, 1000);
+      }
+    }
+    timer = setTimeout(() => { void pollHistory(); }, 1000);
+    return () => { active = false; clearTimeout(timer); };
+  }, [projectId, sceneEnvelope?.scene.scene_id]);
 
   function applyGenerationInputs(receipt: SceneGenerationReceipt): void {
     setPromptOverride(receipt.prompt_override ?? "");
@@ -842,6 +865,8 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
       {error && <p className="notice error" role="alert">{error}</p>}
       {message && <p className="notice success" role="status">{message}</p>}
 
+      <SceneBatchPanel key={projectId} projectId={projectId} csrfToken={csrfToken} scenes={scenes} />
+
       <ScenePlanningPanel
         planningEnabled={runtimeInfo?.scene_planning_enabled === true}
         projectId={projectId}
@@ -1216,6 +1241,9 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
             <h3 id="scene-history-title">Generation history</h3>
             <span className="muted">{history.length} requests</span>
           </div>
+          <p className="generation-live-status" role="status" aria-live="polite" aria-atomic="true">
+            {history.map((item) => `Job ${item.job_id}: ${generationStatus(item)}`).join(". ")}
+          </p>
           {history.length === 0 ? (
             <p className="muted">No images have been generated from this Scene yet.</p>
           ) : (
@@ -1224,8 +1252,11 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
                 <li key={item.job_id ?? item.request_id}>
                   <div className="scene-generation-heading">
                     <strong>Revision {sceneRevisions.find((revision) => revision.revision_id === item.scene_revision_id)?.revision_number ?? "unknown"}</strong>
-                    <span className="count-pill">{item.status}</span>
+                    <span className="count-pill">{generationStatus(item)}</span>
                   </div>
+                  <GenerationJobControls projectId={projectId} csrfToken={csrfToken} receipt={item}
+                    showStatus={false}
+                    onUpdated={(receipt) => setHistory((current) => current.map((entry) => entry.job_id === receipt.job_id ? receipt : entry))} />
                   {(item.dispatch_state || item.worker_state) && (
                     <p className="muted">
                       Dispatch {item.dispatch_state ?? "unknown"}

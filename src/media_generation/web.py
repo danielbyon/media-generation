@@ -111,6 +111,7 @@ MAX_CONCURRENT_TRANSFERS = 2
 WEB_WORKER_RESCAN_SECONDS = 5.0
 WEB_SHUTDOWN_SETTLEMENT_SECONDS = 30.0
 WEB_CANCEL_OBSERVATION_SECONDS = 5.0
+_GENERATION_BATCH_PATH = re.compile(r"^/api/projects/[^/]+/generation-batches$")
 _REFERENCE_UPLOAD_PATH = re.compile(r"^/api/projects/[^/]+/reference-imports$")
 
 
@@ -394,6 +395,26 @@ class _SceneGenerationBody(BaseModel):
     seed: StrictInt | None = None
     width: StrictInt = Field(default=64, ge=1, le=8192)
     height: StrictInt = Field(default=64, ge=1, le=8192)
+
+
+class _GenerationBatchItem(_SceneGenerationBody):
+    scene_id: str = Field(min_length=1, max_length=200)
+
+
+class _GenerationBatchBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[_GenerationBatchItem] = Field(min_length=1)
+
+
+class _GenerationJobControlBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    attempt_id: str | None = Field(min_length=1, max_length=200)
+    execution_status: Literal[
+        "queued", "blocked", "running", "succeeded", "failed", "canceled", "ambiguous"
+    ]
+    priority: Literal["normal", "elevated"] | None = None
 
 
 def _character_command_values(
@@ -794,6 +815,12 @@ class _WebBoundaryMiddleware:
 
         path = str(scope["path"])
         method = str(scope["method"]).upper()
+        is_generation_batch = method == "POST" and _GENERATION_BATCH_PATH.fullmatch(path)
+        batch_size_error = {
+            "accepted": False,
+            "reason": "generation_batch_request_too_large",
+            "detail": "Selection exceeds the 64 KiB request limit. Keep your edits and submit fewer scenes or shorter overrides.",
+        }
         is_reference_upload = method == "POST" and _REFERENCE_UPLOAD_PATH.fullmatch(path)
         body_limit = (
             MAX_REFERENCE_IMAGE_BYTES + MAX_MULTIPART_OVERHEAD
@@ -810,7 +837,9 @@ class _WebBoundaryMiddleware:
                 await _send_boundary_error(send, 400)
                 return
             if int(value) > body_limit:
-                if method == "POST" and _SCENE_PLANNING_PATH.fullmatch(path):
+                if is_generation_batch:
+                    await _send_boundary_error(send, 413, payload=batch_size_error)
+                elif method == "POST" and _SCENE_PLANNING_PATH.fullmatch(path):
                     await _send_boundary_error(
                         send,
                         413,
@@ -823,6 +852,34 @@ class _WebBoundaryMiddleware:
                 else:
                     await _send_boundary_error(send, 413)
                 return
+
+        if is_generation_batch:
+            # Read the complete encoded selection before admission, including chunked bodies.
+            body = bytearray()
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    return
+                if message["type"] != "http.request":
+                    continue
+                chunk = message.get("body", b"")
+                if len(body) + len(chunk) > body_limit:
+                    await _send_boundary_error(send, 413, payload=batch_size_error)
+                    return
+                body.extend(chunk)
+                if not message.get("more_body", False):
+                    break
+            original_receive = receive
+            body_delivered = False
+
+            async def batch_receive() -> dict[str, Any]:
+                nonlocal body_delivered
+                if not body_delivered:
+                    body_delivered = True
+                    return {"type": "http.request", "body": bytes(body), "more_body": False}
+                return await original_receive()
+
+            receive = batch_receive
 
         slot_acquired = False
         if is_reference_upload:
@@ -1074,6 +1131,7 @@ def create_app(
         media,
         adapter,
         admission_profile=admission_profile,
+        web_owned=True,
     )
     _ = service.execution_identity
     character_profiles = service.character_profiles
@@ -1807,7 +1865,22 @@ def create_app(
                         status_code=503,
                         detail="generation receipt is not reconciled",
                     )
-        return _scene_generation_response(
+        controls = service.web_job_controls(job_id)
+        cancellation_pending = (
+            execution_status == "canceled"
+            and controls["cancellation_state"] == "requested"
+            and controls["resource_state"] == "claimed"
+        )
+        if execution_status in {"succeeded", "failed", "canceled"} and not controls["settled"] and not cancellation_pending:
+            receipt_dispatch_status = {
+                **receipt_dispatch_status,
+                "dispatch_state": "attention_required",
+                "reason_code": "execution_settlement_pending",
+                "reason": "Execution and resource settlement have not been confirmed.",
+                "actionable_reason": "Wait for reconciliation before treating this operation as complete.",
+                "operator_action_required": True,
+            }
+        response = _scene_generation_response(
             request,
             operation_key=operation_key,
             request_id=request_id,
@@ -1819,6 +1892,17 @@ def create_app(
             output_slot_id=job.output_slot_id,
             artifact_id=artifact_id,
         )
+
+        response.update({
+            name: controls[name]
+            for name in (
+                "priority", "attempt_count", "max_attempts", "attempt_id",
+                "can_retry", "can_cancel", "can_prioritize", "control_reason",
+                "cancellation_state", "settled", "failure",
+                "resource_state",
+            )
+        })
+        return response
 
     @app.get("/api/projects")
     def list_projects(_: dict[str, object] = Depends(current_session)) -> list[dict[str, str]]:
@@ -2982,16 +3066,10 @@ def create_app(
             "workload_limits": workload_limits,
         }
 
-    @app.post("/api/projects/{project_id}/scenes/{scene_id}/generations")
-    async def generate_scene(
-        project_id: str,
-        scene_id: str,
-        body: _SceneGenerationBody,
-        operation_key: str = Header(
-            alias="Idempotency-Key", min_length=1, max_length=200
-        ),
-        _: dict[str, object] = Depends(mutation_session),
-    ) -> Response:
+    def scene_generation_request(
+        project_id: str, scene_id: str, body: _SceneGenerationBody
+    ) -> GenerationRequest:
+        """Bind a saved revision; preview reconciliation remains in the service."""
         revision = scene_profiles.get_revision(
             project_id, scene_id, body.scene_revision_id
         )
@@ -3001,7 +3079,7 @@ def create_app(
             character_binding.character_id,
             character_binding.revision_id,
         )
-        request = GenerationRequest(
+        return GenerationRequest(
             "Scene prompt pending server resolution",
             seed=body.seed,
             width=body.width,
@@ -3027,9 +3105,21 @@ def create_app(
             ),
             scene_preview_digest=body.preview_digest,
         )
+
+    @app.post("/api/projects/{project_id}/scenes/{scene_id}/generations")
+    async def generate_scene(
+        project_id: str,
+        scene_id: str,
+        body: _SceneGenerationBody,
+        operation_key: str = Header(
+            alias="Idempotency-Key", min_length=1, max_length=200
+        ),
+        _: dict[str, object] = Depends(mutation_session),
+    ) -> Response:
+        request = scene_generation_request(project_id, scene_id, body)
         try:
             submission = await run_in_threadpool(
-                service.enqueue,
+                service.enqueue_web_single,
                 operation_key,
                 request,
                 workload_demand=workload_demand,
@@ -3133,6 +3223,147 @@ def create_app(
             status_code=202,
             content=receipt_body,
         )
+
+    def generation_operation_receipt(
+        project_id: str, operation_key: str
+    ) -> dict[str, object]:
+        """Read a project-scoped operation through the common receipt projection."""
+        operation = service.get_scene_generation_operation(project_id, operation_key)
+        if operation is None:
+            raise HTTPException(status_code=503, detail="generation receipt could not be reconciled")
+        request_record, job = operation
+        _, dispatch_status = scene_generation_dispatch_status(
+            job.job_id, job.execution_status or job.status
+        )
+        return scene_generation_receipt(
+            request_record.request,
+            operation_key=operation_key,
+            request_id=request_record.request_id,
+            job_id=job.job_id,
+            dispatch_status=dispatch_status,
+            worker_status=scene_worker_status(),
+            execution_provenance=service.get_scene_generation_provenance(job.job_id),
+        )
+
+    def generation_batch_receipt(batch: dict[str, Any]) -> dict[str, object]:
+        """Project durable slots without maintaining a separate batch status."""
+        slots = []
+        for slot in batch["slots"]:
+            receipt = generation_operation_receipt(batch["project_id"], slot["operation_key"])
+            if receipt["job_id"] != slot["job_id"]:
+                raise HTTPException(status_code=503, detail="batch receipt could not be reconciled")
+            slots.append({**receipt, "slot_id": slot["slot_id"], "ordinal": slot["ordinal"]})
+        return {
+            "batch_id": batch["batch_id"],
+            "project_id": batch["project_id"],
+            "operation_key": batch["operation_key"],
+            "slots": slots,
+        }
+
+    @app.post("/api/projects/{project_id}/generation-batches", status_code=202)
+    async def generate_batch(
+        project_id: str,
+        body: _GenerationBatchBody,
+        operation_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=200),
+        _: dict[str, object] = Depends(mutation_session),
+    ) -> dict[str, object]:
+        service.get_project(project_id)
+
+        def build_request(item: dict[str, Any]) -> GenerationRequest:
+            parsed = _GenerationBatchItem.model_validate(item)
+            return scene_generation_request(project_id, parsed.scene_id, parsed)
+
+        try:
+            # The service reconciles accepted intent before invoking the preview builder.
+            batch = await run_in_threadpool(
+                service.enqueue_web_batch,
+                project_id,
+                operation_key,
+                [item.model_dump() for item in body.items],
+                build_request,
+                workload_demand=workload_demand,
+            )
+        except RecordNotFoundError:
+            raise
+        except (IdempotencyConflictError, ScenePreviewStaleError) as error:
+            raise HTTPException(
+                status_code=409,
+                detail="Scene preview or operation key conflicts with accepted intent",
+            ) from error
+        except (InputValidationError, PrivacyComplianceError, UnsupportedCapabilityError) as error:
+            raise HTTPException(status_code=422, detail="generation selection was rejected") from error
+        except GenerationError as error:
+            raise HTTPException(
+                status_code=503,
+                detail="batch admission could not be confirmed; check its operation receipt",
+            ) from error
+        worker_wakeup.set()
+        return await run_in_threadpool(generation_batch_receipt, batch)
+
+    @app.get("/api/projects/{project_id}/generation-batches")
+    def list_generation_batches(
+        project_id: str,
+        _: dict[str, object] = Depends(current_session),
+    ) -> dict[str, object]:
+        service.get_project(project_id)
+        return {"batches": [generation_batch_receipt(batch) for batch in service.web_batches(project_id)]}
+
+    @app.get("/api/projects/{project_id}/generation-batches/operations/{operation_key}")
+    def get_generation_batch_operation(
+        project_id: str,
+        operation_key: str,
+        _: dict[str, object] = Depends(current_session),
+    ) -> dict[str, object]:
+        service.get_project(project_id)
+        batch = service.web_batch(project_id, operation_key=operation_key)
+        if batch is None:
+            return {"status": "absent"}
+        return generation_batch_receipt(batch)
+
+    @app.get("/api/projects/{project_id}/generation-batches/{batch_id}")
+    def get_generation_batch(
+        project_id: str,
+        batch_id: str,
+        _: dict[str, object] = Depends(current_session),
+    ) -> dict[str, object]:
+        service.get_project(project_id)
+        batch = service.web_batch(project_id, batch_id=batch_id)
+        if batch is None:
+            raise HTTPException(status_code=404, detail="batch not found")
+        return generation_batch_receipt(batch)
+
+    @app.post("/api/projects/{project_id}/generation-jobs/{job_id}/{action}")
+    async def control_generation_job(
+        project_id: str,
+        job_id: str,
+        action: Literal["cancel", "retry", "priority"],
+        body: _GenerationJobControlBody,
+        _: dict[str, object] = Depends(mutation_session),
+    ) -> dict[str, object]:
+        service.get_project(project_id)
+        if (action == "priority") != (body.priority is not None):
+            raise HTTPException(status_code=422, detail="priority is required only for the priority action")
+        try:
+            operation_key = await run_in_threadpool(
+                service.control_web_job,
+                project_id,
+                job_id,
+                action,
+                attempt_id=body.attempt_id,
+                execution_status=body.execution_status,
+                priority=body.priority,
+            )
+        except RecordNotFoundError:
+            raise
+        except InputValidationError as error:
+            raise HTTPException(status_code=422, detail="invalid generation control") from error
+        except GenerationError as error:
+            raise HTTPException(
+                status_code=409,
+                detail="Control is unavailable or the attempt changed; refresh the generation receipt.",
+            ) from error
+        worker_wakeup.set()
+        return await run_in_threadpool(generation_operation_receipt, project_id, operation_key)
 
     @app.get("/api/projects/{project_id}/generation-operations/{operation_key}")
     def get_scene_generation_operation(

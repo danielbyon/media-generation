@@ -94,7 +94,20 @@ export type SceneGenerationPayload = {
   height: number;
 };
 
-export type SceneGenerationReceipt = {
+export type GenerationControls = {
+  priority?: "normal" | "elevated";
+  attempt_count?: number;
+  max_attempts?: number;
+  attempt_id?: string | null;
+  can_retry?: boolean;
+  can_cancel?: boolean;
+  can_prioritize?: boolean;
+  control_reason?: string | null;
+  cancellation_state?: string | null;
+  settled?: boolean;
+  failure?: string | null;
+};
+export type SceneGenerationReceipt = GenerationControls & {
   durable_admission?: boolean;
   status: string;
   execution_status?: string;
@@ -1137,4 +1150,71 @@ function unwrapSceneRevision(value: unknown): SceneRevision {
 function sceneFieldState(value: unknown, fieldValue: unknown): SceneFieldState {
   if (value === "inherit" || value === "replace" || value === "clear") return value;
   return typeof fieldValue === "string" ? "replace" : "inherit";
+}
+
+export type GenerationBatchSlot = SceneGenerationReceipt & { slot_id: string; ordinal: number };
+export type GenerationBatch = {
+  batch_id: string;
+  project_id: string;
+  operation_key: string;
+  slots: GenerationBatchSlot[];
+};
+export type GenerationBatchItem = SceneGenerationPayload & { scene_id: string };
+
+function parseGenerationBatch(value: unknown): GenerationBatch {
+  if (!isRecord(value) || typeof value.batch_id !== "string" ||
+      typeof value.project_id !== "string" || typeof value.operation_key !== "string" ||
+      !Array.isArray(value.slots)) throw new Error("Invalid batch receipt.");
+  const slots = value.slots.map((slot: unknown) => {
+    if (!isRecord(slot) || typeof slot.slot_id !== "string" ||
+        !Number.isInteger(slot.ordinal)) throw new Error("Invalid batch slot receipt.");
+    return { ...parseDurableGenerationReceipt(slot), slot_id: slot.slot_id,
+      ordinal: slot.ordinal as number };
+  });
+  return { batch_id: value.batch_id, project_id: value.project_id,
+    operation_key: value.operation_key, slots };
+}
+
+export async function listGenerationBatches(projectId: string): Promise<GenerationBatch[]> {
+  const value = await requestJson(`/api/projects/${encodeURIComponent(projectId)}/generation-batches`);
+  if (!isRecord(value) || !Array.isArray(value.batches)) throw new Error("Invalid batch history.");
+  const batches = value.batches.map(parseGenerationBatch);
+  if (batches.some((batch) => batch.project_id !== projectId)) throw new Error("Batch project mismatch.");
+  return batches;
+}
+
+export async function getGenerationBatchOperation(projectId: string, key: string): Promise<GenerationBatch | null> {
+  const value = await requestJson(`/api/projects/${encodeURIComponent(projectId)}/generation-batches/operations/${encodeURIComponent(key)}`);
+  if (isRecord(value) && value.status === "absent") return null;
+  const batch = parseGenerationBatch(value);
+  if (batch.project_id !== projectId || batch.operation_key !== key) throw new Error("Batch operation identity mismatch.");
+  return batch;
+}
+
+export async function submitGenerationBatch(projectId: string, csrfToken: string, key: string, body: string): Promise<GenerationBatch> {
+  const batch = parseGenerationBatch(await requestJson(`/api/projects/${encodeURIComponent(projectId)}/generation-batches`, {
+    method: "POST", headers: jsonHeaders(csrfToken, key), body,
+  }));
+  if (batch.project_id !== projectId || batch.operation_key !== key) throw new Error("Batch operation identity mismatch.");
+  return batch;
+}
+
+export async function controlGenerationJob(projectId: string, csrfToken: string,
+  receipt: SceneGenerationReceipt, action: "cancel" | "retry" | "priority",
+  priority?: "normal" | "elevated"): Promise<SceneGenerationReceipt> {
+  if (!receipt.job_id) throw new Error("The job has not been admitted.");
+  const updated = parseDurableGenerationReceipt(await requestJson(
+    `/api/projects/${encodeURIComponent(projectId)}/generation-jobs/${encodeURIComponent(receipt.job_id)}/${action}`, {
+      method: "POST", headers: jsonHeaders(csrfToken),
+      body: JSON.stringify({ attempt_id: receipt.attempt_id ?? null,
+        execution_status: receipt.execution_status ?? receipt.status, ...(priority ? { priority } : {}) }),
+    }));
+  if (updated.project_id !== projectId || updated.job_id !== receipt.job_id) throw new Error("Job identity mismatch.");
+  return updated;
+}
+
+export function generationStatus(receipt: SceneGenerationReceipt): string {
+  const status = receipt.execution_status ?? receipt.status;
+  return status === "canceled" && receipt.settled !== true
+    ? "Cancellation requested; waiting for termination and resource settlement" : status;
 }

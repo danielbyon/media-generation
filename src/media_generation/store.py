@@ -243,9 +243,9 @@ def _validate_persisted_comfyui_privacy_configuration(
         raise BackendEvidenceError(
             "new ComfyUI execution requires the v3 approval configuration"
         )
-_WRITER_EPOCH = 10
+_WRITER_EPOCH = 11
 _WRITER_EPOCH_FUNCTION = "media_generation_writer_epoch"
-_CURRENT_SCHEMA_VERSION = 17
+_CURRENT_SCHEMA_VERSION = 18
 _METAL_RESTART_RECOVERY_SCHEMA = "media-generation.metal-restart-recovery"
 _METAL_RESTART_RECOVERY_VERSION = 1
 _METAL_RESTART_RECOVERY_REASON = "verified host restart"
@@ -560,6 +560,10 @@ _GENERATION_REQUESTS_DDL = """CREATE TABLE generation_requests (
 
 _GENERATION_JOBS_DDL = """CREATE TABLE generation_jobs (
     job_id TEXT PRIMARY KEY REFERENCES execution_jobs(job_id),
+    web_owned INTEGER NOT NULL DEFAULT 0 CHECK(web_owned IN (0,1)),
+    web_operation_key TEXT,
+    elevated INTEGER NOT NULL DEFAULT 0 CHECK(elevated IN (0,1)),
+    retry_grant TEXT REFERENCES execution_attempts(attempt_id),
     request_id TEXT NOT NULL UNIQUE REFERENCES generation_requests(request_id),
     idempotency_key TEXT NOT NULL UNIQUE,
     request_digest TEXT NOT NULL,
@@ -730,6 +734,9 @@ _ARTIFACT_INTEGRITY_DDL = """CREATE TABLE artifact_integrity (
 _GENERATION_BATCHES_DDL = """CREATE TABLE generation_batches (
     batch_id TEXT PRIMARY KEY,
     batch_key TEXT NOT NULL UNIQUE,
+    web_project_id TEXT,
+    web_operation_key TEXT,
+    web_intent_digest TEXT,
     manifest_json TEXT NOT NULL,
     manifest_digest TEXT NOT NULL CHECK (length(manifest_digest) = 64),
     execution_identity_json TEXT NOT NULL,
@@ -788,6 +795,9 @@ BEGIN
     SELECT RAISE(ABORT, 'generation batch identity is immutable')
     WHERE NEW.batch_id IS NOT OLD.batch_id
     OR NEW.batch_key IS NOT OLD.batch_key
+    OR NEW.web_project_id IS NOT OLD.web_project_id
+    OR NEW.web_operation_key IS NOT OLD.web_operation_key
+    OR NEW.web_intent_digest IS NOT OLD.web_intent_digest
     OR NEW.manifest_json IS NOT OLD.manifest_json
     OR NEW.manifest_digest IS NOT OLD.manifest_digest
     OR NEW.execution_identity_json IS NOT OLD.execution_identity_json
@@ -1365,6 +1375,12 @@ _STATIC_TRIGGER_DDL: dict[str, str] = {
     "execution_attempts_recovery_insert": _EXECUTION_ATTEMPTS_RECOVERY_INSERT_DDL,
     "execution_attempts_recovery_update": _EXECUTION_ATTEMPTS_RECOVERY_UPDATE_DDL,
     "execution_attempts_recovery_delete": _EXECUTION_ATTEMPTS_RECOVERY_DELETE_DDL,
+    "generation_web_identity_immutable": """CREATE TRIGGER generation_web_identity_immutable
+BEFORE UPDATE OF web_owned, web_operation_key ON generation_jobs
+WHEN NEW.web_owned IS NOT OLD.web_owned OR NEW.web_operation_key IS NOT OLD.web_operation_key
+BEGIN
+    SELECT RAISE(ABORT, 'generation owner is immutable');
+END""",
     "generation_batches_identity_immutable": (
         _GENERATION_BATCHES_IDENTITY_IMMUTABLE_DDL
     ),
@@ -1563,6 +1579,7 @@ class SQLiteStore:
         self.database_path = database_path.expanduser().resolve()
         self.read_only = read_only
         self._resource_lock_state = local()
+        self._selection = local()
         if self.read_only:
             self._validate_existing_database()
         else:
@@ -1598,6 +1615,20 @@ class SQLiteStore:
             os.close(descriptor)
 
     @contextmanager
+    def selection_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Share one writer across synchronous manifest, slot and job inserts.
+
+        Only the outermost operation commits. Exceptions must escape this
+        context so a rejected card cannot leave an executable prefix.
+        """
+        with self._connection(transaction=True) as connection:
+            self._selection.connection = connection
+            try:
+                yield connection
+            finally:
+                del self._selection.connection
+
+    @contextmanager
     def _connection(
         self,
         transaction: bool = False,
@@ -1611,6 +1642,10 @@ class SQLiteStore:
             )
         if transaction and self.read_only:
             raise sqlite3.OperationalError("read-only store cannot open a write transaction")
+        selection = getattr(self._selection, "connection", None)
+        if selection is not None:
+            yield selection
+            return
         # Existing databases may be owned by the worker in a sticky directory.
         # Opening them without CREATE also prevents replacing a missing database.
         mode = "ro" if self.read_only else "rwc" if initialize else "rw"
@@ -2124,6 +2159,7 @@ END"""
         max_attempts: int,
         slots: list[dict[str, object]],
         timestamp: str,
+        web_identity: tuple[str, str, str] | None = None,
     ) -> tuple[str, bool]:
         """Persist immutable batch intent before any T04 job is admitted."""
         with self._connection(transaction=True) as connection:
@@ -2158,8 +2194,9 @@ END"""
                 """INSERT INTO generation_batches (
                     batch_id, batch_key, manifest_json, manifest_digest,
                     execution_identity_json, max_attempts, coordinator_state,
-                    claim_owner, claim_epoch, claim_expires_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'planned', NULL, 0, NULL, ?, ?)""",
+                    claim_owner, claim_epoch, claim_expires_at, created_at, updated_at,
+                    web_project_id, web_operation_key, web_intent_digest
+                ) VALUES (?, ?, ?, ?, ?, ?, 'planned', NULL, 0, NULL, ?, ?, ?, ?, ?)""",
                 (
                     batch_id,
                     batch_key,
@@ -2169,6 +2206,7 @@ END"""
                     max_attempts,
                     timestamp,
                     timestamp,
+                    *(web_identity or (None, None, None)),
                 ),
             )
             connection.executemany(
@@ -2228,12 +2266,14 @@ END"""
         """Atomically take an available coordinator lease with a new epoch."""
         with self._connection(transaction=True) as connection:
             row = connection.execute(
-                "SELECT coordinator_state, claim_owner, claim_expires_at, claim_epoch "
+                "SELECT web_project_id, coordinator_state, claim_owner, claim_expires_at, claim_epoch "
                 "FROM generation_batches WHERE batch_id = ?",
                 (batch_id,),
             ).fetchone()
             if row is None:
                 raise RecordNotFoundError(f"batch not found: {batch_id}")
+            if row["web_project_id"] is not None:
+                raise GenerationError("web batches are dispatched only by the web worker")
             if row["coordinator_state"] == "complete":
                 return None
             if (
@@ -2372,6 +2412,8 @@ END"""
         timestamp: str,
         admission: PendingAdmission,
         allow_not_required: bool,
+        web_owned: bool = False,
+        web_operation_key: str | None = None,
     ) -> QueuedExecution:
         """Atomically persist or reuse a queued job and its admission evidence.
 
@@ -2421,6 +2463,8 @@ END"""
                 (idempotency_key,),
             ).fetchone()
             if existing is not None:
+                if bool(existing["web_owned"]) != web_owned or existing["web_operation_key"] != web_operation_key:
+                    raise IdempotencyConflictError("generation operation belongs to a different owner")
                 if existing["request_digest"] != request_digest:
                     raise IdempotencyConflictError(
                         "idempotency key already bound to different canonical request intent"
@@ -2551,12 +2595,14 @@ END"""
             )
             connection.execute(
                 """INSERT INTO generation_jobs (
-                    job_id, request_id, idempotency_key, request_digest, status,
+                    web_owned, web_operation_key, job_id, request_id, idempotency_key, request_digest, status,
                     adapter_id, adapter_configuration_json, resolved_prompt, resolved_seed,
                     validated_reference_ids_json, output_slot, output_slot_id,
                     effective_parameters_json, resolved_plan_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                ) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
+                    int(web_owned),
+                    web_operation_key,
                     job_id,
                     request_id,
                     idempotency_key,
@@ -3051,6 +3097,61 @@ END"""
         """
         raise RuntimeError("use queued admission and claim_next_execution")
 
+    def web_batch(
+        self, project_id: str, *, batch_id: str | None = None,
+        operation_key: str | None = None, intent_digest: str | None = None,
+    ) -> dict | None:
+        """Read immutable selection identity without resolving current Scene heads."""
+        with self._connection(read_transaction=True) as db:
+            batch = db.execute(
+                """SELECT batch_id, web_operation_key, web_intent_digest
+                   FROM generation_batches WHERE web_project_id = ?
+                   AND (batch_id = ? OR web_operation_key = ?)""",
+                (project_id, batch_id, operation_key),
+            ).fetchone()
+            if batch is None:
+                return None
+            if intent_digest is not None and batch["web_intent_digest"] != intent_digest:
+                raise IdempotencyConflictError("selection differs from the accepted operation")
+            slots = db.execute(
+                """SELECT slot_id, ordinal, service_job_id AS job_id,
+                          idempotency_key AS operation_key
+                   FROM generation_batch_slots WHERE batch_id=? ORDER BY ordinal""",
+                (batch["batch_id"],),
+            ).fetchall()
+            return {
+                "project_id": project_id, "batch_id": batch["batch_id"],
+                "operation_key": batch["web_operation_key"],
+                "slots": [dict(slot) for slot in slots],
+            }
+
+    def web_batches(self, project_id: str) -> list[dict]:
+        with self._connection() as db:
+            ids = db.execute(
+                "SELECT batch_id FROM generation_batches WHERE web_project_id=? ORDER BY rowid DESC",
+                (project_id,),
+            ).fetchall()
+        return [batch for row in ids if (batch := self.web_batch(project_id, batch_id=row[0]))]
+
+    @staticmethod
+    def _web_claim_authorized(db: sqlite3.Connection, job: sqlite3.Row) -> bool:
+        """A queued retry needs a grant for the immediately preceding safe attempt."""
+        previous = db.execute(
+            """SELECT attempt_id, termination_proven, failure_class, status, attempt_number
+               FROM execution_attempts WHERE job_id=? ORDER BY attempt_number DESC LIMIT 1""",
+            (job["job_id"],),
+        ).fetchone()
+        if job["retry_eligible"]:
+            return False
+        if previous is None:
+            return job["retry_grant"] is None and job["current_attempt_id"] is None
+        return (
+            previous["attempt_id"] == job["retry_grant"] == job["current_attempt_id"]
+            and previous["status"] == "failed" and bool(previous["termination_proven"])
+            and previous["failure_class"] in ("retryable", "crash")
+            and previous["attempt_number"] < job["max_attempts"]
+        )
+
     def claim_next_execution(
         self,
         *,
@@ -3111,6 +3212,7 @@ END"""
                 jobs.status AS generation_status,
                 execution.workload_kind AS execution_workload_kind,
                 execution.max_attempts, execution.fence_epoch,
+                execution.current_attempt_id, execution.retry_eligible,
                 execution.containment_contract,
                 execution.privacy_compliance_json,
                 requests.canonical_json AS request_canonical_json,
@@ -3134,7 +3236,7 @@ END"""
                   AND execution.workload_kind = 'generation'"""
             parameters: list[object] = []
             if not web_selection:
-                query += """ AND jobs.adapter_id = ?
+                query += """ AND jobs.web_owned = 0 AND jobs.adapter_id = ?
                   AND execution.containment_contract IS ?
                   AND (
                       admission.decision = 'queued'
@@ -3145,11 +3247,18 @@ END"""
             if job_id is not None:
                 query += " AND jobs.job_id = ?"
                 parameters.append(job_id)
-            query += " ORDER BY execution.created_at, jobs.job_id"
+            # A selection inserts its jobs in ordinal order under one writer.
+            # The first row of each group orders equal-timestamp submissions.
+            if web_selection:
+                query += """ ORDER BY jobs.elevated DESC, jobs.rowid"""
+            else:
+                query += " ORDER BY execution.created_at, jobs.job_id"
             candidate = None
             privacy_rejection_job_id: str | None = None
             for row in connection.execute(query, tuple(parameters)).fetchall():
                 if web_selection:
+                    if not self._web_claim_authorized(connection, row):
+                        raise GenerationError("web retry authorization is incomplete")
                     compatibility = _evaluate_web_claim_compatibility(
                         row,
                         connection=connection,
@@ -3165,6 +3274,10 @@ END"""
                     if compatibility["dispatch_state"] == "attention_required":
                         raise RuntimeError("web queue claim evidence is malformed")
                     if compatibility["dispatch_state"] != "waiting":
+                        continue
+                    if not bool(row["web_owned"]):
+                        if job_id is not None:
+                            return None
                         continue
                     if compatibility["reason_code"] == "resource_busy":
                         continue
@@ -3681,6 +3794,105 @@ END"""
                 lease_expires_at=lease_expires_at,
             )
 
+    @staticmethod
+    def _control_row(db: sqlite3.Connection, job_id: str) -> sqlite3.Row:
+        row = db.execute(
+            """SELECT j.web_owned, j.web_operation_key, j.elevated, b.project_id,
+                      e.status, e.current_attempt_id, e.retry_eligible, e.max_attempts,
+                      a.owner_id, a.claim_epoch, a.termination_proven, a.failure_class,
+                      a.status AS attempt_status, a.attempt_number, r.state AS resource_state,
+                      r.job_id AS held_job, r.attempt_id AS held_attempt,
+                      (SELECT state FROM execution_cancellations
+                       WHERE job_id=j.job_id AND (
+                           attempt_id IS e.current_attempt_id
+                           OR (e.status IN ('queued', 'canceled') AND attempt_id IS NULL)
+                       )
+                       ORDER BY claim_epoch DESC LIMIT 1) AS cancellation,
+                      EXISTS(SELECT 1 FROM generation_artifacts WHERE job_id=j.job_id) AS published
+               FROM generation_jobs j JOIN execution_jobs e ON e.job_id=j.job_id
+               LEFT JOIN generation_scene_bindings b ON b.request_id=j.request_id
+               LEFT JOIN execution_attempts a ON a.job_id=e.job_id AND a.attempt_id=e.current_attempt_id
+               JOIN execution_resource r ON r.id=1 WHERE j.job_id=?""",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            raise RecordNotFoundError("generation job not found")
+        return row
+
+    def web_job_controls(self, job_id: str, targeted: bool) -> dict:
+        with self._connection(read_transaction=True) as db:
+            row = self._control_row(db, job_id)
+        status = row["status"]
+        cancel = row["cancellation"]
+        count = row["attempt_number"] or 0
+        released = row["held_job"] != job_id
+        settled = (
+            status == "succeeded"
+            or (status == "failed" and released)
+            or (status == "canceled" and cancel == "acknowledged" and (
+                released and (not count or row["termination_proven"])
+            ))
+        )
+        owned = bool(row["web_owned"])
+        retry = (
+            owned and status == "failed" and settled and bool(row["retry_eligible"])
+            and row["resource_state"] == "available"
+            and bool(row["termination_proven"]) and count < row["max_attempts"]
+            and not row["published"] and row["failure_class"] in ("retryable", "crash")
+        )
+        reason = {
+            "succeeded": "Output already published.",
+            "canceled": "Canceled." if settled else "Waiting for cancellation and resource settlement.",
+            "ambiguous": "Reconcile the previous attempt before continuing.",
+            "failed": "The original inputs can be retried." if retry else "A safe retry is unavailable.",
+        }.get(status)
+        if status == "running" and not targeted:
+            reason = "This adapter does not support targeted cancellation."
+        if not owned:
+            reason = "This generation is controlled by its headless worker."
+        return {
+            "priority": "elevated" if row["elevated"] else "normal",
+            "attempt_count": count, "max_attempts": row["max_attempts"],
+            "attempt_id": row["current_attempt_id"], "can_retry": retry,
+            "can_prioritize": owned and status == "queued",
+            "can_cancel": owned and (status == "queued" or (status == "running" and targeted)),
+            "control_reason": reason, "cancellation_state": cancel, "settled": bool(settled),
+            "resource_state": str(row["resource_state"]),
+            "failure": "Generation failed." if status == "failed" else None,
+        }
+
+    def control_web_job(
+        self, project_id: str, job_id: str, action: str, attempt_id: str | None,
+        execution_status: str, priority: str | None, targeted: bool, timestamp: str,
+    ) -> str:
+        """Validate the displayed attempt and apply the action under the same writer."""
+        with self.selection_transaction() as db:
+            row = self._control_row(db, job_id)
+            if row["project_id"] != project_id or not row["web_owned"]:
+                raise RecordNotFoundError("generation job not found")
+            if row["status"] != execution_status or row["current_attempt_id"] != attempt_id:
+                raise GenerationError("generation attempt changed")
+            controls = self.web_job_controls(job_id, targeted)
+            if action == "priority" and controls["can_prioritize"] and priority in ("normal", "elevated"):
+                db.execute("UPDATE generation_jobs SET elevated=? WHERE job_id=?",
+                           (int(priority == "elevated"), job_id))
+            elif action == "retry" and controls["can_retry"]:
+                if not self.retry_execution(job_id, timestamp, web_attempt=attempt_id):
+                    raise GenerationError("retry unavailable")
+            elif action == "cancel" and (
+                controls["can_cancel"] or row["status"] == "succeeded"
+            ):
+                identity = {} if execution_status in {"queued", "succeeded"} else {
+                    "expected_attempt_id": attempt_id, "expected_owner_id": row["owner_id"],
+                    "expected_claim_epoch": row["claim_epoch"],
+                }
+                outcome = self.cancel_execution(job_id, timestamp, web_control=True, **identity)
+                if outcome not in ("requested", "acknowledged", "too_late"):
+                    raise GenerationError("cancellation unavailable")
+            else:
+                raise GenerationError("generation control unavailable")
+            return str(row["web_operation_key"])
+
     def cancel_execution(
         self,
         job_id: str,
@@ -3689,6 +3901,7 @@ END"""
         expected_attempt_id: str | None = None,
         expected_owner_id: str | None = None,
         expected_claim_epoch: int | None = None,
+        web_control: bool = False,
     ) -> str:
         """Fence publication and durably record the cancellation lifecycle."""
         expected = (
@@ -3721,6 +3934,10 @@ END"""
             ).fetchone()
             if row is None:
                 raise RecordNotFoundError(f"job not found: {job_id}")
+            if expected_attempt_id is None and not web_control and connection.execute(
+                "SELECT 1 FROM generation_jobs WHERE job_id=? AND web_owned=1", (job_id,)
+            ).fetchone():
+                raise GenerationError("use the project generation control for web work")
             if expected_attempt_id is not None and (
                 row["execution_status"] != "running"
                 or row["current_attempt_id"] != expected_attempt_id
@@ -3832,11 +4049,14 @@ END"""
             )
             return "too_late"
 
-    def retry_execution(self, job_id: str, timestamp: str) -> bool:
+    def retry_execution(
+        self, job_id: str, timestamp: str, *, web_attempt: str | None = None,
+    ) -> bool:
         """Acknowledge an eligible bounded retry, requeueing it only if needed."""
         with self._connection(transaction=True) as connection:
             row = connection.execute(
-                """SELECT execution.workload_kind, execution.status, execution.retry_eligible,
+                """SELECT jobs.web_owned, execution.current_attempt_id,
+                          execution.workload_kind, execution.status, execution.retry_eligible,
                           execution.max_attempts, resource.state AS resource_state,
                           admission.decision AS admission_decision,
                           requests.canonical_json AS request_canonical_json,
@@ -3864,6 +4084,12 @@ END"""
                 or row["admission_decision"] is None
             ):
                 return False
+            if row["web_owned"]:
+                if (not web_attempt or row["status"] != "failed"
+                        or row["current_attempt_id"] != web_attempt):
+                    return False
+                connection.execute("UPDATE generation_jobs SET retry_grant=? WHERE job_id=?",
+                                   (web_attempt, job_id))
             if row["workload_kind"] == "generation":
                 self._reconstruct_generation_inputs(
                     str(row["request_canonical_json"]),
@@ -4050,6 +4276,14 @@ END"""
                         admission_decision=status["admission_decision"],
                         resource_state=resource_state,
                     )
+            if not row["web_owned"] and status["dispatch_state"] == "waiting":
+                status = {
+                    **status,
+                    "dispatch_state": "blocked",
+                    "reason_code": "different_owner",
+                    "reason": "This generation belongs to the headless worker.",
+                    "actionable_reason": "Use the authorized headless worker for this generation.",
+                }
             return execution_status, status
 
     def prepare_metal_restart_recovery(
@@ -6515,7 +6749,8 @@ END"""
                 return False
             job = connection.execute(
                 """SELECT execution.max_attempts, execution.current_attempt_id,
-                execution.fence_epoch, jobs.adapter_id, jobs.adapter_configuration_json
+                execution.fence_epoch, jobs.adapter_id, jobs.adapter_configuration_json,
+                jobs.web_owned
                 FROM execution_jobs AS execution
                 JOIN generation_jobs AS jobs
                 ON jobs.job_id = execution.job_id
@@ -6576,13 +6811,14 @@ END"""
                 and failure_class in {"retryable", "crash"}
                 and int(number) < int(job["max_attempts"])
             )
+            explicit = retry and bool(job["web_owned"])
             execution_status = (
                 "canceled"
                 if failure_class == "canceled"
                 else "ambiguous"
             if failure_class == "ambiguous" or not effective_termination_proven
                 else "queued"
-                if retry
+                if retry and not explicit
                 else "failed"
             )
             attempt_status = "canceled" if failure_class == "canceled" else "failed"
@@ -6608,7 +6844,7 @@ END"""
             )
             connection.execute(
                 "UPDATE generation_jobs SET status = ?, updated_at = ? WHERE job_id = ?",
-                ("running" if retry else "failed", timestamp, job_id),
+                ("running" if retry and not explicit else "failed", timestamp, job_id),
             )
             connection.execute(
                 """UPDATE execution_jobs
@@ -8245,7 +8481,7 @@ resource.reason AS resource_reason
         return None if row is None else self._scene_revision_from_row(row)
 
     def get_scene_generation_operation(
-        self, project_id: str, operation_key: str
+        self, project_id: str, operation_key: str, *, web_owned: bool = False
     ) -> tuple[GenerationRequestRecord, GenerationJob] | None:
         """Read one admitted generation receipt through its Project binding."""
         with self._connection() as connection:
@@ -8259,8 +8495,8 @@ resource.reason AS resource_reason
                     AND revisions.scene_id = bindings.scene_id
                     AND revisions.revision_id = bindings.scene_revision_id
                     AND revisions.snapshot_digest = bindings.scene_revision_digest
-                   WHERE bindings.project_id = ? AND jobs.idempotency_key = ?""",
-                (project_id, operation_key),
+                   WHERE bindings.project_id = ? AND COALESCE(jobs.web_operation_key, jobs.idempotency_key) = ? AND jobs.web_owned = ?""",
+                (project_id, operation_key, int(web_owned)),
             ).fetchone()
         if row is None:
             return None
@@ -8273,7 +8509,7 @@ resource.reason AS resource_reason
         """Return the idempotency key bound to one persisted generation job."""
         with self._connection(read_transaction=True) as connection:
             row = connection.execute(
-                "SELECT idempotency_key FROM generation_jobs WHERE job_id = ?",
+                "SELECT COALESCE(web_operation_key,idempotency_key) AS idempotency_key FROM generation_jobs WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
         if row is None or not isinstance(row["idempotency_key"], str):

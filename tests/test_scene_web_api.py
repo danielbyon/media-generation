@@ -3113,6 +3113,7 @@ def test_scene_generation_receipts_reconcile_publication_across_read_boundaries(
             tmp_path / "application" / "studio.sqlite3",
             tmp_path / "media",
             adapter,
+            web_owned=True,
         )
         persisted = service.get_scene_generation_operation(project_id, operation_key)
         assert persisted is not None
@@ -3161,6 +3162,7 @@ def test_startup_retries_busy_recovery_before_claiming_queued_generation(
         tmp_path / "application" / "studio.sqlite3",
         tmp_path / "media",
         adapter,
+        web_owned=True,
     )
     service.enqueue(str(uuid4()), GenerationRequest("queued before startup"))
     with client:

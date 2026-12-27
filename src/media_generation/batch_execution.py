@@ -116,7 +116,8 @@ def _slot_id(batch_key: str, ordinal: int) -> str:
 
 def _service_idempotency_key(batch_key: str, ordinal: int) -> str:
     digest = hashlib.sha256(batch_key.encode("utf-8")).hexdigest()
-    return f"batch-{digest}-{ordinal}"
+    prefix = "web-slot" if batch_key.startswith("web-selection:") else "batch"
+    return f"{prefix}-{digest}-{ordinal}"
 
 
 class GenerationBatchService:
@@ -138,7 +139,7 @@ class GenerationBatchService:
             raise ValueError("claim_lease_seconds must be a positive integer")
         self.generation_service = generation_service
         self.database_path = generation_service.database_path
-        self._store = SQLiteStore(self.database_path)
+        self._store = generation_service._store
         self._claim_lease = timedelta(seconds=claim_lease_seconds)
         self._claim_renewal_interval = min(
             1.0, max(0.01, self._claim_lease.total_seconds() / 3)
@@ -153,6 +154,27 @@ class GenerationBatchService:
         max_attempts: int = 1,
     ) -> dict[str, object]:
         """Persist a complete batch manifest, then run its slots in order."""
+        if _validate_batch_key(batch_key).startswith("web-selection:"):
+            raise InputValidationError("reserved web selection key")
+        batch_id, demands = self.prepare(
+            batch_key, requests, workload_demands=workload_demands, max_attempts=max_attempts
+        )
+        return self._run(
+            batch_id,
+            demands,
+            allow_retry=False,
+        )
+
+    def prepare(
+        self,
+        batch_key: str,
+        requests: Sequence[GenerationRequest],
+        *,
+        workload_demands: Mapping[str, WorkloadDemand] | None,
+        max_attempts: int,
+        web_identity: tuple[str, str, str] | None = None,
+    ) -> tuple[str, dict[str, WorkloadDemand | None]]:
+        """Record ordered slots without invoking a worker or an adapter."""
         batch_key = _validate_batch_key(batch_key)
         max_attempts = _positive_integer(max_attempts, label="max_attempts")
         request_list = tuple(requests)
@@ -236,16 +258,13 @@ class GenerationBatchService:
             execution_identity_json=execution_identity_json,
             max_attempts=max_attempts,
             slots=slots,
+            web_identity=web_identity,
             timestamp=_timestamp(_now()),
         )
-        return self._run(
-            batch_id,
-            {
-                str(slot["slot_id"]): demands[index]
-                for index, slot in enumerate(slots)
-            },
-            allow_retry=False,
-        )
+        return batch_id, {
+            str(slot["slot_id"]): demands[index]
+            for index, slot in enumerate(slots)
+        }
 
     def resume(
         self,

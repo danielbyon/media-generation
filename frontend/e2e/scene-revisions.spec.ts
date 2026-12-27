@@ -71,6 +71,7 @@ async function mockStudio(
     generationDispatchReason?: string;
     previewDigestAfterFirstGeneration?: string;
     alterFirstGenerationReceipt?: (receipt: Record<string, unknown>) => void;
+    alterCancellationReceipt?: (receipt: Record<string, unknown>) => void;
     rejectReplayAsStale?: boolean;
     beforeGenerationSubmit?: () => Promise<void>;
     beforeGenerationOperationLookup?: (lookup: number, operationKey: string) => Promise<void>;
@@ -324,6 +325,26 @@ async function mockStudio(
       const receiptVisible = durableReceipt &&
         (!options.admitOnFirstPost || operationLookups > 1);
       await route.fulfill({ json: receiptVisible ? durableReceipt : { status: "absent" } });
+      } else if (path.includes("/generation-jobs/") && request.method() === "POST") {
+        if (!durableReceipt) {
+          await route.fulfill({ status: 404, json: { detail: "Generation job not found" } });
+        } else {
+          durableReceipt = {
+            ...durableReceipt,
+            status: "canceled",
+            execution_status: "canceled",
+            cancellation_state: "requested",
+            settled: false,
+            resource_state: "claimed",
+            can_cancel: false,
+            operator_action_required: false,
+            worker_operator_action_required: false,
+            control_reason: "Cancellation requested; waiting for termination and resource settlement.",
+          };
+          options.alterCancellationReceipt?.(durableReceipt);
+          generationHistory.set(String(durableReceipt.scene_id), [durableReceipt]);
+          await route.fulfill({ json: durableReceipt });
+        }
     } else if (path.endsWith("/image")) {
       await route.fulfill({ status: 204 });
     } else if (options.withSecondProject && path.startsWith(`/api/projects/${otherProject.project_id}/`)) {
@@ -1297,7 +1318,7 @@ test("does not present a saved compiled prompt as effective after structured edi
   await expect(scenes.getByText("Unsaved changes", { exact: true })).toBeVisible();
   await expect(effectivePrompt).toContainText(/not been compiled/i);
   await expect(effectivePrompt).not.toHaveText(savedCompiledPrompt ?? "");
-  await expect(scenes.getByText(savedCompiledPrompt ?? "", { exact: true })).toHaveCount(1);
+  await expect(scenes.locator(".scene-prompt-preview").filter({ hasText: "Compiled structured prompt for selected saved revision" })).toContainText(savedCompiledPrompt ?? "");
 
   const exactOverride = "  keep this override\n  exactly  ";
   await scenes.getByLabel(/Exact prompt override/).fill(exactOverride);
@@ -1591,9 +1612,9 @@ await expect(
   await expect(scenes.getByRole("button", { name: "Generate", exact: true })).toBeEnabled();
   expect(studio.requests).toHaveLength(1);
   await expect(scenes.getByLabel(/Exact prompt override/)).toHaveValue("Scene A owner prompt");
-  await expect(scenes.getByLabel("Seed")).toHaveValue("7");
-  await expect(scenes.getByLabel("Width")).toHaveValue("128");
-  await expect(scenes.getByLabel("Height")).toHaveValue("256");
+  await expect(scenes.getByLabel("Seed", { exact: true })).toHaveValue("7");
+  await expect(scenes.getByLabel("Width", { exact: true })).toHaveValue("128");
+  await expect(scenes.getByLabel("Height", { exact: true })).toHaveValue("256");
   const history = scenes.getByRole("region", { name: "Generation history" });
   await expect(history).toContainText("Scene A owner prompt");
   await expect(history).not.toContainText("other Scene B prompt");
@@ -1611,7 +1632,7 @@ test("does not restore a receipt over a new Scene draft after the user changes S
         selector.dispatchEvent(new Event("change", { bubbles: true }));
       });
       await expect(page.getByRole("heading", { name: "New Scene draft" })).toBeVisible();
-      await expect(page.getByRole("region", { name: "Scenes" }).getByLabel("Width")).toHaveValue("64");
+      await expect(page.getByRole("region", { name: "Scenes" }).getByLabel("Width", { exact: true })).toHaveValue("64");
       expect(JSON.parse(studio.requests[0].body)).toMatchObject({
         prompt_override: "Scene A request prompt",
         seed: 17,
@@ -1627,9 +1648,9 @@ await expect(
   scenes.getByRole("combobox", { name: "Saved Scenes", exact: true }),
 ).toHaveValue("scene-a");
   await scenes.getByLabel(/Exact prompt override/).fill("Scene A request prompt");
-  await scenes.getByLabel("Seed").fill("17");
-  await scenes.getByLabel("Width").fill("128");
-  await scenes.getByLabel("Height").fill("256");
+  await scenes.getByLabel("Seed", { exact: true }).fill("17");
+  await scenes.getByLabel("Width", { exact: true }).fill("128");
+  await scenes.getByLabel("Height", { exact: true }).fill("256");
 
   await scenes.getByRole("button", { name: "Generate", exact: true }).click();
 
@@ -1642,17 +1663,17 @@ await expect(
     height: 256,
   });
   await expect(scenes.getByLabel(/Exact prompt override/)).toHaveValue("");
-  await expect(scenes.getByLabel("Seed")).toHaveValue("");
-  await expect(scenes.getByLabel("Width")).toHaveValue("64");
-  await expect(scenes.getByLabel("Height")).toHaveValue("64");
+  await expect(scenes.getByLabel("Seed", { exact: true })).toHaveValue("");
+  await expect(scenes.getByLabel("Width", { exact: true })).toHaveValue("64");
+  await expect(scenes.getByLabel("Height", { exact: true })).toHaveValue("64");
 
   await scenes.locator("#scene-selection").selectOption("scene-a");
   const history = scenes.getByRole("region", { name: "Generation history" });
   await expect(history).toContainText("Scene A request prompt");
   await expect(scenes.getByLabel(/Exact prompt override/)).toHaveValue("");
-  await expect(scenes.getByLabel("Seed")).toHaveValue("");
-  await expect(scenes.getByLabel("Width")).toHaveValue("64");
-  await expect(scenes.getByLabel("Height")).toHaveValue("64");
+  await expect(scenes.getByLabel("Seed", { exact: true })).toHaveValue("");
+  await expect(scenes.getByLabel("Width", { exact: true })).toHaveValue("64");
+  await expect(scenes.getByLabel("Height", { exact: true })).toHaveValue("64");
   expect(studio.requests).toHaveLength(1);
 });
 
@@ -1693,9 +1714,9 @@ test("does not load generation inputs from a recovered historical revision", asy
   await expect(scenes.getByRole("button", { name: "Generate", exact: true })).toBeEnabled();
 
   await expect(scenes.getByLabel(/Exact prompt override/)).toHaveValue("");
-  await expect(scenes.getByLabel("Seed")).toHaveValue("");
-  await expect(scenes.getByLabel("Width")).toHaveValue("64");
-  await expect(scenes.getByLabel("Height")).toHaveValue("64");
+  await expect(scenes.getByLabel("Seed", { exact: true })).toHaveValue("");
+  await expect(scenes.getByLabel("Width", { exact: true })).toHaveValue("64");
+  await expect(scenes.getByLabel("Height", { exact: true })).toHaveValue("64");
   await expect(scenes.getByRole("region", { name: "Generation history" })).toContainText("historical Scene A prompt");
 });
 
@@ -1974,6 +1995,85 @@ test("stores accepted receipt identity and stops polling when worker attention i
   expect(JSON.stringify(markers)).toContain("job-a");
   expect(JSON.stringify(markers)).toContain("d".repeat(64));
   expect(JSON.stringify(markers)).not.toContain(prompt);
+});
+
+test("keeps a normal single-generation cancellation pending until termination settles", async ({ page }) => {
+  test.setTimeout(15_000);
+  const studio = await mockStudio(page, {
+    withScene: true,
+    fulfillFirstGeneration: true,
+    generationStatus: "running",
+    alterFirstGenerationReceipt: (receipt) => {
+      receipt.attempt_id = "attempt-a";
+      receipt.can_cancel = true;
+      receipt.can_retry = false;
+      receipt.can_prioritize = false;
+      receipt.settled = false;
+    },
+  });
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+  const history = scenes.getByRole("region", { name: "Generation history" });
+  const cancel = history.getByTestId("job-cancel-job-a");
+  await expect(cancel).toBeEnabled();
+  await expect.poll(() => studio.operationLookups).toBeGreaterThan(1);
+  const lookupsBeforeCancel = studio.operationLookups;
+  await cancel.click();
+  await expect(history).toContainText("Cancellation requested; waiting for termination and resource settlement.");
+  await expect(history).toContainText("Not settled");
+  await expect.poll(() => studio.operationLookups).toBeGreaterThan(lookupsBeforeCancel + 2);
+  await expect(cancel).toBeDisabled();
+
+  const settledReceipt = {
+    ...makeReceipt(JSON.parse(studio.requests[0].body) as Record<string, unknown>, "scene-a", studio.requests[0].key, "canceled"),
+    attempt_id: "attempt-a",
+    cancellation_state: "acknowledged",
+    settled: true,
+    operator_action_required: false,
+    worker_operator_action_required: false,
+  };
+  studio.setDurableReceipt(settledReceipt, true);
+  await expect(history).toContainText("Settled");
+  await expect.poll(() => page.evaluate(() => Object.keys(localStorage)
+    .filter((key) => key.includes("scene-generation-operation.")))).toEqual([]);
+});
+
+test("stops polling an unsettled quarantined cancellation and keeps its recovery marker", async ({ page }) => {
+  const studio = await mockStudio(page, {
+    withScene: true,
+    fulfillFirstGeneration: true,
+    generationStatus: "running",
+    alterFirstGenerationReceipt: (receipt) => {
+      receipt.attempt_id = "attempt-a";
+      receipt.can_cancel = true;
+      receipt.settled = false;
+    },
+    alterCancellationReceipt: (receipt) => {
+      receipt.resource_state = "quarantined";
+      receipt.operator_action_required = true;
+      receipt.worker_operator_action_required = true;
+      receipt.worker_state = "attention_required";
+      receipt.worker_actionable_reason = "Resolve the quarantined execution and reconcile its journal before restarting the worker.";
+    },
+  });
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+  const history = scenes.getByRole("region", { name: "Generation history" });
+  const cancel = history.getByTestId("job-cancel-job-a");
+  await expect(cancel).toBeEnabled();
+  await cancel.click();
+  await expect(scenes.getByText(/Resolve the quarantined execution/)).toBeVisible();
+  await expect.poll(() => studio.operationLookups).toBe(2);
+  const lookupsAfterQuarantine = studio.operationLookups;
+  await page.waitForTimeout(1_100);
+  expect(studio.operationLookups).toBe(lookupsAfterQuarantine);
+  const markers = await page.evaluate(() => Object.entries(localStorage).filter(([key]) =>
+    key.includes("scene-generation-operation"),
+  ));
+  expect(markers).toHaveLength(1);
+  expect(JSON.stringify(markers)).toContain("job-a");
 });
 
 test("stops polling when the dispatch receipt is ambiguous", async ({ page }) => {

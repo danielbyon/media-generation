@@ -1,0 +1,276 @@
+import { useEffect, useRef, useState } from "react";
+import { GenerationJobControls } from "./GenerationJobControls";
+import { SceneApiError, generationStatus, getGenerationBatchOperation, getSceneRevision,
+  listGenerationBatches, listSceneRevisions, submitGenerationBatch } from "./sceneApi";
+import type { GenerationBatch, GenerationBatchItem, SceneEnvelope,
+  SceneGenerationReceipt, SceneRevisionEnvelope } from "./sceneApi";
+
+type Card = SceneRevisionEnvelope;
+type Inputs = { override: string; seed: string; width: string; height: string };
+type Marker = { project_id: string; operation_key: string };
+type Pending = Marker & { body?: string };
+type Props = { projectId: string; csrfToken: string; scenes: SceneEnvelope[] };
+const defaults: Inputs = { override: "", seed: "", width: "64", height: "64" };
+const markerPrefix = "media-generation.batch-operation.";
+const errorText = (cause: unknown) => cause instanceof Error ? cause.message : "Could not check the batch.";
+
+/** Only operation identity survives reload; authored input stays in memory. */
+export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
+  const [cards, setCards] = useState<Card[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [inputs, setInputs] = useState<Record<string, Inputs>>({});
+  const [batches, setBatches] = useState<GenerationBatch[]>([]);
+  const [pending, setPending] = useState<Pending | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [historyError, setHistoryError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [absent, setAbsent] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const pendingRef = useRef<Pending | null>(null);
+  const lock = useRef(false);
+  const epoch = useRef(0);
+  const active = useRef(true);
+  const sceneVersion = JSON.stringify(scenes.map((scene) => [scene.scene.scene_id, scene.scene.current_revision_id]));
+  const storageKey = markerPrefix + projectId;
+
+  useEffect(() => {
+    active.current = true;
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (raw) {
+        const marker: Marker = JSON.parse(raw);
+        if (marker.project_id !== projectId || typeof marker.operation_key !== "string") {
+          throw new Error("The saved batch marker is invalid; reconcile it before submitting again.");
+        }
+        pendingRef.current = marker;
+        setPending(marker);
+      }
+    } catch (cause) { setError(errorText(cause)); lock.current = true; }
+    return () => { active.current = false; };
+  }, [projectId, storageKey]);
+
+  useEffect(() => {
+    let current = true;
+    setLoading(true);
+    async function load() {
+      try {
+        const groups: Card[][] = [];
+        for (const [sceneId] of JSON.parse(sceneVersion) as string[][]) {
+          const revisions = await listSceneRevisions(projectId, sceneId);
+          const group: Card[] = [];
+          for (const revision of revisions) {
+            group.push(await getSceneRevision(projectId, sceneId, revision.revision_id));
+          }
+          groups.push(group);
+        }
+        if (current) setCards(groups.flat());
+      } catch (cause) { if (current) setError(errorText(cause)); }
+      finally { if (current) setLoading(false); }
+    }
+    void load();
+    return () => { current = false; };
+  }, [projectId, sceneVersion]);
+
+  function record(batch: GenerationBatch) {
+    setBatches((current) => [batch, ...current.filter((item) => item.batch_id !== batch.batch_id)]);
+  }
+
+  function accepted(batch: GenerationBatch) {
+    record(batch);
+    // Remove only this operation's marker; another tab may have submitted a different batch.
+    const raw = localStorage.getItem(storageKey);
+    if (raw && (JSON.parse(raw) as Marker).operation_key === batch.operation_key) localStorage.removeItem(storageKey);
+    pendingRef.current = null;
+    setPending(null);
+    setAbsent(false);
+    setSelected([]);
+    setNotice("Batch accepted. Each selected revision now has an independent outcome.");
+  }
+
+  useEffect(() => {
+    let current = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      const observedEpoch = epoch.current;
+      try {
+        const history = await listGenerationBatches(projectId);
+        if (!current) return;
+        if (observedEpoch === epoch.current) setBatches(history);
+        setHistoryError("");
+        const marker = pendingRef.current;
+        if (marker && !lock.current) {
+          const batch = await getGenerationBatchOperation(projectId, marker.operation_key);
+          if (!current || pendingRef.current?.operation_key !== marker.operation_key) return;
+          if (batch) accepted(batch);
+          else setAbsent(true);
+        }
+      } catch (cause) { if (current) setHistoryError(errorText(cause)); }
+      finally { if (current) timer = setTimeout(() => { void poll(); }, 1000); }
+    }
+    void poll();
+    return () => { current = false; clearTimeout(timer); };
+  }, [projectId]);
+
+  function edit(id: string, field: keyof Inputs, value: string) {
+    setInputs((current) => ({ ...current, [id]: { ...(current[id] ?? defaults), [field]: value } }));
+  }
+
+  async function send(operation: Pending & { body: string }) {
+    lock.current = true;
+    setBusy(true);
+    setError("");
+    setAbsent(false);
+    epoch.current += 1;
+    try {
+      const batch = await submitGenerationBatch(projectId, csrfToken, operation.operation_key, operation.body);
+      if (active.current) accepted(batch);
+    } catch (cause) {
+      if (!active.current) return;
+      try {
+        const receipt = await getGenerationBatchOperation(projectId, operation.operation_key);
+        if (!active.current) return;
+        if (receipt) { accepted(receipt); return; }
+        setAbsent(true);
+        // Validation rejection admits no prefix. Unknown outcomes retain their identity for reconciliation.
+        if (cause instanceof SceneApiError && [400, 413, 422].includes(cause.status)) {
+          const saved = localStorage.getItem(storageKey);
+          if (saved && (JSON.parse(saved) as Marker).operation_key === operation.operation_key) localStorage.removeItem(storageKey);
+          pendingRef.current = null;
+          setPending(null);
+        }
+      } catch (reconciliationError) {
+        setHistoryError(errorText(reconciliationError));
+      }
+      setError(cause instanceof SceneApiError && cause.status === 413
+        ? "Selection exceeds 64 KiB. Reduce prompt text or submit a smaller selection. Your selections and edits are preserved."
+        : errorText(cause));
+    } finally {
+      lock.current = false;
+      if (active.current) setBusy(false);
+    }
+  }
+
+  async function submit() {
+    if (lock.current || pendingRef.current || !selected.length) return;
+    setError("");
+    try {
+      const items: GenerationBatchItem[] = selected.map((id) => {
+        const card = cards.find((item) => item.revision.revision_id === id);
+        if (!card?.preview_digest || card.preview_error) throw new Error("A selected revision has no valid preview. Refresh its preview before submitting.");
+        const input = inputs[id] ?? defaults;
+        const width = Number(input.width), height = Number(input.height);
+        const seed = input.seed === "" ? null : Number(input.seed);
+        if (!Number.isInteger(width) || width < 1 || !Number.isInteger(height) || height < 1 ||
+            (seed !== null && (!Number.isSafeInteger(seed) || seed < 0 || seed > 4294967295))) {
+          throw new Error("Use positive whole-number dimensions and a seed from 0 to 4294967295, or leave seed blank.");
+        }
+        return { scene_id: card.revision.scene_id, scene_revision_id: id, preview_digest: card.preview_digest,
+          prompt_override: input.override === "" ? null : input.override, seed, width, height };
+      });
+      const body = JSON.stringify({ items });
+      if (new TextEncoder().encode(body).byteLength > 64 * 1024) {
+        throw new Error("Selection exceeds 64 KiB including encoded text. Reduce prompt text or submit a smaller selection. Your selections and edits are preserved.");
+      }
+      const marker: Marker = { project_id: projectId, operation_key: crypto.randomUUID() };
+      const existing = localStorage.getItem(storageKey);
+      if (existing) throw new Error("Another batch operation needs reconciliation. Reload to check its receipt before submitting.");
+      localStorage.setItem(storageKey, JSON.stringify(marker));
+      const operation = { ...marker, body };
+      pendingRef.current = operation;
+      setPending(operation);
+      await send(operation);
+    } catch (cause) { setError(errorText(cause)); }
+  }
+
+  async function reconcile() {
+    const marker = pendingRef.current;
+    if (!marker || lock.current) return;
+    setBusy(true);
+    lock.current = true;
+    try {
+      const batch = await getGenerationBatchOperation(projectId, marker.operation_key);
+      if (!active.current) return;
+      if (batch) accepted(batch);
+      else { setAbsent(true); setNotice("No accepted receipt is visible. Keep this operation identity until its outcome is resolved."); }
+    } catch (cause) { if (active.current) setError(errorText(cause)); }
+    finally { lock.current = false; if (active.current) setBusy(false); }
+  }
+
+  function updated(receipt: SceneGenerationReceipt) {
+    epoch.current += 1;
+    setBatches((current) => current.map((batch) => ({ ...batch,
+      slots: batch.slots.map((slot) => slot.job_id === receipt.job_id ? { ...slot, ...receipt } : slot) })));
+  }
+
+  const progress = batches.map((batch) => `${batch.batch_id}: ${batch.slots.map((slot) =>
+    `slot ${slot.ordinal + 1} ${generationStatus(slot)}`).join(", ")}`).join(". ");
+
+  return <section className="scene-batch-panel" aria-labelledby="batch-title">
+    <h3 id="batch-title">Batch generation</h3>
+    <p>Select saved revisions in the order you want to submit them. Nothing is selected by default. Admission accepts the whole selection or rejects it; accepted jobs finish independently.</p>
+    {loading && <p aria-live="polite">Loading saved revision cards…</p>}
+    {error && <p role="alert" className="notice error" data-testid="batch-submission-error">{error}</p>}
+    <div className="batch-cards">
+      {cards.map((card) => {
+        const revision = card.revision;
+        const id = revision.revision_id;
+        const input = inputs[id] ?? defaults;
+        const label = `Scene ${revision.scene_id} revision ${revision.revision_number}`;
+        return <article key={id} className="batch-card" data-testid={`batch-card-${id}`}>
+          <label><input type="checkbox" data-testid={`batch-select-${id}`} aria-label={`Select ${label}`}
+            checked={selected.includes(id)} disabled={busy || !!pending || !card.preview_digest || !!card.preview_error}
+            onChange={(event) => setSelected((current) => event.target.checked ? [...current, id] : current.filter((item) => item !== id))} />
+            {label}</label>
+          {selected.includes(id) && <p>Submission position {selected.indexOf(id) + 1}</p>}
+          {card.preview_error && <p className="notice">{card.preview_error}</p>}
+          <details><summary>Saved prompt</summary><pre>{card.compiled_prompt ?? "Preview unavailable"}</pre></details>
+          <label>Batch prompt override for {label}
+            <textarea data-testid={`batch-override-${id}`} value={input.override} maxLength={48000}
+              disabled={busy || !!pending} rows={3} onChange={(event) => edit(id, "override", event.target.value)} />
+          </label>
+          <div className="scene-generation-options">
+            {(["seed", "width", "height"] as const).map((field) => <label key={field}>
+              Batch {field} for {label}
+              <input type="number" data-testid={`batch-${field}-${id}`} value={input[field]} step="1"
+                min={field === "seed" ? 0 : 1} max={field === "seed" ? 4294967295 : 8192}
+                disabled={busy || !!pending} onChange={(event) => edit(id, field, event.target.value)} />
+            </label>)}
+          </div>
+        </article>;
+      })}
+    </div>
+    {!loading && !cards.length && <p>Save a Scene revision to select it here.</p>}
+    <p>{selected.length} selected. Overrides and dimensions apply only to these requests; saved revisions stay unchanged.</p>
+    <button type="button" className="primary-button" data-testid="batch-submit"
+      disabled={busy || loading || !!pending || selected.length === 0} onClick={() => { void submit(); }}>Generate selected revisions</button>
+    {pending && <section aria-label="Batch submission recovery">
+      <p>Operation {pending.operation_key} needs reconciliation. No new batch will be submitted automatically.</p>
+      <button type="button" disabled={busy} onClick={() => { void reconcile(); }}>Check batch receipt</button>
+      {absent && pending.body && <button type="button" disabled={busy}
+        onClick={() => { if (pending.body) void send({ ...pending, body: pending.body }); }}>Replay exact batch request</button>}
+      {absent && !pending.body && <p>The original inputs are unavailable after reload. Retain this identity and reconcile the server outcome before submitting again.</p>}
+    </section>}
+    <section data-testid="batch-history" aria-label="Batch history">
+      <h4>Batch history</h4>
+      <p aria-live="polite" aria-atomic="true" data-testid="batch-live-status">{notice} {progress}</p>
+      {historyError && <p aria-live="polite">Batch tracking unavailable: {historyError}</p>}
+      {batches.map((batch) => <section key={batch.batch_id} aria-label={`Batch ${batch.batch_id}`}>
+        <h4>Batch {batch.batch_id}</h4>
+        <ol className="scene-generation-list">
+          {[...batch.slots].sort((a, b) => a.ordinal - b.ordinal).map((slot) => <li key={slot.slot_id} data-testid={`batch-slot-${slot.slot_id}`}>
+            <strong>Scene {slot.scene_id} · revision {slot.scene_revision_id} · position {slot.ordinal + 1}</strong>
+            <p data-testid={`batch-slot-status-${slot.slot_id}`}>{generationStatus(slot)}</p>
+            <GenerationJobControls projectId={projectId} csrfToken={csrfToken} receipt={slot} onUpdated={updated} />
+            {(slot.actionable_reason || slot.worker_actionable_reason) && <p className="notice">{slot.actionable_reason ?? slot.worker_actionable_reason}</p>}
+            <details><summary>Submitted prompt and inputs</summary><pre>{slot.effective_prompt ?? slot.prompt_override ?? slot.compiled_prompt}</pre>
+              <p>Seed {slot.seed ?? "automatic"} · {slot.width} × {slot.height}</p></details>
+            {slot.artifact_id && slot.scene_id && <img loading="lazy"
+              src={`/api/projects/${encodeURIComponent(projectId)}/scenes/${encodeURIComponent(slot.scene_id)}/artifacts/${encodeURIComponent(slot.artifact_id)}/image`}
+              alt={`Generated output for Scene ${slot.scene_id} revision ${slot.scene_revision_id}`} />}
+          </li>)}
+        </ol>
+      </section>)}
+    </section>
+  </section>;
+}

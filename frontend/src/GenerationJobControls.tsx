@@ -1,0 +1,65 @@
+import { useId, useRef, useState } from "react";
+import { controlGenerationJob, generationStatus } from "./sceneApi";
+import type { SceneGenerationReceipt } from "./sceneApi";
+
+type Props = {
+  projectId: string;
+  csrfToken: string;
+  receipt: SceneGenerationReceipt;
+  onUpdated: (receipt: SceneGenerationReceipt) => void;
+  showStatus?: boolean;
+};
+
+/** Server eligibility and attempt identity fence every action, including stale browser views. */
+export function GenerationJobControls({ projectId, csrfToken, receipt, onUpdated, showStatus = true }: Props) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const inFlight = useRef(false);
+  const job = receipt.job_id ?? "pending";
+  const reasonId = useId();
+  const priority = receipt.priority === "elevated" ? "normal" : "elevated";
+  const allowed = { cancel: receipt.can_cancel, retry: receipt.can_retry,
+    priority: receipt.can_prioritize };
+
+  async function act(action: "cancel" | "retry" | "priority") {
+    if (inFlight.current || !allowed[action] || !receipt.job_id) return;
+    inFlight.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      onUpdated(await controlGenerationJob(projectId, csrfToken, receipt, action,
+        action === "priority" ? priority : undefined));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not update the job. Check its current state before trying again.");
+    } finally {
+      inFlight.current = false;
+      setBusy(false);
+    }
+  }
+
+  return <div className="generation-job-controls">
+    {showStatus && <p data-testid={`job-status-${job}`}>{generationStatus(receipt)}</p>}
+    <p>Priority: {receipt.priority ?? "normal"} · Attempts: {receipt.attempt_count ?? 0}/{receipt.max_attempts ?? 2}</p>
+    {receipt.cancellation_state && <p>Cancellation: {receipt.cancellation_state} · {receipt.settled === true ? "Settled" : "Not settled"}</p>}
+    {receipt.failure && <p className="notice error">{receipt.failure}</p>}
+    <div className="scene-actions">
+      <button type="button" data-testid={`job-cancel-${job}`} aria-label={`Cancel job ${job}`}
+        aria-describedby={reasonId} aria-disabled={busy || !allowed.cancel}
+        onClick={() => { void act("cancel"); }}>Cancel</button>
+      <button type="button" data-testid={`job-retry-${job}`} aria-label={`Retry job ${job}`}
+        aria-describedby={reasonId} aria-disabled={busy || !allowed.retry}
+        onClick={() => { void act("retry"); }}>Retry</button>
+      <button type="button" data-testid={`job-priority-${job}`} aria-label={`Set ${priority} priority for job ${job}`}
+        aria-describedby={reasonId} aria-disabled={busy || !allowed.priority}
+        onClick={() => { void act("priority"); }}>Set {priority} priority</button>
+    </div>
+    <p id={reasonId} data-testid={`job-control-reason-${job}`} className="muted">
+      {receipt.control_reason}
+      {!allowed.cancel && " Cancellation is unavailable for this job in its current state or adapter."}
+      {!allowed.retry && " Retry requires a safely settled eligible failure and a remaining attempt."}
+      {!allowed.priority && " Priority can change only while eligible work is queued."}
+      {allowed.priority && " Elevated jobs run before normal eligible generations, without interrupting active work or changing inference scheduling."}
+    </p>
+    {error && <p role="alert" className="notice error">{error}</p>}
+  </div>;
+}

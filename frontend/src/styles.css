@@ -381,3 +381,12 @@ input:focus { border-color: #77947d; box-shadow: 0 0 0 3px #3c684e1a; }
   .scene-workspace-heading { align-items: flex-start; }
   .scene-actions > button { flex: 1 1 140px; }
 }
+
+.scene-batch-panel { margin-block: 1.5rem; padding: 1rem; border: 1px solid currentColor; border-radius: 0.5rem; }
+.batch-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 1rem; }
+.batch-card { min-width: 0; padding: 1rem; border: 1px solid currentColor; border-radius: 0.5rem; }
+.batch-card label { display: block; overflow-wrap: anywhere; }
+.batch-card textarea { width: 100%; box-sizing: border-box; }
+.batch-card pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.generation-job-controls button[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
+.scene-batch-panel :focus-visible, .generation-job-controls :focus-visible { outline: 3px solid currentColor; outline-offset: 3px; }
