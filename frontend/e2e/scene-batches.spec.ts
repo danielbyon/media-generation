@@ -216,10 +216,17 @@ test("late queued admission response keeps the newer published receipt", async (
   const held = new Promise<void>((resolve) => { releaseResponse = resolve; });
   const responseReady = new Promise<void>((resolve) => { markResponseReady = resolve; });
   let staleReceipt: Batch | null = null;
+  let newerHistorySeen = false;
+  let releaseLaterHistory = () => {};
+  const laterHistoryHeld = new Promise<void>((resolve) => { releaseLaterHistory = resolve; });
   await page.route(`**${batchPath(projectId)}`, async (route) => {
     if (route.request().method() !== "POST") {
       const response = await route.fetch();
       if (!staleReceipt) return route.fulfill({ response });
+      if (newerHistorySeen) {
+        await laterHistoryHeld;
+        return route.fulfill({ response });
+      }
       const history = await response.json() as { batches: Batch[] };
       const current = history.batches.find((item) => item.batch_id === staleReceipt?.batch_id);
       if (current?.slots[1]) {
@@ -233,6 +240,7 @@ test("late queued admission response keeps the newer published receipt", async (
           actionable_reason: "Refresh this batch receipt after reconciliation.",
         };
       }
+      newerHistorySeen = true;
       return route.fulfill({ response, json: history });
     }
     const response = await route.fetch();
@@ -246,6 +254,13 @@ test("late queued admission response keeps the newer published receipt", async (
         artifact_id: null, settled: false, failure: null, failure_class: null,
       });
     }
+    const reverseSlot = stale.slots[0];
+    Object.assign(reverseSlot, {
+      status: "unresolved", execution_status: "unresolved", receipt_unresolved: true,
+      can_cancel: false, can_retry: false, can_prioritize: false,
+      control_reason: "This slot receipt needs reconciliation.",
+      actionable_reason: "Refresh this batch receipt after reconciliation.",
+    });
     await route.fulfill({ response, body: JSON.stringify(stale) });
   });
 
@@ -273,13 +288,26 @@ test("late queued admission response keeps the newer published receipt", async (
   releaseResponse();
   const latePost = await posted;
   expect(latePost.status()).toBe(202);
-  await expect(page.getByTestId(`batch-slot-status-${healthy.slot_id}`)).toContainText(/succeeded/i);
-  await expect(page.getByTestId(`batch-slot-status-${unresolved.slot_id}`)).toContainText(/unresolved/i);
   await expect.poll(() => page.evaluate((key) => localStorage.getItem(key),
     `media-generation.batch-operation.${projectId}`)).toBeNull();
+  releaseLaterHistory();
+  await expect(page.getByTestId(`batch-slot-status-${healthy.slot_id}`)).toContainText(/succeeded/i);
+  await expect(page.getByTestId(`batch-slot-status-${unresolved.slot_id}`)).toContainText(/unresolved/i);
+  const healthyRow = page.getByTestId(`batch-slot-${healthy.slot_id}`);
+  await expect(healthyRow.getByRole("img")).toBeVisible();
+  await expect(healthyRow).not.toContainText("needs reconciliation");
+  await expect(unresolvedRow).toContainText(`Position ${unresolved.ordinal + 1}`);
+  await expect(unresolvedRow).toContainText("needs reconciliation");
+  await expect(unresolvedRow).not.toContainText("Priority: normal");
+  await expect(unresolvedRow).not.toContainText("Attempts: 0/2");
+  await expect(unresolvedRow).not.toContainText("Seed automatic");
+  await expect(unresolvedRow).not.toContainText("Dimensions");
+  await expect(unresolvedRow.getByTestId(`job-cancel-${unresolved.job_id}`)).toHaveCount(0);
+  await expect(unresolvedRow.locator("details")).toHaveCount(0);
   await expect(unresolvedRow).not.toContainText("undefined");
   await expect(unresolvedRow).not.toContainText("Dimensions");
 });
+
 
 test("late post-error receipt lookup keeps the newer polled success", async ({ page }) => {
   const { projectId, envelopes } = await manualScenes(page);
