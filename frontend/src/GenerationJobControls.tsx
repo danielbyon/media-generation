@@ -43,7 +43,9 @@ export function GenerationJobControls({ projectId, csrfToken, receipt, onUpdated
 
   return <div className="generation-job-controls">
     {showStatus && <p data-testid={`job-status-${job}`}>{generationStatus(receipt)}</p>}
-    <p>Priority: {receipt.priority ?? "normal"} · Attempts: {receipt.attempt_count ?? 0}/{receipt.max_attempts ?? 2}</p>
+    {!receipt.receipt_unresolved && receipt.priority !== undefined &&
+      receipt.attempt_count !== undefined && receipt.max_attempts !== undefined &&
+      <p>Priority: {receipt.priority} · Attempts: {receipt.attempt_count}/{receipt.max_attempts}</p>}
     {receipt.cancellation_state && <p>Cancellation: {receipt.cancellation_state} · {receipt.settled === true ? "Settled" : "Not settled"}</p>}
     {receipt.failure && <p className="notice error">{receipt.failure}</p>}
     {receipt.failure_class && <p>Failure category: {receipt.failure_class}</p>}

@@ -217,7 +217,24 @@ test("late queued admission response keeps the newer published receipt", async (
   const responseReady = new Promise<void>((resolve) => { markResponseReady = resolve; });
   let staleReceipt: Batch | null = null;
   await page.route(`**${batchPath(projectId)}`, async (route) => {
-    if (route.request().method() !== "POST") return route.continue();
+    if (route.request().method() !== "POST") {
+      const response = await route.fetch();
+      if (!staleReceipt) return route.fulfill({ response });
+      const history = await response.json() as { batches: Batch[] };
+      const current = history.batches.find((item) => item.batch_id === staleReceipt?.batch_id);
+      if (current?.slots[1]) {
+        const visible = current.slots[1];
+        current.slots[1] = {
+          slot_id: visible.slot_id, ordinal: visible.ordinal, job_id: visible.job_id,
+          attempt_id: null, status: "unresolved", execution_status: "unresolved",
+          durable_admission: true, project_id: projectId, operation_key: visible.operation_key,
+          receipt_unresolved: true, can_cancel: false, can_retry: false, can_prioritize: false,
+          control_reason: "This slot receipt needs reconciliation.",
+          actionable_reason: "Refresh this batch receipt after reconciliation.",
+        };
+      }
+      return route.fulfill({ response, json: history });
+    }
     const response = await route.fetch();
     staleReceipt = await response.json() as Batch;
     markResponseReady();
@@ -239,19 +256,26 @@ test("late queued admission response keeps the newer published receipt", async (
   await responseReady;
   const submitted = staleReceipt;
   expect(submitted?.slots).toHaveLength(2);
-  try {
-    for (const slot of submitted!.slots) {
-      await expect(page.getByTestId(`batch-slot-${slot.slot_id}`))
-        .toContainText(/succeeded/i, { timeout: 20_000 });
-    }
-  } finally {
-    releaseResponse();
-  }
+  const healthy = submitted!.slots[0];
+  const unresolved = submitted!.slots[1];
+  await expect(page.getByTestId(`batch-slot-status-${healthy.slot_id}`))
+    .toContainText(/succeeded/i, { timeout: 20_000 });
+  await expect(page.getByTestId(`batch-slot-status-${unresolved.slot_id}`))
+    .toContainText(/unresolved/i, { timeout: 20_000 });
+  await expect(page.getByTestId(`batch-slot-${healthy.slot_id}`).getByRole("img")).toBeVisible();
+  const unresolvedRow = page.getByTestId(`batch-slot-${unresolved.slot_id}`);
+  await expect(unresolvedRow).toContainText("needs reconciliation");
+  await expect(unresolvedRow).not.toContainText("Seed automatic");
+  await expect(unresolvedRow).not.toContainText("Priority: normal");
+  await expect(unresolvedRow).not.toContainText("Attempts: 0/2");
+  await expect(unresolvedRow.getByTestId(`job-cancel-${unresolved.job_id}`)).toHaveCount(0);
+  releaseResponse();
   const latePost = await posted;
   expect(latePost.status()).toBe(202);
-  for (const slot of submitted!.slots) {
-    await expect(page.getByTestId(`batch-slot-${slot.slot_id}`)).toContainText(/succeeded/i);
-  }
+  await expect(page.getByTestId(`batch-slot-status-${healthy.slot_id}`)).toContainText(/succeeded/i);
+  await expect(page.getByTestId(`batch-slot-status-${unresolved.slot_id}`)).toContainText(/unresolved/i);
+  await expect(unresolvedRow).not.toContainText("undefined");
+  await expect(unresolvedRow).not.toContainText("Dimensions");
 });
 
 test("late post-error receipt lookup keeps the newer polled success", async ({ page }) => {

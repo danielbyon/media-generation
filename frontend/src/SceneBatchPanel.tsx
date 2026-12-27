@@ -84,10 +84,8 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
     const current = observedEpoch !== undefined && observedEpoch !== epoch.current
       ? batchesRef.current.find((item) => item.batch_id === batch.batch_id) : undefined;
     epoch.current += 1;
-    const acceptedBatch = current ? { ...batch, slots: batch.slots.map((slot) => {
-      const visible = current.slots.find((item) => item.job_id === slot.job_id);
-      return visible ? { ...slot, ...visible } : slot;
-    }) } : batch;
+    const acceptedBatch = current ? { ...batch, slots: batch.slots.map((slot) =>
+      current.slots.find((item) => item.job_id === slot.job_id) ?? slot) } : batch;
     record(acceptedBatch);
     // Remove only this operation's marker; another tab may have submitted a different batch.
     const raw = localStorage.getItem(storageKey);
@@ -293,11 +291,11 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
               : `Position ${slot.ordinal + 1}`}</strong>
             <p data-testid={`batch-slot-status-${slot.slot_id}`}>{generationStatus(slot)}</p>
             {slot.receipt_unresolved && <p className="notice" role="status">This slot needs reconciliation. No control or output is available.</p>}
-            <GenerationJobControls projectId={projectId} csrfToken={csrfToken} receipt={slot} onUpdated={updated} />
-            {(slot.actionable_reason || slot.worker_actionable_reason) && <p className="notice">{slot.actionable_reason ?? slot.worker_actionable_reason}</p>}
-            {prompt !== undefined && <details><summary>Submitted prompt</summary><pre>{prompt}</pre></details>}
-            {slot.seed !== undefined && <p>Seed {slot.seed ?? "automatic"}</p>}
-            {typeof slot.width === "number" && typeof slot.height === "number" &&
+            {!slot.receipt_unresolved && <GenerationJobControls projectId={projectId} csrfToken={csrfToken} receipt={slot} onUpdated={updated} />}
+            {!slot.receipt_unresolved && (slot.actionable_reason || slot.worker_actionable_reason) && <p className="notice">{slot.actionable_reason ?? slot.worker_actionable_reason}</p>}
+            {!slot.receipt_unresolved && prompt !== undefined && <details><summary>Submitted prompt</summary><pre>{prompt}</pre></details>}
+            {!slot.receipt_unresolved && slot.seed !== undefined && <p>Seed {slot.seed ?? "automatic"}</p>}
+            {!slot.receipt_unresolved && typeof slot.width === "number" && typeof slot.height === "number" &&
               <p>Dimensions {slot.width} × {slot.height}</p>}
             {slot.artifact_id && slot.scene_id && <img loading="lazy"
               src={`/api/projects/${encodeURIComponent(projectId)}/scenes/${encodeURIComponent(slot.scene_id)}/artifacts/${encodeURIComponent(slot.artifact_id)}/image`}
