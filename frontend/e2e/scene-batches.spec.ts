@@ -258,12 +258,13 @@ test("late queued admission response keeps the newer published receipt", async (
   expect(submitted?.slots).toHaveLength(2);
   const healthy = submitted!.slots[0];
   const unresolved = submitted!.slots[1];
+  const unresolvedRow = page.getByTestId(`batch-slot-${unresolved.slot_id}`);
   await expect(page.getByTestId(`batch-slot-status-${healthy.slot_id}`))
     .toContainText(/succeeded/i, { timeout: 20_000 });
   await expect(page.getByTestId(`batch-slot-status-${unresolved.slot_id}`))
     .toContainText(/unresolved/i, { timeout: 20_000 });
+  await expect(unresolvedRow).toContainText(`Position ${unresolved.ordinal + 1}`);
   await expect(page.getByTestId(`batch-slot-${healthy.slot_id}`).getByRole("img")).toBeVisible();
-  const unresolvedRow = page.getByTestId(`batch-slot-${unresolved.slot_id}`);
   await expect(unresolvedRow).toContainText("needs reconciliation");
   await expect(unresolvedRow).not.toContainText("Seed automatic");
   await expect(unresolvedRow).not.toContainText("Priority: normal");
@@ -274,6 +275,8 @@ test("late queued admission response keeps the newer published receipt", async (
   expect(latePost.status()).toBe(202);
   await expect(page.getByTestId(`batch-slot-status-${healthy.slot_id}`)).toContainText(/succeeded/i);
   await expect(page.getByTestId(`batch-slot-status-${unresolved.slot_id}`)).toContainText(/unresolved/i);
+  await expect.poll(() => page.evaluate((key) => localStorage.getItem(key),
+    `media-generation.batch-operation.${projectId}`)).toBeNull();
   await expect(unresolvedRow).not.toContainText("undefined");
   await expect(unresolvedRow).not.toContainText("Dimensions");
 });
