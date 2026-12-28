@@ -543,11 +543,13 @@ test("logout timeout and expiry stay fail-closed until explicit recovery", async
   expect(projectReads).toBe(1);
   await page.getByRole("button", { name: "Check sign-out status" }).click();
   await expect.poll(() => Boolean(releaseStatusRoute)).toBe(true);
-  await expect(page.getByRole("button", { name: "Retry sign out" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Check sign-out status" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Retry sign out" })).toHaveCount(0);
   releaseStatusRoute?.();
-  await expect(page.getByRole("alert")).toContainText("session is still active");
+  await expect(page.getByRole("alert")).toContainText("original session is still active");
   expect(sessionReads).toBe(2);
   await expect(page.getByText("Quiet Harbor")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Retry sign out" })).toBeEnabled();
   await page.getByRole("button", { name: "Retry sign out" }).click();
   await expect(page.getByLabel("Owner password")).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
