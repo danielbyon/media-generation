@@ -39,6 +39,8 @@ function CreatorWorkspace() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [logoutPending, setLogoutPending] = useState(false);
   const [logoutOutcomeUnknown, setLogoutOutcomeUnknown] = useState(false);
+  const [logoutRetrySafe, setLogoutRetrySafe] = useState(false);
+  const [replacementSession, setReplacementSession] = useState(false);
   const [logoutRecoveryBusy, setLogoutRecoveryBusy] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState("");
@@ -55,7 +57,9 @@ function CreatorWorkspace() {
   const sessionCheckController = useRef<AbortController | null>(null);
   const knownExpiry = useRef<number | null>(null);
   const csrfTokenRef = useRef("");
+  // Keep the original token fixed while that logout outcome is unresolved.
   const logoutCsrfToken = useRef("");
+  const replacementSessionCsrfToken = useRef("");
   const logoutPendingRef = useRef(false);
   const logoutRecoveryRef = useRef(false);
 
@@ -78,6 +82,25 @@ function CreatorWorkspace() {
     activeProjectIdRef.current = "";
   }, []);
 
+  const completeLogout = useCallback(() => {
+    requestGeneration.current += 1;
+    clearPrivateState();
+    try {
+      window.sessionStorage.removeItem(selectionKey);
+    } catch {
+      // Session data may be unavailable in restricted browser contexts.
+    }
+    logoutPendingRef.current = false;
+    logoutCsrfToken.current = "";
+    replacementSessionCsrfToken.current = "";
+    setLogoutPending(false);
+    setLogoutOutcomeUnknown(false);
+    setLogoutRetrySafe(false);
+    setReplacementSession(false);
+    setError("");
+    setView("signed-out");
+  }, [clearPrivateState]);
+
   const scheduleExpiry = useCallback((deadline: number) => {
     window.clearTimeout(expiryTimer.current);
     knownExpiry.current = deadline;
@@ -93,18 +116,16 @@ function CreatorWorkspace() {
     }, Math.max(0, deadline - Date.now()));
   }, [clearPrivateState]);
 
-  const refreshSession = useCallback(async (allowPendingLogout = false) => {
-    if (logoutPendingRef.current && !allowPendingLogout) return;
+  const refreshSession = useCallback(async (allowPendingLogout = false, expectedSessionToken?: string): Promise<boolean> => {
+    if (logoutPendingRef.current && !allowPendingLogout) return false;
     sessionCheckController.current?.abort();
     window.clearTimeout(sessionCheckTimer.current);
     const retainedDeadline = knownExpiry.current;
-    if (retainedDeadline !== null) {
-      if (retainedDeadline <= Date.now()) {
-        clearPrivateState();
-        setError("Your session expired. Sign in to view Projects again.");
-        setView("signed-out");
-        return;
-      }
+    if (!expectedSessionToken && retainedDeadline !== null && retainedDeadline <= Date.now()) {
+      clearPrivateState();
+      setError("Your session expired. Sign in to view Projects again.");
+      setView("signed-out");
+      return false;
     }
     const controller = new AbortController();
     sessionCheckController.current = controller;
@@ -116,14 +137,27 @@ function CreatorWorkspace() {
     setView("loading");
     try {
       const response = await apiFetch("/api/auth/session", { signal: controller.signal });
-      if (generation !== requestGeneration.current) return;
+      if (generation !== requestGeneration.current) return false;
       if (!response.ok) throw await responseError(response);
       const session = (await response.json()) as SessionResponse;
-      if (generation !== requestGeneration.current) return;
+      if (generation !== requestGeneration.current) return false;
       if (!session.authenticated) {
-        clearPrivateState();
-        setView("signed-out");
-        return;
+        if (expectedSessionToken) completeLogout();
+        else {
+          clearPrivateState();
+          setView("signed-out");
+        }
+        return false;
+      }
+      if (expectedSessionToken && session.csrf_token !== expectedSessionToken) {
+        hideProjectList();
+        setIsAuthenticated(false);
+        setLogoutRetrySafe(false);
+        setReplacementSession(false);
+        replacementSessionCsrfToken.current = "";
+        setError("The current session changed during confirmation. Check status again before continuing.");
+        setView("error");
+        return false;
       }
 
       const receivedDeadline = parseExpiry(session.expires_at);
@@ -139,13 +173,16 @@ function CreatorWorkspace() {
           setError("The session expiry could not be checked. Retry to sign in again.");
           setView("error");
         }
-        return;
+        return false;
       }
       if (receivedDeadline !== null && receivedDeadline <= Date.now()) {
-        clearPrivateState();
-        setView("signed-out");
-        setError("Your session expired. Sign in to view Projects again.");
-        return;
+        if (expectedSessionToken) completeLogout();
+        else {
+          clearPrivateState();
+          setView("signed-out");
+          setError("Your session expired. Sign in to view Projects again.");
+        }
+        return false;
       }
       const retainedDeadline = knownExpiry.current;
       const deadline = receivedDeadline ?? (
@@ -158,7 +195,7 @@ function CreatorWorkspace() {
         }
         setError("The session expiry could not be checked. Retry to sign in again.");
         setView("error");
-        return;
+        return false;
       }
       setIsAuthenticated(true);
       csrfTokenRef.current = token;
@@ -166,16 +203,50 @@ function CreatorWorkspace() {
       if (receivedDeadline !== null) scheduleExpiry(deadline);
 
       const listResponse = await apiFetch("/api/projects", { signal: controller.signal });
-      if (generation !== requestGeneration.current) return;
+      if (generation !== requestGeneration.current) return false;
       if (listResponse.status === 401) {
-        clearPrivateState();
-        setView("signed-out");
-        setError("Your session expired. Sign in to view Projects again.");
-        return;
+        if (expectedSessionToken) {
+          hideProjectList();
+          setIsAuthenticated(false);
+          setLogoutRetrySafe(false);
+          setReplacementSession(false);
+          replacementSessionCsrfToken.current = "";
+          setError("The current session changed during confirmation. Check status again before continuing.");
+          setView("error");
+        } else {
+          clearPrivateState();
+          setView("signed-out");
+          setError("Your session expired. Sign in to view Projects again.");
+        }
+        return false;
       }
       if (!listResponse.ok) throw await responseError(listResponse);
       const nextProjects = (await listResponse.json()) as Project[];
-      if (generation !== requestGeneration.current) return;
+      if (generation !== requestGeneration.current) return false;
+      if (expectedSessionToken) {
+        // The list response has no session identity, so confirm the token again before exposing it.
+        const confirmationResponse = await apiFetch("/api/auth/session", { signal: controller.signal });
+        if (generation !== requestGeneration.current) return false;
+        if (!confirmationResponse.ok) throw await responseError(confirmationResponse);
+        const confirmation = (await confirmationResponse.json()) as SessionResponse;
+        if (generation !== requestGeneration.current) return false;
+        if (!confirmation.authenticated) {
+          completeLogout();
+          return false;
+        }
+        const confirmationDeadline = parseExpiry(confirmation.expires_at);
+        if (confirmation.csrf_token !== expectedSessionToken || confirmationDeadline === null ||
+            confirmationDeadline <= Date.now()) {
+          hideProjectList();
+          setIsAuthenticated(false);
+          setLogoutRetrySafe(false);
+          setReplacementSession(false);
+          replacementSessionCsrfToken.current = "";
+          setError("The current session changed while Projects were loading. Check status again before continuing.");
+          setView("error");
+          return false;
+        }
+      }
       const stored = readSelection();
       const currentActive = activeProjectIdRef.current;
       const nextActive = nextProjects.some((project) => project.project_id === currentActive)
@@ -187,8 +258,15 @@ function CreatorWorkspace() {
       setActiveProjectId(nextActive);
       activeProjectIdRef.current = nextActive;
       setView("projects");
+      return true;
     } catch (cause) {
       if (generation === requestGeneration.current) {
+        if (expectedSessionToken) {
+          setLogoutRetrySafe(false);
+          setReplacementSession(false);
+          replacementSessionCsrfToken.current = "";
+          setLogoutOutcomeUnknown(true);
+        }
         const deadline = knownExpiry.current;
         if (deadline !== null && deadline > Date.now() && csrfTokenRef.current) {
           hideProjectList();
@@ -201,6 +279,7 @@ function CreatorWorkspace() {
           : cause instanceof Error ? cause.message : "Could not load Projects");
         setView("error");
       }
+      return false;
     } finally {
       window.clearTimeout(checkTimeout);
       if (sessionCheckController.current === controller) {
@@ -208,7 +287,7 @@ function CreatorWorkspace() {
         sessionCheckTimer.current = undefined;
       }
     }
-  }, [clearPrivateState, hideProjectList, scheduleExpiry]);
+  }, [clearPrivateState, completeLogout, hideProjectList, scheduleExpiry]);
 
   useEffect(() => {
     return startSessionLifecycle(
@@ -242,7 +321,7 @@ function CreatorWorkspace() {
 
   async function signIn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (logoutPendingRef.current) return;
+    if (logoutPendingRef.current || logoutRecoveryRef.current) return;
     setBusy(true);
     setError("");
     try {
@@ -264,15 +343,20 @@ function CreatorWorkspace() {
 
   async function signOut() {
     if (logoutRecoveryRef.current) return;
-    if (logoutPendingRef.current && !logoutOutcomeUnknown) return;
+    const retryingOriginalSession = logoutPendingRef.current;
+    if (retryingOriginalSession && (!logoutOutcomeUnknown || !logoutRetrySafe || replacementSession)) return;
+    const token = retryingOriginalSession ? logoutCsrfToken.current : csrfTokenRef.current || csrfToken;
+    if (!token) return;
     logoutRecoveryRef.current = true;
     setLogoutRecoveryBusy(true);
     logoutPendingRef.current = true;
     setLogoutPending(true);
     setLogoutOutcomeUnknown(false);
+    setLogoutRetrySafe(false);
+    setReplacementSession(false);
+    replacementSessionCsrfToken.current = "";
     sessionCheckController.current?.abort();
-    const token = logoutCsrfToken.current || csrfTokenRef.current || csrfToken;
-    logoutCsrfToken.current = token;
+    if (!retryingOriginalSession) logoutCsrfToken.current = token;
     hideProjectList();
     setView("loading");
     setError("");
@@ -285,29 +369,20 @@ function CreatorWorkspace() {
         signal: controller.signal,
       });
       if (response.ok || response.status === 401) {
-        requestGeneration.current += 1;
-        clearPrivateState();
-        try {
-          window.sessionStorage.removeItem(selectionKey);
-        } catch {
-          // Session data may be unavailable in restricted browser contexts.
-        }
-        logoutPendingRef.current = false;
-        setLogoutPending(false);
-        setLogoutOutcomeUnknown(false);
-        logoutCsrfToken.current = "";
-        setView("signed-out");
+        completeLogout();
         return;
       }
       hideProjectList();
       setLogoutOutcomeUnknown(true);
-      setError("Sign out could not be confirmed. Check its status or retry sign out.");
+      setLogoutRetrySafe(false);
+      setError("Sign out could not be confirmed. Check its status before continuing.");
       setView("error");
     } catch {
       // Aborting the browser request cannot prove whether the server completed logout.
       hideProjectList();
       setLogoutOutcomeUnknown(true);
-      setError("Sign out could not be confirmed. Check its status or retry sign out.");
+      setLogoutRetrySafe(false);
+      setError("Sign out could not be confirmed. Check its status before continuing.");
       setView("error");
     } finally {
       window.clearTimeout(timeout);
@@ -320,6 +395,7 @@ function CreatorWorkspace() {
     if (logoutRecoveryRef.current || !logoutPendingRef.current || !logoutOutcomeUnknown) return;
     logoutRecoveryRef.current = true;
     setLogoutRecoveryBusy(true);
+    setLogoutRetrySafe(false);
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 10_000);
     try {
@@ -327,26 +403,110 @@ function CreatorWorkspace() {
       if (!response.ok) throw await responseError(response);
       const session = (await response.json()) as SessionResponse;
       if (session.authenticated) {
-        logoutCsrfToken.current = session.csrf_token ?? logoutCsrfToken.current;
-        setError("The session is still active. Retry sign out to finish before viewing Projects.");
+        if (!session.csrf_token) {
+          setReplacementSession(false);
+          replacementSessionCsrfToken.current = "";
+          setError("The session is active, but its sign-out token could not be checked. Check status again before continuing.");
+        } else if (session.csrf_token !== logoutCsrfToken.current) {
+          setReplacementSession(true);
+          replacementSessionCsrfToken.current = session.csrf_token;
+          setError("A different session is active. The original sign out is still unknown; choose how to handle the current session.");
+        } else {
+          setReplacementSession(false);
+          replacementSessionCsrfToken.current = "";
+          setLogoutRetrySafe(true);
+          setError("The original session is still active. Retry sign out to finish before viewing Projects.");
+        }
         return;
       }
-      clearPrivateState();
-      try {
-        window.sessionStorage.removeItem(selectionKey);
-      } catch {
-        // Session data may be unavailable in restricted browser contexts.
-      }
-      logoutPendingRef.current = false;
-      setLogoutPending(false);
-      setLogoutOutcomeUnknown(false);
-      logoutCsrfToken.current = "";
-      setError("");
-      setView("signed-out");
+      completeLogout();
     } catch {
-      setError("Sign-out status could not be checked. Retry the status check or retry sign out.");
+      setLogoutRetrySafe(false);
+      setError("Sign-out status could not be checked. Retry the status check before continuing.");
     } finally {
       window.clearTimeout(timeout);
+      logoutRecoveryRef.current = false;
+      setLogoutRecoveryBusy(false);
+    }
+  }
+
+  async function continueWithCurrentSession() {
+    if (logoutRecoveryRef.current || !logoutPendingRef.current || !replacementSession) return;
+    const expectedToken = replacementSessionCsrfToken.current;
+    if (!expectedToken) return;
+    logoutRecoveryRef.current = true;
+    setLogoutRecoveryBusy(true);
+    try {
+      const restored = await refreshSession(true, expectedToken);
+      if (restored) {
+        logoutPendingRef.current = false;
+        logoutCsrfToken.current = "";
+        replacementSessionCsrfToken.current = "";
+        setLogoutPending(false);
+        setLogoutOutcomeUnknown(false);
+        setLogoutRetrySafe(false);
+        setReplacementSession(false);
+        setError("");
+      }
+    } finally {
+      logoutRecoveryRef.current = false;
+      setLogoutRecoveryBusy(false);
+    }
+  }
+
+  async function signOutCurrentSession() {
+    if (logoutRecoveryRef.current || !logoutPendingRef.current || !replacementSession) return;
+    const expectedToken = replacementSessionCsrfToken.current;
+    if (!expectedToken) return;
+    logoutRecoveryRef.current = true;
+    setLogoutRecoveryBusy(true);
+    const sessionController = new AbortController();
+    const sessionTimeout = window.setTimeout(() => sessionController.abort(), 10_000);
+    try {
+      const sessionResponse = await apiFetch("/api/auth/session", { signal: sessionController.signal });
+      if (!sessionResponse.ok) throw await responseError(sessionResponse);
+      const session = (await sessionResponse.json()) as SessionResponse;
+      if (!session.authenticated) {
+        completeLogout();
+        return;
+      }
+      if (!session.csrf_token || session.csrf_token !== expectedToken) {
+        replacementSessionCsrfToken.current = "";
+        setReplacementSession(false);
+        setLogoutRetrySafe(false);
+        setError("The current session changed during confirmation. Check status again before choosing an action.");
+        return;
+      }
+
+      window.clearTimeout(sessionTimeout);
+      const logoutController = new AbortController();
+      const logoutTimeout = window.setTimeout(() => logoutController.abort(), 10_000);
+      try {
+        const response = await apiFetch("/api/auth/logout", {
+          method: "POST",
+          headers: { "X-CSRF-Token": session.csrf_token },
+          signal: logoutController.signal,
+        });
+        if (response.ok || response.status === 401) {
+          completeLogout();
+        } else {
+          setReplacementSession(false);
+          replacementSessionCsrfToken.current = "";
+          setLogoutRetrySafe(false);
+          setLogoutOutcomeUnknown(true);
+          setError("Sign out could not be confirmed. Check its status before continuing.");
+        }
+      } finally {
+        window.clearTimeout(logoutTimeout);
+      }
+    } catch {
+      setReplacementSession(false);
+      replacementSessionCsrfToken.current = "";
+      setLogoutRetrySafe(false);
+      setLogoutOutcomeUnknown(true);
+      setError("Sign out could not be confirmed. Check its status before continuing.");
+    } finally {
+      window.clearTimeout(sessionTimeout);
       logoutRecoveryRef.current = false;
       setLogoutRecoveryBusy(false);
     }
@@ -365,7 +525,7 @@ function CreatorWorkspace() {
               {logoutPending ? "Signing out…" : "Sign out"}
             </button>
           )}
-          {logoutPending ? (
+          {logoutPending || logoutRecoveryBusy ? (
             <span className="creator-button creator-link" aria-disabled="true">Back to Studio</span>
           ) : (
             <a className="creator-button creator-link" href="/">Back to Studio</a>
@@ -385,9 +545,18 @@ function CreatorWorkspace() {
                 <button type="button" className="creator-button creator-primary" onClick={() => void checkLogoutStatus()} disabled={logoutRecoveryBusy}>
                   Check sign-out status
                 </button>
-                <button type="button" className="creator-button" onClick={() => void signOut()} disabled={logoutRecoveryBusy}>
-                  Retry sign out
-                </button>
+                {replacementSession ? <>
+                  <button type="button" className="creator-button" onClick={() => void continueWithCurrentSession()} disabled={logoutRecoveryBusy}>
+                    Continue with current session
+                  </button>
+                  <button type="button" className="creator-button" onClick={() => void signOutCurrentSession()} disabled={logoutRecoveryBusy}>
+                    Sign out current session
+                  </button>
+                </> : logoutRetrySafe && (
+                  <button type="button" className="creator-button" onClick={() => void signOut()} disabled={logoutRecoveryBusy}>
+                    Retry sign out
+                  </button>
+                )}
               </>
             ) : (
               <button type="button" className="creator-button creator-primary" onClick={() => void refreshSession()}>

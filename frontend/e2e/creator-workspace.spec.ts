@@ -264,8 +264,7 @@ test("ambiguous logout response keeps Projects hidden until logout is confirmed"
     if (path === "/api/auth/session") {
       sessionReads += 1;
       await route.fulfill({ json: activeSession() });
-    }
-    else if (path === "/api/projects" && request.method() === "GET") await route.fulfill({ json: projects });
+    } else if (path === "/api/projects" && request.method() === "GET") await route.fulfill({ json: projects });
     else if (path === "/api/auth/logout" && request.method() === "POST" && logoutFails) {
       logoutFails = false;
       await route.fulfill({ status: 503, json: { detail: "Logout was not accepted" } });
@@ -289,6 +288,201 @@ test("ambiguous logout response keeps Projects hidden until logout is confirmed"
   await page.getByRole("button", { name: "Retry sign out" }).click();
   await expect(page.getByLabel("Owner password")).toBeVisible();
   expect(await page.evaluate((key) => sessionStorage.getItem(key), selectionKey)).toBeNull();
+});
+
+test("replacement session requires an explicit, revalidated sign-out choice", async ({ page }) => {
+  let sessionReads = 0;
+  const logoutTokens: string[] = [];
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === "/api/auth/session") {
+      sessionReads += 1;
+      await route.fulfill({ json: { ...activeSession(), csrf_token: sessionReads === 1 ? "csrf-original" : "csrf-replacement" } });
+    } else if (path === "/api/projects" && request.method() === "GET") {
+      await route.fulfill({ json: projects });
+    } else if (path === "/api/auth/logout" && request.method() === "POST") {
+      logoutTokens.push(request.headers()["x-csrf-token"] ?? "");
+      await route.fulfill(logoutTokens.length === 1
+        ? { status: 503, json: { detail: "Logout outcome is unknown" } }
+        : { status: 204 });
+    } else await route.abort();
+  });
+
+  await page.goto("/?workspace=creator");
+  await expect(page.getByText("Quiet Harbor")).toBeVisible();
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(page.getByRole("alert")).toContainText("could not be confirmed");
+  expect(logoutTokens).toEqual(["csrf-original"]);
+  expect(sessionReads).toBe(1);
+
+  await page.getByRole("button", { name: "Check sign-out status" }).click();
+  await expect(page.getByRole("alert")).toContainText("A different session is active");
+  await expect(page.getByText("Quiet Harbor")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Retry sign out" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Continue with current session" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Sign out current session" })).toBeVisible();
+  expect(logoutTokens).toEqual(["csrf-original"]);
+
+  await page.getByRole("button", { name: "Sign out current session" }).click();
+  await expect(page.getByLabel("Owner password")).toBeVisible();
+  expect(sessionReads).toBe(3);
+  expect(logoutTokens).toEqual(["csrf-original", "csrf-replacement"]);
+});
+
+test("continue revalidation refuses a session replaced again before Projects load", async ({ page }) => {
+  let sessionReads = 0;
+  let projectReads = 0;
+  const logoutTokens: string[] = [];
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === "/api/auth/session") {
+      sessionReads += 1;
+      const token = sessionReads === 1 ? "csrf-original" : sessionReads === 2 ? "csrf-replacement-b" : "csrf-replacement-c";
+      await route.fulfill({ json: { ...activeSession(), csrf_token: token } });
+    } else if (path === "/api/projects" && request.method() === "GET") {
+      projectReads += 1;
+      await route.fulfill({ json: projects });
+    } else if (path === "/api/auth/logout" && request.method() === "POST") {
+      logoutTokens.push(request.headers()["x-csrf-token"] ?? "");
+      await route.fulfill({ status: 503, json: { detail: "Logout outcome is unknown" } });
+    } else await route.abort();
+  });
+
+  await page.goto("/?workspace=creator");
+  await expect(page.getByText("Quiet Harbor")).toBeVisible();
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(page.getByRole("alert")).toContainText("could not be confirmed");
+  await page.getByRole("button", { name: "Check sign-out status" }).click();
+  await expect(page.getByRole("button", { name: "Continue with current session" })).toBeVisible();
+
+  await page.getByRole("button", { name: "Continue with current session" }).click();
+  await expect(page.getByRole("alert")).toContainText("changed during confirmation");
+  await expect(page.getByText("Quiet Harbor")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Sign out current session" })).toHaveCount(0);
+  expect(sessionReads).toBe(3);
+  expect(projectReads).toBe(1);
+  expect(logoutTokens).toEqual(["csrf-original"]);
+
+  await page.getByRole("button", { name: "Check sign-out status" }).click();
+  await expect(page.getByRole("button", { name: "Sign out current session" })).toBeVisible();
+  expect(sessionReads).toBe(4);
+  expect(logoutTokens).toEqual(["csrf-original"]);
+});
+
+test("Projects are discarded when the session changes during the list read", async ({ page }) => {
+  let sessionReads = 0;
+  let projectReads = 0;
+  const logoutTokens: string[] = [];
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === "/api/auth/session") {
+      sessionReads += 1;
+      const token = sessionReads <= 3 ? (sessionReads === 1 ? "csrf-original" : "csrf-replacement-b") : "csrf-replacement-c";
+      await route.fulfill({ json: { ...activeSession(), csrf_token: token } });
+    } else if (path === "/api/projects" && request.method() === "GET") {
+      projectReads += 1;
+      await route.fulfill({ json: projects });
+    } else if (path === "/api/auth/logout" && request.method() === "POST") {
+      logoutTokens.push(request.headers()["x-csrf-token"] ?? "");
+      await route.fulfill({ status: 503, json: { detail: "Logout outcome is unknown" } });
+    } else await route.abort();
+  });
+
+  await page.goto("/?workspace=creator");
+  await expect(page.getByText("Quiet Harbor")).toBeVisible();
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(page.getByRole("alert")).toContainText("could not be confirmed");
+  await page.getByRole("button", { name: "Check sign-out status" }).click();
+  await expect(page.getByRole("button", { name: "Continue with current session" })).toBeVisible();
+
+  await page.getByRole("button", { name: "Continue with current session" }).click();
+  await expect(page.getByRole("alert")).toContainText("changed while Projects were loading");
+  await expect(page.getByText("Quiet Harbor")).toHaveCount(0);
+  await expect(page.getByText("Amber Orchard")).toHaveCount(0);
+  expect(sessionReads).toBe(4);
+  expect(projectReads).toBe(2);
+  expect(logoutTokens).toEqual(["csrf-original"]);
+
+  await page.getByRole("button", { name: "Check sign-out status" }).click();
+  await expect(page.getByRole("button", { name: "Sign out current session" })).toBeVisible();
+  expect(sessionReads).toBe(5);
+  expect(logoutTokens).toEqual(["csrf-original"]);
+});
+
+test("Continue checks replacement session after its retained expiry deadline", async ({ page }) => {
+  let sessionReads = 0;
+  let projectReads = 0;
+  const logoutTokens: string[] = [];
+  await page.addInitScript(() => {
+    const nativeNow = Date.now.bind(Date);
+    let offset = 0;
+    Date.now = () => nativeNow() + offset;
+    Object.assign(window, { advanceCreatorNowBy: (milliseconds: number) => { offset += milliseconds; } });
+  });
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === "/api/auth/session") {
+      sessionReads += 1;
+      const token = sessionReads === 1 ? "csrf-original" : "csrf-replacement";
+      const expiresAt = sessionReads === 1
+        ? new Date(Date.now() + 30_000).toISOString()
+        : activeSession().expires_at;
+      await route.fulfill({ json: { ...activeSession(), csrf_token: token, expires_at: expiresAt } });
+    } else if (path === "/api/projects" && request.method() === "GET") {
+      projectReads += 1;
+      await route.fulfill({ json: projects });
+    } else if (path === "/api/auth/logout" && request.method() === "POST") {
+      logoutTokens.push(request.headers()["x-csrf-token"] ?? "");
+      await route.fulfill({ status: 503, json: { detail: "Logout outcome is unknown" } });
+    } else await route.abort();
+  });
+
+  await page.goto("/?workspace=creator");
+  await expect(page.getByText("Quiet Harbor")).toBeVisible();
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(page.getByRole("alert")).toContainText("could not be confirmed");
+  await page.getByRole("button", { name: "Check sign-out status" }).click();
+  await expect(page.getByRole("button", { name: "Continue with current session" })).toBeVisible();
+  await page.evaluate(() => {
+    (window as Window & { advanceCreatorNowBy: (milliseconds: number) => void }).advanceCreatorNowBy(60_000);
+  });
+
+  await page.getByRole("button", { name: "Continue with current session" }).click();
+  await expect(page.getByText("Quiet Harbor")).toBeVisible();
+  expect(sessionReads).toBe(4);
+  expect(projectReads).toBe(2);
+  expect(logoutTokens).toEqual(["csrf-original"]);
+});
+
+test("confirmed logout clears the expiry message from a held request", async ({ page }) => {
+  let releaseLogoutRoute: (() => void) | undefined;
+  await page.clock.install();
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === "/api/auth/session") {
+      await route.fulfill({ json: { ...activeSession(), expires_at: new Date(Date.now() + 1500).toISOString() } });
+    } else if (path === "/api/projects" && request.method() === "GET") {
+      await route.fulfill({ json: projects });
+    } else if (path === "/api/auth/logout" && request.method() === "POST") {
+      await new Promise<void>((resolve) => { releaseLogoutRoute = resolve; });
+      await route.fulfill({ status: 204 });
+    } else await route.abort();
+  });
+
+  await page.goto("/?workspace=creator");
+  await expect(page.getByText("Quiet Harbor")).toBeVisible();
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect.poll(() => Boolean(releaseLogoutRoute)).toBe(true);
+  await page.clock.runFor(1501);
+  await expect(page.getByRole("alert")).toContainText("expired while sign out was still pending");
+  releaseLogoutRoute?.();
+  await expect(page.getByLabel("Owner password")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
 });
 
 test("logout timeout and expiry stay fail-closed until explicit recovery", async ({ page }) => {
@@ -356,6 +550,7 @@ test("logout timeout and expiry stay fail-closed until explicit recovery", async
   await expect(page.getByText("Quiet Harbor")).toHaveCount(0);
   await page.getByRole("button", { name: "Retry sign out" }).click();
   await expect(page.getByLabel("Owner password")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
   expect(logoutRequests).toBe(2);
   expect(await page.evaluate((key) => sessionStorage.getItem(key), selectionKey)).toBeNull();
   releaseLogoutRoute?.();
