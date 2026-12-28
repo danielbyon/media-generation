@@ -407,7 +407,7 @@ test("a timed-out logout of replacement session B remains bound to B", async ({ 
   await expect(page.getByRole("alert")).toContainText("could not be confirmed");
   await expect(page.getByText("Quiet Harbor")).toHaveCount(0);
   await page.getByRole("button", { name: "Check sign-out status" }).click();
-  await expect(page.getByRole("alert")).toContainText("pending sign out is still unknown");
+  await expect(page.getByRole("alert")).toContainText("selected session is still active");
   await expect(page.getByRole("button", { name: "Retry sign out" })).toBeEnabled();
   await expect(page.getByRole("button", { name: "Continue with current session" })).toHaveCount(0);
   expect(sessionReads).toBe(5);
@@ -429,7 +429,7 @@ test("continue revalidation refuses a session replaced again before Projects loa
     const path = new URL(request.url()).pathname;
     if (path === "/api/auth/session") {
       sessionReads += 1;
-      const token = sessionReads <= 2 ? "csrf-original" : sessionReads <= 4 ? "csrf-replacement-b" : "csrf-replacement-c";
+      const token = sessionReads <= 2 ? "csrf-original" : sessionReads === 3 ? "csrf-replacement-b" : "csrf-replacement-c";
       await route.fulfill({ json: { ...activeSession(), csrf_token: token } });
     } else if (path === "/api/projects" && request.method() === "GET") {
       projectReads += 1;
@@ -451,13 +451,13 @@ test("continue revalidation refuses a session replaced again before Projects loa
   await expect(page.getByRole("alert")).toContainText("changed during confirmation");
   await expect(page.getByText("Quiet Harbor")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Sign out current session" })).toHaveCount(0);
-  expect(sessionReads).toBe(5);
+  expect(sessionReads).toBe(4);
   expect(projectReads).toBe(1);
   expect(logoutTokens).toEqual(["csrf-original"]);
 
   await page.getByRole("button", { name: "Check sign-out status" }).click();
   await expect(page.getByRole("button", { name: "Sign out current session" })).toBeVisible();
-  expect(sessionReads).toBe(6);
+  expect(sessionReads).toBe(5);
   expect(logoutTokens).toEqual(["csrf-original"]);
 });
 
