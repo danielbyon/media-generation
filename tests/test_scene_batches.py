@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import threading
+from urllib.parse import quote
 import time
 from contextlib import contextmanager
 from uuid import uuid4
@@ -571,6 +572,23 @@ def test_batch_receipt_keeps_readable_siblings_when_one_output_needs_reconciliat
         ):
             assert unavailable not in slots[1]
         assert "private backend diagnostic" not in response.text
+
+
+def test_batch_operation_receipt_accepts_encoded_slash_key_with_project_scope(tmp_path):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project_id, documents = _scenes(client, csrf, 1)
+        other_project_id, _ = _scenes(client, csrf, 1)
+        operation_key = "owner/replay/with/slashes"
+        batch = _accepted(_submit(client, csrf, project_id, [_item(documents[0])], operation_key))
+
+        receipt = client.get(f"{_endpoint(project_id)}/operations/{quote(operation_key, safe='')}")
+        assert receipt.status_code == 200, receipt.text
+        assert receipt.json()["batch_id"] == batch["batch_id"]
+
+        other = client.get(f"{_endpoint(other_project_id)}/operations/{quote(operation_key, safe='')}")
+        assert other.status_code == 200
+        assert other.json() == {"status": "absent"}
 
 
 def test_batch_route_returns_typed_dimension_rejection_without_admission(tmp_path):

@@ -84,8 +84,13 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
     const current = observedEpoch !== undefined && observedEpoch !== epoch.current
       ? batchesRef.current.find((item) => item.batch_id === batch.batch_id) : undefined;
     epoch.current += 1;
-    const acceptedBatch = current ? { ...batch, slots: batch.slots.map((slot) =>
-      current.slots.find((item) => item.job_id === slot.job_id) ?? slot) } : batch;
+    const acceptedBatch = current ? { ...batch, slots: batch.slots.map((slot) => {
+      const cached = current.slots.find((item) => item.job_id === slot.job_id);
+      if (!cached) return slot;
+      if (cached.execution_status === "succeeded") return slot.execution_status === "succeeded" ? slot : cached;
+      if (slot.execution_status === "succeeded") return slot;
+      return cached;
+    }) } : batch;
     record(acceptedBatch);
     // Remove only this operation's marker; another tab may have submitted a different batch.
     const raw = localStorage.getItem(storageKey);

@@ -3444,7 +3444,7 @@ def create_app(
         service.get_project(project_id)
         return {"batches": [generation_batch_receipt(batch) for batch in service.web_batches(project_id)]}
 
-    @app.get("/api/projects/{project_id}/generation-batches/operations/{operation_key}")
+    @app.get("/api/projects/{project_id}/generation-batches/operations/{operation_key:path}")
     def get_generation_batch_operation(
         project_id: str,
         operation_key: str,
