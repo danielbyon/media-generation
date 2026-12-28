@@ -57,8 +57,8 @@ function CreatorWorkspace() {
   const sessionCheckController = useRef<AbortController | null>(null);
   const knownExpiry = useRef<number | null>(null);
   const csrfTokenRef = useRef("");
-  // Keep the original token fixed while that logout outcome is unresolved.
-  const logoutCsrfToken = useRef("");
+  // Keep the selected session token fixed until its logout outcome is known.
+  const logoutTargetCsrfToken = useRef("");
   const replacementSessionCsrfToken = useRef("");
   const logoutPendingRef = useRef(false);
   const logoutRecoveryRef = useRef(false);
@@ -91,7 +91,7 @@ function CreatorWorkspace() {
       // Session data may be unavailable in restricted browser contexts.
     }
     logoutPendingRef.current = false;
-    logoutCsrfToken.current = "";
+    logoutTargetCsrfToken.current = "";
     replacementSessionCsrfToken.current = "";
     setLogoutPending(false);
     setLogoutOutcomeUnknown(false);
@@ -188,8 +188,15 @@ function CreatorWorkspace() {
       const deadline = receivedDeadline ?? (
         retainedDeadline !== null && retainedDeadline > Date.now() ? retainedDeadline : null
       );
-      const token = session.csrf_token ?? csrfTokenRef.current;
-      if (deadline === null || !token) {
+      const token = session.csrf_token;
+      if (!token) {
+        hideProjectList();
+        setIsAuthenticated(false);
+        setError("The session identity could not be checked. Retry before viewing Projects.");
+        setView("error");
+        return false;
+      }
+      if (deadline === null) {
         if (retainedDeadline === null || retainedDeadline <= Date.now() || !csrfTokenRef.current) {
           clearPrivateState();
         }
@@ -223,29 +230,37 @@ function CreatorWorkspace() {
       if (!listResponse.ok) throw await responseError(listResponse);
       const nextProjects = (await listResponse.json()) as Project[];
       if (generation !== requestGeneration.current) return false;
-      if (expectedSessionToken) {
-        // The list response has no session identity, so confirm the token again before exposing it.
-        const confirmationResponse = await apiFetch("/api/auth/session", { signal: controller.signal });
-        if (generation !== requestGeneration.current) return false;
-        if (!confirmationResponse.ok) throw await responseError(confirmationResponse);
-        const confirmation = (await confirmationResponse.json()) as SessionResponse;
-        if (generation !== requestGeneration.current) return false;
-        if (!confirmation.authenticated) {
-          completeLogout();
-          return false;
+      // The list response has no session identity, so confirm the token again before exposing it.
+      const confirmationResponse = await apiFetch("/api/auth/session", { signal: controller.signal });
+      if (generation !== requestGeneration.current) return false;
+      if (!confirmationResponse.ok) throw await responseError(confirmationResponse);
+      const confirmation = (await confirmationResponse.json()) as SessionResponse;
+      if (generation !== requestGeneration.current) return false;
+      if (!confirmation.authenticated) {
+        if (expectedSessionToken) completeLogout();
+        else {
+          clearPrivateState();
+          setView("signed-out");
+          setError("Your session expired. Sign in to view Projects again.");
         }
-        const confirmationDeadline = parseExpiry(confirmation.expires_at);
-        if (confirmation.csrf_token !== expectedSessionToken || confirmationDeadline === null ||
-            confirmationDeadline <= Date.now()) {
-          hideProjectList();
-          setIsAuthenticated(false);
+        return false;
+      }
+      const confirmationDeadline = parseExpiry(confirmation.expires_at);
+      if (confirmation.csrf_token !== token || confirmationDeadline === null ||
+          confirmationDeadline <= Date.now() || (expectedSessionToken && confirmation.csrf_token !== expectedSessionToken)) {
+        hideProjectList();
+        setIsAuthenticated(false);
+        if (expectedSessionToken) {
           setLogoutRetrySafe(false);
           setReplacementSession(false);
           replacementSessionCsrfToken.current = "";
+          setLogoutOutcomeUnknown(true);
           setError("The current session changed while Projects were loading. Check status again before continuing.");
-          setView("error");
-          return false;
+        } else {
+          setError("The session changed while Projects were loading. Retry to check the current session.");
         }
+        setView("error");
+        return false;
       }
       const stored = readSelection();
       const currentActive = activeProjectIdRef.current;
@@ -343,9 +358,9 @@ function CreatorWorkspace() {
 
   async function signOut() {
     if (logoutRecoveryRef.current) return;
-    const retryingOriginalSession = logoutPendingRef.current;
-    if (retryingOriginalSession && (!logoutOutcomeUnknown || !logoutRetrySafe || replacementSession)) return;
-    const token = retryingOriginalSession ? logoutCsrfToken.current : csrfTokenRef.current || csrfToken;
+    const retryingPendingSession = logoutPendingRef.current;
+    if (retryingPendingSession && (!logoutOutcomeUnknown || !logoutRetrySafe || replacementSession)) return;
+    const token = retryingPendingSession ? logoutTargetCsrfToken.current : csrfTokenRef.current || csrfToken;
     if (!token) return;
     logoutRecoveryRef.current = true;
     setLogoutRecoveryBusy(true);
@@ -356,7 +371,9 @@ function CreatorWorkspace() {
     setReplacementSession(false);
     replacementSessionCsrfToken.current = "";
     sessionCheckController.current?.abort();
-    if (!retryingOriginalSession) logoutCsrfToken.current = token;
+    if (!retryingPendingSession) {
+      logoutTargetCsrfToken.current = token;
+    }
     hideProjectList();
     setView("loading");
     setError("");
@@ -407,15 +424,15 @@ function CreatorWorkspace() {
           setReplacementSession(false);
           replacementSessionCsrfToken.current = "";
           setError("The session is active, but its sign-out token could not be checked. Check status again before continuing.");
-        } else if (session.csrf_token !== logoutCsrfToken.current) {
+        } else if (session.csrf_token !== logoutTargetCsrfToken.current) {
           setReplacementSession(true);
           replacementSessionCsrfToken.current = session.csrf_token;
-          setError("A different session is active. The original sign out is still unknown; choose how to handle the current session.");
+          setError("A different session is active. The pending sign out is still unknown; choose how to handle the current session.");
         } else {
           setReplacementSession(false);
           replacementSessionCsrfToken.current = "";
           setLogoutRetrySafe(true);
-          setError("The original session is still active. Retry sign out to finish before viewing Projects.");
+          setError("The selected session is still active. Retry sign out to finish before viewing Projects.");
         }
         return;
       }
@@ -440,7 +457,7 @@ function CreatorWorkspace() {
       const restored = await refreshSession(true, expectedToken);
       if (restored) {
         logoutPendingRef.current = false;
-        logoutCsrfToken.current = "";
+        logoutTargetCsrfToken.current = "";
         replacementSessionCsrfToken.current = "";
         setLogoutPending(false);
         setLogoutOutcomeUnknown(false);
@@ -478,6 +495,7 @@ function CreatorWorkspace() {
         return;
       }
 
+      logoutTargetCsrfToken.current = expectedToken;
       window.clearTimeout(sessionTimeout);
       const logoutController = new AbortController();
       const logoutTimeout = window.setTimeout(() => logoutController.abort(), 10_000);
