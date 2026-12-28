@@ -3398,6 +3398,7 @@ def test_scene_runtime_exposes_only_safe_adapter_identity(tmp_path) -> None:
         )
         assert response.status_code == 200
         runtime = response.json()
+        assert "prompt_formatter_version" not in runtime
         assert runtime == {
             "scene_planning_enabled": False,
             "adapter_id": "deterministic-cpu-png-v1",
@@ -3423,6 +3424,24 @@ def test_scene_runtime_exposes_only_safe_adapter_identity(tmp_path) -> None:
         }
         assert runtime["configuration_identity"]["configuration_sha256"].startswith("sha256:")
         assert "configuration" not in runtime
+
+
+def test_scene_runtime_exposes_metal_prompt_formatter_version(
+    tmp_path, monkeypatch
+) -> None:
+    with _client(tmp_path) as client:
+        project, _character = _project_and_character(client, _login(client))
+        service = client.app.state.service
+        monkeypatch.setattr(
+            service, "_supports_metal_scene_prompt_review", lambda: True
+        )
+
+        response = client.get(
+            f"/api/projects/{project['project_id']}/scene-runtime"
+        )
+
+    assert response.status_code == 200
+    assert response.json()["prompt_formatter_version"] == "metal-scene/v1"
 
 
 def test_execution_provenance_uses_each_attempts_own_backend_resolution(
@@ -3940,6 +3959,565 @@ def test_generation_body_cannot_supply_compiled_prompt_or_references(tmp_path) -
         )
 
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("scene_authored_intent_digest", "a" * 64),
+        ("effective_scene_snapshot", {"snapshot_digest": "a" * 64}),
+        ("scene_effective_prompt", "caller-selected prompt"),
+        ("scene_prompt_formatter_version", "metal-scene/v1"),
+        ("scene_prompt_mode", "structured"),
+        ("scene_prompt_adapter_id", "metal-test"),
+        ("scene_prompt_adapter_configuration_fingerprint", "c" * 64),
+    ],
+)
+def test_public_scene_generation_body_rejects_server_accepted_metadata(
+    field: str, value: object
+) -> None:
+    with pytest.raises(ValidationError):
+        web._SceneGenerationBody.model_validate(
+            {
+                "scene_revision_id": "scene-revision-1",
+                "preview_digest": "b" * 64,
+                field: value,
+            }
+        )
+
+
+def test_scene_generation_preview_route_returns_review_binding_fields(
+    tmp_path, monkeypatch
+) -> None:
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        project, character = _project_and_character(client, csrf)
+        created = client.post(
+            f"/api/projects/{project['project_id']}/scenes",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={
+                "character_id": character["character"]["character_id"],
+                "character_revision_id": character["revision"]["revision_id"],
+                "activity": "walking",
+            },
+        )
+        revision = created.json()["revision"]
+        service = client.app.state.service
+        captured: list[GenerationRequest] = []
+
+        def reviewed(request: GenerationRequest) -> GenerationRequest:
+            captured.append(request)
+            return replace(
+                request,
+                prompt="Character: species — fox\nActivity: walking",
+                scene_preview_digest="a" * 64,
+                scene_authored_intent_digest=request.authored_scene_intent_digest(),
+                prompt_review_digest="b" * 64,
+                scene_effective_prompt="Character: species - fox; Activity: walking",
+                scene_prompt_formatter_version="metal-scene/v1",
+                scene_prompt_mode="exact_override",
+                scene_prompt_adapter_id="metal-test",
+                scene_prompt_adapter_configuration_fingerprint="c" * 64,
+            )
+
+        monkeypatch.setattr(service, "preview_scene_generation", reviewed)
+        override = "  exact override  "
+        response = client.post(
+            f"/api/projects/{project['project_id']}/scenes/{created.json()['scene']['scene_id']}/generation-preview",
+            headers=headers,
+            json={
+                "scene_revision_id": revision["revision_id"],
+                "prompt_override": override,
+            },
+        )
+
+        def conflicting_scene(_request: GenerationRequest) -> GenerationRequest:
+            raise web.SceneConflictError("scene ancestry is unavailable")
+
+        monkeypatch.setattr(service, "preview_scene_generation", conflicting_scene)
+        conflict_response = client.post(
+            f"/api/projects/{project['project_id']}/scenes/{created.json()['scene']['scene_id']}/generation-preview",
+            headers=headers,
+            json={"scene_revision_id": revision["revision_id"]},
+        )
+
+    assert response.status_code == 200
+    assert len(captured) == 1
+    assert captured[0].width == captured[0].height == 512
+    assert captured[0].prompt_override == override
+    assert response.json() == {
+        "scene_revision_id": revision["revision_id"],
+        "preview_digest": "a" * 64,
+        "compiled_prompt": "Character: species — fox\nActivity: walking",
+        "effective_prompt": "Character: species - fox; Activity: walking",
+        "prompt_review_digest": "b" * 64,
+        "prompt_formatter_version": "metal-scene/v1",
+        "prompt_bytes": len("Character: species - fox; Activity: walking".encode("utf-8")),
+    }
+    assert conflict_response.status_code == 409
+
+
+def test_scene_generation_post_replays_receipt_before_loading_revisions(
+    tmp_path, monkeypatch
+) -> None:
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        project, character = _project_and_character(client, csrf)
+        created = client.post(
+            f"/api/projects/{project['project_id']}/scenes",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={
+                "character_id": character["character"]["character_id"],
+                "character_revision_id": character["revision"]["revision_id"],
+                "activity": "walking",
+            },
+        ).json()
+        scene_id = created["scene"]["scene_id"]
+        revision_id = created["revision"]["revision_id"]
+        operation_key = str(uuid4())
+        url = (
+            f"/api/projects/{project['project_id']}/scenes/{scene_id}/generations"
+        )
+        body = {
+            "scene_revision_id": revision_id,
+            "preview_digest": created["preview_digest"],
+        }
+        first = client.post(
+            url,
+            headers={**headers, "Idempotency-Key": operation_key},
+            json=body,
+        )
+        assert first.status_code == 202
+        for reviewed_field in (
+            "prompt_review_digest",
+            "prompt_formatter_version",
+            "prompt_bytes",
+        ):
+            assert reviewed_field not in first.json()
+        original_job_id = first.json()["job_id"]
+        original_request_id = first.json()["request_id"]
+
+        def refuse_revision_load(*_args, **_kwargs):
+            raise AssertionError("a matching receipt must precede revision lookup")
+
+        monkeypatch.setattr(
+            client.app.state.scene_profiles, "get_revision", refuse_revision_load
+        )
+        replay = client.post(
+            url,
+            headers={**headers, "Idempotency-Key": operation_key},
+            json=body,
+        )
+        empty_override = client.post(
+            url,
+            headers={**headers, "Idempotency-Key": operation_key},
+            json={**body, "prompt_override": ""},
+        )
+        malformed_override = client.post(
+            url,
+            headers={**headers, "Idempotency-Key": operation_key},
+            json={**body, "prompt_override": "private rejected marker\u0000"},
+        )
+        changed_revision = client.post(
+            url,
+            headers={**headers, "Idempotency-Key": operation_key},
+            json={**body, "scene_revision_id": "scene_rev_missing"},
+        )
+
+    assert replay.status_code == 202
+    assert replay.json()["job_id"] == original_job_id
+    assert replay.json()["request_id"] == original_request_id
+    assert "prompt_review_digest" not in replay.json()
+    assert "prompt_formatter_version" not in replay.json()
+    assert "prompt_bytes" not in replay.json()
+    assert empty_override.status_code == 409
+    assert empty_override.json()["code"] == "scene_operation_conflict"
+    assert malformed_override.status_code == 409
+    assert malformed_override.json()["code"] == "scene_operation_conflict"
+    assert "private rejected marker" not in malformed_override.text
+    assert changed_revision.status_code == 409
+    assert changed_revision.json()["code"] == "scene_operation_conflict"
+
+
+def test_scene_generation_post_recovers_a_concurrent_receipt_winner(
+    tmp_path, monkeypatch
+) -> None:
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        project, character = _project_and_character(client, csrf)
+        created = client.post(
+            f"/api/projects/{project['project_id']}/scenes",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={
+                "character_id": character["character"]["character_id"],
+                "character_revision_id": character["revision"]["revision_id"],
+                "activity": "walking",
+            },
+        ).json()
+        project_id = project["project_id"]
+        scene_id = created["scene"]["scene_id"]
+        revision_id = created["revision"]["revision_id"]
+        operation_key = str(uuid4())
+        service = client.app.state.service
+        scene_profiles = client.app.state.scene_profiles
+        original_get_revision = scene_profiles.get_revision
+        winner_ids: list[str] = []
+
+        def winner_then_missing(selected_project, selected_scene, selected_revision):
+            revision = original_get_revision(
+                selected_project, selected_scene, selected_revision
+            )
+            snapshot, prompt = service._scene_service.preview(
+                selected_project, selected_scene, selected_revision
+            )
+            character_revision = service._store.get_character_revision(
+                selected_project,
+                revision.character_binding.character_id,
+                revision.character_binding.revision_id,
+            )
+            request = GenerationRequest(
+                prompt,
+                width=64,
+                height=64,
+                reference_ids=tuple(
+                    item.artifact_id for item in character_revision.references
+                ),
+                reference_roles=tuple(
+                    item.role for item in character_revision.references
+                ),
+                character_binding=CharacterRevisionBinding(
+                    selected_project,
+                    character_revision.character_id,
+                    character_revision.revision_id,
+                    character_revision.snapshot_digest,
+                ),
+                scene_revision_binding=SceneRevisionBinding(
+                    selected_project,
+                    selected_scene,
+                    revision.revision_id,
+                    revision.snapshot_digest,
+                ),
+                scene_preview_digest=snapshot.snapshot_digest,
+            )
+            winner = service.enqueue(operation_key, request)
+            winner_ids.append(winner.job_id)
+            raise web.SceneNotFoundError("revision lookup raced with receipt creation")
+
+        monkeypatch.setattr(scene_profiles, "get_revision", winner_then_missing)
+        response = client.post(
+            f"/api/projects/{project_id}/scenes/{scene_id}/generations",
+            headers={**headers, "Idempotency-Key": operation_key},
+            json={
+                "scene_revision_id": revision_id,
+                "preview_digest": created["preview_digest"],
+            },
+        )
+
+    assert len(winner_ids) == 1
+    assert response.status_code == 202
+    assert response.json()["job_id"] == winner_ids[0]
+
+
+def test_scene_generation_rechecks_invalid_override_after_concurrent_winner(
+    tmp_path, monkeypatch
+) -> None:
+    from media_generation.errors import InputValidationError
+
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        project, character = _project_and_character(client, csrf)
+        created = client.post(
+            f"/api/projects/{project['project_id']}/scenes",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={
+                "character_id": character["character"]["character_id"],
+                "character_revision_id": character["revision"]["revision_id"],
+                "activity": "walking",
+            },
+        ).json()
+        service = client.app.state.service
+        revision = client.app.state.scene_profiles.get_revision(
+            project["project_id"],
+            created["scene"]["scene_id"],
+            created["revision"]["revision_id"],
+        )
+        snapshot, prompt = service._scene_service.preview(
+            project["project_id"], revision.scene_id, revision.revision_id
+        )
+        character_revision = service._store.get_character_revision(
+            project["project_id"],
+            revision.character_binding.character_id,
+            revision.character_binding.revision_id,
+        )
+        winning_request = GenerationRequest(
+            prompt,
+            reference_ids=tuple(item.artifact_id for item in character_revision.references),
+            reference_roles=tuple(item.role for item in character_revision.references),
+            character_binding=CharacterRevisionBinding(
+                project["project_id"],
+                character_revision.character_id,
+                character_revision.revision_id,
+                character_revision.snapshot_digest,
+            ),
+            scene_revision_binding=SceneRevisionBinding(
+                project["project_id"],
+                revision.scene_id,
+                revision.revision_id,
+                revision.snapshot_digest,
+            ),
+            scene_preview_digest=snapshot.snapshot_digest,
+        )
+        operation_key = str(uuid4())
+        winner_ids: list[str] = []
+
+        def fail_after_winner(*_args, **_kwargs):
+            winner = service.enqueue(operation_key, winning_request)
+            winner_ids.append(winner.job_id)
+            raise InputValidationError("empty override rejected after receipt race")
+
+        monkeypatch.setattr(web, "GenerationRequest", fail_after_winner)
+        response = client.post(
+            f"/api/projects/{project['project_id']}/scenes/{revision.scene_id}/generations",
+            headers={**headers, "Idempotency-Key": operation_key},
+            json={
+                "scene_revision_id": revision.revision_id,
+                "preview_digest": created["preview_digest"],
+                "prompt_override": "",
+            },
+        )
+        operation = client.get(
+            f"/api/projects/{project['project_id']}/generation-operations/{operation_key}"
+        )
+
+    assert len(winner_ids) == 1
+    assert response.status_code == 409
+    assert response.json()["code"] == "scene_operation_conflict"
+    assert operation.status_code == 200
+    assert operation.json()["job_id"] == winner_ids[0]
+
+
+@pytest.mark.parametrize("route", ["generation-preview", "generations"])
+def test_scene_generation_validation_errors_hide_rejected_unicode(
+    tmp_path, route: str
+) -> None:
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        headers = {
+            "Origin": ORIGIN,
+            "X-CSRF-Token": csrf,
+            "Content-Type": "application/json",
+        }
+        project, character = _project_and_character(client, csrf)
+        created = client.post(
+            f"/api/projects/{project['project_id']}/scenes",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={
+                "character_id": character["character"]["character_id"],
+                "character_revision_id": character["revision"]["revision_id"],
+            },
+        ).json()
+        body = {
+            "scene_revision_id": created["revision"]["revision_id"],
+            "prompt_override": "private rejected marker \ud800",
+        }
+        if route == "generations":
+            body["preview_digest"] = created["preview_digest"]
+        url = (
+            f"/api/projects/{project['project_id']}/scenes/"
+            f"{created['scene']['scene_id']}/{route}"
+        )
+        headers["Idempotency-Key"] = str(uuid4())
+        response = client.post(
+            url,
+            headers=headers,
+            content=json.dumps(body, ensure_ascii=True),
+        )
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": "scene generation request is invalid"}
+    assert "private rejected marker" not in response.text
+    assert "\\ud800" not in response.text
+
+
+@pytest.mark.parametrize("route", ["generation-preview", "generations"])
+def test_scene_generation_routes_redact_non_utf8_saved_scene_text(
+    tmp_path, monkeypatch, route: str
+) -> None:
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        project, character = _project_and_character(client, csrf)
+        created = client.post(
+            f"/api/projects/{project['project_id']}/scenes",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={
+                "character_id": character["character"]["character_id"],
+                "character_revision_id": character["revision"]["revision_id"],
+                "activity": "walking",
+            },
+        ).json()
+        revision = created["revision"]
+
+        def decode_malformed_ancestor_text(*_args, **_kwargs):
+            raise ValueError("private stored marker could not be decoded")
+
+        monkeypatch.setattr(
+            client.app.state.service._scene_service,
+            "preview",
+            decode_malformed_ancestor_text,
+        )
+        body = {"scene_revision_id": revision["revision_id"]}
+        if route == "generations":
+            body["preview_digest"] = created["preview_digest"]
+        endpoint = (
+            f"/api/projects/{project['project_id']}/scenes/"
+            f"{created['scene']['scene_id']}/{route}"
+        )
+        response = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json=body,
+        )
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": "generation request was rejected" if route == "generations" else "generation preview was rejected"}
+    assert "private stored marker" not in response.text
+
+
+def test_scene_receipt_routes_redact_malformed_persisted_prompt_text(
+    tmp_path, monkeypatch
+) -> None:
+    from media_generation.errors import InputValidationError
+
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        project, character = _project_and_character(client, csrf)
+        created = client.post(
+            f"/api/projects/{project['project_id']}/scenes",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={
+                "character_id": character["character"]["character_id"],
+                "character_revision_id": character["revision"]["revision_id"],
+                "activity": "walking",
+            },
+        ).json()
+        operation_key = str(uuid4())
+        endpoint = (
+            f"/api/projects/{project['project_id']}/scenes/"
+            f"{created['scene']['scene_id']}/generations"
+        )
+        body = {
+            "scene_revision_id": created["revision"]["revision_id"],
+            "preview_digest": created["preview_digest"],
+        }
+        accepted = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": operation_key},
+            json=body,
+        )
+        assert accepted.status_code == 202
+        request_id = accepted.json()["request_id"]
+        service = client.app.state.service
+
+        def decode_malformed_receipt(_request_id: str):
+            raise InputValidationError("private stored receipt marker is invalid UTF-8")
+
+        monkeypatch.setattr(service._store, "get_request", decode_malformed_receipt)
+        operation = client.get(
+            f"/api/projects/{project['project_id']}/generation-operations/{operation_key}"
+        )
+        replay = client.post(
+            endpoint,
+            headers={**headers, "Idempotency-Key": operation_key},
+            json=body,
+        )
+
+    assert operation.status_code == 503
+    assert operation.json() == {"detail": "generation receipt could not be read"}
+    assert replay.status_code == 422
+    assert replay.json() == {"detail": "generation request was rejected"}
+    assert "private stored receipt marker" not in operation.text
+    assert "private stored receipt marker" not in replay.text
+
+
+def test_dispatch_privacy_failure_projects_attention_without_replacing_receipt(
+    tmp_path, monkeypatch
+) -> None:
+    from media_generation.errors import PrivacyComplianceError
+
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        project, character = _project_and_character(client, csrf)
+        created = client.post(
+            f"/api/projects/{project['project_id']}/scenes",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={
+                "character_id": character["character"]["character_id"],
+                "character_revision_id": character["revision"]["revision_id"],
+                "activity": "walking",
+            },
+        ).json()
+        project_id = project["project_id"]
+        scene_id = created["scene"]["scene_id"]
+        operation_key = str(uuid4())
+        url = f"/api/projects/{project_id}/scenes/{scene_id}/generations"
+        post_headers = {**headers, "Idempotency-Key": operation_key}
+        body = {
+            "scene_revision_id": created["revision"]["revision_id"],
+            "preview_digest": created["preview_digest"],
+        }
+        service = client.app.state.service
+        generation_started = threading.Event()
+        release_generation = threading.Event()
+        original_generate = service.adapter.generate
+
+        def hold_generation(plan, destination):
+            generation_started.set()
+            if not release_generation.wait(timeout=3):
+                raise TimeoutError("test generation was not released")
+            return original_generate(plan, destination)
+
+        monkeypatch.setattr(service.adapter, "generate", hold_generation)
+        accepted = client.post(url, headers=post_headers, json=body)
+        assert accepted.status_code == 202
+        original_request_id = accepted.json()["request_id"]
+        original_job_id = accepted.json()["job_id"]
+        assert generation_started.wait(timeout=2)
+        original_privacy_snapshot = service._current_privacy_snapshot
+        privacy_result = service._privacy_policy.evaluate(
+            service.adapter.adapter_id,
+            service.adapter.configuration,
+        )
+
+        def reject_current_privacy_configuration():
+            raise PrivacyComplianceError(privacy_result)
+
+        monkeypatch.setattr(
+            service, "_current_privacy_snapshot", reject_current_privacy_configuration
+        )
+        replay = client.post(url, headers=post_headers, json=body)
+        operation = client.get(
+            f"/api/projects/{project_id}/generation-operations/{operation_key}"
+        )
+        monkeypatch.setattr(
+            service, "_current_privacy_snapshot", original_privacy_snapshot
+        )
+        release_generation.set()
+
+    assert replay.status_code == 202
+    assert operation.status_code == 200
+    for receipt in (replay.json(), operation.json()):
+        assert receipt["request_id"] == original_request_id
+        assert receipt["job_id"] == original_job_id
+        assert receipt["dispatch_state"] == "attention_required"
+        assert receipt["operator_action_required"] is True
+        assert receipt["dispatch_reason_code"] == "selected_privacy_review_required"
 
 
 @pytest.mark.parametrize(

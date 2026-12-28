@@ -19,8 +19,20 @@ _PROJECT_ID = re.compile(r"^proj_[0-9a-f]{32}$")
 _OUTPUT_SLOT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
+def _require_utf8_text(value: str, label: str) -> str:
+    """Reject text that cannot be stored or hashed as UTF-8."""
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as error:
+        raise InputValidationError(f"{label} must be valid UTF-8 text") from error
+    return value
+
+
 def normalize_prompt_text(value: str) -> str:
     """Apply the prompt normalization shared by previews and admitted requests."""
+    if not isinstance(value, str):
+        raise InputValidationError("prompt must be a string")
+    _require_utf8_text(value, "prompt")
     return unicodedata.normalize(
         "NFC", value.replace("\r\n", "\n").replace("\r", "\n").strip()
     )
@@ -60,6 +72,8 @@ class CharacterRevisionBinding:
             raise InputValidationError("character binding requires a Character ID")
         if not isinstance(self.revision_id, str) or not self.revision_id.strip():
             raise InputValidationError("character binding requires a CharacterRevision ID")
+        _require_utf8_text(self.character_id, "character binding ID")
+        _require_utf8_text(self.revision_id, "character revision ID")
         if (
             not isinstance(self.revision_digest, str)
             or re.fullmatch(r"[0-9a-f]{64}", self.revision_digest) is None
@@ -107,6 +121,8 @@ class SceneRevisionBinding:
             raise InputValidationError("scene binding requires a Scene ID")
         if not isinstance(self.revision_id, str) or not self.revision_id.strip():
             raise InputValidationError("scene binding requires a SceneRevision ID")
+        _require_utf8_text(self.scene_id, "scene binding ID")
+        _require_utf8_text(self.revision_id, "scene revision ID")
         if (
             not isinstance(self.revision_digest, str)
             or re.fullmatch(r"[0-9a-f]{64}", self.revision_digest) is None
@@ -165,24 +181,107 @@ class GenerationRequest:
     scene_preview_digest: str | None = None
     scene_authored_intent_digest: str | None = None
     effective_scene_snapshot_json: str | None = None
+    prompt_review_digest: str | None = None
+    scene_effective_prompt: str | None = None
+    scene_prompt_formatter_version: str | None = None
+    scene_prompt_mode: str | None = None
+    scene_prompt_adapter_id: str | None = None
+    scene_prompt_adapter_configuration_fingerprint: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.prompt, str):
             raise InputValidationError("prompt must be a string")
+        _require_utf8_text(self.prompt, "prompt")
         normalized_prompt = normalize_prompt_text(self.prompt)
         if "\x00" in normalized_prompt:
             raise InputValidationError("prompt must not contain NUL bytes")
         object.__setattr__(self, "prompt", normalized_prompt)
 
+        reviewed_scene_input = (
+            self.scene_revision_binding is not None
+            and self.prompt_review_digest is not None
+        )
         if self.prompt_override is not None:
             if not isinstance(self.prompt_override, str):
                 raise InputValidationError("prompt_override must be a string")
-            if not self.prompt_override.strip():
+            _require_utf8_text(self.prompt_override, "prompt_override")
+            if not self.prompt_override.strip() and not reviewed_scene_input:
                 raise InputValidationError("prompt_override must not be blank")
-            if "\x00" in self.prompt_override:
+            if "\x00" in self.prompt_override and not reviewed_scene_input:
                 raise InputValidationError("prompt_override must not contain NUL bytes")
         elif not normalized_prompt:
             raise InputValidationError("prompt must not be empty")
+
+        accepted_prompt_metadata = (
+            self.scene_effective_prompt,
+            self.scene_prompt_formatter_version,
+            self.scene_prompt_mode,
+            self.scene_prompt_adapter_id,
+            self.scene_prompt_adapter_configuration_fingerprint,
+        )
+        has_accepted_prompt_metadata = any(
+            value is not None for value in accepted_prompt_metadata
+        )
+        if has_accepted_prompt_metadata and not all(
+            value is not None for value in accepted_prompt_metadata
+        ):
+            raise InputValidationError(
+                "accepted Scene prompt metadata must be stored as one complete binding"
+            )
+        if self.scene_effective_prompt is not None:
+            if not isinstance(self.scene_effective_prompt, str):
+                raise InputValidationError("accepted Scene prompt must be a string")
+            _require_utf8_text(self.scene_effective_prompt, "accepted Scene prompt")
+            if not self.scene_effective_prompt.strip() or "\x00" in self.scene_effective_prompt:
+                raise InputValidationError(
+                    "accepted Scene prompt must be nonblank and contain no NUL bytes"
+                )
+        if self.scene_prompt_formatter_version is not None:
+            if not isinstance(self.scene_prompt_formatter_version, str):
+                raise InputValidationError("Scene prompt formatter version must be text")
+            _require_utf8_text(
+                self.scene_prompt_formatter_version, "Scene prompt formatter version"
+            )
+            if not self.scene_prompt_formatter_version:
+                raise InputValidationError("Scene prompt formatter version must not be empty")
+        if self.scene_prompt_mode is not None:
+            if not isinstance(self.scene_prompt_mode, str) or self.scene_prompt_mode not in {
+                "structured",
+                "exact_override",
+            }:
+                raise InputValidationError("accepted Scene prompt mode is unsupported")
+        if self.scene_prompt_adapter_id is not None:
+            if (
+                not isinstance(self.scene_prompt_adapter_id, str)
+                or not self.scene_prompt_adapter_id.strip()
+            ):
+                raise InputValidationError("accepted Scene prompt adapter ID must be text")
+            _require_utf8_text(self.scene_prompt_adapter_id, "accepted Scene prompt adapter ID")
+        if self.scene_prompt_adapter_configuration_fingerprint is not None and (
+            not isinstance(self.scene_prompt_adapter_configuration_fingerprint, str)
+            or re.fullmatch(
+                r"[0-9a-f]{64}",
+                self.scene_prompt_adapter_configuration_fingerprint,
+            )
+            is None
+        ):
+            raise InputValidationError(
+                "accepted Scene prompt configuration fingerprint must be a lowercase SHA-256 digest"
+            )
+        if has_accepted_prompt_metadata and self.prompt_review_digest is None:
+            raise InputValidationError(
+                "accepted Scene prompt metadata requires a prompt review digest"
+            )
+        if has_accepted_prompt_metadata and self.scene_preview_digest is None:
+            raise InputValidationError(
+                "accepted Scene prompt metadata requires a preview snapshot digest"
+            )
+        if has_accepted_prompt_metadata and (
+            self.scene_prompt_mode == "exact_override"
+        ) != (self.prompt_override is not None):
+            raise InputValidationError(
+                "accepted Scene prompt mode does not match the authored override"
+            )
 
         if self.seed is not None and (
             isinstance(self.seed, bool)
@@ -269,6 +368,12 @@ class GenerationRequest:
                 self.scene_preview_digest,
                 self.scene_authored_intent_digest,
                 self.effective_scene_snapshot_json,
+                self.prompt_review_digest,
+                self.scene_effective_prompt,
+                self.scene_prompt_formatter_version,
+                self.scene_prompt_mode,
+                self.scene_prompt_adapter_id,
+                self.scene_prompt_adapter_configuration_fingerprint,
             )
         )
         if scene_fields_present and self.scene_revision_binding is None:
@@ -276,6 +381,7 @@ class GenerationRequest:
         for name, value in (
             ("scene_preview_digest", self.scene_preview_digest),
             ("scene_authored_intent_digest", self.scene_authored_intent_digest),
+            ("prompt_review_digest", self.prompt_review_digest),
         ):
             if value is not None and (
                 not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
@@ -308,7 +414,13 @@ class GenerationRequest:
                 separators=(",", ":"),
                 allow_nan=False,
             )
-            expected_snapshot_digest = hashlib.sha256(snapshot_json.encode("utf-8")).hexdigest()
+            try:
+                snapshot_bytes = snapshot_json.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as error:
+                raise InputValidationError(
+                    "effective scene snapshot must contain valid UTF-8 text"
+                ) from error
+            expected_snapshot_digest = hashlib.sha256(snapshot_bytes).hexdigest()
             if expected_snapshot_digest != snapshot_digest:
                 raise InputValidationError("effective scene snapshot digest does not match its content")
             binding = self.scene_revision_binding
@@ -349,6 +461,12 @@ class GenerationRequest:
             "scene_preview_digest",
             "scene_authored_intent_digest",
             "effective_scene_snapshot",
+            "prompt_review_digest",
+            "scene_effective_prompt",
+            "scene_prompt_formatter_version",
+            "scene_prompt_mode",
+            "scene_prompt_adapter_id",
+            "scene_prompt_adapter_configuration_fingerprint",
         }
         if set(value) - fields:
             raise InputValidationError("generation request contains unknown fields")
@@ -396,6 +514,14 @@ class GenerationRequest:
             scene_preview_digest=value.get("scene_preview_digest"),
             scene_authored_intent_digest=value.get("scene_authored_intent_digest"),
             effective_scene_snapshot_json=snapshot_json,
+            prompt_review_digest=value.get("prompt_review_digest"),
+            scene_effective_prompt=value.get("scene_effective_prompt"),
+            scene_prompt_formatter_version=value.get("scene_prompt_formatter_version"),
+            scene_prompt_mode=value.get("scene_prompt_mode"),
+            scene_prompt_adapter_id=value.get("scene_prompt_adapter_id"),
+            scene_prompt_adapter_configuration_fingerprint=value.get(
+                "scene_prompt_adapter_configuration_fingerprint"
+            ),
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -423,6 +549,20 @@ class GenerationRequest:
         if self.effective_scene_snapshot_json is not None:
             payload["effective_scene_snapshot"] = json.loads(
                 self.effective_scene_snapshot_json
+            )
+        if self.prompt_review_digest is not None:
+            payload["prompt_review_digest"] = self.prompt_review_digest
+        if self.scene_effective_prompt is not None:
+            payload["scene_effective_prompt"] = self.scene_effective_prompt
+        if self.scene_prompt_formatter_version is not None:
+            payload["scene_prompt_formatter_version"] = self.scene_prompt_formatter_version
+        if self.scene_prompt_mode is not None:
+            payload["scene_prompt_mode"] = self.scene_prompt_mode
+        if self.scene_prompt_adapter_id is not None:
+            payload["scene_prompt_adapter_id"] = self.scene_prompt_adapter_id
+        if self.scene_prompt_adapter_configuration_fingerprint is not None:
+            payload["scene_prompt_adapter_configuration_fingerprint"] = (
+                self.scene_prompt_adapter_configuration_fingerprint
             )
         return payload
 
@@ -465,6 +605,8 @@ class GenerationRequest:
     @property
     def effective_prompt(self) -> str:
         """Return the exact prompt selected for adapter admission and execution."""
+        if self.scene_effective_prompt is not None:
+            return self.scene_effective_prompt
         return self.prompt if self.prompt_override is None else self.prompt_override
 
     def canonical_json(self) -> str:
