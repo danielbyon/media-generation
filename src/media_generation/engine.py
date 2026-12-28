@@ -980,9 +980,20 @@ def validate_metal_inputs(
     The caller verifies the decoded reference dimensions. One reference
     selects generation and one source selects editing.
     """
+    if not isinstance(prompt, str):
+        raise BackendPreparationError(
+            "operation_unsupported",
+            "Metal requires a nonblank prompt of at most 512 printable ASCII bytes without angle brackets",
+        )
+    try:
+        prompt_bytes = prompt.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as error:
+        raise BackendPreparationError(
+            "operation_unsupported",
+            "Metal requires a nonblank prompt of at most 512 printable ASCII bytes without angle brackets",
+        ) from error
     if (
-        not isinstance(prompt, str)
-        or not 1 <= len(prompt) <= METAL_MAX_PROMPT_BYTES
+        not 1 <= len(prompt_bytes) <= METAL_MAX_PROMPT_BYTES
         or not prompt.isascii()
         or not prompt.isprintable()
         or not prompt.strip()
@@ -1269,6 +1280,7 @@ class StableDiffusionCppAdapter:
             ),
             dimension_multiple=APP_DIMENSION_MULTIPLE,
             supported_operations=frozenset(candidate.recipe.operations),
+            supports_metal_scene_prompt_review=candidate.is_metal,
         )
 
     @property

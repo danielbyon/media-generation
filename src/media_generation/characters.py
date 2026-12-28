@@ -33,6 +33,10 @@ class CharacterMediaIntegrityError(RuntimeError):
 def _require_text(value: str, name: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be non-empty text")
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as error:
+        raise ValueError(f"{name} must be valid UTF-8 text") from error
 
 
 def _require_digest(value: str, name: str) -> None:

@@ -40,6 +40,7 @@ class AdapterCapabilities:
     operation_reference_roles: Mapping[str, tuple[str, ...]] | None = None
     min_width: int = 1
     min_height: int = 1
+    supports_metal_scene_prompt_review: bool = False
 
 
 @dataclass(frozen=True, slots=True)

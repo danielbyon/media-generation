@@ -89,7 +89,16 @@ def _request_document(request: GenerationRequest) -> dict[str, object]:
             document.pop("prompt_override")
         if request.scene_revision_binding is None:
             document.pop("scene_revision_binding")
-        for field in ("scene_preview_digest", "scene_authored_intent_digest"):
+        for field in (
+            "scene_preview_digest",
+            "scene_authored_intent_digest",
+            "prompt_review_digest",
+            "scene_effective_prompt",
+            "scene_prompt_formatter_version",
+            "scene_prompt_mode",
+            "scene_prompt_adapter_id",
+            "scene_prompt_adapter_configuration_fingerprint",
+        ):
             if document[field] is None:
                 document.pop(field)
         snapshot_json = document.pop("effective_scene_snapshot_json")
@@ -158,6 +167,22 @@ class GenerationBatchService:
         request_list = tuple(requests)
         if not request_list:
             raise InputValidationError("a batch must contain at least one request")
+        if any(not isinstance(request, GenerationRequest) for request in request_list):
+            raise InputValidationError("batch requests must be GenerationRequest values")
+        if any(
+            request.prompt_review_digest is not None
+            or request.scene_authored_intent_digest is not None
+            or request.effective_scene_snapshot_json is not None
+            or request.scene_effective_prompt is not None
+            or request.scene_prompt_formatter_version is not None
+            or request.scene_prompt_mode is not None
+            or request.scene_prompt_adapter_id is not None
+            or request.scene_prompt_adapter_configuration_fingerprint is not None
+            for request in request_list
+        ):
+            raise InputValidationError(
+                "batch requests cannot supply reviewed or accepted Scene metadata"
+            )
         request_documents = [_request_document(request) for request in request_list]
         output_slots = [str(document.get("output_slot", "")) for document in request_documents]
         if any(not output_slot for output_slot in output_slots):
