@@ -5,6 +5,10 @@ uses the existing Python services and `SQLiteStore`. FastAPI serves the API and
 compiled React assets from one origin. Node.js is needed to build and test the
 frontend; it is not a production server.
 
+Sections 1–3 describe a manually configured app that uses owner-controlled
+storage and qualification inputs. For Creator code changes, use the isolated
+synthetic validation workflow in section 4.
+
 ## 1. Use a new application database
 
 Choose three owner-only paths that do not overlap: one for the application
@@ -314,29 +318,32 @@ The server returns a retryable overload response when both transfer slots are
 occupied. It relies on Starlette's multipart parser to close temporary files
 after rejected or interrupted uploads.
 
-## 4. Build and run browser checks
+## 4. Creator development and synthetic browser validation
 
-Use Node 26 and a Python environment with the project dependencies installed.
-From the repository root, install the Python package and its test dependencies,
-then install the frontend dependencies and Playwright browser:
+Use a disposable checkout that is separate from any checkout serving Studio.
+`make frontend-check` builds the frontend first, replacing that checkout's
+`src/media_generation/web_static` directory, then runs the existing installed-
+wheel Playwright workflow. The runner puts the wheel, installed package,
+database, media, staging, and protected qualification fixtures under a
+temporary test directory. It starts the synthetic server on an ephemeral
+loopback port and removes the temporary directory after the run.
+
+The test server uses `DeterministicCpuAdapter` and synthetic fixture data. It
+does not use a configured model or live Studio database, media, or qualification
+paths. The examples in sections 1–3 configure a manually operated app and do
+not belong in this validation workflow.
+
+From the disposable checkout, use Node 26 and the project Python environment:
 
 ```sh
-make install PYTHON=/absolute/path/to/python
-cd frontend
-npm ci
-npx playwright install chromium
-npm run typecheck
-npm run build
-PYTHON=/absolute/path/to/python npm run test:e2e
+make setup PYTHON=python3
+make install PYTHON=./.venv/bin/python
+make frontend-install
+(cd frontend && npx playwright install chromium)
+make frontend-check PYTHON=./.venv/bin/python
 ```
 
-The browser runner builds and installs a wheel in a temporary target, then
-starts the app with isolated Python. It fails if the application package or
-compiled assets resolve outside that installed target. Playwright signs in,
-creates a Project, checks that an oversized image is rejected before an import
-request is sent, then uploads a small image and checks its verified preview.
-Its retained network record contains normalized origins, methods, resource
-types, statuses, and external attempts without request paths, queries, or
-Project content. The runner removes its temporary data after the run. This
-check does not establish that a real reverse proxy, certificate, or second LAN
-device is configured correctly.
+The runner verifies that the application and static assets resolve from the
+temporary installed wheel. Playwright exercises the app with synthetic data.
+These checks cover the local code path; they do not validate a deployment,
+reverse proxy, certificate, or LAN device.
