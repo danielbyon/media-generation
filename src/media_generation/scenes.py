@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -16,6 +16,7 @@ from .domain import CharacterRevisionBinding, normalize_prompt_text
 
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _SCENE_FIELDS = ("activity", "location", "camera", "lighting", "mood")
+METAL_SCENE_PROMPT_FORMATTER_VERSION = "metal-scene/v1"
 
 
 class SceneFieldState(StrEnum):
@@ -71,6 +72,10 @@ def _require_text(value: object, label: str) -> str:
         raise ValueError(f"{label} must be non-empty text")
     if "\x00" in value:
         raise ValueError(f"{label} must not contain NUL bytes")
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as error:
+        raise ValueError(f"{label} must be valid UTF-8 text") from error
     return value
 
 
@@ -126,6 +131,19 @@ def scene_revision_digest(
     mood_state: SceneFieldState | str | None = None,
 ) -> str:
     """Hash the exact saved identity and structured values in a scene snapshot."""
+    _require_text(project_id, "project_id")
+    _require_text(scene_id, "scene_id")
+    if parent_scene_id is not None:
+        _require_text(parent_scene_id, "parent_scene_id")
+    for name, value in (
+        ("activity", activity),
+        ("location", location),
+        ("camera", camera),
+        ("lighting", lighting),
+        ("mood", mood),
+    ):
+        if value is not None:
+            _require_text(value, name)
     field_states = {
         name: _canonical_field_state(name, state, value).value
         for name, state, value in (
@@ -443,3 +461,170 @@ def compile_scene_prompt(
         if value is not None:
             parts.append(f"{name.title()}: {value}")
     return normalize_prompt_text("\n".join(parts))
+
+
+def format_metal_scene_prompt(
+    character_revision: CharacterRevision,
+    scene_revision: SceneRevision | EffectiveSceneSnapshot,
+) -> str:
+    """Render saved Scene fields with the versioned Metal prompt separators."""
+    binding = scene_revision.character_binding
+    if (
+        character_revision.character_id != binding.character_id
+        or character_revision.revision_id != binding.revision_id
+        or character_revision.snapshot_digest != binding.revision_digest
+    ):
+        raise ValueError("CharacterRevision does not match the saved SceneRevision binding")
+
+    sections: list[str] = []
+    if character_revision.attributes:
+        attributes = "; ".join(
+            f"{attribute.key} - {attribute.value}"
+            for attribute in character_revision.attributes
+        )
+        sections.append(f"Character: {attributes}")
+    for name in _SCENE_FIELDS:
+        value = getattr(scene_revision, name)
+        if value is not None and value != "":
+            sections.append(f"{name.title()}: {value}")
+    return "; ".join(sections)
+
+
+def metal_scene_prompt_review_digest(
+    snapshot: EffectiveSceneSnapshot | Mapping[str, object],
+    effective_prompt: str,
+    *,
+    adapter_id: str,
+    adapter_configuration_json: str | None = None,
+    adapter_configuration_fingerprint: str | None = None,
+    mode: str,
+    formatter_version: str = METAL_SCENE_PROMPT_FORMATTER_VERSION,
+) -> str:
+    """Bind reviewed prompt bytes to saved lineage and the selected adapter."""
+    if mode not in {"structured", "exact_override"}:
+        raise ValueError("Metal Scene prompt review mode is unsupported")
+    if not isinstance(effective_prompt, str):
+        raise ValueError("review prompt must be text")
+    if not isinstance(adapter_id, str) or not adapter_id.strip():
+        raise ValueError("review adapter ID must be non-empty text")
+    if not isinstance(formatter_version, str) or not formatter_version:
+        raise ValueError("review formatter version must be non-empty text")
+    prompt_bytes = _require_review_utf8(effective_prompt, "review prompt")
+    _require_review_utf8(adapter_id, "review adapter ID")
+    _require_review_utf8(formatter_version, "review formatter version")
+    if (adapter_configuration_json is None) == (
+        adapter_configuration_fingerprint is None
+    ):
+        raise ValueError("provide one adapter configuration binding")
+    if adapter_configuration_json is not None:
+        configuration_fingerprint = metal_scene_adapter_configuration_fingerprint(
+            adapter_configuration_json
+        )
+    else:
+        configuration_fingerprint = adapter_configuration_fingerprint
+        if (
+            not isinstance(configuration_fingerprint, str)
+            or _DIGEST.fullmatch(configuration_fingerprint) is None
+        ):
+            raise ValueError("adapter configuration fingerprint is malformed")
+
+    if isinstance(snapshot, EffectiveSceneSnapshot):
+        project_id = snapshot.project_id
+        scene_id = snapshot.scene_id
+        scene_revision_id = snapshot.scene_revision_id
+        selected_revision_digest = snapshot.contributing_revisions[0].snapshot_digest
+        effective_snapshot_digest = snapshot.snapshot_digest
+        character_binding = snapshot.character_binding.to_dict()
+    else:
+        if not isinstance(snapshot, Mapping):
+            raise ValueError("review snapshot must be a saved effective Scene snapshot")
+        selected_revisions = snapshot.get("contributing_revisions")
+        character_binding = snapshot.get("character_binding")
+        if (
+            not isinstance(selected_revisions, (list, tuple))
+            or not selected_revisions
+            or not isinstance(selected_revisions[0], Mapping)
+            or not isinstance(character_binding, Mapping)
+        ):
+            raise ValueError("review snapshot has malformed saved lineage")
+        project_id = snapshot.get("project_id")
+        scene_id = snapshot.get("scene_id")
+        scene_revision_id = snapshot.get("scene_revision_id")
+        selected_revision_digest = selected_revisions[0].get("snapshot_digest")
+        effective_snapshot_digest = snapshot.get("snapshot_digest")
+        snapshot_payload = dict(snapshot)
+        snapshot_payload.pop("snapshot_digest", None)
+        expected_snapshot_digest = hashlib.sha256(
+            json.dumps(
+                snapshot_payload,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8", errors="strict")
+        ).hexdigest()
+        if effective_snapshot_digest != expected_snapshot_digest:
+            raise ValueError("review snapshot digest does not match its saved lineage")
+    if (
+        not isinstance(project_id, str)
+        or not isinstance(scene_id, str)
+        or not isinstance(scene_revision_id, str)
+        or not isinstance(selected_revision_digest, str)
+        or _DIGEST.fullmatch(selected_revision_digest) is None
+        or not isinstance(effective_snapshot_digest, str)
+        or _DIGEST.fullmatch(effective_snapshot_digest) is None
+        or not isinstance(character_binding.get("revision_id"), str)
+        or not isinstance(character_binding.get("revision_digest"), str)
+        or _DIGEST.fullmatch(str(character_binding.get("revision_digest"))) is None
+    ):
+        raise ValueError("review snapshot has malformed saved identity")
+    for value, label in (
+        (project_id, "review Project ID"),
+        (scene_id, "review Scene ID"),
+        (scene_revision_id, "review SceneRevision ID"),
+        (str(character_binding["revision_id"]), "review CharacterRevision ID"),
+    ):
+        _require_review_utf8(value, label)
+    payload = {
+        "schema": "media-generation.scene-prompt-review",
+        "schema_version": 1,
+        "project_id": project_id,
+        "scene_id": scene_id,
+        "scene_revision_id": scene_revision_id,
+        "scene_revision_digest": selected_revision_digest,
+        "effective_scene_snapshot_digest": effective_snapshot_digest,
+        "character_revision_id": character_binding["revision_id"],
+        "character_revision_digest": character_binding["revision_digest"],
+        "formatter_version": formatter_version,
+        "mode": mode,
+        "effective_prompt_sha256": hashlib.sha256(prompt_bytes).hexdigest(),
+        "effective_prompt_bytes": len(prompt_bytes),
+        "adapter_id": adapter_id,
+        "adapter_configuration_fingerprint": configuration_fingerprint,
+    }
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8", errors="strict")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def metal_scene_adapter_configuration_fingerprint(
+    adapter_configuration_json: str,
+) -> str:
+    """Hash the exact restart-stable adapter configuration text."""
+    if not isinstance(adapter_configuration_json, str):
+        raise ValueError("adapter configuration must be text")
+    return hashlib.sha256(
+        _require_review_utf8(adapter_configuration_json, "adapter configuration")
+    ).hexdigest()
+
+
+def _require_review_utf8(value: str, label: str) -> bytes:
+    try:
+        return value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as error:
+        raise ValueError(f"{label} must be valid UTF-8 text") from error

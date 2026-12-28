@@ -562,3 +562,252 @@ def test_worker_refuses_synthetic_admission_origin_before_resolution_or_spawn(
     assert attempt["failure_class"] == "terminal"
     assert attempt["termination_proven"] is True
     assert service._store.resource_snapshot()["state"] == "available"
+
+
+def test_reviewed_scene_prompt_reaches_worker_adapter_and_receipt_replays_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+    from io import BytesIO
+    from uuid import uuid4
+
+    from PIL import Image
+
+    from media_generation import service as service_module
+    from media_generation.admission import DemandRequirement
+    from media_generation.characters import CharacterRevisionReference
+    from media_generation.domain import (
+        CharacterRevisionBinding,
+        GenerationRequest,
+        SceneRevisionBinding,
+    )
+    from media_generation.errors import BackendPreparationError, IdempotencyConflictError
+    from media_generation.scene_service import SceneService
+    from test_resource_admission import GIB
+    from test_scene_store import _character
+    from test_t08_support import heavy_workload_demand
+
+    service, _existing_job, adapter = _queued_metal(tmp_path, monkeypatch)
+    project = service.create_project("Reviewed Metal Scene")
+    image = BytesIO()
+    Image.new("RGB", (512, 512), "purple").save(image, format="PNG")
+    image.seek(0)
+    imported = service.import_project_reference(
+        project.project_id, str(uuid4()), image
+    ).artifact
+    assert imported is not None
+    reference = CharacterRevisionReference(
+        artifact_id=imported.artifact_id,
+        publication_project_id=project.project_id,
+        artifact_digest=imported.sha256,
+    )
+    character = _character(
+        service._store,
+        tmp_path,
+        project.project_id,
+        references=(reference,),
+    )
+    scenes = SceneService(service._store)
+    parent = scenes.create_scene(
+        project_id=project.project_id,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="reviewed-metal-parent",
+        activity="walking",
+    )
+    child = scenes.create_scene(
+        project_id=project.project_id,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="reviewed-metal-child",
+        parent_scene_id=parent.scene_id,
+    )
+    _snapshot, compiled_prompt = scenes.preview(
+        project.project_id, child.scene_id, child.revision_id
+    )
+    raw_request = GenerationRequest(
+        compiled_prompt,
+        seed=0,
+        width=512,
+        height=512,
+        reference_ids=(reference.artifact_id,),
+        reference_roles=(reference.role,),
+        character_binding=CharacterRevisionBinding(
+            project.project_id,
+            character.character_id,
+            character.revision_id,
+            character.snapshot_digest,
+        ),
+        scene_revision_binding=SceneRevisionBinding(
+            project.project_id,
+            child.scene_id,
+            child.revision_id,
+            child.snapshot_digest,
+        ),
+        output_slot="primary",
+        operation="generate",
+    )
+    preview = service.preview_scene_generation(raw_request)
+    assert preview.effective_prompt == "Character: species - fox; Activity: walking"
+    assert preview.scene_preview_digest is not None
+    assert preview.prompt_review_digest is not None
+    submitted = replace(
+        raw_request,
+        scene_preview_digest=preview.scene_preview_digest,
+        prompt_review_digest=preview.prompt_review_digest,
+    )
+    demand = replace(
+        heavy_workload_demand(),
+        system_ram_bytes=112 * GIB,
+        accelerator_memory_bytes=0,
+        context=DemandRequirement("known", 2048),
+        offload=DemandRequirement("known", "none"),
+        residency=DemandRequirement("known", "transient"),
+    )
+    queued = service.enqueue(
+        "reviewed-metal-scene", submitted, workload_demand=demand
+    )
+    accepted = service._store.get_request(queued.request_id).request
+    assert accepted.prompt == compiled_prompt
+    assert accepted.effective_prompt == preview.effective_prompt
+    assert accepted.prompt_review_digest == preview.prompt_review_digest
+    assert accepted.scene_prompt_formatter_version == "metal-scene/v1"
+    assert service._store.get_job(queued.job_id).resolved_seed == 0
+    assert (
+        service.get_scene_generation_provenance(queued.job_id)[
+            "effective_pre_transform_prompt"
+        ]
+        == preview.effective_prompt
+    )
+
+    multiple_sections = scenes.create_scene(
+        project_id=project.project_id,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="reviewed-metal-multiple-sections",
+        activity="running",
+        location="station",
+        camera="wide",
+    )
+    fixture_inputs = (
+        ("reviewed-metal-structured", child, None),
+        ("reviewed-metal-multiple", multiple_sections, None),
+        ("reviewed-metal-exact", child, "  Keep exact spacing.  "),
+        ("reviewed-metal-512-bytes", child, "x" * 512),
+    )
+    reviewed_jobs = [(queued, preview.effective_prompt.encode("utf-8"))]
+    for operation_key, revision, prompt_override in fixture_inputs[1:]:
+        _effective_snapshot, fixture_prompt = scenes.preview(
+            project.project_id, revision.scene_id, revision.revision_id
+        )
+        fixture_request = GenerationRequest(
+            fixture_prompt,
+            seed=0,
+            width=512,
+            height=512,
+            reference_ids=(reference.artifact_id,),
+            reference_roles=(reference.role,),
+            character_binding=CharacterRevisionBinding(
+                project.project_id,
+                character.character_id,
+                character.revision_id,
+                character.snapshot_digest,
+            ),
+            scene_revision_binding=SceneRevisionBinding(
+                project.project_id,
+                revision.scene_id,
+                revision.revision_id,
+                revision.snapshot_digest,
+            ),
+            output_slot="primary",
+            operation="generate",
+            prompt_override=prompt_override,
+        )
+        fixture_preview = service.preview_scene_generation(fixture_request)
+        fixture_request = replace(
+            fixture_request,
+            scene_preview_digest=fixture_preview.scene_preview_digest,
+            prompt_review_digest=fixture_preview.prompt_review_digest,
+        )
+        fixture_queued = service.enqueue(
+            operation_key, fixture_request, workload_demand=demand
+        )
+        reviewed_jobs.append(
+            (fixture_queued, fixture_preview.effective_prompt.encode("utf-8"))
+        )
+
+    resolver_prompt_bytes: list[bytes] = []
+    expected_prompt_bytes = [prompt_bytes for _, prompt_bytes in reviewed_jobs]
+    adapter_execution_calls: list[object] = []
+    child_spawn_calls: list[object] = []
+    original_resolve_execution = adapter.resolve_execution
+
+    def record_worker_resolution(plan):
+        resolved = original_resolve_execution(plan)
+        try:
+            prompt_bytes = plan.resolved_prompt.encode("utf-8", errors="strict")
+            resolver_prompt_bytes.append(prompt_bytes)
+            argv = list(resolved.argv)
+            assert argv[argv.index("-p") + 1].encode("utf-8") == prompt_bytes
+        finally:
+            adapter.cleanup_execution(resolved)
+        raise BackendPreparationError(
+            "operation_unsupported", "test recorder stopped before adapter execution"
+        )
+
+    def refuse_adapter_execution(*args, **kwargs):
+        adapter_execution_calls.append((args, kwargs))
+        raise AssertionError("worker must stop before adapter execution")
+
+    def refuse_child_spawn(*args, **kwargs):
+        child_spawn_calls.append((args, kwargs))
+        raise AssertionError("review recorder must stop before child launch")
+
+    adapter.resolve_execution = record_worker_resolution  # type: ignore[method-assign]
+    adapter.execute = refuse_adapter_execution  # type: ignore[method-assign]
+    monkeypatch.setattr(ProcessSupervisor, "_spawn_and_record_launch", refuse_child_spawn)
+    for fixture_job, _prompt_bytes in reviewed_jobs:
+        worker_errors: list[Exception] = []
+        result = service._run_jobs(
+            limit=1, job_id=fixture_job.job_id, _failures=worker_errors
+        )
+        assert result["processed"] == 1
+        assert len(worker_errors) == 1
+        assert "test recorder stopped before adapter execution" in str(worker_errors[0])
+        assert service.get_provenance(fixture_job.job_id)["artifact"] is None
+    assert resolver_prompt_bytes == expected_prompt_bytes
+    assert adapter_execution_calls == []
+    assert child_spawn_calls == []
+
+    scenes.save_revision(
+        project_id=project.project_id,
+        scene_id=parent.scene_id,
+        expected_current_revision_id=parent.revision_id,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="reviewed-metal-parent-advance",
+        activity="running",
+    )
+    current_snapshot, _ = scenes.preview(
+        project.project_id, child.scene_id, child.revision_id
+    )
+    assert current_snapshot.snapshot_digest != preview.scene_preview_digest
+
+    def refuse_current_configuration():
+        raise AssertionError("matching receipt must be checked before current configuration")
+
+    monkeypatch.setattr(service, "_current_privacy_snapshot", refuse_current_configuration)
+    replay = service.enqueue(
+        "reviewed-metal-scene",
+        replace(submitted, operation=None),
+        workload_demand=demand,
+    )
+    assert replay.job_id == queued.job_id
+    assert replay.request_id == queued.request_id
+    assert len(service.list_scene_generations(project.project_id, child.scene_id)) == 3
+    with pytest.raises(IdempotencyConflictError):
+        service.enqueue(
+            "reviewed-metal-scene",
+            replace(submitted, output_slot="secondary"),
+            workload_demand=demand,
+        )

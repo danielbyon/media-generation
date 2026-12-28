@@ -14,7 +14,11 @@ import pytest
 
 from media_generation.adapters import DeterministicCpuAdapter
 from media_generation.admission import parse_workload_demand
-from media_generation.domain import GenerationRequest
+from media_generation.domain import (
+    CharacterRevisionBinding,
+    GenerationRequest,
+    SceneRevisionBinding,
+)
 from media_generation.errors import InputValidationError
 from media_generation.publication import PublicationManager
 from media_generation.service import GenerationService
@@ -42,6 +46,50 @@ def _request(slot: str, prompt: str) -> GenerationRequest:
         height=9,
         output_slot=slot,
     )
+
+
+@pytest.mark.parametrize(
+    "review_metadata",
+    [
+        {"prompt_review_digest": "a" * 64},
+        {"scene_authored_intent_digest": "b" * 64},
+        {
+            "scene_preview_digest": "c" * 64,
+            "prompt_review_digest": "a" * 64,
+            "scene_effective_prompt": "Approved prompt",
+            "scene_prompt_formatter_version": "metal-scene/v1",
+            "scene_prompt_mode": "structured",
+            "scene_prompt_adapter_id": "metal-test",
+            "scene_prompt_adapter_configuration_fingerprint": "d" * 64,
+        },
+    ],
+)
+def test_batch_rejects_reviewed_or_server_accepted_scene_metadata(
+    tmp_path: Path, review_metadata: dict[str, str]
+) -> None:
+    project_id = "proj_" + "a" * 32
+    request = GenerationRequest(
+        "Scene prompt",
+        character_binding=CharacterRevisionBinding(
+            project_id, "character-a", "character-revision-a", "b" * 64
+        ),
+        scene_revision_binding=SceneRevisionBinding(
+            project_id, "scene-a", "scene-revision-a", "c" * 64
+        ),
+        **review_metadata,
+    )
+
+    with pytest.raises(InputValidationError, match="reviewed or accepted Scene metadata"):
+        GenerationBatchService(_service(tmp_path)).submit("reviewed-scene-batch", (request,))
+
+
+def test_batch_rejects_non_request_items_before_metadata_validation(tmp_path: Path) -> None:
+    batch_service = GenerationBatchService(_service(tmp_path))
+
+    with pytest.raises(
+        InputValidationError, match="batch requests must be GenerationRequest values"
+    ):
+        batch_service.submit("invalid-item-batch", (object(),))  # type: ignore[arg-type]
 
 
 def _heavy_demand(system_ram_bytes: int = 16 * GIB):
