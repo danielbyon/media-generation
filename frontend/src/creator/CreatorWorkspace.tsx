@@ -265,6 +265,7 @@ function CreatorWorkspace() {
       const response = await apiFetch("/api/auth/logout", {
         method: "POST",
         headers: { "X-CSRF-Token": token },
+        signal: AbortSignal.timeout(10_000),
       });
       if (response.ok || response.status === 401) {
         requestGeneration.current += 1;

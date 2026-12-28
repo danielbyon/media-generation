@@ -78,11 +78,16 @@ test("creator entry shows the active Project and makes read-only requests", asyn
 test("real Studio selection and session survive creator navigation and browser history", async ({ page, baseURL }) => {
   const origin = new URL(baseURL!).origin;
   const creatorRequests: string[] = [];
+  const creatorExternalAttempts: string[] = [];
   const stylesheetResponses: Promise<Buffer>[] = [];
   let recordingCreatorRequests = false;
   let generationRequests = 0;
   page.on("request", (request) => {
     const url = new URL(request.url());
+    if (recordingCreatorRequests && url.origin !== origin) {
+      creatorExternalAttempts.push(`${request.resourceType()} ${url.origin}`);
+      return;
+    }
     if (url.origin !== origin) return;
     if (request.method() === "POST" && /\/generations(?:$|\?)/.test(url.pathname)) generationRequests += 1;
     if (recordingCreatorRequests && url.pathname.startsWith("/api/")) {
@@ -90,7 +95,8 @@ test("real Studio selection and session survive creator navigation and browser h
     }
   });
   page.on("response", (response) => {
-    if (new URL(response.url()).pathname === "/assets/App-B6E8OnAK.css") {
+    if (response.status() >= 200 && response.status() < 300 &&
+        new URL(response.url()).pathname === "/assets/App-B6E8OnAK.css") {
       stylesheetResponses.push(response.body());
     }
   });
@@ -112,6 +118,7 @@ test("real Studio selection and session survive creator navigation and browser h
   expect(await page.evaluate((key) => sessionStorage.getItem(key), selectionKey)).toBe(selectedId);
   expect(creatorRequests.length).toBeGreaterThanOrEqual(2);
   expect(new Set(creatorRequests)).toEqual(new Set(["GET /api/auth/session", "GET /api/projects"]));
+  expect(creatorExternalAttempts).toEqual([]);
 
   recordingCreatorRequests = false;
   await page.getByRole("link", { name: "Back to Studio" }).click();
@@ -273,6 +280,68 @@ test("failed logout keeps selection and recovers the live session before retry",
   await page.getByRole("button", { name: "Sign out" }).click();
   await expect(page.getByLabel("Owner password")).toBeVisible();
   expect(await page.evaluate((key) => sessionStorage.getItem(key), selectionKey)).toBeNull();
+});
+
+test("logout timeout rechecks session and restores Projects without confirming logout", async ({ page }) => {
+  let authenticated = true;
+  let releaseLogoutRoute: (() => void) | undefined;
+  await page.clock.install();
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === "/api/auth/session") {
+      await route.fulfill({ json: authenticated ? activeSession() : { authenticated: false } });
+    } else if (path === "/api/projects" && request.method() === "GET") {
+      await route.fulfill({ json: projects });
+    } else if (path === "/api/auth/logout" && request.method() === "POST") {
+      await new Promise<void>((resolve) => { releaseLogoutRoute = resolve; });
+      try {
+        await route.fulfill({ status: 204 });
+      } catch {
+        // The bounded client request is expected to abort before this route settles.
+      }
+    } else await route.abort();
+  });
+
+  await page.goto("/?workspace=creator");
+  await expect(page.getByText("Quiet Harbor")).toBeVisible();
+  const logoutFailed = page.waitForEvent("requestfailed", (request) =>
+    new URL(request.url()).pathname === "/api/auth/logout" && request.method() === "POST",
+  );
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await page.clock.runFor(10_001);
+  await logoutFailed;
+  await expect(page.getByRole("alert")).toContainText("Sign out could not be confirmed");
+  await expect(page.getByText("Quiet Harbor")).toBeVisible();
+  expect(authenticated).toBe(true);
+  releaseLogoutRoute?.();
+});
+
+test("foreground check observes revocation from another tab and allows sign-in recovery", async ({ page }) => {
+  let authenticated = true;
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === "/api/auth/session") {
+      await route.fulfill({ json: authenticated ? activeSession() : { authenticated: false } });
+    } else if (path === "/api/projects" && request.method() === "GET") {
+      await route.fulfill({ json: projects });
+    } else if (path === "/api/auth/login" && request.method() === "POST") {
+      authenticated = true;
+      await route.fulfill({ status: 204 });
+    } else await route.abort();
+  });
+
+  await page.goto("/?workspace=creator");
+  await expect(page.getByText("Quiet Harbor")).toBeVisible();
+  authenticated = false;
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow")));
+  await expect(page.getByLabel("Owner password")).toBeVisible();
+  await expect(page.getByText("Quiet Harbor")).toHaveCount(0);
+
+  await page.getByLabel("Owner password").fill("fixture-password");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByText("Quiet Harbor")).toBeVisible();
 });
 
 test("a delivered Project response from before logout cannot restore private names", async ({ page }) => {

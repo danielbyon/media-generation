@@ -50,7 +50,11 @@ It retains the runtime, build, executable, and recipe identities listed above.
 Its static T07 readiness does not establish image execution qualification or
 transfer the historical Issue #61 qualification to this candidate.
 
-Build the frontend before starting the app from a source checkout:
+For a disposable source checkout, build the frontend before starting its app.
+Do not run this build in a checkout whose installed app serves that checkout's
+`src/media_generation/web_static` directory; Vite replaces the directory during
+build. Keep the checkout, database, media, and staging paths isolated from any
+active Studio service.
 
 ```sh
 cd frontend
