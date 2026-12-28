@@ -89,7 +89,16 @@ def _request_document(request: GenerationRequest) -> dict[str, object]:
             document.pop("prompt_override")
         if request.scene_revision_binding is None:
             document.pop("scene_revision_binding")
-        for field in ("scene_preview_digest", "scene_authored_intent_digest"):
+        for field in (
+            "scene_preview_digest",
+            "scene_authored_intent_digest",
+            "prompt_review_digest",
+            "scene_effective_prompt",
+            "scene_prompt_formatter_version",
+            "scene_prompt_mode",
+            "scene_prompt_adapter_id",
+            "scene_prompt_adapter_configuration_fingerprint",
+        ):
             if document[field] is None:
                 document.pop(field)
         snapshot_json = document.pop("effective_scene_snapshot_json")
@@ -180,6 +189,77 @@ class GenerationBatchService:
         request_list = tuple(requests)
         if not request_list:
             raise InputValidationError("a batch must contain at least one request")
+        if any(not isinstance(request, GenerationRequest) for request in request_list):
+            raise InputValidationError("batch requests must be GenerationRequest values")
+        if any(
+            request.prompt_review_digest is not None
+            or request.scene_authored_intent_digest is not None
+            or request.effective_scene_snapshot_json is not None
+            or request.scene_effective_prompt is not None
+            or request.scene_prompt_formatter_version is not None
+            or request.scene_prompt_mode is not None
+            or request.scene_prompt_adapter_id is not None
+            or request.scene_prompt_adapter_configuration_fingerprint is not None
+            for request in request_list
+        ):
+            raise InputValidationError(
+                "batch requests cannot supply reviewed or accepted Scene metadata"
+            )
+        return self._prepare(
+            batch_key, request_list, workload_demands=workload_demands,
+            max_attempts=max_attempts, web_identity=web_identity,
+            allow_resolved_web_selection=False,
+        )
+
+    def _prepare_resolved_web_selection(
+        self,
+        batch_key: str,
+        requests: Sequence[GenerationRequest],
+        *,
+        workload_demands: Mapping[str, WorkloadDemand] | None,
+        max_attempts: int,
+        web_identity: tuple[str, str, str],
+    ) -> tuple[str, dict[str, WorkloadDemand | None]]:
+        expected_key = "web-selection:" + hashlib.sha256(
+            _canonical_json([web_identity[0], web_identity[1]]).encode()
+        ).hexdigest() if len(web_identity) == 3 else ""
+        if not self.generation_service._web_owned or batch_key != expected_key:
+            raise InputValidationError("resolved Scene metadata requires web selection ownership")
+        if not web_identity or len(web_identity) != 3:
+            raise InputValidationError("resolved Scene metadata requires web selection identity")
+        return self._prepare(
+            batch_key, tuple(requests), workload_demands=workload_demands,
+            max_attempts=max_attempts, web_identity=web_identity,
+            allow_resolved_web_selection=True,
+        )
+
+    def _prepare(
+        self, batch_key: str, request_list: Sequence[GenerationRequest], *,
+        workload_demands: Mapping[str, WorkloadDemand] | None, max_attempts: int,
+        web_identity: tuple[str, str, str] | None, allow_resolved_web_selection: bool,
+    ) -> tuple[str, dict[str, WorkloadDemand | None]]:
+        """Validate batch metadata and atomically record ordered slots."""
+        batch_key = _validate_batch_key(batch_key)
+        max_attempts = _positive_integer(max_attempts, label="max_attempts")
+        request_list = tuple(request_list)
+        if not request_list:
+            raise InputValidationError("a batch must contain at least one request")
+        if any(not isinstance(request, GenerationRequest) for request in request_list):
+            raise InputValidationError("batch requests must be GenerationRequest values")
+        for request in request_list:
+            resolved = request.scene_authored_intent_digest is not None or request.effective_scene_snapshot_json is not None
+            forbidden_review = any(value is not None for value in (
+                request.prompt_review_digest, request.scene_effective_prompt,
+                request.scene_prompt_formatter_version, request.scene_prompt_mode,
+                request.scene_prompt_adapter_id,
+                request.scene_prompt_adapter_configuration_fingerprint,
+            ))
+            if forbidden_review or (resolved and not allow_resolved_web_selection):
+                raise InputValidationError("batch requests cannot supply reviewed or accepted Scene metadata")
+            if allow_resolved_web_selection and resolved and (
+                request.scene_authored_intent_digest is None or request.effective_scene_snapshot_json is None
+            ):
+                raise InputValidationError("resolved Scene metadata must be complete")
         request_documents = [_request_document(request) for request in request_list]
         output_slots = [str(document.get("output_slot", "")) for document in request_documents]
         if any(not output_slot for output_slot in output_slots):

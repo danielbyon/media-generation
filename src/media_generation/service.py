@@ -66,6 +66,7 @@ from .errors import (
     ReferenceImportConflictError,
     ResourceBusyError,
     RetryableGenerationError,
+    ScenePromptReviewStaleError,
     ScenePreviewStaleError,
     UnsupportedCapabilityError,
 )
@@ -117,7 +118,13 @@ from .supervisor import (
 from .images import ImageInfo, open_approved_source, copy_source
 from .publication import PublicationManager, Checkpoint
 from .scene_service import SceneService
-from .scenes import SceneConflictError
+from .scenes import (
+    METAL_SCENE_PROMPT_FORMATTER_VERSION,
+    SceneConflictError,
+    format_metal_scene_prompt,
+    metal_scene_adapter_configuration_fingerprint,
+    metal_scene_prompt_review_digest,
+)
 
 MAX_REFERENCE_IMAGE_BYTES = 32 * 1024 * 1024
 
@@ -563,6 +570,14 @@ class GenerationService:
             requests = []
             for ordinal, item in enumerate(items):
                 request = replace(build_request(item), output_slot=f"card-{ordinal}")
+                if any(value is not None for value in (
+                    request.prompt_review_digest, request.scene_authored_intent_digest,
+                    request.effective_scene_snapshot_json, request.scene_effective_prompt,
+                    request.scene_prompt_formatter_version, request.scene_prompt_mode,
+                    request.scene_prompt_adapter_id,
+                    request.scene_prompt_adapter_configuration_fingerprint,
+                )):
+                    raise InputValidationError("batch input contains reviewed or accepted Scene metadata")
                 binding = request.scene_revision_binding
                 if binding is None or binding.project_id != project_id:
                     raise InputValidationError("invalid project binding")
@@ -574,7 +589,7 @@ class GenerationService:
                 existing = accepted()
                 if existing is not None:
                     return existing
-                batch_id, _ = GenerationBatchService(self).prepare(
+                batch_id, _ = GenerationBatchService(self)._prepare_resolved_web_selection(
                     batch_key, requests, workload_demands=demands, max_attempts=2,
                     web_identity=(project_id, key, digest),
                 )
@@ -688,6 +703,21 @@ class GenerationService:
     ) -> QueuedExecution:
         """Resolve new Scene intent and reconcile matching accepted operations."""
         key = _validate_idempotency_key(idempotency_key)
+        if any(
+            value is not None
+            for value in (
+                request.scene_authored_intent_digest,
+                request.effective_scene_snapshot_json,
+                request.scene_effective_prompt,
+                request.scene_prompt_formatter_version,
+                request.scene_prompt_mode,
+                request.scene_prompt_adapter_id,
+                request.scene_prompt_adapter_configuration_fingerprint,
+            )
+        ):
+            raise InputValidationError(
+                "accepted Scene metadata can only be loaded from a stored receipt"
+            )
         binding = request.scene_revision_binding
         if binding is None:
             return self._admit_canonical_request(
@@ -707,10 +737,6 @@ class GenerationService:
             )
             if replay is not None:
                 return replay
-            if request.effective_scene_snapshot_json is not None:
-                raise InputValidationError(
-                    "effective Scene snapshots can only be replayed from an accepted receipt"
-                )
         except (ScenePreviewStaleError, SceneConflictError):
             replay = self.reconcile_scene_generation_operation(
                 binding.project_id,
@@ -723,15 +749,36 @@ class GenerationService:
                 return replay
             raise
 
+        privacy_snapshot = None
+        review_prompt = request.prompt_review_digest is not None
         try:
-            resolved_request = self._resolve_scene_request(request)
+            if review_prompt:
+                if not self._supports_metal_scene_prompt_review():
+                    raise ScenePromptReviewStaleError(
+                        "the selected adapter no longer supports this reviewed Scene prompt"
+                    )
+                if request.scene_preview_digest is None:
+                    raise InputValidationError(
+                        "reviewed Scene admission requires the preview snapshot digest"
+                    )
+                privacy_snapshot = self._current_privacy_snapshot()
+            resolved_request = (
+                self._resolve_scene_request(
+                    request,
+                    privacy_snapshot=privacy_snapshot,
+                    review_prompt=True,
+                )
+                if review_prompt
+                else self._resolve_scene_request(request)
+            )
             return self._admit_canonical_request(
                 key,
                 resolved_request,
                 max_attempts=max_attempts,
                 workload_demand=workload_demand,
+                privacy_snapshot=privacy_snapshot,
             )
-        except (ScenePreviewStaleError, SceneConflictError, IdempotencyConflictError):
+        except (GenerationError, SceneConflictError):
             replay = self.reconcile_scene_generation_operation(
                 binding.project_id,
                 key,
@@ -743,21 +790,102 @@ class GenerationService:
                 return replay
             raise
 
-    def _resolve_scene_request(self, request: GenerationRequest) -> GenerationRequest:
+    def preview_scene_generation(self, request: GenerationRequest) -> GenerationRequest:
+        """Return a non-admitting Metal preview with its review digest."""
+        if request.scene_revision_binding is None:
+            raise InputValidationError("Scene prompt review requires a SceneRevision binding")
+        if not self._supports_metal_scene_prompt_review():
+            raise UnsupportedCapabilityError(
+                "Metal prompt review is unavailable for the selected adapter"
+            )
+        privacy_snapshot = self._current_privacy_snapshot()
+        resolved = self._resolve_scene_request(
+            request,
+            privacy_snapshot=privacy_snapshot,
+            review_prompt=True,
+        )
+        try:
+            self._verify_metal_inputs(
+                resolved.effective_prompt,
+                resolved.width,
+                resolved.height,
+                resolved.reference_ids,
+                resolved.reference_roles
+                or ("reference",) * len(resolved.reference_ids),
+            )
+        except BackendPreparationError as error:
+            raise InputValidationError(str(error)) from error
+        return resolved
+
+    def _resolve_scene_request(
+        self,
+        request: GenerationRequest,
+        *,
+        privacy_snapshot: tuple[
+            dict[str, object], str, PrivacyComplianceResult, str
+        ] | None = None,
+        review_prompt: bool = False,
+    ) -> GenerationRequest:
         """Build a server-authoritative request from its selected Scene preview."""
         binding = request.scene_revision_binding
         if binding is None:
             return request
-        snapshot, prompt = self._scene_service.preview(
-            binding.project_id, binding.scene_id, binding.revision_id
-        )
+        try:
+            snapshot, prompt = self._scene_service.preview(
+                binding.project_id, binding.scene_id, binding.revision_id
+            )
+        except (UnicodeError, ValueError, TypeError) as error:
+            raise InputValidationError(
+                "saved Scene text could not be resolved safely"
+            ) from error
         if (
             request.scene_preview_digest is not None
             and request.scene_preview_digest != snapshot.snapshot_digest
         ):
-            raise ScenePreviewStaleError(
-                "the selected Scene ancestry changed after its preview was produced"
+            stale_error = (
+                ScenePromptReviewStaleError
+                if review_prompt
+                else ScenePreviewStaleError
             )
+            raise stale_error("the selected Scene ancestry changed after its preview was produced")
+        review_digest = None
+        selected_prompt = None
+        if review_prompt:
+            if not self._supports_metal_scene_prompt_review():
+                raise ScenePromptReviewStaleError(
+                    "the selected adapter no longer supports this reviewed Scene prompt"
+                )
+            if privacy_snapshot is None:
+                privacy_snapshot = self._current_privacy_snapshot()
+            character_binding = snapshot.character_binding
+            character_revision = self._store.get_character_revision(
+                binding.project_id,
+                character_binding.character_id,
+                character_binding.revision_id,
+            )
+            selected_prompt = (
+                request.prompt_override
+                if request.prompt_override is not None
+                else format_metal_scene_prompt(character_revision, snapshot)
+            )
+            review_digest = metal_scene_prompt_review_digest(
+                snapshot,
+                selected_prompt,
+                adapter_id=self.adapter.adapter_id,
+                adapter_configuration_json=privacy_snapshot[1],
+                mode=(
+                    "exact_override"
+                    if request.prompt_override is not None
+                    else "structured"
+                ),
+            )
+            if (
+                request.prompt_review_digest is not None
+                and request.prompt_review_digest != review_digest
+            ):
+                raise ScenePromptReviewStaleError(
+                    "the selected Metal prompt review no longer matches its binding"
+                )
         authored_digest = request.authored_scene_intent_digest()
         snapshot_json = json.dumps(
             snapshot.to_dict(),
@@ -766,11 +894,32 @@ class GenerationService:
             separators=(",", ":"),
             allow_nan=False,
         )
-        return replace(
+        resolved = replace(
             request,
             prompt=prompt,
+            scene_preview_digest=(
+                snapshot.snapshot_digest if review_prompt else request.scene_preview_digest
+            ),
             scene_authored_intent_digest=authored_digest,
             effective_scene_snapshot_json=snapshot_json,
+        )
+        if not review_prompt:
+            return resolved
+        assert selected_prompt is not None and review_digest is not None
+        return replace(
+            resolved,
+            prompt_review_digest=review_digest,
+            scene_effective_prompt=selected_prompt,
+            scene_prompt_formatter_version=METAL_SCENE_PROMPT_FORMATTER_VERSION,
+            scene_prompt_mode=(
+                "exact_override" if request.prompt_override is not None else "structured"
+            ),
+            scene_prompt_adapter_id=self.adapter.adapter_id,
+            scene_prompt_adapter_configuration_fingerprint=(
+                metal_scene_adapter_configuration_fingerprint(
+                    privacy_snapshot[1]
+                )
+            ),
         )
 
     @staticmethod
@@ -791,11 +940,30 @@ class GenerationService:
             or stored.scene_authored_intent_digest is None
             or stored.scene_authored_intent_digest != stored_intent_digest
             or stored.scene_preview_digest != submitted.scene_preview_digest
+            or stored.prompt_review_digest != submitted.prompt_review_digest
             or submitted_intent_digest != stored.scene_authored_intent_digest
         ):
             raise IdempotencyConflictError(
                 "operation key receipt does not match the submitted Scene intent"
             )
+        if stored.scene_prompt_mode is not None:
+            try:
+                stored_review_digest = metal_scene_prompt_review_digest(
+                    stored.effective_scene_snapshot or {},
+                    stored.scene_effective_prompt or "",
+                    adapter_id=stored.scene_prompt_adapter_id or "",
+                    adapter_configuration_fingerprint=(
+                        stored.scene_prompt_adapter_configuration_fingerprint
+                    ),
+                    mode=stored.scene_prompt_mode,
+                    formatter_version=stored.scene_prompt_formatter_version or "",
+                )
+            except (TypeError, ValueError):
+                stored_review_digest = None
+            if stored_review_digest != stored.prompt_review_digest:
+                raise IdempotencyConflictError(
+                    "stored operation review metadata does not match its receipt"
+                )
         return stored
 
     def reconcile_scene_generation_operation(
@@ -814,16 +982,96 @@ class GenerationService:
         receipt = self.get_scene_generation_operation(project_id, key)
         if receipt is None:
             return None
-        request_record, _ = receipt
-        stored_request = self._matching_scene_replay_request(
-            request, request_record.request
+        request_record, job = receipt
+        self._matching_scene_replay_request(request, request_record.request)
+        if max_attempts is not None and (
+            isinstance(max_attempts, bool)
+            or not isinstance(max_attempts, int)
+            or max_attempts < 1
+        ):
+            raise InputValidationError("max_attempts must be a positive integer")
+        if (
+            max_attempts is not None
+            and (job.execution_status or job.status) != "succeeded"
+            and max_attempts != job.max_attempts
+        ):
+            raise IdempotencyConflictError(
+                "idempotency key already bound to different attempt budget"
+            )
+        return QueuedExecution(
+            created=False,
+            request_id=request_record.request_id,
+            job_id=job.job_id,
+            status=job.execution_status or job.status,
+            output_slot_id=job.output_slot_id,
+            max_attempts=job.max_attempts,
+            references=(),
         )
-        return self._admit_canonical_request(
-            key,
-            stored_request,
-            max_attempts=max_attempts,
-            workload_demand=workload_demand,
+
+    def reconcile_scene_generation_intent(
+        self,
+        project_id: str,
+        scene_id: str,
+        operation_key: str,
+        *,
+        scene_revision_id: str,
+        preview_digest: str,
+        prompt_review_digest: str | None,
+        prompt_override: str | None,
+        seed: int | None,
+        width: int,
+        height: int,
+        output_slot: str = "primary",
+        operation: str | None = "generate",
+    ) -> tuple[GenerationRequestRecord, GenerationJob] | None:
+        """Match a POST against its Project receipt before reading live revisions."""
+        key = _validate_idempotency_key(operation_key)
+        receipt = self.get_scene_generation_operation(project_id, key)
+        if receipt is None:
+            return None
+        request_record, job = receipt
+        stored = request_record.request
+        binding = stored.scene_revision_binding
+        if binding is None or binding.project_id != project_id or binding.scene_id != scene_id:
+            raise IdempotencyConflictError(
+                "operation key is already bound to a different Scene"
+            )
+        if (
+            binding.revision_id != scene_revision_id
+            or stored.scene_preview_digest != preview_digest
+            or stored.prompt_review_digest != prompt_review_digest
+        ):
+            raise IdempotencyConflictError(
+                "operation key is already bound to different frozen Scene intent"
+            )
+        normalized_stored_operation = (
+            None if stored.operation in {None, "generate"} else stored.operation
         )
+        normalized_submitted_operation = (
+            None if operation in {None, "generate"} else operation
+        )
+        if (
+            stored.prompt_override != prompt_override
+            or stored.seed != seed
+            or stored.width != width
+            or stored.height != height
+            or stored.output_slot != output_slot
+            or normalized_stored_operation != normalized_submitted_operation
+        ):
+            raise IdempotencyConflictError(
+                "operation key is already bound to different authored intent"
+            )
+        try:
+            stored_intent_digest = stored.authored_scene_intent_digest()
+        except InputValidationError as error:
+            raise IdempotencyConflictError(
+                "stored operation has malformed authored intent"
+            ) from error
+        if stored.scene_authored_intent_digest != stored_intent_digest:
+            raise IdempotencyConflictError(
+                "stored operation has malformed authored intent"
+            )
+        return request_record, job
 
     def _admit_canonical_request(
         self,
@@ -832,11 +1080,14 @@ class GenerationService:
         *,
         max_attempts: int | None,
         workload_demand: WorkloadDemand | None = None,
+        privacy_snapshot: tuple[
+            dict[str, object], str, PrivacyComplianceResult, str
+        ] | None = None,
     ) -> QueuedExecution:
         """Atomically admit or reuse one request and report whether it is new."""
-        _, adapter_configuration_json, _, privacy_compliance_json = (
-            self._current_privacy_snapshot()
-        )
+        if privacy_snapshot is None:
+            privacy_snapshot = self._current_privacy_snapshot()
+        _, adapter_configuration_json, _, privacy_compliance_json = privacy_snapshot
         requested_max_attempts = max_attempts
         if max_attempts is None:
             max_attempts = 1
@@ -878,6 +1129,42 @@ class GenerationService:
                 self._verify_metal_demand(self._admission_profile, workload_demand)
             except BackendPreparationError as error:
                 raise InputValidationError(str(error)) from error
+        before_insert = None
+        if request.scene_prompt_mode is not None:
+            def verify_review_binding() -> None:
+                if (
+                    not self._supports_metal_scene_prompt_review()
+                    or self.adapter.adapter_id != request.scene_prompt_adapter_id
+                ):
+                    raise ScenePromptReviewStaleError(
+                        "the selected adapter no longer matches this reviewed Scene prompt"
+                    )
+                try:
+                    current_privacy_snapshot = self._current_privacy_snapshot()
+                except PrivacyComplianceError as error:
+                    raise ScenePromptReviewStaleError(
+                        "the reviewed Scene adapter configuration is no longer admissible"
+                    ) from error
+                current_review_digest = metal_scene_prompt_review_digest(
+                    request.effective_scene_snapshot or {},
+                    request.scene_effective_prompt or "",
+                    adapter_id=self.adapter.adapter_id,
+                    adapter_configuration_json=current_privacy_snapshot[1],
+                    mode=request.scene_prompt_mode or "",
+                    formatter_version=request.scene_prompt_formatter_version or "",
+                )
+                if (
+                    metal_scene_adapter_configuration_fingerprint(
+                        current_privacy_snapshot[1]
+                    )
+                    != request.scene_prompt_adapter_configuration_fingerprint
+                    or current_review_digest != request.prompt_review_digest
+                ):
+                    raise ScenePromptReviewStaleError(
+                        "the selected Metal prompt review no longer matches its adapter configuration"
+                    )
+
+            before_insert = verify_review_binding
         decision = evaluate_admission(
             self._admission_profile,
             workload_demand,
@@ -923,6 +1210,7 @@ class GenerationService:
             timestamp=_now(),
             admission=pending_admission,
             allow_not_required=is_lightweight_cpu_adapter(self.adapter),
+            before_insert=before_insert,
         )
         return queued
 
@@ -1122,6 +1410,15 @@ class GenerationService:
                 ),
                 allow_not_required=is_lightweight_cpu_adapter(self.adapter),
             )
+        except PrivacyComplianceError:
+            return None, {
+                "dispatch_state": "attention_required",
+                "admission_decision": None,
+                "reason_code": "selected_privacy_review_required",
+                "reason": "The selected adapter privacy settings require operator review.",
+                "actionable_reason": "Review the selected adapter configuration and compliance settings.",
+                "operator_action_required": True,
+            }
         except (AdmissionEvidenceMismatchError, ValueError, RuntimeError, sqlite3.Error):
             return None, {
                 "dispatch_state": "attention_required",
@@ -2217,6 +2514,14 @@ class GenerationService:
     def _uses_metal(self) -> bool:
         return isinstance(self.adapter, StableDiffusionCppAdapter) and self.adapter.is_metal
 
+    def _supports_metal_scene_prompt_review(self) -> bool:
+        """Return whether the selected adapter can review saved Metal prompts."""
+        capabilities = getattr(self.adapter, "capabilities", None)
+        return (
+            capabilities is not None
+            and getattr(capabilities, "supports_metal_scene_prompt_review", False) is True
+        )
+
     def _verify_metal_inputs(
         self, prompt: str, width: int, height: int, artifact_ids: tuple[str, ...],
         roles: tuple[str, ...],
@@ -2671,7 +2976,13 @@ class GenerationService:
             raise BackendEvidenceError("generation provenance has no request snapshot")
         compiled_prompt = request.get("prompt")
         override = request.get("prompt_override")
-        effective_prompt = compiled_prompt if override is None else override
+        scene_effective_prompt = request.get("scene_effective_prompt")
+        if scene_effective_prompt is not None:
+            effective_prompt = scene_effective_prompt
+        elif override is None:
+            effective_prompt = compiled_prompt
+        else:
+            effective_prompt = override
         if not isinstance(compiled_prompt, str) or not isinstance(effective_prompt, str):
             raise BackendEvidenceError("generation provenance prompt snapshot is malformed")
 

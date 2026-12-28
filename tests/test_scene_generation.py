@@ -10,32 +10,47 @@ from PIL import Image
 
 import pytest
 
-from media_generation.characters import CharacterRevision, CharacterRevisionReference
+from media_generation.characters import (
+    CharacterAttribute,
+    CharacterReferenceSelection,
+    CharacterRevision,
+    CharacterRevisionReference,
+)
 from media_generation.domain import (
     CharacterRevisionBinding,
     GenerationRequest,
     SceneRevisionBinding,
 )
 from media_generation.errors import (
+    BackendPreparationError,
+    IdempotencyConflictError,
     InputValidationError,
+    PrivacyComplianceError,
     ScenePreviewStaleError,
 )
+from media_generation.engine import validate_metal_inputs
 from media_generation.scene_service import SceneService
 from media_generation.service import GenerationService, Project
 from media_generation.scenes import (
+    METAL_SCENE_PROMPT_FORMATTER_VERSION,
+    SceneLockedFieldConflictError,
     SceneFieldState,
     SceneHierarchyCycleError,
     SceneNotFoundError,
+    format_metal_scene_prompt,
+    metal_scene_adapter_configuration_fingerprint,
+    metal_scene_prompt_review_digest,
+    scene_revision_digest,
 )
 from test_scene_store import CREATED_AT, PROJECT_ID, _character, _store
 
 
-def _store_with_published_reference(tmp_path):
+def _store_with_published_reference(tmp_path, image_size=(1, 1)):
     """Create a stored Character whose reference bytes pass publication checks."""
     service = GenerationService(tmp_path / "scene.sqlite3", tmp_path / "images")
     service._store.create_project(Project(PROJECT_ID, "Project A", CREATED_AT))
     image = BytesIO()
-    Image.new("RGB", (1, 1), (24, 48, 72)).save(image, format="PNG")
+    Image.new("RGB", image_size, (24, 48, 72)).save(image, format="PNG")
     imported = service.import_project_reference(
         PROJECT_ID, str(uuid.uuid4()), BytesIO(image.getvalue())
     ).artifact
@@ -83,7 +98,6 @@ def _request_with_scene_preview(character, scene_revision, scenes):
         replace(
             request,
             scene_preview_digest=snapshot.snapshot_digest,
-            scene_authored_intent_digest=request.authored_scene_intent_digest(),
         ),
         snapshot,
     )
@@ -132,6 +146,15 @@ def test_generation_persists_exact_scene_revision_binding_and_prompt(tmp_path) -
     assert saved_request.scene_authored_intent_digest == request.authored_scene_intent_digest()
     assert saved_request.effective_scene_snapshot is not None
     assert GenerationRequest.from_dict(saved_request.to_dict()).digest() == saved_request.digest()
+    for reviewed_field in (
+        "prompt_review_digest",
+        "scene_effective_prompt",
+        "scene_prompt_formatter_version",
+        "scene_prompt_mode",
+        "scene_prompt_adapter_id",
+        "scene_prompt_adapter_configuration_fingerprint",
+    ):
+        assert reviewed_field not in saved_request.to_dict()
     assert job.resolved_seed == int(saved_request.digest()[:8], 16)
     with service._store._connection() as connection:
         row = connection.execute(
@@ -184,6 +207,149 @@ def test_scene_request_rejects_preview_metadata_without_scene_binding() -> None:
         GenerationRequest("A blue cube", scene_preview_digest="a" * 64)
 
 
+def test_scene_and_request_text_reject_unpaired_surrogates_before_hashing(tmp_path) -> None:
+    _, character = _store(tmp_path)
+    binding = CharacterRevisionBinding(
+        PROJECT_ID,
+        character.character_id,
+        character.revision_id,
+        character.snapshot_digest,
+    )
+
+    with pytest.raises(ValueError, match="valid UTF-8"):
+        scene_revision_digest(
+            project_id=PROJECT_ID,
+            scene_id="scene-invalid-unicode",
+            character_binding=binding,
+            activity="walk\ud800ing",
+            location=None,
+            camera=None,
+            lighting=None,
+            mood=None,
+        )
+    with pytest.raises(InputValidationError, match="valid UTF-8"):
+        GenerationRequest("prompt\ud800")
+
+
+def test_metal_scene_formatter_and_review_digest_bind_exact_prompt_and_configuration(
+    tmp_path,
+) -> None:
+    _service, store, character = _store_with_published_reference(
+        tmp_path, image_size=(512, 512)
+    )
+    scenes = SceneService(store)
+    revision = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="metal-formatter-order",
+        activity="walking",
+        location="Station",
+        camera="wide",
+        lighting="warm",
+        mood="hopeful",
+    )
+    snapshot, _ = scenes.preview(PROJECT_ID, revision.scene_id, revision.revision_id)
+    prompt = format_metal_scene_prompt(character, snapshot)
+
+    assert prompt == (
+        "Character: species - fox; Activity: walking; Location: Station; "
+        "Camera: wide; Lighting: warm; Mood: hopeful"
+    )
+    assert METAL_SCENE_PROMPT_FORMATTER_VERSION == "metal-scene/v1"
+    digest = metal_scene_prompt_review_digest(
+        snapshot,
+        prompt,
+        adapter_id="stable-diffusion-cpp",
+        adapter_configuration_json='{"candidate":"one"}',
+        mode="structured",
+    )
+    assert digest != metal_scene_prompt_review_digest(
+        snapshot,
+        prompt + " ",
+        adapter_id="stable-diffusion-cpp",
+        adapter_configuration_json='{"candidate":"one"}',
+        mode="structured",
+    )
+    assert digest != metal_scene_prompt_review_digest(
+        snapshot,
+        prompt,
+        adapter_id="stable-diffusion-cpp",
+        adapter_configuration_json='{"candidate":"two"}',
+        mode="structured",
+    )
+    assert digest != metal_scene_prompt_review_digest(
+        snapshot,
+        prompt,
+        adapter_id="stable-diffusion-cpp",
+        adapter_configuration_json='{"candidate":"one"}',
+        mode="exact_override",
+    )
+
+
+def test_metal_scene_review_rejects_stale_binding_before_prompt_envelope(
+    tmp_path, monkeypatch
+) -> None:
+    service, store, character = _store_with_published_reference(
+        tmp_path, image_size=(512, 512)
+    )
+    monkeypatch.setattr(service, "_supports_metal_scene_prompt_review", lambda: True)
+    scenes = SceneService(store)
+    revision = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="metal-review-stale-binding",
+        activity="walking",
+    )
+    _snapshot, compiled_prompt = scenes.preview(
+        PROJECT_ID, revision.scene_id, revision.revision_id
+    )
+    request = replace(
+        _scene_request(character, revision, prompt=compiled_prompt),
+        width=512,
+        height=512,
+        prompt_override="Stand at the station",
+    )
+    preview = service.preview_scene_generation(request)
+    assert preview.prompt == compiled_prompt
+    assert preview.effective_prompt == "Stand at the station"
+    assert preview.prompt_review_digest is not None
+
+    missing_snapshot_digest = replace(
+        request, prompt_review_digest=preview.prompt_review_digest
+    )
+    with pytest.raises(InputValidationError, match="preview snapshot digest"):
+        service.enqueue("metal-review-missing-preview-digest", missing_snapshot_digest)
+
+    stale_invalid = replace(
+        request,
+        scene_preview_digest="0" * 64,
+        prompt_review_digest=preview.prompt_review_digest,
+        prompt_override="\x00",
+    )
+    with pytest.raises(ScenePreviewStaleError, match="ancestry changed"):
+        service.preview_scene_generation(stale_invalid)
+
+    current_privacy = service._current_privacy_snapshot()
+    changed_configuration = (
+        current_privacy[0],
+        '{"candidate_configuration":"changed"}',
+        current_privacy[2],
+        current_privacy[3],
+    )
+    monkeypatch.setattr(
+        service, "_current_privacy_snapshot", lambda: changed_configuration
+    )
+    reviewed_request = replace(
+        request,
+        scene_preview_digest=preview.scene_preview_digest,
+        prompt_review_digest=preview.prompt_review_digest,
+    )
+    with pytest.raises(ScenePreviewStaleError, match="prompt review"):
+        service.preview_scene_generation(reviewed_request)
+
+
 def test_scene_request_rejects_malformed_preview_digest(tmp_path) -> None:
     store, character = _store(tmp_path)
     scenes = SceneService(store)
@@ -198,6 +364,313 @@ def test_scene_request_rejects_malformed_preview_digest(tmp_path) -> None:
 
     with pytest.raises(InputValidationError, match="lowercase SHA-256 digest"):
         replace(request, scene_preview_digest="not-a-digest")
+
+
+def test_public_single_admission_rejects_server_scene_metadata_before_write(
+    tmp_path,
+) -> None:
+    store, character = _store(tmp_path)
+    scenes = SceneService(store)
+    revision = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="direct-metadata-scene",
+        activity="walking",
+    )
+    request, _snapshot = _request_with_scene_preview(character, revision, scenes)
+    caller_supplied_receipt = replace(
+        request,
+        scene_authored_intent_digest=request.authored_scene_intent_digest(),
+        prompt_review_digest="a" * 64,
+        scene_effective_prompt="Character: species - fox; Activity: walking",
+        scene_prompt_formatter_version=METAL_SCENE_PROMPT_FORMATTER_VERSION,
+        scene_prompt_mode="structured",
+        scene_prompt_adapter_id="metal-test",
+        scene_prompt_adapter_configuration_fingerprint="b" * 64,
+    )
+    service = GenerationService(store.database_path, tmp_path / "images")
+
+    with pytest.raises(InputValidationError, match="stored receipt"):
+        service.enqueue("caller-supplied-scene-receipt", caller_supplied_receipt)
+
+    assert store.list_scene_generations(PROJECT_ID, revision.scene_id) == ()
+
+
+def test_project_receipt_reconciles_authored_intent_before_revision_lookup(
+    tmp_path,
+) -> None:
+    store, character = _store(tmp_path)
+    scenes = SceneService(store)
+    revision = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="receipt-first-scene",
+        activity="walking",
+    )
+    request, _snapshot = _request_with_scene_preview(character, revision, scenes)
+    service = GenerationService(store.database_path, tmp_path / "images")
+    operation_key = "receipt-first-generation"
+    accepted = service.enqueue(operation_key, request)
+    intent = {
+        "scene_revision_id": revision.revision_id,
+        "preview_digest": request.scene_preview_digest,
+        "prompt_review_digest": None,
+        "prompt_override": request.prompt_override,
+        "seed": request.seed,
+        "width": request.width,
+        "height": request.height,
+    }
+
+    receipt = service.reconcile_scene_generation_intent(
+        PROJECT_ID,
+        revision.scene_id,
+        operation_key,
+        **intent,
+        output_slot="primary",
+        operation="generate",
+    )
+
+    assert receipt is not None
+    assert receipt[0].request_id == accepted.request_id
+    assert receipt[1].job_id == accepted.job_id
+    with pytest.raises(IdempotencyConflictError):
+        service.reconcile_scene_generation_intent(
+            PROJECT_ID,
+            revision.scene_id,
+            operation_key,
+            **{**intent, "prompt_override": ""},
+        )
+    with pytest.raises(IdempotencyConflictError):
+        service.reconcile_scene_generation_intent(
+            PROJECT_ID,
+            revision.scene_id,
+            operation_key,
+            **{**intent, "scene_revision_id": "scene_rev_missing"},
+        )
+    with pytest.raises(IdempotencyConflictError):
+        service.reconcile_scene_generation_intent(
+            PROJECT_ID,
+            revision.scene_id,
+            operation_key,
+            **intent,
+            output_slot="secondary",
+        )
+    with pytest.raises(IdempotencyConflictError):
+        service.reconcile_scene_generation_intent(
+            PROJECT_ID,
+            revision.scene_id,
+            operation_key,
+            **intent,
+            operation="edit",
+        )
+
+
+def test_review_binding_is_rechecked_after_operation_winner_lookup(
+    tmp_path, monkeypatch
+) -> None:
+    service, store, character = _store_with_published_reference(
+        tmp_path, image_size=(512, 512)
+    )
+    monkeypatch.setattr(service, "_supports_metal_scene_prompt_review", lambda: True)
+    monkeypatch.setattr(service, "_validate_capabilities", lambda _request: None)
+    scenes = SceneService(store)
+    revision = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="writer-drift-scene",
+        activity="walking",
+    )
+    _snapshot, prompt = scenes.preview(PROJECT_ID, revision.scene_id, revision.revision_id)
+    raw_request = replace(
+        _scene_request(character, revision, prompt=prompt),
+        width=512,
+        height=512,
+    )
+    preview = service.preview_scene_generation(raw_request)
+    submitted = replace(
+        raw_request,
+        scene_preview_digest=preview.scene_preview_digest,
+        prompt_review_digest=preview.prompt_review_digest,
+    )
+    original_snapshot = service._current_privacy_snapshot()
+    changed_snapshot = (
+        original_snapshot[0],
+        '{"candidate_configuration":"changed after winner lookup"}',
+        original_snapshot[2],
+        original_snapshot[3],
+    )
+    snapshot_reads = 0
+
+    def drift_after_admission_snapshot():
+        nonlocal snapshot_reads
+        snapshot_reads += 1
+        return original_snapshot if snapshot_reads == 1 else changed_snapshot
+
+    monkeypatch.setattr(service, "_current_privacy_snapshot", drift_after_admission_snapshot)
+
+    with pytest.raises(ScenePreviewStaleError, match="adapter configuration"):
+        service.enqueue("writer-drift-operation", submitted)
+
+    assert snapshot_reads == 2
+    assert store.list_scene_generations(PROJECT_ID, revision.scene_id) == ()
+
+
+def test_reviewed_receipt_replays_after_adapter_switch_but_new_intent_stales(
+    tmp_path, monkeypatch
+) -> None:
+    service, store, character = _store_with_published_reference(
+        tmp_path, image_size=(512, 512)
+    )
+    monkeypatch.setattr(service, "_supports_metal_scene_prompt_review", lambda: True)
+    monkeypatch.setattr(service, "_validate_capabilities", lambda _request: None)
+    scenes = SceneService(store)
+    revision = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="adapter-switch-scene",
+        activity="walking",
+    )
+    _snapshot, prompt = scenes.preview(PROJECT_ID, revision.scene_id, revision.revision_id)
+    raw_request = replace(
+        _scene_request(character, revision, prompt=prompt),
+        width=512,
+        height=512,
+    )
+    preview = service.preview_scene_generation(raw_request)
+    submitted = replace(
+        raw_request,
+        scene_preview_digest=preview.scene_preview_digest,
+        prompt_review_digest=preview.prompt_review_digest,
+    )
+    accepted = service.enqueue("adapter-switch-receipt", submitted)
+
+    monkeypatch.setattr(service, "_supports_metal_scene_prompt_review", lambda: False)
+    replay = service.enqueue("adapter-switch-receipt", submitted)
+
+    assert replay.job_id == accepted.job_id
+    with pytest.raises(ScenePreviewStaleError, match="no longer supports"):
+        service.enqueue("adapter-switch-new-operation", submitted)
+    assert len(store.list_scene_generations(PROJECT_ID, revision.scene_id)) == 1
+
+
+def test_direct_service_recovers_winner_before_privacy_failure(
+    tmp_path, monkeypatch
+) -> None:
+    service, store, character = _store_with_published_reference(
+        tmp_path, image_size=(512, 512)
+    )
+    winner_service = GenerationService(store.database_path, tmp_path / "images")
+    for selected_service in (service, winner_service):
+        monkeypatch.setattr(
+            selected_service,
+            "_supports_metal_scene_prompt_review",
+            lambda: True,
+        )
+        monkeypatch.setattr(selected_service, "_validate_capabilities", lambda _request: None)
+    scenes = SceneService(store)
+    revision = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="privacy-race-scene",
+        activity="walking",
+    )
+    _snapshot, prompt = scenes.preview(PROJECT_ID, revision.scene_id, revision.revision_id)
+    raw_request = replace(
+        _scene_request(character, revision, prompt=prompt),
+        width=512,
+        height=512,
+    )
+    preview = service.preview_scene_generation(raw_request)
+    submitted = replace(
+        raw_request,
+        scene_preview_digest=preview.scene_preview_digest,
+        prompt_review_digest=preview.prompt_review_digest,
+    )
+    result = service._privacy_policy.evaluate(
+        service.adapter.adapter_id, service.adapter.configuration
+    )
+    key = "privacy-race-operation"
+    concurrent_winners = []
+
+    def winner_then_privacy_failure():
+        concurrent_winners.append(winner_service.enqueue(key, submitted))
+        raise PrivacyComplianceError(result)
+
+    monkeypatch.setattr(service, "_current_privacy_snapshot", winner_then_privacy_failure)
+
+    recovered = service.enqueue(key, submitted)
+
+    assert len(concurrent_winners) == 1
+    assert recovered.job_id == concurrent_winners[0].job_id
+    assert recovered.request_id == concurrent_winners[0].request_id
+    assert len(store.list_scene_generations(PROJECT_ID, revision.scene_id)) == 1
+
+
+def test_scene_prompt_rejects_non_utf8_override_before_revision_hashing() -> None:
+    with pytest.raises(InputValidationError, match="valid UTF-8"):
+        GenerationRequest("Scene text", prompt_override="broken \ud800 text")
+    with pytest.raises(InputValidationError, match="valid UTF-8"):
+        GenerationRequest.from_dict({"prompt": "stored broken \ud800 text"})
+    with pytest.raises(ValueError, match="valid UTF-8"):
+        scene_revision_digest(
+            project_id=PROJECT_ID,
+            scene_id="scene_utf8",
+            character_binding=CharacterRevisionBinding(
+                PROJECT_ID, "character_utf8", "character_rev_utf8", "a" * 64
+            ),
+            activity="broken \ud800 text",
+            location=None,
+            camera=None,
+            lighting=None,
+            mood=None,
+        )
+
+
+def test_reviewed_scene_metadata_survives_persisted_request_round_trip(tmp_path) -> None:
+    store, character = _store(tmp_path)
+    scenes = SceneService(store)
+    revision = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="reviewed-request-round-trip",
+        activity="walking",
+    )
+    request, _snapshot = _request_with_scene_preview(character, revision, scenes)
+    effective_prompt = "Character: species - fox; Activity: walking"
+    configuration_json = "{}"
+    review_digest = metal_scene_prompt_review_digest(
+        _snapshot,
+        effective_prompt,
+        adapter_id="metal-test",
+        adapter_configuration_json=configuration_json,
+        mode="structured",
+    )
+    reviewed = replace(
+        request,
+        prompt_review_digest=review_digest,
+        scene_effective_prompt=effective_prompt,
+        scene_prompt_formatter_version=METAL_SCENE_PROMPT_FORMATTER_VERSION,
+        scene_prompt_mode="structured",
+        scene_prompt_adapter_id="metal-test",
+        scene_prompt_adapter_configuration_fingerprint=(
+            metal_scene_adapter_configuration_fingerprint(configuration_json)
+        ),
+    )
+
+    loaded = GenerationRequest.from_dict(reviewed.to_dict())
+
+    assert loaded.digest() == reviewed.digest()
+    assert loaded.effective_prompt == reviewed.effective_prompt
+    assert (
+        loaded.scene_prompt_formatter_version
+        == reviewed.scene_prompt_formatter_version
+    )
 
 
 @pytest.mark.parametrize(
@@ -313,6 +786,114 @@ def test_new_generation_rejects_a_stale_effective_preview(tmp_path) -> None:
         service.enqueue("stale-preview-operation", request)
 
     assert store.list_scene_generations(PROJECT_ID, child.scene_id) == ()
+
+
+def test_scene_metal_exact_override(tmp_path) -> None:
+    service, store, character = _store_with_published_reference(
+        tmp_path, image_size=(512, 512)
+    )
+    imported = store.get_artifact(character.references[0].artifact_id)
+    assert (imported.width, imported.height) == (512, 512)
+    assert len(character.references) == 1
+    assert character.references[0].role == "reference"
+    scenes = SceneService(store)
+    revision = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=character.revision_id,
+        operation_key="metal-exact-override-scene",
+        activity="Standing",
+    )
+    snapshot, prompt = scenes.preview(PROJECT_ID, revision.scene_id, revision.revision_id)
+    request = replace(
+        _scene_request(character, revision, prompt=prompt),
+        scene_preview_digest=snapshot.snapshot_digest,
+        prompt_override="  Stand on platform.  ",
+        width=512,
+        height=512,
+    )
+    request = replace(
+        request, scene_authored_intent_digest=request.authored_scene_intent_digest()
+    )
+
+    assert request.prompt == "Character: species — fox\nActivity: Standing"
+    assert request.effective_prompt.encode("ascii") == b"  Stand on platform.  "
+    assert len(request.effective_prompt.encode("ascii")) == 22
+    assert request.width == request.height == 512
+    assert _effective_reference_roles(request) == ("reference",)
+    assert snapshot.activity == "Standing"
+    assert store.get_scene_revision(PROJECT_ID, revision.scene_id, revision.revision_id) == revision
+    with pytest.raises(BackendPreparationError) as error:
+        validate_metal_inputs(
+            prompt=request.prompt,
+            width=request.width,
+            height=request.height,
+            reference_roles=_effective_reference_roles(request),
+        )
+    assert error.value.code == "operation_unsupported"
+    assert "printable ASCII" in str(error)
+    validate_metal_inputs(
+        prompt=request.effective_prompt,
+        width=request.width,
+        height=request.height,
+        reference_roles=_effective_reference_roles(request),
+    )
+
+
+def test_scene_metal_locked_location_before_admission(tmp_path, monkeypatch) -> None:
+    service, store, character = _store_with_published_reference(
+        tmp_path, image_size=(512, 512)
+    )
+    characters = service.character_profiles
+    locked = characters.revise_character(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        expected_current_revision_id=character.revision_id,
+        attributes=(CharacterAttribute("species", "fox"), CharacterAttribute("LOCATION", "Cabin", locked=True)),
+        references=tuple(CharacterReferenceSelection(item.artifact_id) for item in character.references),
+        operation_key="metal-lock-character-revision",
+    )
+    scenes = SceneService(store)
+    matching = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=locked.revision_id,
+        operation_key="metal-lock-matching-scene",
+        location="Cabin",
+    )
+    matching_snapshot, matching_prompt = scenes.preview(
+        PROJECT_ID, matching.scene_id, matching.revision_id
+    )
+    assert matching_snapshot.location == "Cabin"
+    assert matching_prompt == (
+        "Character: species — fox; LOCATION — Cabin\nLocation: Cabin"
+    )
+    conflicting = scenes.create_scene(
+        project_id=PROJECT_ID,
+        character_id=character.character_id,
+        character_revision_id=locked.revision_id,
+        operation_key="metal-lock-conflicting-scene",
+        location="Train station",
+    )
+    request = replace(
+        _scene_request(character, conflicting, prompt="scene prompt", character_revision=locked),
+        prompt_override="  Stand on platform.  ",
+        width=512,
+        height=512,
+    )
+    admission_calls = []
+
+    def fail_if_admitted(*_args, **_kwargs):
+        admission_calls.append(True)
+        raise AssertionError("canonical admission must not be reached")
+
+    monkeypatch.setattr(service, "_admit_canonical_request", fail_if_admitted)
+    with pytest.raises(SceneLockedFieldConflictError, match="location"):
+        service.enqueue("metal-lock-conflict-operation", request)
+
+    assert admission_calls == []
+    assert service.get_scene_generation_operation(PROJECT_ID, "metal-lock-conflict-operation") is None
+    assert service.list_scene_generations(PROJECT_ID, conflicting.scene_id) == ()
 
 
 def test_accepted_generation_replays_its_snapshot_after_hierarchy_cycles(tmp_path) -> None:

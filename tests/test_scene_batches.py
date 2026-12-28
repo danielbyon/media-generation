@@ -591,6 +591,39 @@ def test_batch_operation_receipt_accepts_encoded_slash_key_with_project_scope(tm
         assert other.json() == {"status": "absent"}
 
 
+@pytest.mark.parametrize("prompt_review_digest", [None, "a" * 64])
+def test_batch_rejects_explicit_prompt_review_digest_without_admission(
+    tmp_path, prompt_review_digest
+):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project_id, documents = _scenes(client, csrf, 1)
+        operation_key = str(uuid4())
+        response = _submit(client, csrf, project_id, [
+            _item(documents[0], prompt_review_digest=prompt_review_digest),
+        ], operation_key)
+        assert response.status_code == 422
+        assert client.get(_endpoint(project_id)).json()["batches"] == []
+        lookup = client.get(
+            f"{_endpoint(project_id)}/operations/{quote(operation_key, safe='')}"
+        )
+        assert lookup.status_code == 200
+        assert lookup.json() == {"status": "absent"}
+
+
+def test_batch_item_model_dump_preserves_legacy_request_shape():
+    from media_generation.web import _GenerationBatchItem
+
+    item = _GenerationBatchItem(
+        scene_id="scene-a", scene_revision_id="revision-a", preview_digest="a" * 64
+    )
+    assert item.model_dump() == {
+        "scene_revision_id": "revision-a", "preview_digest": "a" * 64,
+        "prompt_override": None, "seed": None, "width": 64, "height": 64,
+        "scene_id": "scene-a",
+    }
+
+
 def test_batch_route_returns_typed_dimension_rejection_without_admission(tmp_path):
     with _client(tmp_path) as client:
         csrf = _login(client)

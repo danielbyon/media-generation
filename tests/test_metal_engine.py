@@ -107,6 +107,33 @@ def test_pinned_metal_candidate_resolves_exact_local_invocation(
         adapter.cleanup_execution(resolved)
 
 
+def test_reviewed_scene_prompt_is_the_exact_synthetic_metal_prompt_argument(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = build_bundle(
+        tmp_path, backend="metal", recipe_document=_recipe()
+    )
+    adapter = _adapter(bundle, tmp_path / "output")
+    monkeypatch.setattr(darwin, "runtime_identity", lambda: dict(_DARWIN_RUNTIME))
+    prompt = "Character: species - fox; Activity: walking; Location: Station"
+    reference = _reference(tmp_path, "reviewed-scene.png")
+
+    resolved = adapter.resolve_execution(
+        _plan(
+            resolved_prompt=prompt,
+            width=512,
+            height=512,
+            references=(reference,),
+        )
+    )
+    try:
+        argv = list(resolved.argv)
+        assert argv[argv.index("-p") + 1] == prompt
+        assert resolved.resolved_record["prompt"] == prompt
+    finally:
+        adapter.cleanup_execution(resolved)
+
+
 @pytest.mark.parametrize(
     "update",
     [
@@ -132,6 +159,26 @@ def test_metal_input_envelope_accepts_exact_ascii_byte_limit() -> None:
     engine.validate_metal_inputs(
         prompt="a" * 512, width=512, height=512, reference_roles=("reference",)
     )
+
+
+def test_metal_input_envelope_scene_controls() -> None:
+    for prompt in (
+        "Character: Hair - Short curls",
+        "Activity: Standing Location: Train station",
+        "a" * 512,
+    ):
+        assert prompt.isascii() and prompt.isprintable() and prompt.strip()
+        engine.validate_metal_inputs(
+            prompt=prompt, width=512, height=512, reference_roles=("reference",)
+        )
+
+    for prompt in ("   ", "a" * 513):
+        with pytest.raises(BackendPreparationError) as error:
+            engine.validate_metal_inputs(
+                prompt=prompt, width=512, height=512, reference_roles=("reference",)
+            )
+        assert error.value.code == "operation_unsupported"
+        assert "printable ASCII" in str(error)
 
 
 @pytest.mark.parametrize("operation", ["generate", "edit"])

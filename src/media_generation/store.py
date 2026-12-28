@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import local
-from typing import Iterator
+from typing import Callable, Iterator
 
 from . import backend_provenance
 from .admission import admission_matches_selection, is_lightweight_cpu_adapter_id
@@ -81,12 +81,14 @@ from .scenes import (
     SceneOperationConflictError,
     SceneRevision,
     build_effective_scene_snapshot,
+    metal_scene_prompt_review_digest,
 )
 from .errors import (
     BackendEvidenceError,
     GenerationError,
     IdempotencyConflictError,
     RecordNotFoundError,
+    ScenePromptReviewStaleError,
     ScenePreviewStaleError,
     UnknownReferenceError,
 )
@@ -2414,6 +2416,7 @@ END"""
         allow_not_required: bool,
         web_owned: bool = False,
         web_operation_key: str | None = None,
+        before_insert: Callable[[], None] | None = None,
     ) -> QueuedExecution:
         """Atomically persist or reuse a queued job and its admission evidence.
 
@@ -2535,6 +2538,8 @@ END"""
                     self._references_for_job(connection, str(existing["job_id"])),
                 )
 
+            if before_insert is not None:
+                before_insert()
             references = self._resolve_references(
                 connection, request.reference_ids, request.reference_roles
             )
@@ -3065,13 +3070,33 @@ END"""
         if snapshot.get("contributing_revisions") != expected_snapshot[
             "contributing_revisions"
         ]:
-            raise ScenePreviewStaleError(
+            stale_error = (
+                ScenePromptReviewStaleError
+                if request.prompt_review_digest is not None
+                else ScenePreviewStaleError
+            )
+            raise stale_error(
                 "the selected Scene ancestry changed after its preview was produced"
             )
         if snapshot != expected_snapshot:
             raise ValueError(
                 "effective Scene snapshot does not match its revision ancestry"
             )
+        if request.scene_prompt_mode is not None:
+            expected_review_digest = metal_scene_prompt_review_digest(
+                expected_snapshot,
+                request.scene_effective_prompt or "",
+                adapter_id=request.scene_prompt_adapter_id or "",
+                adapter_configuration_fingerprint=(
+                    request.scene_prompt_adapter_configuration_fingerprint
+                ),
+                mode=request.scene_prompt_mode,
+                formatter_version=request.scene_prompt_formatter_version or "",
+            )
+            if expected_review_digest != request.prompt_review_digest:
+                raise ValueError(
+                    "accepted Scene prompt metadata does not match its review digest"
+                )
 
     def create_pending_execution(
         self,

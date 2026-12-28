@@ -49,7 +49,9 @@ from .inference import (
 )
 from .domain import (
     CharacterRevisionBinding,
+    GenerationJob,
     GenerationRequest,
+    GenerationRequestRecord,
     ImportedArtifact,
     Project,
     ReferenceImportResult,
@@ -64,6 +66,7 @@ from .errors import (
     GenerationError,
     IdempotencyConflictError,
     PrivacyComplianceError,
+    ScenePromptReviewStaleError,
     ScenePreviewStaleError,
     UnsupportedCapabilityError,
 )
@@ -108,6 +111,9 @@ MAX_MULTIPART_OVERHEAD = 64 * 1024
 MAX_SMALL_REQUEST_BYTES = 64 * 1024
 _SCENE_PLANNING_PATH = re.compile(r"/api/projects/[^/]+/characters/[^/]+/scene-planning")
 _SCENE_ACCEPTANCE_PATH = re.compile(r"/api/projects/[^/]+/scene-planning/accept")
+_SCENE_GENERATION_INPUT_PATH = re.compile(
+    r"^/api/projects/[^/]+/scenes/[^/]+/(?:generation-preview|generations)$"
+)
 MAX_CONCURRENT_TRANSFERS = 2
 WEB_WORKER_RESCAN_SECONDS = 5.0
 WEB_SHUTDOWN_SETTLEMENT_SECONDS = 30.0
@@ -387,7 +393,7 @@ class _SceneRevisionBody(_SceneFieldsBody):
     expected_current_revision_id: str = Field(min_length=1, max_length=200)
 
 
-class _SceneGenerationBody(BaseModel):
+class _SceneGenerationLegacyBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     scene_revision_id: str = Field(min_length=1, max_length=200)
@@ -398,7 +404,11 @@ class _SceneGenerationBody(BaseModel):
     height: StrictInt = Field(default=64, ge=1, le=8192)
 
 
-class _GenerationBatchItem(_SceneGenerationBody):
+class _SceneGenerationBody(_SceneGenerationLegacyBody):
+    prompt_review_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+class _GenerationBatchItem(_SceneGenerationLegacyBody):
     scene_id: str = Field(min_length=1, max_length=200)
 
 
@@ -416,6 +426,15 @@ class _GenerationJobControlBody(BaseModel):
         "queued", "blocked", "running", "succeeded", "failed", "canceled", "ambiguous"
     ]
     priority: Literal["normal", "elevated"] | None = None
+
+
+class _SceneGenerationPreviewBody(BaseModel):
+    """Select a saved SceneRevision and optional exact prompt override."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scene_revision_id: str = Field(min_length=1, max_length=200)
+    prompt_override: str | None = Field(default=None, max_length=48_000)
 
 
 def _character_command_values(
@@ -1034,6 +1053,12 @@ def _scene_generation_response(
     }
     if preview_digest is not None:
         response["preview_digest"] = preview_digest
+    if request.prompt_review_digest is not None:
+        if request.scene_prompt_formatter_version is None:
+            raise RuntimeError("reviewed Scene receipt has no formatter version")
+        response["prompt_review_digest"] = request.prompt_review_digest
+        response["prompt_formatter_version"] = request.scene_prompt_formatter_version
+        response["prompt_bytes"] = len(request.effective_prompt.encode("utf-8"))
     return response
 
 
@@ -1628,6 +1653,14 @@ def create_app(
         request: Request,
         error: RequestValidationError,
     ) -> Response:
+        if (
+            request.method == "POST"
+            and _SCENE_GENERATION_INPUT_PATH.fullmatch(request.url.path)
+        ):
+            return JSONResponse(
+                {"detail": "scene generation request is invalid"},
+                status_code=422,
+            )
         if request.url.path == "/api/auth/login":
             return JSONResponse(
                 {"detail": "invalid login request"},
@@ -1883,7 +1916,14 @@ def create_app(
             key: value for key, value in dispatch_status.items()
             if key != "_receipt_observation"
         }
-        if execution_status == "running":
+        if (
+            execution_status in {"queued", "running"}
+            and not isinstance(observed, dict)
+            and public_dispatch.get("dispatch_state") == "attention_required"
+        ):
+            public_dispatch["admission_decision"] = controls["admission_decision"]
+            public_dispatch["resource_state"] = controls["resource_state"]
+        elif execution_status == "running":
             public_dispatch = {
                 "dispatch_state": "active",
                 "admission_decision": controls["admission_decision"],
@@ -3140,7 +3180,7 @@ def create_app(
                 operation: list(roles)
                 for operation, roles in capabilities.operation_reference_roles.items()
             }
-        return {
+        runtime_info = {
             "scene_planning_enabled": (
                 inference_service is not None and inference_service.has_scene_planning_text_binding
             ),
@@ -3157,6 +3197,110 @@ def create_app(
                 ).hexdigest(),
             },
             "workload_limits": workload_limits,
+        }
+        if service._supports_metal_scene_prompt_review():
+            runtime_info["prompt_formatter_version"] = "metal-scene/v1"
+        return runtime_info
+
+    @app.post(
+        "/api/projects/{project_id}/scenes/{scene_id}/generation-preview"
+    )
+    def preview_scene_generation(
+        project_id: str,
+        scene_id: str,
+        body: _SceneGenerationPreviewBody,
+        _: dict[str, object] = Depends(mutation_session),
+    ) -> dict[str, object]:
+        """Return the server-reviewed Metal prompt without admitting a job."""
+        try:
+            revision = scene_profiles.get_revision(
+                project_id, scene_id, body.scene_revision_id
+            )
+        except (InputValidationError, UnicodeError, ValueError, TypeError):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "generation preview was rejected"},
+            )
+        character_binding = revision.character_binding
+        try:
+            character_revision = character_profiles.get_revision(
+                project_id,
+                character_binding.character_id,
+                character_binding.revision_id,
+            )
+        except (InputValidationError, UnicodeError, ValueError, TypeError):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "generation preview was rejected"},
+            )
+        try:
+            request = GenerationRequest(
+                "Scene prompt pending server resolution",
+                width=512,
+                height=512,
+                reference_ids=tuple(
+                    reference.artifact_id for reference in character_revision.references
+                ),
+                reference_roles=tuple(
+                    reference.role for reference in character_revision.references
+                ),
+                character_binding=CharacterRevisionBinding(
+                    project_id,
+                    character_revision.character_id,
+                    character_revision.revision_id,
+                    character_revision.snapshot_digest,
+                ),
+                prompt_override=body.prompt_override,
+                scene_revision_binding=SceneRevisionBinding(
+                    project_id,
+                    scene_id,
+                    revision.revision_id,
+                    revision.snapshot_digest,
+                ),
+            )
+        except (InputValidationError, UnicodeError, ValueError, TypeError):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "generation preview was rejected"},
+            )
+        try:
+            preview = service.preview_scene_generation(request)
+        except ScenePreviewStaleError as error:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": "Scene preview is stale; request a new preview.",
+                    "error_code": "scene_preview_stale",
+                },
+            )
+        except SceneConflictError as error:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": "selected Scene ancestry cannot be previewed",
+                    "error_code": getattr(error, "code", "scene_conflict"),
+                },
+            )
+        except (InputValidationError, PrivacyComplianceError, UnsupportedCapabilityError) as error:
+            raise HTTPException(
+                status_code=422, detail="generation preview was rejected"
+            ) from error
+        if (
+            preview.scene_preview_digest is None
+            or preview.prompt_review_digest is None
+            or preview.scene_prompt_formatter_version is None
+        ):
+            raise HTTPException(
+                status_code=503, detail="generation preview could not be confirmed"
+            )
+        return {
+            "scene_revision_id": revision.revision_id,
+            "preview_digest": preview.scene_preview_digest,
+            "compiled_prompt": preview.prompt,
+            "effective_prompt": preview.effective_prompt,
+            "prompt_review_digest": preview.prompt_review_digest,
+            "prompt_formatter_version": preview.scene_prompt_formatter_version,
+            "prompt_bytes": len(preview.effective_prompt.encode("utf-8")),
         }
 
     def scene_generation_request(
@@ -3209,7 +3353,206 @@ def create_app(
         ),
         _: dict[str, object] = Depends(mutation_session),
     ) -> Response:
-        request = scene_generation_request(project_id, scene_id, body)
+        def conflict_response(error: Exception) -> JSONResponse:
+            if isinstance(error, ScenePromptReviewStaleError):
+                error_code = "scene_prompt_review_stale"
+                detail = "Scene prompt review is stale; request a new preview."
+            elif isinstance(error, ScenePreviewStaleError):
+                error_code = "scene_preview_stale"
+                detail = "Scene preview is stale; request a new preview."
+            elif isinstance(error, IdempotencyConflictError):
+                error_code = "scene_operation_conflict"
+                detail = "Operation key is already bound to different intent."
+            else:
+                error_code = "scene_conflict"
+                detail = "Scene generation intent conflicts with the saved operation."
+            return JSONResponse(
+                status_code=409,
+                content={"detail": detail, "code": error_code, "error_code": error_code},
+            )
+
+        async def accepted_receipt_response(
+            request_record: GenerationRequestRecord,
+            job: GenerationJob,
+        ) -> JSONResponse:
+            worker_wakeup.set()
+            dispatch_execution_status, dispatch_status = await run_in_threadpool(
+                scene_generation_dispatch_status,
+                job.job_id,
+                job.execution_status or job.status,
+            )
+            execution_provenance = await run_in_threadpool(
+                scene_generation_provenance,
+                job.job_id,
+            )
+            receipt_body = await run_in_threadpool(
+                scene_generation_receipt,
+                request_record.request,
+                operation_key=operation_key,
+                request_id=request_record.request_id,
+                job_id=job.job_id,
+                dispatch_status=dispatch_status,
+                dispatch_execution_status=dispatch_execution_status,
+                worker_status=scene_worker_status(),
+                execution_provenance=execution_provenance,
+            )
+            return JSONResponse(status_code=202, content=receipt_body)
+
+        try:
+            early_receipt = await run_in_threadpool(
+                service.reconcile_scene_generation_intent,
+                project_id,
+                scene_id,
+                operation_key,
+                scene_revision_id=body.scene_revision_id,
+                preview_digest=body.preview_digest,
+                prompt_review_digest=body.prompt_review_digest,
+                prompt_override=body.prompt_override,
+                seed=body.seed,
+                width=body.width,
+                height=body.height,
+                output_slot="primary",
+                operation="generate",
+            )
+        except (ScenePreviewStaleError, IdempotencyConflictError, SceneConflictError) as error:
+            return conflict_response(error)
+        except InputValidationError:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "generation request was rejected"},
+            )
+        except (UnicodeError, ValueError, TypeError):
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "generation receipt could not be confirmed"},
+            )
+        if early_receipt is not None:
+            return await accepted_receipt_response(*early_receipt)
+
+        try:
+            revision = scene_profiles.get_revision(
+                project_id, scene_id, body.scene_revision_id
+            )
+        except (SceneNotFoundError, CharacterNotFoundError, RecordNotFoundError):
+            try:
+                raced_receipt = await run_in_threadpool(
+                    service.reconcile_scene_generation_intent,
+                    project_id,
+                    scene_id,
+                    operation_key,
+                    scene_revision_id=body.scene_revision_id,
+                    preview_digest=body.preview_digest,
+                    prompt_review_digest=body.prompt_review_digest,
+                    prompt_override=body.prompt_override,
+                    seed=body.seed,
+                    width=body.width,
+                    height=body.height,
+                    output_slot="primary",
+                    operation="generate",
+                )
+            except (ScenePreviewStaleError, IdempotencyConflictError, SceneConflictError) as error:
+                return conflict_response(error)
+            if raced_receipt is not None:
+                return await accepted_receipt_response(*raced_receipt)
+            raise HTTPException(
+                status_code=404,
+                detail="selected Scene revision was not found",
+            )
+        except (UnicodeError, ValueError, TypeError):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "generation request was rejected"},
+            )
+        character_binding = revision.character_binding
+        try:
+            character_revision = character_profiles.get_revision(
+                project_id,
+                character_binding.character_id,
+                character_binding.revision_id,
+            )
+        except (SceneNotFoundError, CharacterNotFoundError, RecordNotFoundError):
+            try:
+                raced_receipt = await run_in_threadpool(
+                    service.reconcile_scene_generation_intent,
+                    project_id,
+                    scene_id,
+                    operation_key,
+                    scene_revision_id=body.scene_revision_id,
+                    preview_digest=body.preview_digest,
+                    prompt_review_digest=body.prompt_review_digest,
+                    prompt_override=body.prompt_override,
+                    seed=body.seed,
+                    width=body.width,
+                    height=body.height,
+                    output_slot="primary",
+                    operation="generate",
+                )
+            except (ScenePreviewStaleError, IdempotencyConflictError, SceneConflictError) as error:
+                return conflict_response(error)
+            if raced_receipt is not None:
+                return await accepted_receipt_response(*raced_receipt)
+            raise HTTPException(
+                status_code=404,
+                detail="selected CharacterRevision was not found",
+            )
+        except (UnicodeError, ValueError, TypeError):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "generation request was rejected"},
+            )
+        try:
+            request = GenerationRequest(
+                "Scene prompt pending server resolution",
+                seed=body.seed,
+                width=body.width,
+                height=body.height,
+                reference_ids=tuple(
+                    reference.artifact_id for reference in character_revision.references
+                ),
+                reference_roles=tuple(
+                    reference.role for reference in character_revision.references
+                ),
+                character_binding=CharacterRevisionBinding(
+                    project_id,
+                    character_revision.character_id,
+                    character_revision.revision_id,
+                    character_revision.snapshot_digest,
+                ),
+                prompt_override=body.prompt_override,
+                scene_revision_binding=SceneRevisionBinding(
+                    project_id,
+                    scene_id,
+                    revision.revision_id,
+                    revision.snapshot_digest,
+                ),
+                scene_preview_digest=body.preview_digest,
+                prompt_review_digest=body.prompt_review_digest,
+            )
+        except (InputValidationError, UnicodeError, ValueError, TypeError):
+            try:
+                raced_receipt = await run_in_threadpool(
+                    service.reconcile_scene_generation_intent,
+                    project_id,
+                    scene_id,
+                    operation_key,
+                    scene_revision_id=body.scene_revision_id,
+                    preview_digest=body.preview_digest,
+                    prompt_review_digest=body.prompt_review_digest,
+                    prompt_override=body.prompt_override,
+                    seed=body.seed,
+                    width=body.width,
+                    height=body.height,
+                    output_slot="primary",
+                    operation="generate",
+                )
+            except (ScenePreviewStaleError, IdempotencyConflictError, SceneConflictError) as error:
+                return conflict_response(error)
+            if raced_receipt is not None:
+                return await accepted_receipt_response(*raced_receipt)
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "generation request was rejected"},
+            )
         try:
             submission = await run_in_threadpool(
                 service.enqueue_web_single,
@@ -3218,80 +3561,44 @@ def create_app(
                 workload_demand=workload_demand,
             )
             worker_wakeup.set()
-        except GenerationError as error:
+        except (GenerationError, SceneConflictError) as error:
             try:
-                reconciled = await run_in_threadpool(
-                    service.reconcile_scene_generation_operation,
+                raced_receipt = await run_in_threadpool(
+                    service.reconcile_scene_generation_intent,
                     project_id,
+                    scene_id,
                     operation_key,
-                    request,
-                    workload_demand=workload_demand,
+                    scene_revision_id=body.scene_revision_id,
+                    preview_digest=body.preview_digest,
+                    prompt_review_digest=body.prompt_review_digest,
+                    prompt_override=body.prompt_override,
+                    seed=body.seed,
+                    width=body.width,
+                    height=body.height,
+                    output_slot="primary",
+                    operation="generate",
                 )
-            except GenerationError as reconciliation_error:
+            except (GenerationError, SceneConflictError) as reconciliation_error:
                 error = reconciliation_error
-                reconciled = None
-            if reconciled is not None:
-                receipt = await run_in_threadpool(
-                    service.get_scene_generation_operation,
-                    project_id,
-                    operation_key,
-                )
-                if receipt is None:
-                    raise HTTPException(
-                        status_code=503,
-                        detail="generation receipt could not be reconciled",
-                    ) from error
-                request_record, job = receipt
-                worker_wakeup.set()
-                dispatch_execution_status, dispatch_status = await run_in_threadpool(
-                    scene_generation_dispatch_status,
-                    job.job_id,
-                    job.execution_status or job.status,
-                )
-                execution_provenance = await run_in_threadpool(
-                    scene_generation_provenance,
-                    job.job_id,
-                )
-                receipt_body = await run_in_threadpool(
-                    scene_generation_receipt,
-                    request_record.request,
-                    operation_key=operation_key,
-                    request_id=request_record.request_id,
-                    job_id=job.job_id,
-                    dispatch_execution_status=dispatch_execution_status,
-                    dispatch_status=dispatch_status,
-                    worker_status=scene_worker_status(),
-                    execution_provenance=execution_provenance,
-                )
-                return JSONResponse(
-                    status_code=202,
-                    content=receipt_body,
-                )
-            if isinstance(error, (IdempotencyConflictError, ScenePreviewStaleError)):
-                raise HTTPException(
-                    status_code=409,
-                    detail="Scene preview or operation key conflicts with accepted intent",
-                ) from error
+                raced_receipt = None
+            if raced_receipt is not None:
+                return await accepted_receipt_response(*raced_receipt)
+            if isinstance(
+                error,
+                (IdempotencyConflictError, ScenePreviewStaleError, SceneConflictError),
+            ):
+                return conflict_response(error)
             if isinstance(
                 error,
                 (InputValidationError, PrivacyComplianceError, UnsupportedCapabilityError),
             ):
                 raise HTTPException(
-                    status_code=422, detail={"code": "generation_request_rejected", "message": "generation request was rejected"}
+                    status_code=422, detail="generation request was rejected"
                 ) from error
             raise HTTPException(
                 status_code=503,
                 detail="generation admission could not be confirmed; check its receipt",
             ) from error
-        dispatch_execution_status, dispatch_status = await run_in_threadpool(
-            scene_generation_dispatch_status,
-            submission.job_id,
-            submission.status,
-        )
-        execution_provenance = await run_in_threadpool(
-            scene_generation_provenance,
-            submission.job_id,
-        )
         accepted_receipt = await run_in_threadpool(
             service.get_scene_generation_operation,
             project_id,
@@ -3303,21 +3610,7 @@ def create_app(
                 detail="generation receipt could not be reconciled",
             )
         request_record, accepted_job = accepted_receipt
-        receipt_body = await run_in_threadpool(
-            scene_generation_receipt,
-            request_record.request,
-            operation_key=operation_key,
-            request_id=request_record.request_id,
-            job_id=accepted_job.job_id,
-            dispatch_execution_status=dispatch_execution_status,
-            dispatch_status=dispatch_status,
-            worker_status=scene_worker_status(),
-            execution_provenance=execution_provenance,
-        )
-        return JSONResponse(
-            status_code=202,
-            content=receipt_body,
-        )
+        return await accepted_receipt_response(request_record, accepted_job)
 
     def generation_operation_receipt(
         project_id: str, operation_key: str
@@ -3508,7 +3801,13 @@ def create_app(
         _: dict[str, object] = Depends(current_session),
     ) -> dict[str, object]:
         service.get_project(project_id)
-        receipt = service.get_scene_generation_operation(project_id, operation_key)
+        try:
+            receipt = service.get_scene_generation_operation(project_id, operation_key)
+        except (InputValidationError, UnicodeError, ValueError, TypeError):
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "generation receipt could not be read"},
+            )
         if receipt is None:
             return {"status": "absent"}
         request_record, job = receipt

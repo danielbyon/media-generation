@@ -17,6 +17,14 @@ class InputValidationError(GenerationError):
 class ScenePreviewStaleError(GenerationError):
     """The selected Scene ancestry changed after its preview was produced."""
 
+    code = "scene_preview_stale"
+
+
+class ScenePromptReviewStaleError(ScenePreviewStaleError):
+    """The current Metal prompt no longer matches its reviewed binding."""
+
+    code = "scene_prompt_review_stale"
+
 
 class UnsupportedCapabilityError(GenerationError):
     """The selected adapter cannot provide a requested capability."""
@@ -47,6 +55,8 @@ class UnknownReferenceError(GenerationError):
 
 class IdempotencyConflictError(GenerationError):
     """An idempotency key is already bound to different request intent."""
+
+    code = "scene_operation_conflict"
 
 
 class ReferenceImportConflictError(GenerationError):
