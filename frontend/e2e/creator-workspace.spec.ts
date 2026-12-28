@@ -254,13 +254,17 @@ test("failed list can be retried and late list data is hidden after sign out", a
   expect(await page.evaluate((key) => sessionStorage.getItem(key), selectionKey)).toBeNull();
 });
 
-test("failed logout keeps selection and recovers the live session before retry", async ({ page }) => {
+test("ambiguous logout response keeps Projects hidden until logout is confirmed", async ({ page }) => {
   let logoutFails = true;
+  let sessionReads = 0;
   await page.addInitScript(() => sessionStorage.setItem("media-generation.selected-project-id", "project-b"));
   await page.route("**/api/**", async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
-    if (path === "/api/auth/session") await route.fulfill({ json: activeSession() });
+    if (path === "/api/auth/session") {
+      sessionReads += 1;
+      await route.fulfill({ json: activeSession() });
+    }
     else if (path === "/api/projects" && request.method() === "GET") await route.fulfill({ json: projects });
     else if (path === "/api/auth/logout" && request.method() === "POST" && logoutFails) {
       logoutFails = false;
@@ -273,27 +277,45 @@ test("failed logout keeps selection and recovers the live session before retry",
   await page.goto("/?workspace=creator");
   await expect(page.getByText("Quiet Harbor")).toBeVisible();
   await page.getByRole("button", { name: "Sign out" }).click();
-  await expect(page.getByRole("alert")).toContainText("Sign out was not confirmed");
-  await expect(page.getByText("Quiet Harbor")).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText("Sign out could not be confirmed");
+  await expect(page.getByText("Quiet Harbor")).toHaveCount(0);
+  await expect(page.getByLabel("Owner password")).toHaveCount(0);
+  expect(sessionReads).toBe(1);
   expect(await page.evaluate((key) => sessionStorage.getItem(key), selectionKey)).toBe("project-b");
 
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await page.getByRole("button", { name: "Check sign-out status" }).click();
+  await expect(page.getByRole("alert")).toContainText("session is still active");
+  await expect(page.getByText("Quiet Harbor")).toHaveCount(0);
+  await page.getByRole("button", { name: "Retry sign out" }).click();
   await expect(page.getByLabel("Owner password")).toBeVisible();
   expect(await page.evaluate((key) => sessionStorage.getItem(key), selectionKey)).toBeNull();
 });
 
-test("logout timeout rechecks session and restores Projects without confirming logout", async ({ page }) => {
-  let authenticated = true;
+test("logout timeout and expiry stay fail-closed until explicit recovery", async ({ page }) => {
   let releaseLogoutRoute: (() => void) | undefined;
+  let releaseStatusRoute: (() => void) | undefined;
+  let logoutRequests = 0;
+  let sessionReads = 0;
+  let projectReads = 0;
   await page.clock.install();
   await page.route("**/api/**", async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
     if (path === "/api/auth/session") {
-      await route.fulfill({ json: authenticated ? activeSession() : { authenticated: false } });
+      sessionReads += 1;
+      if (sessionReads > 1) {
+        await new Promise<void>((resolve) => { releaseStatusRoute = resolve; });
+      }
+      await route.fulfill({ json: { ...activeSession(), expires_at: new Date(Date.now() + 2000).toISOString() } });
     } else if (path === "/api/projects" && request.method() === "GET") {
+      projectReads += 1;
       await route.fulfill({ json: projects });
     } else if (path === "/api/auth/logout" && request.method() === "POST") {
+      logoutRequests += 1;
+      if (logoutRequests > 1) {
+        await route.fulfill({ status: 204 });
+        return;
+      }
       await new Promise<void>((resolve) => { releaseLogoutRoute = resolve; });
       try {
         await route.fulfill({ status: 204 });
@@ -309,11 +331,33 @@ test("logout timeout rechecks session and restores Projects without confirming l
     new URL(request.url()).pathname === "/api/auth/logout" && request.method() === "POST",
   );
   await page.getByRole("button", { name: "Sign out" }).click();
-  await page.clock.runFor(10_001);
+  await expect.poll(() => Boolean(releaseLogoutRoute)).toBe(true);
+  await page.clock.runFor(2001);
+  await expect(page.getByRole("alert")).toContainText("expired while sign out was still pending");
+  await expect(page.getByLabel("Owner password")).toHaveCount(0);
+  await expect(page.getByText("Quiet Harbor")).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Back to Studio" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Check sign-out status" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Retry sign out" })).toHaveCount(0);
+  await page.clock.runFor(8000);
   await logoutFailed;
   await expect(page.getByRole("alert")).toContainText("Sign out could not be confirmed");
-  await expect(page.getByText("Quiet Harbor")).toBeVisible();
-  expect(authenticated).toBe(true);
+  await expect(page.getByText("Quiet Harbor")).toHaveCount(0);
+  await expect(page.getByText("Amber Orchard")).toHaveCount(0);
+  await expect(page.getByLabel("Owner password")).toHaveCount(0);
+  expect(sessionReads).toBe(1);
+  expect(projectReads).toBe(1);
+  await page.getByRole("button", { name: "Check sign-out status" }).click();
+  await expect.poll(() => Boolean(releaseStatusRoute)).toBe(true);
+  await expect(page.getByRole("button", { name: "Retry sign out" })).toBeDisabled();
+  releaseStatusRoute?.();
+  await expect(page.getByRole("alert")).toContainText("session is still active");
+  expect(sessionReads).toBe(2);
+  await expect(page.getByText("Quiet Harbor")).toHaveCount(0);
+  await page.getByRole("button", { name: "Retry sign out" }).click();
+  await expect(page.getByLabel("Owner password")).toBeVisible();
+  expect(logoutRequests).toBe(2);
+  expect(await page.evaluate((key) => sessionStorage.getItem(key), selectionKey)).toBeNull();
   releaseLogoutRoute?.();
 });
 

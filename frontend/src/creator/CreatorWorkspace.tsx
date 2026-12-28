@@ -38,6 +38,8 @@ function CreatorWorkspace() {
   const [view, setView] = useState<ViewState>("loading");
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [logoutPending, setLogoutPending] = useState(false);
+  const [logoutOutcomeUnknown, setLogoutOutcomeUnknown] = useState(false);
+  const [logoutRecoveryBusy, setLogoutRecoveryBusy] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState("");
   const [csrfToken, setCsrfToken] = useState("");
@@ -53,7 +55,9 @@ function CreatorWorkspace() {
   const sessionCheckController = useRef<AbortController | null>(null);
   const knownExpiry = useRef<number | null>(null);
   const csrfTokenRef = useRef("");
+  const logoutCsrfToken = useRef("");
   const logoutPendingRef = useRef(false);
+  const logoutRecoveryRef = useRef(false);
 
   const clearPrivateState = useCallback(() => {
     requestGeneration.current += 1;
@@ -79,8 +83,13 @@ function CreatorWorkspace() {
     knownExpiry.current = deadline;
     expiryTimer.current = window.setTimeout(() => {
       clearPrivateState();
-      setError("Your session expired. Sign in to view Projects again.");
-      setView("signed-out");
+      if (logoutPendingRef.current) {
+        setError("Your session expired while sign out was still pending. Check its status before continuing.");
+        setView("error");
+      } else {
+        setError("Your session expired. Sign in to view Projects again.");
+        setView("signed-out");
+      }
     }, Math.max(0, deadline - Date.now()));
   }, [clearPrivateState]);
 
@@ -233,6 +242,7 @@ function CreatorWorkspace() {
 
   async function signIn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (logoutPendingRef.current) return;
     setBusy(true);
     setError("");
     try {
@@ -253,19 +263,26 @@ function CreatorWorkspace() {
   }
 
   async function signOut() {
-    if (logoutPendingRef.current) return;
+    if (logoutRecoveryRef.current) return;
+    if (logoutPendingRef.current && !logoutOutcomeUnknown) return;
+    logoutRecoveryRef.current = true;
+    setLogoutRecoveryBusy(true);
     logoutPendingRef.current = true;
     setLogoutPending(true);
+    setLogoutOutcomeUnknown(false);
     sessionCheckController.current?.abort();
-    const token = csrfTokenRef.current || csrfToken;
+    const token = logoutCsrfToken.current || csrfTokenRef.current || csrfToken;
+    logoutCsrfToken.current = token;
     hideProjectList();
     setView("loading");
     setError("");
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 10_000);
     try {
       const response = await apiFetch("/api/auth/logout", {
         method: "POST",
         headers: { "X-CSRF-Token": token },
-        signal: AbortSignal.timeout(10_000),
+        signal: controller.signal,
       });
       if (response.ok || response.status === 401) {
         requestGeneration.current += 1;
@@ -277,18 +294,61 @@ function CreatorWorkspace() {
         }
         logoutPendingRef.current = false;
         setLogoutPending(false);
+        setLogoutOutcomeUnknown(false);
+        logoutCsrfToken.current = "";
         setView("signed-out");
         return;
       }
-      await refreshSession(true);
-      logoutPendingRef.current = false;
-      setLogoutPending(false);
-      setError("Sign out was not confirmed. Check the session and retry.");
+      hideProjectList();
+      setLogoutOutcomeUnknown(true);
+      setError("Sign out could not be confirmed. Check its status or retry sign out.");
+      setView("error");
     } catch {
-      await refreshSession(true);
+      // Aborting the browser request cannot prove whether the server completed logout.
+      hideProjectList();
+      setLogoutOutcomeUnknown(true);
+      setError("Sign out could not be confirmed. Check its status or retry sign out.");
+      setView("error");
+    } finally {
+      window.clearTimeout(timeout);
+      logoutRecoveryRef.current = false;
+      setLogoutRecoveryBusy(false);
+    }
+  }
+
+  async function checkLogoutStatus() {
+    if (logoutRecoveryRef.current || !logoutPendingRef.current || !logoutOutcomeUnknown) return;
+    logoutRecoveryRef.current = true;
+    setLogoutRecoveryBusy(true);
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 10_000);
+    try {
+      const response = await apiFetch("/api/auth/session", { signal: controller.signal });
+      if (!response.ok) throw await responseError(response);
+      const session = (await response.json()) as SessionResponse;
+      if (session.authenticated) {
+        logoutCsrfToken.current = session.csrf_token ?? logoutCsrfToken.current;
+        setError("The session is still active. Retry sign out to finish before viewing Projects.");
+        return;
+      }
+      clearPrivateState();
+      try {
+        window.sessionStorage.removeItem(selectionKey);
+      } catch {
+        // Session data may be unavailable in restricted browser contexts.
+      }
       logoutPendingRef.current = false;
       setLogoutPending(false);
-      setError("Sign out could not be confirmed. Check the session and retry.");
+      setLogoutOutcomeUnknown(false);
+      logoutCsrfToken.current = "";
+      setError("");
+      setView("signed-out");
+    } catch {
+      setError("Sign-out status could not be checked. Retry the status check or retry sign out.");
+    } finally {
+      window.clearTimeout(timeout);
+      logoutRecoveryRef.current = false;
+      setLogoutRecoveryBusy(false);
     }
   }
 
@@ -305,7 +365,11 @@ function CreatorWorkspace() {
               {logoutPending ? "Signing out…" : "Sign out"}
             </button>
           )}
-          <a className="creator-button creator-link" href="/">Back to Studio</a>
+          {logoutPending ? (
+            <span className="creator-button creator-link" aria-disabled="true">Back to Studio</span>
+          ) : (
+            <a className="creator-button creator-link" href="/">Back to Studio</a>
+          )}
         </div>
       </header>
 
@@ -316,9 +380,20 @@ function CreatorWorkspace() {
         {view === "error" && (
           <div className="creator-message" role="alert">
             <p>{error}</p>
-            <button type="button" className="creator-button creator-primary" onClick={() => void refreshSession()}>
-              Retry
-            </button>
+            {logoutPending ? (
+              logoutOutcomeUnknown && <>
+                <button type="button" className="creator-button creator-primary" onClick={() => void checkLogoutStatus()} disabled={logoutRecoveryBusy}>
+                  Check sign-out status
+                </button>
+                <button type="button" className="creator-button" onClick={() => void signOut()} disabled={logoutRecoveryBusy}>
+                  Retry sign out
+                </button>
+              </>
+            ) : (
+              <button type="button" className="creator-button creator-primary" onClick={() => void refreshSession()}>
+                Retry
+              </button>
+            )}
           </div>
         )}
         {view === "projects" && error && <p className="creator-message" role="alert">{error}</p>}
