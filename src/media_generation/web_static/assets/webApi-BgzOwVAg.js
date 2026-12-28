@@ -1,0 +1,1 @@
+function e(e,t={}){return fetch(e,{...t,credentials:`same-origin`})}async function t(e){let t=await e.json().catch(()=>null);return Error(t?.detail??`Request failed (${e.status})`)}export{t as n,e as t};
