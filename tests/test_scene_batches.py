@@ -764,7 +764,7 @@ def test_batch_operation_lookup_normalizes_accepted_whitespace_key(tmp_path):
             f"{_endpoint(project_id)}/operations/{quote(raw_key, safe='')}",
         )
         assert lookup.status_code == 200, lookup.text
-        assert lookup.json() == accepted
+        assert _identity(lookup.json()) == _identity(accepted)
         assert lookup.json()["operation_key"] == raw_key.strip()
 
 

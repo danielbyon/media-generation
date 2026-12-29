@@ -363,7 +363,7 @@ async function mockStudio(
             artifact_id: null,
             execution_provenance: {
               ...provenance,
-              attempts: [{ ...previousAttempt, attempt_id: "attempt-a", attempt_number: 1, status: "queued" }],
+              attempts: [{ ...previousAttempt, attempt_id: "attempt-a", attempt_number: 1, status: "failed" }],
             },
           };
           controlReceipts.push(durableReceipt);
@@ -2196,7 +2196,11 @@ test("an explicit retry with a new attempt replaces the prior terminal attempt",
   };
   studio.setDurableReceipt(runningAttempt, true);
   await expect(history.locator(".count-pill")).toHaveText("running");
-  expect((runningAttempt.execution_provenance as Record<string, unknown>).attempts).toHaveLength(2);
+  await history.getByText("Execution provenance", { exact: true }).click();
+  const attemptHistory = history.locator(".scene-generation-list > li section");
+  await expect(attemptHistory).toHaveCount(2);
+  await expect(history.getByText("Attempt 1 · failed", { exact: true })).toBeVisible();
+  await expect(history.getByText("Attempt 2 · running", { exact: true })).toBeVisible();
   expect(studio.requests).toHaveLength(1);
   } finally {
     releaseBackground();
