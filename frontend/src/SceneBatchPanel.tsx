@@ -133,7 +133,14 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
           preview_error: "The current preview could not be loaded. Refresh it before submitting." }
         : card;
     }));
-    setPreviewRefreshRequired(unavailable);
+    const refreshedIds = new Set(refreshed
+      .filter((card) => !!card.preview_digest && !card.preview_error)
+      .map((card) => card.revision.revision_id));
+    // Keep pending refreshes for cards this response did not cover.
+    setPreviewRefreshRequired((current) => [...new Set([
+      ...current.filter((revisionId) => !refreshedIds.has(revisionId)),
+      ...unavailable,
+    ])]);
     return unavailable.length === 0;
   }
 

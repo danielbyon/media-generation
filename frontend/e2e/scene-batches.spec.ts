@@ -512,6 +512,81 @@ test("refreshes selected previews after typed stale nonadmission and requires ex
   await expect(page.getByTestId(`batch-select-${revisionId}`)).not.toBeChecked();
 });
 
+test("keeps an unrelated failed preview refresh available after another selection refreshes", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  const unavailable = envelopes[0];
+  const healthy = envelopes[1];
+  const unavailableId = unavailable.revision.revision_id;
+  const healthyId = healthy.revision.revision_id;
+  const freshDigest = "a".repeat(64);
+  await selectCards(page, envelopes);
+
+  let unavailableReads = 0;
+  let healthyReads = 0;
+  await page.route(`**/api/projects/${projectId}/scenes/${unavailable.scene.scene_id}/revisions/${unavailableId}`,
+    async (route) => {
+      unavailableReads += 1;
+      if (unavailableReads === 1) {
+        return route.fulfill({ status: 503, json: { detail: "Preview refresh unavailable." } });
+      }
+      const response = await route.fetch();
+      const revision = await response.json() as Record<string, any>;
+      return route.fulfill({ response, json: {
+        ...revision,
+        preview_digest: freshDigest,
+        effective_scene_snapshot: revision.effective_scene_snapshot
+          ? { ...revision.effective_scene_snapshot, snapshot_digest: freshDigest }
+          : revision.effective_scene_snapshot,
+      } });
+    });
+  await page.route(`**/api/projects/${projectId}/scenes/${healthy.scene.scene_id}/revisions/${healthyId}`,
+    async (route) => {
+      healthyReads += 1;
+      const response = await route.fetch();
+      const revision = await response.json() as Record<string, any>;
+      return route.fulfill({ response, json: {
+        ...revision,
+        preview_digest: freshDigest,
+        effective_scene_snapshot: revision.effective_scene_snapshot
+          ? { ...revision.effective_scene_snapshot, snapshot_digest: freshDigest }
+          : revision.effective_scene_snapshot,
+      } });
+    });
+
+  let submissions = 0;
+  await page.route(`**${batchPath(projectId)}`, async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    submissions += 1;
+    const body = route.request().postDataJSON() as { items: { scene_id: string }[] };
+    if (submissions === 1) expect(body.items.map((item) => item.scene_id)).toEqual(
+      envelopes.map((item) => item.scene.scene_id));
+    else expect(body.items.map((item) => item.scene_id)).toEqual([healthy.scene.scene_id]);
+    return route.fulfill({ status: 409, json: {
+      detail: { code: "scene_preview_stale", message: "The selected Scene preview is stale." },
+    } });
+  });
+  await page.route(`**${batchPath(projectId)}/operations/**`, async (route) =>
+    route.fulfill({ json: { status: "absent" } }));
+
+  await page.getByTestId("batch-submit").click();
+  await expect.poll(() => submissions).toBe(1);
+  await expect.poll(() => unavailableReads).toBe(1);
+  await expect.poll(() => healthyReads).toBe(1);
+  await expect(page.getByRole("button", { name: "Refresh selected previews", exact: true })).toBeVisible();
+  await page.getByTestId(`batch-select-${unavailableId}`).uncheck();
+
+  await page.getByTestId("batch-submit").click();
+  await expect.poll(() => submissions).toBe(2);
+  await expect.poll(() => healthyReads).toBe(2);
+  await expect(page.getByRole("button", { name: "Refresh selected previews", exact: true })).toBeVisible();
+  expect(unavailableReads).toBe(1);
+
+  await page.getByRole("button", { name: "Refresh selected previews", exact: true }).click();
+  await expect.poll(() => unavailableReads).toBe(2);
+  await expect(page.getByRole("button", { name: "Refresh selected previews", exact: true })).toHaveCount(0);
+  expect(submissions).toBe(2);
+});
+
 test("allows a healthy subset after an unavailable selected preview is deselected", async ({ page }) => {
   const { projectId, envelopes } = await manualScenes(page);
   const unavailable = envelopes[0];
@@ -770,7 +845,11 @@ test("unresolved slots omit unavailable details and keep healthy sibling output"
   await page.reload();
   const healthyRow = page.getByTestId(`batch-slot-${healthy.slot_id}`);
   await expect(healthyRow).toContainText(/succeeded/i);
-  await expect(healthyRow.getByRole("img")).toBeVisible();
+  const healthyImage = healthyRow.getByRole("img");
+  await healthyImage.scrollIntoViewIfNeeded();
+  await expect(healthyImage).toBeVisible();
+  await expect.poll(() => healthyImage.evaluate((image) => (image as HTMLImageElement).naturalWidth))
+    .toBeGreaterThan(0);
   const unresolvedRow = page.getByTestId(`batch-slot-${unresolved.slot_id}`);
   await expect(unresolvedRow).toContainText("Position 2");
   await expect(unresolvedRow).toContainText("needs reconciliation");
