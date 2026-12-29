@@ -3825,7 +3825,8 @@ END"""
     def _control_row(db: sqlite3.Connection, job_id: str) -> sqlite3.Row:
         row = db.execute(
             """SELECT j.job_id, j.output_slot_id, j.web_owned, j.web_operation_key,
-                      j.elevated, b.project_id,
+                      j.elevated, b.project_id, j.adapter_configuration_json,
+                      g.adapter_id AS attempt_adapter_id,
                       e.status, e.current_attempt_id, e.retry_eligible, e.max_attempts,
                       admission.decision AS admission_decision,
                       a.attempt_id AS attempt_id, a.owner_id, a.claim_epoch,
@@ -3843,6 +3844,7 @@ END"""
                FROM generation_jobs j JOIN execution_jobs e ON e.job_id=j.job_id
                LEFT JOIN generation_scene_bindings b ON b.request_id=j.request_id
                LEFT JOIN execution_attempts a ON a.job_id=e.job_id AND a.attempt_id=e.current_attempt_id
+               LEFT JOIN generation_attempts g ON g.job_id=e.job_id AND g.attempt_id=e.current_attempt_id
                LEFT JOIN generation_artifacts artifacts ON artifacts.job_id=j.job_id
                JOIN execution_resource r ON r.id=1
                LEFT JOIN execution_admissions admission ON admission.job_id=e.job_id
@@ -3863,13 +3865,18 @@ END"""
         count = row["attempt_number"] or 0
         released = row["held_job"] != job_id
         settled = (
-            status == "succeeded"
+            (status == "succeeded" and released)
             or (status == "failed" and released)
             or (status == "canceled" and cancel == "acknowledged" and (
                 released and (not count or row["termination_proven"] or recovery is not None)
             ))
         )
         owned = bool(row["web_owned"])
+        attempt_adapter_id = row["attempt_adapter_id"]
+        attempt_targeted = is_lightweight_cpu_adapter_id(attempt_adapter_id) or (
+            attempt_adapter_id == NATIVE_IMAGE_ADAPTER_ID
+            and _persisted_metal_configuration(attempt_adapter_id, row["adapter_configuration_json"]) is not None
+        )
         retry = (
             owned and status == "failed" and settled and bool(row["retry_eligible"])
             and row["resource_state"] == "available"
@@ -3882,7 +3889,7 @@ END"""
             "ambiguous": "Reconcile the previous attempt before continuing.",
             "failed": "The original inputs can be retried." if retry else "A safe retry is unavailable.",
         }.get(status)
-        if status == "running" and not targeted:
+        if status == "running" and not attempt_targeted:
             reason = "This adapter does not support targeted cancellation."
         if not owned:
             reason = "This generation is controlled by its headless worker."
@@ -3898,7 +3905,7 @@ END"""
             "attempt_count": count, "max_attempts": row["max_attempts"],
             "attempt_id": row["current_attempt_id"], "can_retry": retry,
             "can_prioritize": owned and status == "queued",
-            "can_cancel": owned and (status == "queued" or (status == "running" and targeted)),
+            "can_cancel": owned and (status == "queued" or (status == "running" and attempt_targeted)),
             "control_reason": reason, "cancellation_state": cancel, "settled": bool(settled),
             "resource_state": str(row["resource_state"]),
             "failure": "Generation failed." if status == "failed" else None,
@@ -3915,7 +3922,12 @@ END"""
                 raise RecordNotFoundError("generation job not found")
             if row["status"] != execution_status or row["current_attempt_id"] != attempt_id:
                 raise GenerationError("generation attempt changed")
-            controls = self.web_job_controls(job_id, targeted)
+            attempt_adapter_id = row["attempt_adapter_id"]
+            attempt_targeted = is_lightweight_cpu_adapter_id(attempt_adapter_id) or (
+                attempt_adapter_id == NATIVE_IMAGE_ADAPTER_ID
+                and _persisted_metal_configuration(attempt_adapter_id, row["adapter_configuration_json"]) is not None
+            )
+            controls = self.web_job_controls(job_id, attempt_targeted)
             if action == "priority" and controls["can_prioritize"] and priority in ("normal", "elevated"):
                 db.execute("UPDATE generation_jobs SET elevated=? WHERE job_id=?",
                            (int(priority == "elevated"), job_id))

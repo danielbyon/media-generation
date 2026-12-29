@@ -47,6 +47,7 @@ from .inference import (
     InferenceKind,
     SCENE_PLANNING_CONTRACT_ID,
 )
+from .engine import METAL_IMAGE_SIZE
 from .domain import (
     CharacterRevisionBinding,
     GenerationJob,
@@ -89,7 +90,7 @@ from .scene_planning import (
 from .adapters import GenerationAdapter
 from .admission import AdmissionProfile, WorkloadDemand
 from .scene_service import SceneService
-from .scenes import SceneConflictError, SceneNotFoundError
+from .scenes import SceneConflictError, SceneHierarchyCycleError, SceneNotFoundError
 from .store import (
     InferenceExecutionClaim,
     SceneCreationNotAllowedError,
@@ -3163,11 +3164,25 @@ def create_app(
         ) is None:
             candidate_id = None
         capabilities = service.adapter.capabilities
+        default_size = (
+            METAL_IMAGE_SIZE
+            if service._supports_metal_scene_prompt_review()
+            else 64 if is_deterministic else None
+        )
+        default_dimensions_supported = (
+            default_size is not None
+            and capabilities.dimension_multiple > 0
+            and capabilities.min_width <= default_size <= capabilities.max_width
+            and capabilities.min_height <= default_size <= capabilities.max_height
+            and default_size % capabilities.dimension_multiple == 0
+        )
         workload_limits: dict[str, object] = {
             "min_width": capabilities.min_width,
             "max_width": capabilities.max_width,
             "min_height": capabilities.min_height,
             "max_height": capabilities.max_height,
+            "default_width": default_size if default_dimensions_supported else None,
+            "default_height": default_size if default_dimensions_supported else None,
             "dimension_multiple": capabilities.dimension_multiple,
             "supports_references": capabilities.supports_references,
             "max_references": capabilities.max_references,
@@ -3713,6 +3728,11 @@ def create_app(
             raise HTTPException(
                 status_code=409,
                 detail={"code": "scene_preview_stale", "message": "Scene preview is stale"},
+            ) from error
+        except SceneHierarchyCycleError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "generation_request_rejected", "message": "generation selection was rejected"},
             ) from error
         except IdempotencyConflictError as error:
             raise HTTPException(

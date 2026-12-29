@@ -71,9 +71,8 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
 
   function receiptIsTerminal(receipt: SceneGenerationReceipt): boolean {
     if (receiptExecutionStatus(receipt) === "canceled") return receipt.settled === true;
-    return ["succeeded", "failed"].includes(
-      receiptExecutionStatus(receipt),
-    );
+    return receipt.settled !== false &&
+      ["succeeded", "failed"].includes(receiptExecutionStatus(receipt));
   }
 
   function receiptAwaitsCancellationSettlement(receipt: SceneGenerationReceipt): boolean {
@@ -127,11 +126,17 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
 
   function receiptNeedsOperatorAction(receipt: SceneGenerationReceipt): boolean {
     const status = receiptExecutionStatus(receipt);
+    const transientSnapshotChange =
+      ["queued", "running"].includes(status) &&
+      receipt.dispatch_state === "attention_required" &&
+      receipt.dispatch_reason_code === "execution_snapshot_changed" &&
+      receipt.operator_action_required === false;
     return ["ambiguous", "blocked", "attention_required"].includes(status) ||
-    ["ambiguous", "blocked", "attention_required"].includes(receipt.dispatch_state ?? "") ||
       receipt.operator_action_required === true ||
       receipt.worker_operator_action_required === true ||
-      receipt.worker_state === "attention_required";
+      receipt.worker_state === "attention_required" ||
+      (!transientSnapshotChange &&
+        ["ambiguous", "blocked", "attention_required"].includes(receipt.dispatch_state ?? ""));
   }
 
   function receiptHasCommittedArtifact(receipt: SceneGenerationReceipt): boolean {

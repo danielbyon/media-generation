@@ -66,6 +66,7 @@ async function mockStudio(
     rejectFirstSceneRevisionStatus?: number;
     rejectFirstGenerationStatus?: number;
     fulfillFirstGeneration?: boolean;
+    fulfillArtifactImages?: boolean;
     generationStatus?: string;
     generationDispatchState?: string;
     generationDispatchReason?: string;
@@ -346,7 +347,18 @@ async function mockStudio(
           await route.fulfill({ json: durableReceipt });
         }
     } else if (path.endsWith("/image")) {
-      await route.fulfill({ status: 204 });
+      if (options.fulfillArtifactImages) {
+        await route.fulfill({
+          status: 200,
+          contentType: "image/png",
+          body: Buffer.from(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pR8AAAAASUVORK5CYII=",
+            "base64",
+          ),
+        });
+      } else {
+        await route.fulfill({ status: 204 });
+      }
     } else if (options.withSecondProject && path.startsWith(`/api/projects/${otherProject.project_id}/`)) {
       if (path.endsWith("/scene-runtime")) {
         await route.fulfill({ json: {
@@ -1942,6 +1954,83 @@ test("shows runtime limits and attempt-bound output provenance", async ({ page }
   await expect(history).toContainText("artifact-a");
   await expect(history).toContainText("Integrity: ok");
   await expect(history).toContainText("e".repeat(64));
+});
+
+test("reconciles a transient execution snapshot change to authoritative success", async ({ page }) => {
+  const operationKey = "snapshot-change-reconcile";
+  const prompt = "snapshot reconciliation prompt";
+  let receipt: Record<string, unknown> | null = null;
+  const studio = await mockStudio(page, {
+    withScene: true,
+    beforeGenerationOperationLookup: async (lookup) => {
+      if (lookup === 2 && receipt) Object.assign(receipt, {
+        dispatch_state: "attention_required",
+        dispatch_reason_code: "execution_snapshot_changed",
+        operator_action_required: false,
+        worker_state: "ready",
+        worker_operator_action_required: false,
+      });
+      if (lookup >= 3 && receipt) Object.assign(receipt, makeReceipt({
+        scene_revision_id: "scene-rev-1", prompt_override: prompt, seed: null,
+        width: 64, height: 64,
+      }, "scene-a", operationKey, "succeeded", "complete"));
+    },
+  });
+  await seedOperation(page, "scene-a", "scene-rev-1", operationKey, prompt);
+  receipt = makeReceipt({ scene_revision_id: "scene-rev-1", prompt_override: prompt,
+    seed: null, width: 64, height: 64 }, "scene-a", operationKey, "queued", "waiting");
+  studio.setDurableReceipt(receipt);
+
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect.poll(() => studio.operationLookups).toBeGreaterThanOrEqual(3);
+  await expect.poll(() => page.evaluate(() => Object.keys(localStorage).some((key) =>
+    key.includes("scene-generation-operation")))).toBe(false);
+  await expect(scenes.getByRole("button", { name: "Generate", exact: true })).toBeEnabled();
+  expect(studio.requests).toHaveLength(0);
+});
+
+test("keeps a successful generation marker until execution settlement is confirmed", async ({ page }) => {
+  const operationKey = "successful-settlement-pending-operation";
+  const prompt = "settlement pending prompt";
+  const studio = await mockStudio(page, { withScene: true, fulfillArtifactImages: true });
+  await seedOperation(page, "scene-a", "scene-rev-1", operationKey, prompt);
+  const unsettled = {
+    ...makeReceipt({
+      scene_revision_id: "scene-rev-1", prompt_override: prompt, seed: null, width: 64, height: 64,
+    }, "scene-a", operationKey, "succeeded", "attention_required", "Execution and resource settlement have not been confirmed."),
+    settled: false,
+    operator_action_required: true,
+    worker_operator_action_required: false,
+    actionable_reason: "Wait for reconciliation before treating this operation as complete.",
+  };
+  studio.setDurableReceipt(unsettled, true);
+
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  const history = scenes.getByRole("region", { name: "Generation history" });
+  await expect(scenes.getByRole("alert")).toContainText(
+    "Wait for reconciliation before treating this operation as complete.",
+  );
+  const image = history.getByRole("img", { name: "Generated image from Scene revision scene-rev-1" });
+  await image.scrollIntoViewIfNeeded();
+  await expect(image).toBeVisible();
+  await expect.poll(() => page.evaluate(() => Object.keys(localStorage)
+    .filter((key) => key.includes("scene-generation-operation.")))).toHaveLength(1);
+  expect(studio.requests).toHaveLength(0);
+
+  studio.setDurableReceipt({
+    ...unsettled,
+    settled: true,
+    operator_action_required: false,
+    actionable_reason: null,
+    dispatch_state: "waiting",
+  }, true);
+  await scenes.getByRole("button", { name: "Check receipt", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => Object.keys(localStorage)
+    .filter((key) => key.includes("scene-generation-operation.")))).toHaveLength(0);
+  await expect(image).toBeVisible();
+  expect(studio.requests).toHaveLength(0);
 });
 
 test("stores accepted receipt identity and stops polling when worker attention is required", async ({ page }) => {

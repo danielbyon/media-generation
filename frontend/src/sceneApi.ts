@@ -210,6 +210,8 @@ export type SceneRuntimeInfo = {
     max_width: number;
     min_height: number;
     max_height: number;
+    default_width?: number | null;
+    default_height?: number | null;
     dimension_multiple: number;
     supports_references: boolean;
     max_references: number;
@@ -522,6 +524,8 @@ export async function getSceneRuntimeInfo(projectId: string): Promise<SceneRunti
     !/^sha256:[0-9a-f]{64}$/.test(identity.configuration_sha256) ||
     !isRecord(limits) ||
     integerLimits.some((key) => !Number.isSafeInteger(limits[key])) ||
+    ["default_width", "default_height"].some((key) =>
+      limits[key] !== undefined && limits[key] !== null && !Number.isSafeInteger(limits[key])) ||
     typeof limits.supports_references !== "boolean" ||
     typeof limits.supports_editing !== "boolean" ||
     !Array.isArray(limits.supported_operations) ||

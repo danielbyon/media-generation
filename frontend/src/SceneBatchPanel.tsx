@@ -9,13 +9,23 @@ type Card = SceneRevisionEnvelope;
 type Inputs = { override: string; seed: string; width: string; height: string };
 type Marker = { project_id: string; operation_key: string };
 type Pending = Marker & { body?: string };
-type Props = { projectId: string; csrfToken: string; scenes: SceneEnvelope[] };
-const defaults: Inputs = { override: "", seed: "", width: "64", height: "64" };
+type Props = {
+  projectId: string;
+  csrfToken: string;
+  scenes: SceneEnvelope[];
+  defaultDimensions: { width: number | null; height: number | null };
+};
 const markerPrefix = "media-generation.batch-operation.";
 const errorText = (cause: unknown) => cause instanceof Error ? cause.message : "Could not check the batch.";
 
 /** Only operation identity survives reload; authored input stays in memory. */
-export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
+export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimensions }: Props) {
+  const defaults: Inputs = {
+    override: "",
+    seed: "",
+    width: defaultDimensions.width?.toString() ?? "",
+    height: defaultDimensions.height?.toString() ?? "",
+  };
   const [cards, setCards] = useState<Card[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
   const [inputs, setInputs] = useState<Record<string, Inputs>>({});
@@ -26,6 +36,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
   const [historyError, setHistoryError] = useState("");
   const [notice, setNotice] = useState("");
   const [absent, setAbsent] = useState(false);
+  const [previewRefreshRequired, setPreviewRefreshRequired] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const pendingRef = useRef<Pending | null>(null);
   const batchesRef = useRef<GenerationBatch[]>([]);
@@ -102,6 +113,52 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
     setNotice("Batch accepted. Each selected revision now has an independent outcome.");
   }
 
+  function applyRefreshedPreviews(refreshed: SceneRevisionEnvelope[]): boolean {
+    const refreshedByIdentity = new Map(refreshed.map((card) =>
+      [`${card.revision.scene_id}\u0000${card.revision.revision_id}`, card] as const));
+    setCards((current) => current.map((card) => refreshedByIdentity.get(
+      `${card.revision.scene_id}\u0000${card.revision.revision_id}`,
+    ) ?? card));
+    const unavailable = refreshed.filter((card) => !card.preview_digest || !!card.preview_error)
+      .map((card) => card.revision.revision_id);
+    setPreviewRefreshRequired(unavailable);
+    return unavailable.length === 0;
+  }
+
+  function markPreviewsUnavailable(items: Pick<GenerationBatchItem, "scene_id" | "scene_revision_id">[]) {
+    const revisionIds = [...new Set(items.map((item) => item.scene_revision_id))];
+    const affected = new Set(revisionIds);
+    setPreviewRefreshRequired(revisionIds);
+    setCards((current) => current.map((card) => affected.has(card.revision.revision_id)
+      ? { ...card, preview_digest: null, effective_scene_snapshot: null, compiled_prompt: null,
+        preview_error: "The current preview could not be loaded. Refresh it before submitting." }
+      : card));
+  }
+
+  async function retryPreviewRefresh() {
+    if (lock.current || !previewRefreshRequired.length) return;
+    const targets = cards.filter((card) => previewRefreshRequired.includes(card.revision.revision_id));
+    if (!targets.length) return;
+    lock.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      const refreshed = await Promise.all(targets.map((card) =>
+        getSceneRevision(projectId, card.revision.scene_id, card.revision.revision_id)));
+      if (!active.current) return;
+      if (applyRefreshedPreviews(refreshed)) {
+        setNotice("The current previews are loaded. Review them before submitting again.");
+      } else {
+        setError("Some selected revisions still have no usable preview. Retry refreshing before submitting.");
+      }
+    } catch {
+      if (active.current) setError("The current preview could not be loaded. Retry refreshing before submitting; your edits are preserved.");
+    } finally {
+      lock.current = false;
+      if (active.current) setBusy(false);
+    }
+  }
+
   useEffect(() => {
     let current = true;
     let timer: ReturnType<typeof setTimeout>;
@@ -147,6 +204,11 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
       if (active.current) accepted(batch, submittedEpoch);
     } catch (cause) {
       if (!active.current) return;
+      const stalePreview = cause instanceof SceneApiError &&
+        cause.status === 409 && cause.code === "scene_preview_stale";
+      let message = cause instanceof SceneApiError && cause.status === 413
+        ? "Selection exceeds 64 KiB. Reduce prompt text or submit a smaller selection. Your selections and edits are preserved."
+        : errorText(cause);
       try {
         const receiptEpoch = epoch.current;
         const receipt = await getGenerationBatchOperation(projectId, operation.operation_key);
@@ -159,6 +221,24 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
           (cause.status === 409 && cause.code === "scene_preview_stale")
         );
         if (definitiveNonAdmission) {
+          if (stalePreview) {
+            try {
+              const submittedItems = (JSON.parse(operation.body) as { items: GenerationBatchItem[] }).items;
+              const refreshed = await Promise.all(submittedItems.map((item) =>
+                getSceneRevision(projectId, item.scene_id, item.scene_revision_id)));
+              if (!active.current) return;
+              if (applyRefreshedPreviews(refreshed)) {
+                setNotice("The selected Scene preview changed. Review the refreshed preview before submitting again.");
+                message = "The selected Scene preview changed. Review the refreshed preview, then submit again.";
+              } else {
+                message = "The selected Scene preview changed, but its current preview is unavailable. Refresh it before submitting again.";
+              }
+            } catch {
+              const submittedItems = (JSON.parse(operation.body) as { items: GenerationBatchItem[] }).items;
+              markPreviewsUnavailable(submittedItems);
+              message = "The selected Scene preview changed, but its current preview could not be loaded. Your selections and edits are preserved.";
+            }
+          }
           const saved = localStorage.getItem(storageKey);
           if (saved && (JSON.parse(saved) as Marker).operation_key === operation.operation_key) localStorage.removeItem(storageKey);
           pendingRef.current = null;
@@ -167,9 +247,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
       } catch (reconciliationError) {
         setHistoryError(errorText(reconciliationError));
       }
-      setError(cause instanceof SceneApiError && cause.status === 413
-        ? "Selection exceeds 64 KiB. Reduce prompt text or submit a smaller selection. Your selections and edits are preserved."
-        : errorText(cause));
+      setError(message);
     } finally {
       lock.current = false;
       if (active.current) setBusy(false);
@@ -234,6 +312,10 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
 
   const progress = batches.map((batch) => `${batch.batch_id}: ${batch.slots.map((slot) =>
     `slot ${slot.ordinal + 1} ${generationStatus(slot)}`).join(", ")}`).join(". ");
+  const selectedPreviewsReady = selected.every((id) => {
+    const card = cards.find((item) => item.revision.revision_id === id);
+    return !!card?.preview_digest && !card.preview_error && !previewRefreshRequired.includes(id);
+  });
 
   return <section className="scene-batch-panel" aria-labelledby="batch-title">
     <h3 id="batch-title">Batch generation</h3>
@@ -271,8 +353,11 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes }: Props) {
     </div>
     {!loading && !cards.length && <p>Save a Scene revision to select it here.</p>}
     <p>{selected.length} selected. Overrides and dimensions apply only to these requests; saved revisions stay unchanged.</p>
+    {previewRefreshRequired.length > 0 && <button type="button" className="secondary-button"
+      disabled={busy || !!pending} onClick={() => { void retryPreviewRefresh(); }}>Refresh selected previews</button>}
     <button type="button" className="primary-button" data-testid="batch-submit"
-      disabled={busy || loading || !!pending || selected.length === 0} onClick={() => { void submit(); }}>Generate selected revisions</button>
+      disabled={busy || loading || !!pending || selected.length === 0 || !selectedPreviewsReady}
+      onClick={() => { void submit(); }}>Generate selected revisions</button>
     {pending && <section aria-label="Batch submission recovery">
       <p>Operation {pending.operation_key} needs reconciliation. No new batch will be submitted automatically.</p>
       <button type="button" disabled={busy} onClick={() => { void reconcile(); }}>Check batch receipt</button>

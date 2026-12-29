@@ -183,8 +183,14 @@ class GenerationBatchService:
         max_attempts: int,
         web_identity: tuple[str, str, str] | None = None,
     ) -> tuple[str, dict[str, WorkloadDemand | None]]:
-        """Record ordered slots without invoking a worker or an adapter."""
+        """Record ordinary ordered slots without invoking a worker or adapter.
+
+        Web-owned selection keys and identities are reserved for the web service's
+        private admission path.
+        """
         batch_key = _validate_batch_key(batch_key)
+        if batch_key.startswith("web-selection:") or web_identity is not None:
+            raise InputValidationError("reserved web selection identity")
         max_attempts = _positive_integer(max_attempts, label="max_attempts")
         request_list = tuple(requests)
         if not request_list:

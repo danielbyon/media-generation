@@ -3416,6 +3416,8 @@ def test_scene_runtime_exposes_only_safe_adapter_identity(tmp_path) -> None:
                 "min_height": 1,
                 "max_width": 256,
                 "max_height": 256,
+                "default_width": 64,
+                "default_height": 64,
                 "dimension_multiple": 1,
                 "supports_references": True,
                 "max_references": 4,
@@ -3426,6 +3428,41 @@ def test_scene_runtime_exposes_only_safe_adapter_identity(tmp_path) -> None:
         }
         assert runtime["configuration_identity"]["configuration_sha256"].startswith("sha256:")
         assert "configuration" not in runtime
+
+
+def test_scene_runtime_uses_metal_default_only_when_supported(tmp_path, monkeypatch) -> None:
+    with _client(tmp_path) as client:
+        project, _character = _project_and_character(client, _login(client))
+        service = client.app.state.service
+        monkeypatch.setattr(service, "_supports_metal_scene_prompt_review", lambda: True)
+        unsupported = client.get(
+            f"/api/projects/{project['project_id']}/scene-runtime"
+        ).json()
+        assert unsupported["workload_limits"]["default_width"] is None
+        assert unsupported["workload_limits"]["default_height"] is None
+        monkeypatch.setattr(
+            service.adapter,
+            "capabilities",
+            replace(
+                service.adapter.capabilities,
+                max_width=512,
+                max_height=512,
+                dimension_multiple=8,
+            ),
+        )
+        metal = client.get(
+            f"/api/projects/{project['project_id']}/scene-runtime"
+        ).json()
+        assert metal["workload_limits"]["default_width"] == 512
+        assert metal["workload_limits"]["default_height"] == 512
+
+        monkeypatch.setattr(service, "_supports_metal_scene_prompt_review", lambda: False)
+        monkeypatch.setattr(service.adapter, "adapter_id", "unrecognized-adapter")
+        unknown = client.get(
+            f"/api/projects/{project['project_id']}/scene-runtime"
+        ).json()
+        assert unknown["workload_limits"]["default_width"] is None
+        assert unknown["workload_limits"]["default_height"] is None
 
 
 def test_scene_runtime_exposes_metal_prompt_formatter_version(

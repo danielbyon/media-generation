@@ -868,7 +868,16 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
       {error && <p className="notice error" role="alert">{error}</p>}
       {message && <p className="notice success" role="status">{message}</p>}
 
-      <SceneBatchPanel key={projectId} projectId={projectId} csrfToken={csrfToken} scenes={scenes} />
+      <SceneBatchPanel
+        key={projectId}
+        projectId={projectId}
+        csrfToken={csrfToken}
+        scenes={scenes}
+        defaultDimensions={{
+          width: runtimeInfo?.workload_limits.default_width ?? null,
+          height: runtimeInfo?.workload_limits.default_height ?? null,
+        }}
+      />
 
       <ScenePlanningPanel
         planningEnabled={runtimeInfo?.scene_planning_enabled === true}

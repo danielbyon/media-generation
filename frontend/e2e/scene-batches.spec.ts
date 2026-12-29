@@ -407,6 +407,11 @@ test("late manual reconciliation keeps the newer polled success", async ({ page 
   try {
   await page.reload();
   await expect(page.getByText("The original inputs are unavailable after reload. Retain this identity and reconcile the server outcome before submitting again.", { exact: true })).toBeVisible();
+  expect(await page.evaluate((key) => {
+    const marker = localStorage.getItem(key);
+    return marker ? Object.keys(JSON.parse(marker)).sort() : [];
+  }, markerKey)).toEqual(["operation_key", "project_id"]);
+  await expect(page.getByRole("button", { name: "Replay exact batch request" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Check batch receipt" })).toBeEnabled();
   await page.getByRole("button", { name: "Check batch receipt" }).click();
   await receiptReady;
@@ -423,6 +428,134 @@ test("late manual reconciliation keeps the newer polled success", async ({ page 
     releaseHistory();
   }
 });
+
+test("refreshes selected previews after typed stale nonadmission and requires explicit resubmission", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  const selected = envelopes[0];
+  const revisionId = selected.revision.revision_id;
+  const originalDigest = selected.preview_digest;
+  const freshDigest = "f".repeat(64);
+  const prompt = "Preserve this edited prompt through preview refresh.";
+  await selectCards(page, [selected]);
+  await page.getByTestId(`batch-override-${revisionId}`).fill(prompt);
+
+  let previewRefreshes = 0;
+  await page.route(
+    `**/api/projects/${projectId}/scenes/${selected.scene.scene_id}/revisions/${revisionId}`,
+    async (route) => {
+      previewRefreshes += 1;
+      if (previewRefreshes === 1) {
+        return route.fulfill({ status: 503, json: { detail: "Preview refresh unavailable." } });
+      }
+      const response = await route.fetch();
+      const revision = await response.json() as Record<string, any>;
+      await route.fulfill({ response, json: {
+        ...revision,
+        preview_digest: freshDigest,
+        compiled_prompt: "Refreshed preview for review.",
+        effective_scene_snapshot: revision.effective_scene_snapshot
+          ? { ...revision.effective_scene_snapshot, snapshot_digest: freshDigest }
+          : revision.effective_scene_snapshot,
+      } });
+    },
+  );
+
+  let submissions = 0;
+  const operationKeys: string[] = [];
+  await page.route(`**${batchPath(projectId)}`, async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    submissions += 1;
+    const operationKey = route.request().headers()["idempotency-key"];
+    expect(operationKey).toBeTruthy();
+    operationKeys.push(operationKey!);
+    const body = route.request().postDataJSON() as { items: { preview_digest: string; prompt_override: string | null }[] };
+    expect(body.items).toHaveLength(1);
+    expect(body.items[0].prompt_override).toBe(prompt);
+    if (submissions === 1) {
+      expect(body.items[0].preview_digest).toBe(originalDigest);
+      return route.fulfill({ status: 409, json: {
+        detail: { code: "scene_preview_stale", message: "The selected Scene preview is stale." },
+      } });
+    }
+    expect(body.items[0].preview_digest).toBe(freshDigest);
+    return route.fulfill({ status: 202, json: {
+      batch_id: "batch-after-preview-refresh",
+      project_id: projectId,
+      operation_key: operationKey,
+      slots: [],
+    } });
+  });
+  await page.route(`**${batchPath(projectId)}/operations/**`, async (route) =>
+    route.fulfill({ json: { status: "absent" } }));
+
+  await page.getByTestId("batch-submit").click();
+  await expect.poll(() => submissions).toBe(1);
+  await expect.poll(() => previewRefreshes).toBe(1);
+  await expect(page.getByRole("alert")).toContainText("current preview could not be loaded");
+  await expect(page.getByTestId(`batch-select-${revisionId}`)).toBeChecked();
+  await expect(page.getByTestId(`batch-override-${revisionId}`)).toHaveValue(prompt);
+  await expect.poll(() => page.evaluate((key) => localStorage.getItem(key),
+    `media-generation.batch-operation.${projectId}`)).toBeNull();
+  await expect(page.getByTestId("batch-submit")).toBeDisabled();
+  expect(submissions).toBe(1);
+  await page.getByRole("button", { name: "Refresh selected previews", exact: true }).click();
+  await expect.poll(() => previewRefreshes).toBe(2);
+  await expect(page.getByTestId("batch-submit")).toBeEnabled();
+  const card = page.getByTestId(`batch-card-${revisionId}`);
+  await card.getByText("Saved prompt").click();
+  await expect(card).toContainText("Refreshed preview for review.");
+  expect(submissions).toBe(1);
+
+  await page.getByTestId("batch-submit").click();
+  await expect.poll(() => submissions).toBe(2);
+  expect(operationKeys[1]).not.toBe(operationKeys[0]);
+  await expect(page.getByTestId(`batch-select-${revisionId}`)).not.toBeChecked();
+});
+
+for (const outcome of [
+  { label: "generic conflict", code: undefined, releases: false },
+]) {
+  test(`batch ${outcome.label} keeps or releases its marker only after an absent receipt`, async ({ page }) => {
+    const { projectId, envelopes } = await manualScenes(page);
+    const selected = envelopes[0];
+    await selectCards(page, [selected]);
+    const revisionId = selected.revision.revision_id;
+    const prompt = `Retain this edit for ${outcome.label}.`;
+    await page.getByTestId(`batch-override-${revisionId}`).fill(prompt);
+    let submissions = 0;
+    await page.route(`**${batchPath(projectId)}`, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      submissions += 1;
+      expect(route.request().headers()["idempotency-key"]).toBeTruthy();
+      await route.fulfill({ status: 409, json: outcome.code
+        ? { detail: { code: outcome.code, message: "The selected Scene preview is stale." } }
+        : { detail: "A conflict occurred while admitting this request." } });
+    });
+    let absentLookups = 0;
+    await page.route(`**${batchPath(projectId)}/operations/**`, async (route) => {
+      absentLookups += 1;
+      await route.fulfill({ json: { status: "absent" } });
+    });
+
+    await page.getByTestId("batch-submit").click();
+    await expect.poll(() => absentLookups).toBeGreaterThan(0);
+    await expect(page.getByRole("alert")).toContainText(outcome.label === "typed stale preview"
+      ? "The selected Scene preview is stale."
+      : "A conflict occurred while admitting this request.");
+    expect(submissions).toBe(1);
+    const markerKey = `media-generation.batch-operation.${projectId}`;
+    if (outcome.releases) {
+      await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), markerKey)).toBeNull();
+      await expect(page.getByTestId("batch-submit")).toBeEnabled();
+    } else {
+      await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), markerKey)).not.toBeNull();
+      await expect(page.getByTestId("batch-submit")).toBeDisabled();
+      await expect(page.getByRole("button", { name: "Replay exact batch request" })).toBeVisible();
+    }
+    await expect(page.getByTestId(`batch-select-${revisionId}`)).toBeChecked();
+    await expect(page.getByTestId(`batch-override-${revisionId}`)).toHaveValue(prompt);
+  });
+}
 
 test("late successful receipt replaces cached queued slot before later history", async ({ page }) => {
   const { projectId, envelopes } = await manualScenes(page);
@@ -477,6 +610,45 @@ test("late successful receipt replaces cached queued slot before later history",
     releasePost();
     releaseHistory();
   }
+});
+
+test("uses adapter-supported batch defaults and preserves edited dimensions", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  await selectCards(page, envelopes);
+  const first = envelopes[0].revision.revision_id;
+  const second = envelopes[1].revision.revision_id;
+  const firstWidth = page.getByTestId(`batch-width-${first}`);
+  const firstHeight = page.getByTestId(`batch-height-${first}`);
+  const secondWidth = page.getByTestId(`batch-width-${second}`);
+  const secondHeight = page.getByTestId(`batch-height-${second}`);
+  await expect(firstWidth).toHaveValue("64");
+  await expect(firstHeight).toHaveValue("64");
+  await expect(secondWidth).toHaveValue("64");
+  await expect(secondHeight).toHaveValue("64");
+
+  await firstWidth.fill("128");
+  await firstHeight.fill("192");
+  await secondWidth.fill("96");
+  await expect(firstWidth).toHaveValue("128");
+  await expect(firstHeight).toHaveValue("192");
+  await expect(secondWidth).toHaveValue("96");
+  await expect(secondHeight).toHaveValue("64");
+
+  const submitted = page.waitForResponse((response) =>
+    response.request().method() === "POST" &&
+    new URL(response.url()).pathname === batchPath(projectId));
+  await page.getByTestId("batch-submit").click();
+  const request = await submitted;
+  expect(request.status()).toBe(202);
+  expect(request.request().postDataJSON().items).toEqual(envelopes.map((envelope, ordinal) => ({
+    scene_id: envelope.scene.scene_id,
+    scene_revision_id: envelope.revision.revision_id,
+    preview_digest: envelope.preview_digest,
+    prompt_override: null,
+    seed: null,
+    width: ordinal === 0 ? 128 : 96,
+    height: ordinal === 0 ? 192 : 64,
+  })));
 });
 
 test("out-of-range dimensions are rejected before a batch marker is created", async ({ page }) => {

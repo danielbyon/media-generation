@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import threading
 from urllib.parse import quote
@@ -13,8 +14,9 @@ from uuid import uuid4
 import pytest
 
 from media_generation.adapters import DeterministicCpuAdapter
-from media_generation.batch_execution import _service_idempotency_key
-from media_generation.errors import BackendEvidenceError
+from media_generation.batch_execution import GenerationBatchService, _service_idempotency_key
+from media_generation.domain import GenerationRequest
+from media_generation.errors import BackendEvidenceError, InputValidationError, RecordNotFoundError
 from media_generation.scene_service import SceneService
 from media_generation.scenes import SceneFieldState
 from media_generation.service import GenerationService
@@ -403,6 +405,54 @@ def test_batch_replay_after_parent_edit_and_lost_client_acknowledgment(tmp_path)
         assert len(client.get(_endpoint(project_id)).json()["batches"]) == 1
 
 
+def test_historical_ancestry_cycle_is_typed_nonadmission_and_allows_corrected_key(tmp_path):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project, character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        service = SceneService(client.app.state.service._store)
+        character_id = character["character"]["character_id"]
+        revision_id = character["revision"]["revision_id"]
+        parent_a = service.create_scene(
+            project_id=project_id, character_id=character_id,
+            character_revision_id=revision_id, operation_key=str(uuid4()), activity="A",
+        )
+        child_b = service.create_scene(
+            project_id=project_id, character_id=character_id,
+            character_revision_id=revision_id, operation_key=str(uuid4()),
+            parent_scene_id=parent_a.scene_id, activity="B",
+        )
+        preview_b1, _ = service.preview(project_id, child_b.scene_id, child_b.revision_id)
+        child_b2 = service.save_revision(
+            project_id=project_id, scene_id=child_b.scene_id,
+            expected_current_revision_id=child_b.revision_id, character_id=character_id,
+            character_revision_id=revision_id, operation_key=str(uuid4()), parent_scene_id=None,
+            activity="B2",
+        )
+        parent_a2 = service.save_revision(
+            project_id=project_id, scene_id=parent_a.scene_id,
+            expected_current_revision_id=parent_a.revision_id, character_id=character_id,
+            character_revision_id=revision_id, operation_key=str(uuid4()),
+            parent_scene_id=child_b.scene_id, activity="A2",
+        )
+        key = str(uuid4())
+        stale = _submit(client, csrf, project_id, [
+            {"scene_id": child_b.scene_id, "scene_revision_id": child_b.revision_id,
+             "preview_digest": preview_b1.snapshot_digest, "prompt_override": "cycle check"}
+        ], key)
+        assert stale.status_code == 422, stale.text
+        assert stale.json()["detail"]["code"] == "generation_request_rejected"
+        assert client.get(_endpoint(project_id)).json()["batches"] == []
+        assert client.get(f"{_endpoint(project_id)}/operations/{key}").json() == {"status": "absent"}
+        fresh, _ = service.preview(project_id, child_b.scene_id, child_b2.revision_id)
+        corrected = _accepted(_submit(client, csrf, project_id, [
+            {"scene_id": child_b.scene_id, "scene_revision_id": child_b2.revision_id,
+             "preview_digest": fresh.snapshot_digest, "prompt_override": "corrected"}
+        ], key))
+        assert corrected["slots"]
+        assert parent_a2.scene_id == parent_a.scene_id
+
+
 @pytest.mark.parametrize("edit_during_resolution", [False, True])
 def test_batch_concurrent_duplicate_rechecks_acceptance_after_resolution_race(
     tmp_path, monkeypatch, edit_during_resolution,
@@ -483,6 +533,41 @@ def test_single_caller_key_cannot_alias_a_batch_slot(tmp_path, single_first):
         assert all(len(_history(client, project_id, d)) == 1 for d in documents)
 
 
+def test_direct_batch_prepare_cannot_claim_project_scoped_web_slot_identity(tmp_path):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project_id, documents = _scenes(client, csrf, 1)
+        other_project_id, other_documents = _scenes(client, csrf, 1)
+        operation_key = str(uuid4())
+        web_batch_key = "web-selection:" + hashlib.sha256(
+            json.dumps([project_id, operation_key], separators=(",", ":")).encode()
+        ).hexdigest()
+        assert _service_idempotency_key(web_batch_key, 0).startswith("web-slot-")
+        service = client.app.state.service
+        direct = GenerationBatchService(service)
+        request = GenerationRequest("direct prepare probe", width=64, height=64, output_slot="card-0")
+
+        with pytest.raises(InputValidationError, match="reserved web selection identity"):
+            direct.prepare(web_batch_key, (request,), workload_demands=None, max_attempts=2)
+        with pytest.raises(InputValidationError, match="reserved web selection identity"):
+            direct.prepare(
+                "direct identity probe", (request,), workload_demands=None, max_attempts=2,
+                web_identity=(project_id, operation_key, "d" * 64),
+            )
+        with pytest.raises(RecordNotFoundError):
+            service._store.get_generation_batch(web_batch_key)
+
+        accepted = _accepted(_submit(client, csrf, project_id, [_item(documents[0])], operation_key))
+        slots = service._store.get_generation_batch_slots(accepted["batch_id"])
+        assert slots[0]["idempotency_key"].startswith("web-slot-")
+        replay = _accepted(_submit(client, csrf, project_id, [_item(documents[0])], operation_key))
+        assert _identity(replay) == _identity(accepted)
+        other = _accepted(_submit(client, csrf, other_project_id, [_item(other_documents[0])], operation_key))
+        assert other["batch_id"] != accepted["batch_id"]
+        other_slot = service._store.get_generation_batch_slots(other["batch_id"])[0]
+        assert other_slot["idempotency_key"] != slots[0]["idempotency_key"]
+
+
 def test_batch_lookup_replay_and_mutations_are_project_scoped(tmp_path, monkeypatch):
     with _blocked_client(tmp_path, monkeypatch) as (client, started, release):
         csrf = _login(client)
@@ -522,9 +607,11 @@ def test_invalid_final_item_rejects_entire_batch_without_runnable_prefix(tmp_pat
             items[-1]["preview_digest"] = "0" * 64
         key = str(uuid4())
         response = _submit(client, csrf, project_id, items, key)
-        assert response.status_code in {404, 409, 422}, response.text
         if invalid == "stale_preview":
+            assert response.status_code == 409, response.text
             assert response.json()["detail"]["code"] == "scene_preview_stale"
+        else:
+            assert response.status_code == 404, response.text
         assert client.get(_endpoint(project_id)).json()["batches"] == []
         assert client.get(f"{_endpoint(project_id)}/operations/{key}").json() == {"status": "absent"}
         assert all(_history(client, project_id, d) == [] for d in documents)
@@ -684,6 +771,37 @@ def test_receipt_refreshes_same_attempt_status_before_returning_failure(tmp_path
         assert target_reads == 2
 
 
+def test_succeeded_job_with_quarantined_resource_is_not_settled(tmp_path):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project_id, documents = _scenes(client, csrf, 1)
+        batch = _accepted(_submit(client, csrf, project_id, [_item(documents[0])]))
+        final = _settled(client, project_id, batch["batch_id"])["slots"][0]
+        service = client.app.state.service
+        healthy = service.web_job_controls(final["job_id"])
+        assert healthy["execution_status"] == "succeeded"
+        assert healthy["settled"] is True
+        assert healthy["artifact_id"] == final["artifact_id"]
+        store = service._store
+        with store._connection(transaction=True) as connection:
+            connection.execute(
+                "UPDATE execution_resource SET state='quarantined', job_id=?, attempt_id=?, "
+                "reason=? WHERE id=1",
+                (final["job_id"], final["attempt_id"], "controlled unresolved release"),
+            )
+        try:
+            quarantined = service.web_job_controls(final["job_id"])
+            assert quarantined["execution_status"] == "succeeded"
+            assert quarantined["settled"] is False
+            assert quarantined["artifact_id"] == final["artifact_id"]
+        finally:
+            with store._connection(transaction=True) as connection:
+                connection.execute(
+                    "UPDATE execution_resource SET state='available', job_id=NULL, "
+                    "attempt_id=NULL, owner_id=NULL, reason=NULL WHERE id=1"
+                )
+
+
 def test_receipt_uses_current_execution_and_admission_after_dispatch_race(tmp_path, monkeypatch):
     with _client(tmp_path) as client:
         csrf = _login(client)
@@ -779,23 +897,51 @@ def test_queued_cancellation_settles_without_attempt_or_sibling_interruption(tmp
 
 
 def test_unsupported_active_cancellation_explains_and_rejects_unsafe_interruption(tmp_path, monkeypatch):
-    monkeypatch.setattr(GenerationService, "supports_targeted_cancellation", lambda self: False)
     with _blocked_client(tmp_path, monkeypatch) as (client, started, release):
         csrf = _login(client)
         project_id, documents = _scenes(client, csrf, 2)
         batch = _accepted(_submit(client, csrf, project_id, [_item(d) for d in documents]))
         assert started.wait(timeout=3)
-        before = _read(client, project_id, batch["batch_id"])
-        active = before["slots"][0]
-        assert active["execution_status"] == "running"
-        assert active["can_cancel"] is False
-        assert active["control_reason"]
-        assert active["settled"] is False
-        response = _mutate(client, csrf, project_id, active, "cancel")
-        assert response.status_code in {409, 422}, response.text
-        after = _read(client, project_id, batch["batch_id"])
-        assert after["slots"] == before["slots"]
-        release.set()
+        store = client.app.state.service._store
+        active_before = _read(client, project_id, batch["batch_id"])["slots"][0]
+        with store._connection(transaction=True) as connection:
+            original_adapter = connection.execute(
+                "SELECT adapter_id FROM generation_attempts WHERE job_id=? AND attempt_id=?",
+                (active_before["job_id"], active_before["attempt_id"]),
+            ).fetchone()[0]
+            connection.execute(
+                "UPDATE generation_attempts SET adapter_id='comfyui' WHERE job_id=? AND attempt_id=?",
+                (active_before["job_id"], active_before["attempt_id"]),
+            )
+        try:
+            before = _read(client, project_id, batch["batch_id"])
+            active = before["slots"][0]
+            assert active["execution_status"] == "running"
+            assert active["can_cancel"] is False
+            assert active["control_reason"]
+            assert active["settled"] is False
+            response = _mutate(client, csrf, project_id, active, "cancel")
+            assert response.status_code in {409, 422}, response.text
+            after = _read(client, project_id, batch["batch_id"])
+            assert after["slots"] == before["slots"]
+
+            with store._connection(transaction=True) as connection:
+                connection.execute(
+                    "UPDATE generation_attempts SET adapter_id=? WHERE job_id=? AND attempt_id=?",
+                    (original_adapter, active_before["job_id"], active_before["attempt_id"]),
+                )
+            restored = _read(client, project_id, batch["batch_id"])["slots"][0]
+            assert restored["job_id"] == active_before["job_id"]
+            assert restored["attempt_id"] == active_before["attempt_id"]
+            assert restored["execution_status"] == "running"
+            assert restored["can_cancel"] is True
+        finally:
+            with store._connection(transaction=True) as connection:
+                connection.execute(
+                    "UPDATE generation_attempts SET adapter_id=? WHERE job_id=? AND attempt_id=?",
+                    (original_adapter, active_before["job_id"], active_before["attempt_id"]),
+                )
+            release.set()
         final = _settled(client, project_id, batch["batch_id"])
         assert all(s["execution_status"] == "succeeded" for s in final["slots"])
         assert all(s["attempt_count"] == 1 for s in final["slots"])
@@ -880,7 +1026,13 @@ def test_canceling_a_queued_retry_is_acknowledged_without_another_claim(tmp_path
             assert retried.status_code == 200, retried.text
             queued = _read(client, project_id, retry_batch["batch_id"])["slots"][0]
             assert queued["execution_status"] == "queued"
+            assert queued["can_retry"] is False
             assert queued["attempt_id"] == failed["attempt_id"]
+            duplicate_retry = _mutate(client, csrf, project_id, queued, "retry")
+            assert duplicate_retry.status_code in {409, 422}, duplicate_retry.text
+            still_queued = _read(client, project_id, retry_batch["batch_id"])["slots"][0]
+            assert still_queued["execution_status"] == "queued"
+            assert still_queued["attempt_count"] == 1
             canceled = _mutate(client, csrf, project_id, queued, "cancel")
             assert canceled.status_code == 200, canceled.text
             canceled_receipt = canceled.json()
