@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import type { Page } from "@playwright/test";
 
@@ -66,7 +68,6 @@ async function mockStudio(
     rejectFirstSceneRevisionStatus?: number;
     rejectFirstGenerationStatus?: number;
     fulfillFirstGeneration?: boolean;
-    fulfillArtifactImages?: boolean;
     generationStatus?: string;
     generationDispatchState?: string;
     generationDispatchReason?: string;
@@ -206,6 +207,12 @@ async function mockStudio(
           json: saved ? { status: "committed", ...saved } : { status: "absent" },
         });
       }
+    } else if (/\/scenes\/[^/]+\/artifacts\/[^/]+\/image$/.test(path)) {
+      await route.fulfill({
+        status: 200,
+        contentType: "image/png",
+        body: readFileSync(join(process.env.E2E_DATA_ROOT!, "reference.png")),
+      });
     } else if (path.startsWith(`/api/projects/${project.project_id}/scenes/`)) {
       const sceneId = path.split("/")[5];
       const envelope = sceneEnvelopes.find((item) => item.scene.scene_id === sceneId);
@@ -346,19 +353,6 @@ async function mockStudio(
           generationHistory.set(String(durableReceipt.scene_id), [durableReceipt]);
           await route.fulfill({ json: durableReceipt });
         }
-    } else if (path.endsWith("/image")) {
-      if (options.fulfillArtifactImages) {
-        await route.fulfill({
-          status: 200,
-          contentType: "image/png",
-          body: Buffer.from(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pR8AAAAASUVORK5CYII=",
-            "base64",
-          ),
-        });
-      } else {
-        await route.fulfill({ status: 204 });
-      }
     } else if (options.withSecondProject && path.startsWith(`/api/projects/${otherProject.project_id}/`)) {
       if (path.endsWith("/scene-runtime")) {
         await route.fulfill({ json: {
@@ -1993,7 +1987,7 @@ test("reconciles a transient execution snapshot change to authoritative success"
 test("keeps a successful generation marker until execution settlement is confirmed", async ({ page }) => {
   const operationKey = "successful-settlement-pending-operation";
   const prompt = "settlement pending prompt";
-  const studio = await mockStudio(page, { withScene: true, fulfillArtifactImages: true });
+  const studio = await mockStudio(page, { withScene: true });
   await seedOperation(page, "scene-a", "scene-rev-1", operationKey, prompt);
   const unsettled = {
     ...makeReceipt({
@@ -2015,6 +2009,9 @@ test("keeps a successful generation marker until execution settlement is confirm
   const image = history.getByRole("img", { name: "Generated image from Scene revision scene-rev-1" });
   await image.scrollIntoViewIfNeeded();
   await expect(image).toBeVisible();
+  await expect.poll(() => image.evaluate((element) =>
+    (element as HTMLImageElement).complete && (element as HTMLImageElement).naturalWidth > 0,
+  )).toBe(true);
   await expect.poll(() => page.evaluate(() => Object.keys(localStorage)
     .filter((key) => key.includes("scene-generation-operation.")))).toHaveLength(1);
   expect(studio.requests).toHaveLength(0);

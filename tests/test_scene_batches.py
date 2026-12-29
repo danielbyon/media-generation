@@ -453,6 +453,84 @@ def test_historical_ancestry_cycle_is_typed_nonadmission_and_allows_corrected_ke
         assert parent_a2.scene_id == parent_a.scene_id
 
 
+def test_locked_inherited_field_conflict_is_typed_nonadmission_and_key_reusable(tmp_path):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project, parent_character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        child_response = client.post(
+            f"/api/projects/{project_id}/characters",
+            headers=_headers(csrf, str(uuid4())),
+            json={
+                "name": "Locked activity character",
+                "attributes": [{"key": "Activity", "value": "walking", "locked": True}],
+                "references": [{
+                    "artifact_id": parent_character["revision"]["references"][0]["artifact_id"]
+                }],
+            },
+        )
+        assert child_response.status_code == 201, child_response.text
+        child_character = child_response.json()
+        scenes = SceneService(client.app.state.service._store)
+        parent = scenes.create_scene(
+            project_id=project_id,
+            character_id=parent_character["character"]["character_id"],
+            character_revision_id=parent_character["revision"]["revision_id"],
+            operation_key=str(uuid4()), activity="walking",
+        )
+        child = scenes.create_scene(
+            project_id=project_id,
+            character_id=child_character["character"]["character_id"],
+            character_revision_id=child_character["revision"]["revision_id"],
+            operation_key=str(uuid4()), parent_scene_id=parent.scene_id,
+            activity_state=SceneFieldState.INHERIT,
+        )
+        initial, _ = scenes.preview(project_id, child.scene_id, child.revision_id)
+        key = str(uuid4())
+        scenes.save_revision(
+            project_id=project_id, scene_id=parent.scene_id,
+            expected_current_revision_id=parent.revision_id,
+            character_id=parent_character["character"]["character_id"],
+            character_revision_id=parent_character["revision"]["revision_id"],
+            operation_key=str(uuid4()), activity="running",
+        )
+
+        rejected = _submit(client, csrf, project_id, [{
+            "scene_id": child.scene_id,
+            "scene_revision_id": child.revision_id,
+            "preview_digest": initial.snapshot_digest,
+            "prompt_override": "locked ancestry control",
+        }], key)
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.json()["detail"]["code"] == "generation_request_rejected"
+        assert client.get(_endpoint(project_id)).json()["batches"] == []
+        assert client.get(f"{_endpoint(project_id)}/operations/{key}").json() == {"status": "absent"}
+        assert _history(client, project_id, {"scene": {"scene_id": child.scene_id}}) == []
+
+        current_parent = client.get(f"/api/projects/{project_id}/scenes/{parent.scene_id}").json()
+        scenes.save_revision(
+            project_id=project_id, scene_id=parent.scene_id,
+            expected_current_revision_id=current_parent["revision"]["revision_id"],
+            character_id=parent_character["character"]["character_id"],
+            character_revision_id=parent_character["revision"]["revision_id"],
+            operation_key=str(uuid4()), activity="walking",
+        )
+        fresh, _ = scenes.preview(project_id, child.scene_id, child.revision_id)
+        accepted = _accepted(_submit(client, csrf, project_id, [{
+            "scene_id": child.scene_id,
+            "scene_revision_id": child.revision_id,
+            "preview_digest": fresh.snapshot_digest,
+            "prompt_override": "corrected locked ancestry control",
+        }], key))
+        replay = _accepted(_submit(client, csrf, project_id, [{
+            "scene_id": child.scene_id,
+            "scene_revision_id": child.revision_id,
+            "preview_digest": fresh.snapshot_digest,
+            "prompt_override": "corrected locked ancestry control",
+        }], key))
+        assert _identity(replay) == _identity(accepted)
+
+
 @pytest.mark.parametrize("edit_during_resolution", [False, True])
 def test_batch_concurrent_duplicate_rechecks_acceptance_after_resolution_race(
     tmp_path, monkeypatch, edit_during_resolution,

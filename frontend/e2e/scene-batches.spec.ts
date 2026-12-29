@@ -491,7 +491,7 @@ test("refreshes selected previews after typed stale nonadmission and requires ex
   await page.getByTestId("batch-submit").click();
   await expect.poll(() => submissions).toBe(1);
   await expect.poll(() => previewRefreshes).toBe(1);
-  await expect(page.getByRole("alert")).toContainText("current preview could not be loaded");
+  await expect(page.getByRole("alert")).toContainText("Some current previews are unavailable");
   await expect(page.getByTestId(`batch-select-${revisionId}`)).toBeChecked();
   await expect(page.getByTestId(`batch-override-${revisionId}`)).toHaveValue(prompt);
   await expect.poll(() => page.evaluate((key) => localStorage.getItem(key),
@@ -510,6 +510,77 @@ test("refreshes selected previews after typed stale nonadmission and requires ex
   await expect.poll(() => submissions).toBe(2);
   expect(operationKeys[1]).not.toBe(operationKeys[0]);
   await expect(page.getByTestId(`batch-select-${revisionId}`)).not.toBeChecked();
+});
+
+test("allows a healthy subset after an unavailable selected preview is deselected", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  const unavailable = envelopes[0];
+  const healthy = envelopes[1];
+  const unavailableId = unavailable.revision.revision_id;
+  const healthyId = healthy.revision.revision_id;
+  const prompt = "Keep this healthy selection edit.";
+  await selectCards(page, envelopes);
+  await page.getByTestId(`batch-override-${healthyId}`).fill(prompt);
+
+  let unavailablePreviewReads = 0;
+  await page.route(
+    `**/api/projects/${projectId}/scenes/${unavailable.scene.scene_id}/revisions/${unavailableId}`,
+    async (route) => {
+      unavailablePreviewReads += 1;
+      return route.fulfill({ status: 503, json: { detail: "Preview refresh unavailable." } });
+    },
+  );
+  let submissions = 0;
+  const keys: string[] = [];
+  await page.route(`**${batchPath(projectId)}`, async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    submissions += 1;
+    const key = route.request().headers()["idempotency-key"];
+    expect(key).toBeTruthy();
+    keys.push(key!);
+    const body = route.request().postDataJSON() as {
+      items: { scene_revision_id: string; preview_digest: string; prompt_override: string | null }[];
+    };
+    if (submissions === 1) {
+      expect(body.items.map((item) => item.scene_revision_id)).toEqual([unavailableId, healthyId]);
+      return route.fulfill({ status: 409, json: {
+        detail: { code: "scene_preview_stale", message: "The selected Scene preview is stale." },
+      } });
+    }
+    expect(body.items).toEqual([{
+      scene_id: healthy.scene.scene_id,
+      scene_revision_id: healthyId,
+      preview_digest: healthy.preview_digest,
+      prompt_override: prompt,
+      seed: null,
+      width: 64,
+      height: 64,
+    }]);
+    return route.fulfill({ status: 202, json: {
+      batch_id: "healthy-subset-after-refresh",
+      project_id: projectId,
+      operation_key: key,
+      slots: [],
+    } });
+  });
+  await page.route(`**${batchPath(projectId)}/operations/**`, async (route) =>
+    route.fulfill({ json: { status: "absent" } }));
+
+  await page.getByTestId("batch-submit").click();
+  await expect.poll(() => submissions).toBe(1);
+  await expect.poll(() => unavailablePreviewReads).toBe(1);
+  await expect(page.getByTestId(`batch-select-${unavailableId}`)).toBeChecked();
+  await expect(page.getByTestId(`batch-select-${unavailableId}`)).toBeEnabled();
+  await expect(page.getByTestId(`batch-select-${healthyId}`)).toBeChecked();
+  await expect(page.getByTestId(`batch-override-${healthyId}`)).toHaveValue(prompt);
+  await page.getByTestId(`batch-select-${unavailableId}`).uncheck();
+  await expect(page.getByTestId(`batch-submit`)).toBeEnabled();
+  expect(submissions).toBe(1);
+
+  await page.getByTestId("batch-submit").click();
+  await expect.poll(() => submissions).toBe(2);
+  expect(keys[1]).not.toBe(keys[0]);
+  await expect(page.getByTestId(`batch-select-${unavailableId}`)).not.toBeChecked();
 });
 
 for (const outcome of [
