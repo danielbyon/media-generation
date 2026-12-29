@@ -165,6 +165,10 @@ class GenerationBatchService:
         """Persist a complete batch manifest, then run its slots in order."""
         if _validate_batch_key(batch_key).startswith("web-selection:"):
             raise InputValidationError("reserved web selection key")
+        if self.generation_service._web_owned:
+            raise IdempotencyConflictError(
+                "web-owned services cannot submit generic batches"
+            )
         batch_id, demands = self.prepare(
             batch_key, requests, workload_demands=workload_demands, max_attempts=max_attempts
         )
@@ -191,6 +195,10 @@ class GenerationBatchService:
         batch_key = _validate_batch_key(batch_key)
         if batch_key.startswith("web-selection:") or web_identity is not None:
             raise InputValidationError("reserved web selection identity")
+        if self.generation_service._web_owned:
+            raise IdempotencyConflictError(
+                "web-owned services cannot prepare generic batches"
+            )
         max_attempts = _positive_integer(max_attempts, label="max_attempts")
         request_list = tuple(requests)
         if not request_list:
@@ -592,6 +600,8 @@ class GenerationBatchService:
         *,
         allow_retry: bool,
     ) -> dict[str, object]:
+        if self.generation_service._web_owned:
+            raise IdempotencyConflictError("web-owned services cannot run generic batch coordination")
         owner = str(uuid.uuid4())
         now = _now()
         claimed = self._store.claim_generation_batch(

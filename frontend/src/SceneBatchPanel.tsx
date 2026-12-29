@@ -351,8 +351,16 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
         return;
       }
       const raw = localStorage.getItem(storageKey);
-      if (!raw || (JSON.parse(raw) as Marker).operation_key !== marker.operation_key) return;
-      localStorage.removeItem(storageKey);
+      if (raw) {
+        const storedMarker = JSON.parse(raw) as Marker;
+        if (storedMarker.operation_key !== marker.operation_key) {
+          pendingRef.current = storedMarker;
+          setPending(storedMarker);
+          setAbsent(false);
+          return;
+        }
+        localStorage.removeItem(storageKey);
+      }
       pendingRef.current = null;
       setPending(null);
       setAbsent(false);

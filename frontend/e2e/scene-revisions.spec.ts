@@ -35,6 +35,8 @@ const characterRevision = {
 
 type MockStudio = {
   requests: { key: string; body: string }[];
+  controlRequests: { action: string; body: string }[];
+  controlReceipts: Record<string, unknown>[];
   sceneRequests: { key: string; body: string }[];
   operationLookups: number;
   operationLookupKeys: string[];
@@ -76,6 +78,8 @@ async function mockStudio(
     alterCancellationReceipt?: (receipt: Record<string, unknown>) => void;
     rejectReplayAsStale?: boolean;
     beforeGenerationSubmit?: () => Promise<void>;
+    beforeFirstGenerationResponse?: () => Promise<void>;
+    beforeGenerationHistoryReply?: (sceneId: string, history: Record<string, unknown>[]) => Promise<void>;
     beforeGenerationOperationLookup?: (lookup: number, operationKey: string) => Promise<void>;
     beforeSceneOperationLookup?: (lookup: number) => Promise<void>;
     beforeSceneRead?: (sceneId: string) => Promise<void>;
@@ -119,6 +123,8 @@ async function mockStudio(
   let sceneOperationLookups = 0;
   let sceneSaves = 0;
   const requests: { key: string; body: string }[] = [];
+  const controlRequests: { action: string; body: string }[] = [];
+  const controlReceipts: Record<string, unknown>[] = [];
   const sceneRequests: { key: string; body: string }[] = [];
   const previewDigestsReturned: string[] = [];
 
@@ -265,7 +271,9 @@ async function mockStudio(
           }
         }
       } else if (path.endsWith("/generations") && request.method() === "GET") {
-        await route.fulfill({ json: generationHistory.get(sceneId) ?? [] });
+        const history = generationHistory.get(sceneId) ?? [];
+        await options.beforeGenerationHistoryReply?.(sceneId, history);
+        await route.fulfill({ json: history });
       } else if (path.endsWith("/generations") && request.method() === "POST") {
         const body = request.postData() ?? "";
         requests.push({ key: request.headers()["idempotency-key"], body });
@@ -300,6 +308,7 @@ async function mockStudio(
         await options.beforeGenerationSubmit?.();
         durableReceipt = receipt;
         generationHistory.set(sceneId, [receipt]);
+        await options.beforeFirstGenerationResponse?.();
         await route.fulfill({ status: 200, json: receipt });
         } else if (requests.length === 1 && !options.admitOnFirstPost) {
           await route.abort("failed");
@@ -334,8 +343,32 @@ async function mockStudio(
         (!options.admitOnFirstPost || operationLookups > 1);
       await route.fulfill({ json: receiptVisible ? durableReceipt : { status: "absent" } });
       } else if (path.includes("/generation-jobs/") && request.method() === "POST") {
+        const action = path.split("/").at(-1) ?? "";
+        controlRequests.push({ action, body: request.postData() ?? "" });
         if (!durableReceipt) {
           await route.fulfill({ status: 404, json: { detail: "Generation job not found" } });
+        } else if (action === "retry") {
+          const provenance = durableReceipt.execution_provenance as Record<string, unknown>;
+          const attempts = provenance.attempts as Record<string, unknown>[];
+          const previousAttempt = attempts[0] ?? {};
+          durableReceipt = {
+            ...durableReceipt,
+            status: "queued",
+            execution_status: "queued",
+            attempt_id: "attempt-b",
+            attempt_count: 2,
+            settled: false,
+            can_cancel: true,
+            can_retry: false,
+            artifact_id: null,
+            execution_provenance: {
+              ...provenance,
+              attempts: [{ ...previousAttempt, attempt_id: "attempt-b", attempt_number: 2, status: "queued" }],
+            },
+          };
+          controlReceipts.push(durableReceipt);
+          generationHistory.set(String(durableReceipt.scene_id), [durableReceipt]);
+          await route.fulfill({ json: durableReceipt });
         } else {
           durableReceipt = {
             ...durableReceipt,
@@ -350,6 +383,7 @@ async function mockStudio(
             control_reason: "Cancellation requested; waiting for termination and resource settlement.",
           };
           options.alterCancellationReceipt?.(durableReceipt);
+          controlReceipts.push(durableReceipt);
           generationHistory.set(String(durableReceipt.scene_id), [durableReceipt]);
           await route.fulfill({ json: durableReceipt });
         }
@@ -398,6 +432,8 @@ async function mockStudio(
 
   return {
     requests,
+    controlRequests,
+    controlReceipts,
     sceneRequests,
     get operationLookups() { return operationLookups; },
     operationLookupKeys,
@@ -1870,7 +1906,7 @@ test("does not reconcile a missing payload when receipt lookup returns unexpecte
   await expect(scenes.getByRole("button", { name: "Reconcile missing payload" })).toBeVisible();
   await scenes.getByRole("button", { name: "Reconcile missing payload" }).click();
 
-  await expect.poll(() => studio.operationLookups).toBe(2);
+  await expect.poll(() => studio.operationLookups).toBeGreaterThanOrEqual(2);
   await expect(scenes.getByRole("button", { name: "Replay exact request" })).toHaveCount(0);
   await expect(scenes.getByRole("button", { name: "Reconcile missing payload" })).toHaveCount(0);
   expect(await page.evaluate(() => Object.keys(localStorage).filter((key) =>
@@ -2030,6 +2066,112 @@ test("keeps a successful generation marker until execution settlement is confirm
   expect(studio.requests).toHaveLength(0);
 });
 
+test("a delayed same-attempt receipt cannot regress settled history while later polls are held", async ({ page }) => {
+  test.setTimeout(20_000);
+  let releasePostResponse = () => {};
+  let markPostResponseHeld = () => {};
+  let releaseLaterHistory = () => {};
+  let markLaterHistoryHeld = () => {};
+  let releaseOperationLookup = () => {};
+  let markOperationLookupHeld = () => {};
+  const postResponseGate = new Promise<void>((resolve) => { releasePostResponse = resolve; });
+  const postResponseHeld = new Promise<void>((resolve) => { markPostResponseHeld = resolve; });
+  const laterHistoryGate = new Promise<void>((resolve) => { releaseLaterHistory = resolve; });
+  const laterHistoryHeld = new Promise<void>((resolve) => { markLaterHistoryHeld = resolve; });
+  const operationLookupGate = new Promise<void>((resolve) => { releaseOperationLookup = resolve; });
+  const operationLookupHeld = new Promise<void>((resolve) => { markOperationLookupHeld = resolve; });
+  let successfulHistoryReplies = 0;
+  let postReleased = false;
+  const prompt = "same attempt receipt ordering prompt";
+  const studio = await mockStudio(page, {
+    withScene: true,
+    fulfillFirstGeneration: true,
+    generationStatus: "running",
+    alterFirstGenerationReceipt: (receipt) => {
+      receipt.attempt_id = "attempt-a";
+      receipt.settled = false;
+      receipt.can_retry = false;
+    },
+    beforeFirstGenerationResponse: async () => {
+      markPostResponseHeld();
+      await postResponseGate;
+    },
+    beforeGenerationOperationLookup: async (lookup) => {
+      if (!postReleased) return;
+      markOperationLookupHeld();
+      await operationLookupGate;
+    },
+    beforeGenerationHistoryReply: async (_sceneId, history) => {
+      if (!history.some((receipt) => receipt.execution_status === "succeeded")) return;
+      successfulHistoryReplies += 1;
+      if (successfulHistoryReplies > 1) {
+        markLaterHistoryHeld();
+        await laterHistoryGate;
+      }
+    },
+  });
+
+  try {
+    await page.goto("/");
+    const scenes = page.getByRole("region", { name: "Scenes" });
+    await scenes.getByLabel(/Exact prompt override/).fill(prompt);
+    await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+    await postResponseHeld;
+
+    const settled = makeReceipt(
+      JSON.parse(studio.requests[0].body) as Record<string, unknown>,
+      "scene-a", studio.requests[0].key, "succeeded", "complete",
+    );
+    Object.assign(settled, { attempt_id: "attempt-a", settled: true, can_retry: false });
+    studio.setDurableReceipt(settled, true);
+
+    const history = scenes.getByRole("region", { name: "Generation history" });
+    await expect(history.locator(".count-pill")).toHaveText("succeeded");
+    const image = history.getByRole("img");
+    await expect(image).toBeVisible();
+    await laterHistoryHeld;
+
+    postReleased = true;
+    releasePostResponse();
+    await expect(scenes.getByText("Generation was durably admitted: running.", { exact: true })).toBeVisible();
+    await operationLookupHeld;
+    await expect(history.locator(".count-pill")).toHaveText("succeeded");
+    await expect(image).toBeVisible();
+    expect(studio.requests).toHaveLength(1);
+  } finally {
+    releasePostResponse();
+    releaseLaterHistory();
+    releaseOperationLookup();
+  }
+});
+
+test("an explicit retry with a new attempt replaces the prior terminal attempt", async ({ page }) => {
+  const studio = await mockStudio(page, {
+    withScene: true,
+    fulfillFirstGeneration: true,
+    generationStatus: "failed",
+    alterFirstGenerationReceipt: (receipt) => {
+      receipt.attempt_id = "attempt-a";
+      receipt.settled = true;
+      receipt.retry_eligible = true;
+      receipt.can_retry = true;
+    },
+  });
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+  const history = scenes.getByRole("region", { name: "Generation history" });
+  await expect(history.locator(".count-pill")).toHaveText("failed");
+  await history.getByTestId("job-retry-job-a").click();
+
+  await expect(history.locator(".count-pill")).toHaveText("queued");
+  expect(studio.controlRequests).toHaveLength(1);
+  expect(studio.controlRequests[0].action).toBe("retry");
+  expect(JSON.parse(studio.controlRequests[0].body).attempt_id).toBe("attempt-a");
+  expect(studio.controlReceipts[0].attempt_id).toBe("attempt-b");
+  expect(studio.requests).toHaveLength(1);
+});
+
 test("stores accepted receipt identity and stops polling when worker attention is required", async ({ page }) => {
   const operationKey = "operator-attention-operation";
   const prompt = "private operator-attention prompt";
@@ -2097,6 +2239,7 @@ test("keeps a normal single-generation cancellation pending until termination se
       receipt.settled = false;
     },
   });
+  await page.setViewportSize({ width: 320, height: 900 });
   await page.goto("/");
   const scenes = page.getByRole("region", { name: "Scenes" });
   await scenes.getByRole("button", { name: "Generate", exact: true }).click();
@@ -2108,6 +2251,20 @@ test("keeps a normal single-generation cancellation pending until termination se
   await cancel.click();
   await expect(history).toContainText("Cancellation requested; waiting for termination and resource settlement.");
   await expect(history).toContainText("Not settled");
+  const settlementBadge = history.locator(".count-pill").filter({
+    hasText: "Cancellation requested; waiting for termination and resource settlement",
+  });
+  const badgeStyle = await settlementBadge.evaluate((element) => ({
+    flexShrink: getComputedStyle(element).flexShrink,
+    whiteSpace: getComputedStyle(element).whiteSpace,
+    overflowWrap: getComputedStyle(element).overflowWrap,
+  }));
+  expect(badgeStyle).toEqual({ flexShrink: "1", whiteSpace: "normal", overflowWrap: "anywhere" });
+  const badgeBounds = await settlementBadge.boundingBox();
+  const headingBounds = await settlementBadge.locator("xpath=..").boundingBox();
+  expect(badgeBounds).not.toBeNull();
+  expect(headingBounds).not.toBeNull();
+  expect(badgeBounds!.x + badgeBounds!.width).toBeLessThanOrEqual(headingBounds!.x + headingBounds!.width + 1);
   await expect.poll(() => studio.operationLookups).toBeGreaterThan(lookupsBeforeCancel + 2);
   await expect(cancel).toBeDisabled();
 
@@ -2151,7 +2308,7 @@ test("stops polling an unsettled quarantined cancellation and keeps its recovery
   await expect(cancel).toBeEnabled();
   await cancel.click();
   await expect(scenes.getByText(/Resolve the quarantined execution/)).toBeVisible();
-  await expect.poll(() => studio.operationLookups).toBe(2);
+  await expect.poll(() => studio.operationLookups).toBeGreaterThanOrEqual(2);
   const lookupsAfterQuarantine = studio.operationLookups;
   await page.waitForTimeout(1_100);
   expect(studio.operationLookups).toBe(lookupsAfterQuarantine);

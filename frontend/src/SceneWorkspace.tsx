@@ -113,6 +113,10 @@ function upsertGeneration(
   receipt: SceneGenerationReceipt,
 ): SceneGenerationReceipt[] {
   const identity = receipt.job_id ?? receipt.request_id;
+  const existing = current.find((item) => (item.job_id ?? item.request_id) === identity);
+  if (existing && existing.attempt_id === receipt.attempt_id && existing.settled && !receipt.settled) {
+    return current;
+  }
   return [
     receipt,
     ...current.filter((item) => (item.job_id ?? item.request_id) !== identity),

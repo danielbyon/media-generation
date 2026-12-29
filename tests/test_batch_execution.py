@@ -19,7 +19,7 @@ from media_generation.domain import (
     GenerationRequest,
     SceneRevisionBinding,
 )
-from media_generation.errors import InputValidationError
+from media_generation.errors import IdempotencyConflictError, InputValidationError
 from media_generation.publication import PublicationManager
 from media_generation.service import GenerationService
 from media_generation.store import (
@@ -167,6 +167,27 @@ def test_batch_cli_runs_and_reports_without_executor_inputs(
     reported = json.loads(capsys.readouterr().out)
     assert reported["slots"][0]["execution_status"] == "succeeded"
     assert reported["slots"][0]["artifact_integrity"] == "ok"
+
+
+def test_generic_batch_entrypoints_reject_web_owned_service_before_persisting(
+    tmp_path: Path,
+) -> None:
+    service = _service(tmp_path)
+    service._web_owned = True
+    batches = GenerationBatchService(service)
+    request = _request("only", "web-owned generic batch")
+
+    with pytest.raises(IdempotencyConflictError, match="web-owned services"):
+        batches.submit("generic-web-submit", (request,))
+    with pytest.raises(IdempotencyConflictError, match="web-owned services"):
+        batches.prepare(
+            "generic-web-prepare", (request,), workload_demands=None, max_attempts=2
+        )
+
+    with sqlite3.connect(service.database_path) as connection:
+        assert connection.execute("SELECT count(*) FROM generation_batches").fetchone() == (0,)
+        assert connection.execute("SELECT count(*) FROM generation_batch_slots").fetchone() == (0,)
+        assert connection.execute("SELECT count(*) FROM generation_jobs").fetchone() == (0,)
 
 
 def test_batch_cli_rejects_heavyweight_adapter_without_admission_evidence(

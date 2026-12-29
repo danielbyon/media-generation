@@ -1028,6 +1028,72 @@ test("uncertain pending submission recovery retains its marker and blocks anothe
   await expect(page.getByTestId("batch-submit")).toBeDisabled();
 });
 
+test("confirmed discard clears pending state when another tab already removed its marker", async ({ page }) => {
+  const { projectId } = await manualScenes(page);
+  const markerKey = `media-generation.batch-operation.${projectId}`;
+  await page.evaluate(({ key, value }) => localStorage.setItem(key, JSON.stringify(value)), {
+    key: markerKey, value: { project_id: projectId, operation_key: randomUUID() },
+  });
+  await page.route("**/generation-batches/operations/**", (route) =>
+    route.fulfill({ status: 404, json: { status: "absent" } }));
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Recover pending submission" })).toBeVisible();
+  await page.evaluate((key) => localStorage.removeItem(key), markerKey);
+
+  await page.getByRole("button", { name: "Recover pending submission" }).click();
+  await expect(page.getByRole("region", { name: "Batch submission recovery" })).toHaveCount(0);
+  await expect(page.getByTestId("batch-live-status"))
+    .toContainText("Pending submission discarded; you can submit again");
+  expect(await page.evaluate((key) => localStorage.getItem(key), markerKey)).toBeNull();
+});
+
+test("confirmed discard preserves a replacement marker written by another tab", async ({ page }) => {
+  const { projectId } = await manualScenes(page);
+  const markerKey = `media-generation.batch-operation.${projectId}`;
+  const discardedKey = randomUUID();
+  const replacementMarker = { project_id: projectId, operation_key: randomUUID() };
+  let releaseRecovery = () => {};
+  let markRecoveryStarted = () => {};
+  const recoveryKeys: string[] = [];
+  let recoveryCalls = 0;
+  const recoveryHeld = new Promise<void>((resolve) => { releaseRecovery = resolve; });
+  const recoveryStarted = new Promise<void>((resolve) => { markRecoveryStarted = resolve; });
+  await page.evaluate(({ key, value }) => localStorage.setItem(key, JSON.stringify(value)), {
+    key: markerKey, value: { project_id: projectId, operation_key: discardedKey },
+  });
+  await page.route("**/generation-batches/recover", async (route) => {
+    const operationKey = route.request().headers()["idempotency-key"] ?? "";
+    recoveryKeys.push(operationKey);
+    recoveryCalls += 1;
+    if (recoveryCalls === 1) {
+      markRecoveryStarted();
+      await recoveryHeld;
+    }
+    return route.fulfill({ status: 200, json: {
+      status: "discarded", project_id: projectId, operation_key: operationKey,
+    } });
+  });
+  await page.reload();
+
+  try {
+    await page.getByRole("button", { name: "Recover pending submission" }).click();
+    await recoveryStarted;
+    await page.evaluate(({ key, value }) => localStorage.setItem(key, JSON.stringify(value)), {
+      key: markerKey, value: replacementMarker,
+    });
+    releaseRecovery();
+    await expect(page.getByRole("region", { name: "Batch submission recovery" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Recover pending submission" })).toBeEnabled();
+    expect(await page.evaluate((key) => localStorage.getItem(key), markerKey))
+      .toBe(JSON.stringify(replacementMarker));
+    await page.getByRole("button", { name: "Recover pending submission" }).click();
+    await expect(page.getByRole("region", { name: "Batch submission recovery" })).toHaveCount(0);
+    expect(recoveryKeys).toEqual([discardedKey, replacementMarker.operation_key]);
+  } finally {
+    releaseRecovery();
+  }
+});
+
 test("encoded aggregate overflow admits nothing and preserves edits for a smaller submission", async ({ page }) => {
   const { projectId, envelopes } = await manualScenes(page);
   await selectCards(page, envelopes);

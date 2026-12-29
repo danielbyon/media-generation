@@ -879,7 +879,7 @@ def test_project_and_character_reference_routes_share_transfer_capacity(
                 },
                 files={"file": ("reference.png", content, "image/png")},
             )
-            assert response.status_code == 201
+            assert response.status_code == 201, response.text
             artifacts.append(response.json()["artifact"])
 
         assert operation_ids[0] != operation_ids[1]

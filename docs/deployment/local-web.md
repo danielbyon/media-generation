@@ -13,7 +13,7 @@ synthetic validation workflow in section 4.
 
 Choose three owner-only paths that do not overlap: one for the application
 database, one for published media, and one for upload staging. Use a fresh
-schema-18 application database. Also identify the existing qualification
+schema-19 application database. Also identify the existing qualification
 database, media directory, and evidence directory. Supply all three protected
 paths to both web commands below. Each protected path must be absolute and
 already exist. The application resolves aliases and rejects path overlap or
