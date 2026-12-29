@@ -1211,6 +1211,31 @@ export async function submitGenerationBatch(projectId: string, csrfToken: string
   return batch;
 }
 
+export async function recoverGenerationBatchOperation(projectId: string, csrfToken: string, key: string): Promise<
+  { status: "accepted"; batch: GenerationBatch } |
+  { status: "discarded"; project_id: string; operation_key: string }
+> {
+  const value = await requestJson(
+    `/api/projects/${encodeURIComponent(projectId)}/generation-batches/recover`,
+    { method: "POST", headers: jsonHeaders(csrfToken, key) },
+  );
+  if (!isRecord(value)) throw new Error("Invalid batch recovery response.");
+  if (value.status === "accepted") {
+    const batch = parseGenerationBatch(value.batch);
+    if (batch.project_id !== projectId || batch.operation_key !== key) {
+      throw new Error("Batch recovery identity mismatch.");
+    }
+    if (!batch.batch_id.trim() || batch.slots.length === 0) {
+      throw new Error("Invalid batch recovery response.");
+    }
+    return { status: "accepted", batch };
+  }
+  if (value.status === "discarded" && value.project_id === projectId && value.operation_key === key) {
+    return { status: "discarded", project_id: projectId, operation_key: key };
+  }
+  throw new Error("Invalid batch recovery response.");
+}
+
 export async function controlGenerationJob(projectId: string, csrfToken: string,
   receipt: SceneGenerationReceipt, action: "cancel" | "retry" | "priority",
   priority?: "normal" | "elevated"): Promise<SceneGenerationReceipt> {

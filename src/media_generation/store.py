@@ -84,6 +84,7 @@ from .scenes import (
     metal_scene_prompt_review_digest,
 )
 from .errors import (
+    BatchOperationDiscardedError,
     BackendEvidenceError,
     GenerationError,
     IdempotencyConflictError,
@@ -247,7 +248,7 @@ def _validate_persisted_comfyui_privacy_configuration(
         )
 _WRITER_EPOCH = 11
 _WRITER_EPOCH_FUNCTION = "media_generation_writer_epoch"
-_CURRENT_SCHEMA_VERSION = 18
+_CURRENT_SCHEMA_VERSION = 19
 _METAL_RESTART_RECOVERY_SCHEMA = "media-generation.metal-restart-recovery"
 _METAL_RESTART_RECOVERY_VERSION = 1
 _METAL_RESTART_RECOVERY_REASON = "verified host restart"
@@ -397,6 +398,9 @@ _WRITER_GUARDS = (
     ("web_owner_credentials", "UPDATE"),
     ("web_sessions", "INSERT"),
     ("web_sessions", "DELETE"),
+    ("web_batch_operation_tombstones", "INSERT"),
+    ("web_batch_operation_tombstones", "UPDATE"),
+    ("web_batch_operation_tombstones", "DELETE"),
 )
 
 
@@ -777,6 +781,12 @@ _GENERATION_BATCH_SLOTS_DDL = """CREATE TABLE generation_batch_slots (
     UNIQUE (batch_id, ordinal),
     CHECK ((admission_profile_json IS NULL AND workload_demand_json IS NULL)
         OR (admission_profile_json IS NOT NULL AND workload_demand_json IS NOT NULL))
+)"""
+
+_WEB_BATCH_OPERATION_TOMBSTONES_DDL = """CREATE TABLE web_batch_operation_tombstones (
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    operation_key TEXT NOT NULL,
+    PRIMARY KEY (project_id, operation_key)
 )"""
 
 _GENERATION_ARTIFACTS_JOB_INDEX_DDL = """CREATE INDEX generation_artifacts_job_idx
@@ -1282,6 +1292,7 @@ _CURRENT_TABLE_DDL: dict[str, str] = {
     "web_sessions": _WEB_SESSIONS_DDL,
     "generation_batches": _GENERATION_BATCHES_DDL,
     "generation_batch_slots": _GENERATION_BATCH_SLOTS_DDL,
+    "web_batch_operation_tombstones": _WEB_BATCH_OPERATION_TOMBSTONES_DDL,
     **_EXECUTION_TABLE_DDL,
 }
 
@@ -2191,6 +2202,17 @@ END"""
                 if persisted_count != len(slots):
                     raise RuntimeError("persisted batch slot manifest is inconsistent")
                 return str(existing["batch_id"]), False
+
+            if web_identity is not None:
+                discarded = connection.execute(
+                    """SELECT 1 FROM web_batch_operation_tombstones
+                       WHERE project_id = ? AND operation_key = ?""",
+                    (web_identity[0], web_identity[1]),
+                ).fetchone()
+                if discarded is not None:
+                    raise BatchOperationDiscardedError(
+                        "pending batch operation was discarded"
+                    )
 
             connection.execute(
                 """INSERT INTO generation_batches (
@@ -3149,6 +3171,31 @@ END"""
                 "operation_key": batch["web_operation_key"],
                 "slots": [dict(slot) for slot in slots],
             }
+
+    def web_batch_operation_discarded(
+        self, project_id: str, operation_key: str
+    ) -> bool:
+        with self._connection(read_transaction=True) as db:
+            return db.execute(
+                """SELECT 1 FROM web_batch_operation_tombstones
+                   WHERE project_id = ? AND operation_key = ?""",
+                (project_id, operation_key),
+            ).fetchone() is not None
+
+    def recover_web_batch_operation(
+        self, project_id: str, operation_key: str
+    ) -> tuple[str, dict | None]:
+        """Return an accepted batch or permanently fence its unused web key."""
+        with self.selection_transaction() as db:
+            batch = self.web_batch(project_id, operation_key=operation_key)
+            if batch is not None:
+                return "accepted", batch
+            db.execute(
+                """INSERT INTO web_batch_operation_tombstones (project_id, operation_key)
+                   VALUES (?, ?) ON CONFLICT(project_id, operation_key) DO NOTHING""",
+                (project_id, operation_key),
+            )
+            return "discarded", None
 
     def web_batches(self, project_id: str) -> list[dict]:
         with self._connection() as db:

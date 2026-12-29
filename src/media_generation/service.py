@@ -51,6 +51,7 @@ from .domain import (
 )
 from .darwin import boot_identity
 from .errors import (
+    BatchOperationDiscardedError,
     AmbiguousBackendOutcome,
     BackendEvidenceError,
     BackendPreparationError,
@@ -566,6 +567,8 @@ class GenerationService:
         existing = accepted()
         if existing is not None:
             return existing
+        if self._store.web_batch_operation_discarded(project_id, key):
+            raise BatchOperationDiscardedError("pending batch operation was discarded")
         try:
             requests = []
             for ordinal, item in enumerate(items):
@@ -621,6 +624,15 @@ class GenerationService:
 
     def web_batch(self, project_id: str, **identity) -> dict | None:
         return self._store.web_batch(project_id, **identity)
+
+    def recover_web_batch_operation(
+        self, project_id: str, operation_key: str
+    ) -> tuple[str, dict | None]:
+        """Read accepted intent or atomically fence an unaccepted web batch key."""
+        if not self._web_owned:
+            raise IdempotencyConflictError("reserved operation identity")
+        key = _validate_idempotency_key(operation_key)
+        return self._store.recover_web_batch_operation(project_id, key)
 
     def web_batches(self, project_id: str) -> list[dict]:
         return self._store.web_batches(project_id)

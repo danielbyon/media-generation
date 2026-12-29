@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { GenerationJobControls } from "./GenerationJobControls";
 import { SceneApiError, generationStatus, getGenerationBatchOperation, getSceneRevision,
-  listGenerationBatches, listSceneRevisions, submitGenerationBatch } from "./sceneApi";
+  listGenerationBatches, listSceneRevisions, recoverGenerationBatchOperation,
+  submitGenerationBatch } from "./sceneApi";
 import type { GenerationBatch, GenerationBatchItem, SceneEnvelope,
   SceneGenerationReceipt, SceneRevisionEnvelope } from "./sceneApi";
 
@@ -90,7 +91,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
     setBatches(next);
   }
 
-  function accepted(batch: GenerationBatch, observedEpoch?: number) {
+  function accepted(batch: GenerationBatch, observedEpoch?: number, acceptedNotice?: string) {
     // A receipt read cannot replace history or control updates that arrived after it started.
     const current = observedEpoch !== undefined && observedEpoch !== epoch.current
       ? batchesRef.current.find((item) => item.batch_id === batch.batch_id) : undefined;
@@ -110,7 +111,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
     setPending(null);
     setAbsent(false);
     setSelected([]);
-    setNotice("Batch accepted. Each selected revision now has an independent outcome.");
+    setNotice(acceptedNotice ?? "Batch accepted. Each selected revision now has an independent outcome.");
   }
 
   function applyRefreshedPreviews(
@@ -242,7 +243,8 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
         // Validation rejection admits no prefix. Unknown outcomes retain their identity for reconciliation.
         const definitiveNonAdmission = cause instanceof SceneApiError && (
           ((cause.status === 413 || cause.status === 422) && cause.code === "generation_request_rejected") ||
-          (cause.status === 409 && cause.code === "scene_preview_stale")
+          (cause.status === 409 && (cause.code === "scene_preview_stale" ||
+            cause.code === "generation_operation_discarded"))
         );
         if (definitiveNonAdmission) {
           if (stalePreview) {
@@ -272,6 +274,9 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
           if (saved && (JSON.parse(saved) as Marker).operation_key === operation.operation_key) localStorage.removeItem(storageKey);
           pendingRef.current = null;
           setPending(null);
+          if (cause instanceof SceneApiError && cause.code === "generation_operation_discarded") {
+            setNotice("Pending submission discarded; you can submit again");
+          }
         }
       } catch (reconciliationError) {
         setHistoryError(errorText(reconciliationError));
@@ -329,6 +334,35 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
       else { setAbsent(true); setNotice("No accepted receipt is visible. Keep this operation identity until its outcome is resolved."); }
     } catch (cause) { if (active.current) setError(errorText(cause)); }
     finally { lock.current = false; if (active.current) setBusy(false); }
+  }
+
+  async function recoverPendingSubmission() {
+    const marker = pendingRef.current;
+    if (!marker || lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    setError("");
+    const receiptEpoch = epoch.current;
+    try {
+      const outcome = await recoverGenerationBatchOperation(projectId, csrfToken, marker.operation_key);
+      if (!active.current || pendingRef.current?.operation_key !== marker.operation_key) return;
+      if (outcome.status === "accepted") {
+        accepted(outcome.batch, receiptEpoch, "Batch recovered");
+        return;
+      }
+      const raw = localStorage.getItem(storageKey);
+      if (!raw || (JSON.parse(raw) as Marker).operation_key !== marker.operation_key) return;
+      localStorage.removeItem(storageKey);
+      pendingRef.current = null;
+      setPending(null);
+      setAbsent(false);
+      setNotice("Pending submission discarded; you can submit again");
+    } catch (cause) {
+      if (active.current) setError(errorText(cause));
+    } finally {
+      lock.current = false;
+      if (active.current) setBusy(false);
+    }
   }
 
   function updated(receipt: SceneGenerationReceipt) {
@@ -391,6 +425,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
     {pending && <section aria-label="Batch submission recovery">
       <p>Operation {pending.operation_key} needs reconciliation. No new batch will be submitted automatically.</p>
       <button type="button" disabled={busy} onClick={() => { void reconcile(); }}>Check batch receipt</button>
+      <button type="button" disabled={busy} onClick={() => { void recoverPendingSubmission(); }}>Recover pending submission</button>
       {absent && pending.body && <button type="button" disabled={busy}
         onClick={() => { if (pending.body) void send({ ...pending, body: pending.body }); }}>Replay exact batch request</button>}
       {absent && !pending.body && <p>The original inputs are unavailable after reload. Retain this identity and reconcile the server outcome before submitting again.</p>}

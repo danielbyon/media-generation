@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import json
+import sqlite3
 import threading
 from urllib.parse import quote
 import time
@@ -20,6 +21,7 @@ from media_generation.errors import BackendEvidenceError, InputValidationError, 
 from media_generation.scene_service import SceneService
 from media_generation.scenes import SceneFieldState
 from media_generation.service import GenerationService
+from media_generation.store import SQLiteStore
 from test_scene_web_api import _project_and_character
 from test_web_api import ORIGIN, _client, _login
 
@@ -71,9 +73,177 @@ def _submit(client, csrf, project_id, items, key=None):
     )
 
 
+def _recover(client, csrf, project_id, key):
+    return client.post(
+        f"{_endpoint(project_id)}/recover",
+        headers=_headers(csrf, key),
+    )
+
+
 def _accepted(response):
     assert response.status_code == 202, response.text
     return response.json()
+
+
+def test_recovery_discard_is_project_scoped_persistent_and_fences_late_admission(tmp_path):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project_id, documents = _scenes(client, csrf, 1)
+        other_project_id, other_documents = _scenes(client, csrf, 1)
+        service = client.app.state.service
+        key = "  pending/batch key  "
+
+        client.cookies.clear()
+        rejected = _recover(client, csrf, project_id, key)
+        assert rejected.status_code == 401
+        csrf = _login(client)
+        rejected_csrf = client.post(
+            f"{_endpoint(project_id)}/recover",
+            headers={"Origin": ORIGIN, "X-CSRF-Token": "wrong", "Idempotency-Key": key},
+        )
+        assert rejected_csrf.status_code == 403
+        blank_key = _recover(client, csrf, project_id, "  ")
+        assert blank_key.status_code == 422
+
+        discarded = _recover(client, csrf, project_id, key)
+        assert discarded.status_code == 200
+        assert discarded.json() == {
+            "status": "discarded", "project_id": project_id, "operation_key": "pending/batch key",
+        }
+        assert _recover(client, csrf, project_id, key).json() == discarded.json()
+        assert service._store.web_batch_operation_discarded(project_id, "pending/batch key")
+        reopened = SQLiteStore(service._store.database_path)
+        assert reopened.web_batch_operation_discarded(project_id, "pending/batch key")
+
+        late = _submit(client, csrf, project_id, [_item(documents[0])], key=key)
+        assert late.status_code == 409
+        assert late.json()["detail"]["code"] == "generation_operation_discarded"
+        assert client.get(_endpoint(project_id)).json()["batches"] == []
+        with service._store._connection() as db:
+            assert db.execute("SELECT count(*) FROM generation_batches").fetchone()[0] == 0
+            assert db.execute("SELECT count(*) FROM generation_batch_slots").fetchone()[0] == 0
+            assert db.execute("SELECT count(*) FROM generation_jobs").fetchone()[0] == 0
+
+        assert client.get(
+            f"{_endpoint(other_project_id)}/operations/pending%2Fbatch%20key"
+        ).json() == {"status": "absent"}
+        other = _submit(client, csrf, other_project_id, [_item(other_documents[0])], key=key)
+        assert other.status_code == 202, other.text
+
+
+def test_recovery_returns_existing_batch_without_writing_tombstone(tmp_path):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project_id, documents = _scenes(client, csrf, 1)
+        key = "already/accepted"
+        accepted = _accepted(_submit(client, csrf, project_id, [_item(documents[0])], key=key))
+        recovered = _recover(client, csrf, project_id, key)
+        assert recovered.status_code == 200, recovered.text
+        assert recovered.json()["status"] == "accepted"
+        receipt = recovered.json()["batch"]
+        assert receipt["batch_id"] == accepted["batch_id"]
+        assert [slot["job_id"] for slot in receipt["slots"]] == [
+            slot["job_id"] for slot in accepted["slots"]
+        ]
+        assert _recover(client, csrf, project_id, key).json()["batch"]["batch_id"] == accepted["batch_id"]
+        assert not client.app.state.service._store.web_batch_operation_discarded(project_id, key)
+
+
+def test_recovery_winning_before_batch_writer_fences_admission_after_early_check(
+    tmp_path, monkeypatch
+):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project_id, documents = _scenes(client, csrf, 1)
+        service = client.app.state.service
+        original_resolve = service._resolve_scene_request
+        entered, release = threading.Event(), threading.Event()
+
+        def hold_after_early_reconciliation(request):
+            entered.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError("controlled batch admission was not released")
+            return original_resolve(request)
+
+        monkeypatch.setattr(service, "_resolve_scene_request", hold_after_early_reconciliation)
+        key = str(uuid4())
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            submitted = pool.submit(_submit, client, csrf, project_id, [_item(documents[0])], key)
+            assert entered.wait(timeout=3)
+            discarded = _recover(client, csrf, project_id, key)
+            assert discarded.status_code == 200 and discarded.json()["status"] == "discarded"
+            release.set()
+            late = submitted.result(timeout=5)
+        assert late.status_code == 409
+        assert late.json()["detail"]["code"] == "generation_operation_discarded"
+        assert client.get(_endpoint(project_id)).json()["batches"] == []
+
+
+def test_batch_writer_winning_recovery_race_returns_same_admitted_receipt(
+    tmp_path, monkeypatch
+):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project_id, documents = _scenes(client, csrf, 1)
+        service = client.app.state.service
+        original_prepare = GenerationBatchService._prepare_resolved_web_selection
+        original_recover = service.recover_web_batch_operation
+        entered, release = threading.Event(), threading.Event()
+        recovery_entered = threading.Event()
+
+        def hold_inside_admission_writer(instance, *args, **kwargs):
+            entered.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError("controlled batch writer was not released")
+            return original_prepare(instance, *args, **kwargs)
+
+        def observe_recovery_start(project_id, operation_key):
+            recovery_entered.set()
+            return original_recover(project_id, operation_key)
+
+        monkeypatch.setattr(
+            GenerationBatchService, "_prepare_resolved_web_selection", hold_inside_admission_writer
+        )
+        monkeypatch.setattr(service, "recover_web_batch_operation", observe_recovery_start)
+        key = str(uuid4())
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            submitted = pool.submit(_submit, client, csrf, project_id, [_item(documents[0])], key)
+            assert entered.wait(timeout=3)
+            recovered = pool.submit(service.recover_web_batch_operation, project_id, key)
+            assert recovery_entered.wait(timeout=3)
+            assert not recovered.done()
+            release.set()
+            accepted_response = submitted.result(timeout=10)
+            recovered_response = recovered.result(timeout=10)
+        assert accepted_response.status_code == 202
+        assert recovered_response[0] == "accepted"
+        assert recovered_response[1]["batch_id"] == accepted_response.json()["batch_id"]
+        assert not service._store.web_batch_operation_discarded(project_id, key)
+
+
+def test_recovery_storage_failure_does_not_clear_or_admit_operation(tmp_path):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project_id, _ = _scenes(client, csrf, 1)
+        store = client.app.state.service._store
+        key = str(uuid4())
+        trigger = "fail_web_batch_operation_tombstone_insert"
+        with store._connection(transaction=True) as db:
+            db.execute(
+                f"""CREATE TRIGGER {trigger}
+                    BEFORE INSERT ON web_batch_operation_tombstones
+                    BEGIN SELECT RAISE(ABORT, 'controlled storage failure'); END"""
+            )
+        try:
+            with pytest.raises(sqlite3.IntegrityError, match="controlled storage failure"):
+                client.app.state.service.recover_web_batch_operation(project_id, key)
+        finally:
+            with store._connection(transaction=True) as db:
+                db.execute(f"DROP TRIGGER {trigger}")
+        assert not store.web_batch_operation_discarded(project_id, key)
+        assert client.get(_endpoint(project_id)).json()["batches"] == []
+        with store._connection() as db:
+            assert db.execute("SELECT count(*) FROM generation_jobs").fetchone()[0] == 0
 
 
 def _read(client, project_id, batch_id):

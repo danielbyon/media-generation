@@ -232,13 +232,22 @@ def test_current_schema_contains_batch_tables_and_writer_guards(tmp_path: Path) 
     SQLiteStore(database)
 
     objects = _objects(database)
-    assert _CURRENT_SCHEMA_VERSION == 18
-    assert {"generation_batches", "generation_batch_slots"} <= objects["table"]
+    assert _CURRENT_SCHEMA_VERSION == 19
+    assert {"generation_batches", "generation_batch_slots", "web_batch_operation_tombstones"} <= objects["table"]
     assert {"scenes", "scene_revisions"} <= objects["table"]
     with sqlite3.connect(database) as connection:
         scene_revision_columns = {
             row[1] for row in connection.execute("PRAGMA table_info(scene_revisions)")
         }
+        tombstone_columns = connection.execute(
+            "PRAGMA table_info(web_batch_operation_tombstones)"
+        ).fetchall()
+        assert [(row[1], row[3], row[5]) for row in tombstone_columns] == [
+            ("project_id", 1, 1), ("operation_key", 1, 2),
+        ]
+        assert connection.execute(
+            "PRAGMA foreign_key_list(web_batch_operation_tombstones)"
+        ).fetchall()[0][2:5] == ("projects", "project_id", "project_id")
     assert {
         "parent_scene_id",
         "activity_state",
@@ -258,6 +267,11 @@ def test_current_schema_contains_batch_tables_and_writer_guards(tmp_path: Path) 
     }
     assert batch_guards
     assert batch_guards <= objects["trigger"]
+    tombstone_guards = {
+        SQLiteStore._writer_guard_sql("web_batch_operation_tombstones", operation)[0]
+        for operation in ("INSERT", "UPDATE", "DELETE")
+    }
+    assert tombstone_guards <= objects["trigger"]
     character_guards = {
         SQLiteStore._writer_guard_sql(table, operation)[0]
         for table, operation in _WRITER_GUARDS

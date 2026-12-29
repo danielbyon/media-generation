@@ -880,6 +880,154 @@ test("untyped rejection keeps the operation marker locked for reconciliation", a
   await expect(page.getByTestId("batch-submit")).toBeDisabled();
 });
 
+test("pending submission recovery returns an admitted batch without another POST", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  await selectCards(page, [envelopes[0]]);
+  const { batch } = await admittedBatch(page, projectId);
+  await expect.poll(async () => {
+    const response = await page.request.get(`${batchPath(projectId)}/${batch.batch_id}`);
+    return ((await response.json()) as Batch).slots[0].execution_status;
+  }, { timeout: 15_000 }).toBe("succeeded");
+  const markerKey = `media-generation.batch-operation.${projectId}`;
+  await page.evaluate(({ key, value }) => localStorage.setItem(key, JSON.stringify(value)), {
+    key: markerKey, value: { project_id: projectId, operation_key: batch.operation_key },
+  });
+  await page.route("**/generation-batches/operations/**", (route) =>
+    route.fulfill({ status: 404, json: { status: "absent" } }));
+  let recoveryPending = false;
+  let releaseRecovery = () => {};
+  let releaseHistory = () => {};
+  let markRecoveryHeld = () => {};
+  let markNewerHistorySeen = () => {};
+  const recoveryHeld = new Promise<void>((resolve) => { releaseRecovery = resolve; });
+  const historyHeld = new Promise<void>((resolve) => { releaseHistory = resolve; });
+  const recoveryStarted = new Promise<void>((resolve) => { markRecoveryHeld = resolve; });
+  const newerHistorySeen = new Promise<void>((resolve) => { markNewerHistorySeen = resolve; });
+  let newerHistoryServed = false;
+  await page.route(`**${batchPath(projectId)}`, async (route) => {
+    if (route.request().method() === "GET") {
+      if (recoveryPending) {
+        if (newerHistoryServed) {
+          await historyHeld;
+          return route.continue();
+        }
+        const response = await route.fetch();
+        const history = await response.json() as { batches: Batch[] };
+        const current = history.batches.find((item) => item.batch_id === batch.batch_id);
+        if (current?.slots[0]) {
+          current.slots[0].actionable_reason = "Fresh history observed during recovery";
+          newerHistoryServed = true;
+          markNewerHistorySeen();
+          return route.fulfill({ response, json: history });
+        }
+        return route.fulfill({ response, json: history });
+      }
+      return route.continue();
+    }
+    return route.continue();
+  });
+  await page.route("**/generation-batches/recover", async (route) => {
+    const response = await route.fetch();
+    const accepted = await response.json() as { status: string; batch: Batch };
+    recoveryPending = true;
+    markRecoveryHeld();
+    await recoveryHeld;
+    return route.fulfill({ response, json: { ...accepted, batch: queuedReceipt(accepted.batch) } });
+  });
+  let submissions = 0;
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === batchPath(projectId)) {
+      submissions += 1;
+    }
+  });
+
+  try {
+    await page.reload();
+    await page.getByRole("button", { name: "Recover pending submission" }).click();
+    await recoveryStarted;
+    await newerHistorySeen;
+    const row = page.getByTestId(`batch-slot-${batch.slots[0].slot_id}`);
+    await expect(row).toContainText("Fresh history observed during recovery");
+    await expect(page.getByTestId(`batch-slot-status-${batch.slots[0].slot_id}`)).toContainText(/succeeded/i);
+    const image = row.getByRole("img");
+    await expect(image).toBeVisible();
+    await expect.poll(() => image.evaluate((node) => (node as HTMLImageElement).naturalWidth))
+      .toBeGreaterThan(0);
+
+    releaseRecovery();
+    await expect(page.getByTestId("batch-live-status")).toContainText("Batch recovered");
+    await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), markerKey)).toBeNull();
+    await expect(page.getByTestId(`batch-slot-status-${batch.slots[0].slot_id}`)).toContainText(/succeeded/i);
+    await expect(row).toContainText("Fresh history observed during recovery");
+    await expect(image).toBeVisible();
+    expect(submissions).toBe(0);
+  } finally {
+    releaseRecovery();
+    releaseHistory();
+  }
+});
+
+test("malformed accepted recovery keeps the operation marker locked", async ({ page }) => {
+  const { projectId } = await manualScenes(page);
+  const operationKey = randomUUID();
+  const markerKey = `media-generation.batch-operation.${projectId}`;
+  await page.evaluate(({ key, value }) => localStorage.setItem(key, JSON.stringify(value)), {
+    key: markerKey, value: { project_id: projectId, operation_key: operationKey },
+  });
+  await page.route("**/generation-batches/operations/**", (route) =>
+    route.fulfill({ status: 404, json: { status: "absent" } }));
+  await page.route("**/generation-batches/recover", (route) => route.fulfill({
+    status: 200,
+    json: { status: "accepted", batch: { batch_id: "", project_id: projectId,
+      operation_key: operationKey, slots: [] } },
+  }));
+
+  await page.reload();
+  await page.getByRole("button", { name: "Recover pending submission" }).click();
+  await expect(page.getByRole("alert")).toContainText("Invalid batch recovery response");
+  expect(await page.evaluate((key) => localStorage.getItem(key), markerKey)).not.toBeNull();
+  await expect(page.getByTestId("batch-submit")).toBeDisabled();
+});
+
+test("pending submission discard clears its marker and permits a new explicit batch", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  const operationKey = randomUUID();
+  const markerKey = `media-generation.batch-operation.${projectId}`;
+  await page.evaluate(({ key, value }) => localStorage.setItem(key, JSON.stringify(value)), {
+    key: markerKey, value: { project_id: projectId, operation_key: operationKey },
+  });
+  await page.route("**/generation-batches/operations/**", (route) =>
+    route.fulfill({ status: 404, json: { status: "absent" } }));
+
+  await page.reload();
+  await page.getByRole("button", { name: "Recover pending submission" }).click();
+  await expect(page.getByTestId("batch-live-status")).toContainText("Pending submission discarded; you can submit again");
+  await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), markerKey)).toBeNull();
+
+  await selectCards(page, [envelopes[0]]);
+  const { batch, request } = await admittedBatch(page, projectId);
+  expect(request.headers()["idempotency-key"]).not.toBe(operationKey);
+  expect(batch.slots).toHaveLength(1);
+});
+
+test("uncertain pending submission recovery retains its marker and blocks another batch", async ({ page }) => {
+  const { projectId } = await manualScenes(page);
+  const markerKey = `media-generation.batch-operation.${projectId}`;
+  await page.evaluate(({ key, value }) => localStorage.setItem(key, JSON.stringify(value)), {
+    key: markerKey, value: { project_id: projectId, operation_key: randomUUID() },
+  });
+  await page.route("**/generation-batches/operations/**", (route) =>
+    route.fulfill({ status: 404, json: { status: "absent" } }));
+  await page.route("**/generation-batches/recover", (route) =>
+    route.fulfill({ status: 503, json: { detail: "recovery outcome is unavailable" } }));
+
+  await page.reload();
+  await page.getByRole("button", { name: "Recover pending submission" }).click();
+  await expect(page.getByRole("alert")).toContainText("recovery outcome is unavailable");
+  expect(await page.evaluate((key) => localStorage.getItem(key), markerKey)).not.toBeNull();
+  await expect(page.getByTestId("batch-submit")).toBeDisabled();
+});
+
 test("encoded aggregate overflow admits nothing and preserves edits for a smaller submission", async ({ page }) => {
   const { projectId, envelopes } = await manualScenes(page);
   await selectCards(page, envelopes);

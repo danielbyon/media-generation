@@ -59,6 +59,7 @@ from .domain import (
     SceneRevisionBinding,
 )
 from .errors import (
+    BatchOperationDiscardedError,
     BackendEvidenceError,
     InputValidationError,
     PublicationError,
@@ -3739,6 +3740,11 @@ def create_app(
                 status_code=422,
                 detail={"code": "generation_request_rejected", "message": "generation selection was rejected"},
             ) from error
+        except BatchOperationDiscardedError as error:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "generation_operation_discarded", "message": "pending batch operation was discarded"},
+            ) from error
         except IdempotencyConflictError as error:
             raise HTTPException(
                 status_code=409,
@@ -3773,6 +3779,28 @@ def create_app(
         if batch is None:
             return {"status": "absent"}
         return generation_batch_receipt(batch)
+
+    @app.post("/api/projects/{project_id}/generation-batches/recover")
+    async def recover_generation_batch_operation(
+        project_id: str,
+        operation_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=200),
+        _: dict[str, object] = Depends(mutation_session),
+    ) -> dict[str, object]:
+        """Return accepted work or fence an unaccepted project operation key."""
+        service.get_project(project_id)
+        try:
+            outcome, batch = await run_in_threadpool(
+                service.recover_web_batch_operation, project_id, operation_key
+            )
+        except InputValidationError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "generation_request_rejected", "message": str(error)},
+            ) from error
+        if outcome == "accepted":
+            assert batch is not None
+            return {"status": "accepted", "batch": await run_in_threadpool(generation_batch_receipt, batch)}
+        return {"status": "discarded", "project_id": project_id, "operation_key": operation_key.strip()}
 
     @app.get("/api/projects/{project_id}/generation-batches/{batch_id}")
     def get_generation_batch(

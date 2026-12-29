@@ -59,6 +59,12 @@ class IdempotencyConflictError(GenerationError):
     code = "scene_operation_conflict"
 
 
+class BatchOperationDiscardedError(GenerationError):
+    """A project-scoped batch key was fenced before its admission committed."""
+
+    code = "generation_operation_discarded"
+
+
 class ReferenceImportConflictError(GenerationError):
     """A Project reference operation ID was reused for different upload bytes."""
 
