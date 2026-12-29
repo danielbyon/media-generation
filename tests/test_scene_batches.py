@@ -754,6 +754,20 @@ def test_batch_key_rejects_changed_order_or_intent_without_admitting_more_jobs(t
         assert all(len(_history(client, project_id, d)) == 1 for d in documents)
 
 
+def test_batch_operation_lookup_normalizes_accepted_whitespace_key(tmp_path):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project_id, documents = _scenes(client, csrf, 1)
+        raw_key = f"  {uuid4()}  "
+        accepted = _accepted(_submit(client, csrf, project_id, [_item(documents[0])], raw_key))
+        lookup = client.get(
+            f"{_endpoint(project_id)}/operations/{quote(raw_key, safe='')}",
+        )
+        assert lookup.status_code == 200, lookup.text
+        assert lookup.json() == accepted
+        assert lookup.json()["operation_key"] == raw_key.strip()
+
+
 @pytest.mark.parametrize("single_first", [False, True])
 def test_single_caller_key_cannot_alias_a_batch_slot(tmp_path, single_first):
     with _client(tmp_path) as client:

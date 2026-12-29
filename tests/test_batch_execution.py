@@ -326,6 +326,7 @@ def test_retryable_failure_queued_job_uses_t04_retry_then_submit(
     assert repeated["slots"][0]["job_id"] == first_slot["job_id"]
     assert repeated["slots"][0]["attempt_count"] == 1
     assert repeated["slots"][0]["retry_pending"] is True
+    assert repeated["slots"][0]["attempt_history"] == first_slot["attempt_history"]
     assert calls == 1
 
     resumed_service = GenerationService(
@@ -341,6 +342,7 @@ def test_retryable_failure_queued_job_uses_t04_retry_then_submit(
     assert resumed["coordinator_state"] == "complete"
     assert resumed["slots"][0]["execution_status"] == "succeeded"
     assert resumed["slots"][0]["attempt_count"] == 2
+    assert [attempt["attempt_number"] for attempt in resumed["slots"][0]["attempt_history"]] == [1, 2]
     history = resumed["slots"][0]["attempt_history"]
     assert [attempt["attempt_number"] for attempt in history] == [1, 2]
     assert [attempt["status"] for attempt in history] == ["failed", "succeeded"]

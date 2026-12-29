@@ -718,11 +718,15 @@ def test_web_worker_fails_closed_on_malformed_incompatible_admission(tmp_path) -
 
 
 @pytest.mark.parametrize(
-    ("column", "value"),
-    [("canonical_json", "{"), ("request_digest", "0" * 64)],
+    ("column", "value", "web_owned"),
+    [
+        ("canonical_json", "{", False),
+        ("request_digest", "0" * 64, False),
+        ("canonical_json", "{", True),
+    ],
 )
 def test_web_worker_fails_closed_on_malformed_request_before_skipping_incompatible(
-    tmp_path, column, value
+    tmp_path, column, value, web_owned
 ) -> None:
     database = tmp_path / "studio.sqlite3"
     profile = _admission_profile(8 * GIB)
@@ -740,6 +744,7 @@ def test_web_worker_fails_closed_on_malformed_request_before_skipping_incompatib
         DeterministicCpuAdapter(),
         admission_profile=profile,
     )
+    earlier._web_owned = web_owned
     web_service._web_owned = True
     incompatible = _queue_generation(earlier, "malformed-incompatible-request")
     compatible = _queue_generation(web_service, "valid-compatible-request")
@@ -760,16 +765,33 @@ def test_web_worker_fails_closed_on_malformed_request_before_skipping_incompatib
     status = web_service.web_dispatch_status(incompatible.job_id, _demand())
     assert status["dispatch_state"] == "attention_required"
     assert status["reason_code"] == "claim_evidence_malformed"
+    with web_service._store._connection() as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM execution_attempts WHERE job_id = ?", (incompatible.job_id,)
+        ).fetchone()[0] == 0
 
-    web_service.work_web_queue(
-        workload_demand=_demand(),
-        claim_control=ExecutionClaimControl(),
-    )
-    assert web_service.get_provenance(compatible.job_id)["status"] == "succeeded"
+    if web_owned:
+        with pytest.raises(RuntimeError, match="web queue claim evidence is malformed"):
+            web_service.work_web_queue(
+                workload_demand=_demand(), claim_control=ExecutionClaimControl()
+            )
+    else:
+        web_service.work_web_queue(
+            workload_demand=_demand(),
+            claim_control=ExecutionClaimControl(),
+        )
+        assert web_service.get_provenance(compatible.job_id)["status"] == "succeeded"
     with web_service._store._connection() as connection:
         assert connection.execute(
             "SELECT status FROM execution_jobs WHERE job_id = ?", (incompatible.job_id,)
         ).fetchone()["status"] == "queued"
+        assert connection.execute(
+            "SELECT count(*) FROM execution_attempts WHERE job_id = ?", (incompatible.job_id,)
+        ).fetchone()[0] == 0
+        if web_owned:
+            assert connection.execute(
+                "SELECT status FROM execution_jobs WHERE job_id = ?", (compatible.job_id,)
+            ).fetchone()["status"] == "queued"
 
 
 def test_web_dispatch_and_claim_inputs_fail_closed(tmp_path, monkeypatch) -> None:

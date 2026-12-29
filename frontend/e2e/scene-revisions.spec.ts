@@ -355,15 +355,15 @@ async function mockStudio(
             ...durableReceipt,
             status: "queued",
             execution_status: "queued",
-            attempt_id: "attempt-b",
-            attempt_count: 2,
+            attempt_id: "attempt-a",
+            attempt_count: 1,
             settled: false,
             can_cancel: true,
             can_retry: false,
             artifact_id: null,
             execution_provenance: {
               ...provenance,
-              attempts: [{ ...previousAttempt, attempt_id: "attempt-b", attempt_number: 2, status: "queued" }],
+              attempts: [{ ...previousAttempt, attempt_id: "attempt-a", attempt_number: 1, status: "queued" }],
             },
           };
           controlReceipts.push(durableReceipt);
@@ -2146,6 +2146,11 @@ test("a delayed same-attempt receipt cannot regress settled history while later 
 });
 
 test("an explicit retry with a new attempt replaces the prior terminal attempt", async ({ page }) => {
+  let holdBackground = false;
+  let releaseBackground = () => {};
+  let markBackgroundHeld = () => {};
+  const backgroundGate = new Promise<void>((resolve) => { releaseBackground = resolve; });
+  const backgroundHeld = new Promise<void>((resolve) => { markBackgroundHeld = resolve; });
   const studio = await mockStudio(page, {
     withScene: true,
     fulfillFirstGeneration: true,
@@ -2156,20 +2161,46 @@ test("an explicit retry with a new attempt replaces the prior terminal attempt",
       receipt.retry_eligible = true;
       receipt.can_retry = true;
     },
+    beforeGenerationOperationLookup: async () => {
+      if (holdBackground) { markBackgroundHeld(); await backgroundGate; }
+    },
+    beforeGenerationHistoryReply: async () => {
+      if (holdBackground) { markBackgroundHeld(); await backgroundGate; }
+    },
   });
   await page.goto("/");
   const scenes = page.getByRole("region", { name: "Scenes" });
   await scenes.getByRole("button", { name: "Generate", exact: true }).click();
   const history = scenes.getByRole("region", { name: "Generation history" });
   await expect(history.locator(".count-pill")).toHaveText("failed");
-  await history.getByTestId("job-retry-job-a").click();
-
-  await expect(history.locator(".count-pill")).toHaveText("queued");
+  try {
+    holdBackground = true;
+    await history.getByTestId("job-retry-job-a").click();
+    await expect(history.locator(".count-pill")).toHaveText("queued");
+    await backgroundHeld;
   expect(studio.controlRequests).toHaveLength(1);
   expect(studio.controlRequests[0].action).toBe("retry");
   expect(JSON.parse(studio.controlRequests[0].body).attempt_id).toBe("attempt-a");
-  expect(studio.controlReceipts[0].attempt_id).toBe("attempt-b");
+  expect(studio.controlReceipts[0].attempt_id).toBe("attempt-a");
+  expect(studio.controlReceipts[0].attempt_count).toBe(1);
+    holdBackground = false;
+    releaseBackground();
+  const runningAttempt = {
+    ...(studio.controlReceipts[0]), attempt_id: "attempt-b", attempt_count: 2,
+    execution_status: "running", status: "running", settled: false,
+    execution_provenance: {
+      ...(studio.controlReceipts[0].execution_provenance as Record<string, unknown>),
+      attempts: [{ attempt_id: "attempt-a", attempt_number: 1, status: "failed" },
+        { attempt_id: "attempt-b", attempt_number: 2, status: "running" }],
+    },
+  };
+  studio.setDurableReceipt(runningAttempt, true);
+  await expect(history.locator(".count-pill")).toHaveText("running");
+  expect((runningAttempt.execution_provenance as Record<string, unknown>).attempts).toHaveLength(2);
   expect(studio.requests).toHaveLength(1);
+  } finally {
+    releaseBackground();
+  }
 });
 
 test("stores accepted receipt identity and stops polling when worker attention is required", async ({ page }) => {

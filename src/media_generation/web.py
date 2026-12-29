@@ -76,6 +76,7 @@ from .service import (
     MAX_REFERENCE_IMAGE_BYTES,
     ExecutionClaimControl,
     GenerationService,
+    _validate_idempotency_key,
 )
 from .inference_service import InferenceService, _PreflightBlocked
 from .llama_cpp import LlamaCppRequest
@@ -3775,6 +3776,13 @@ def create_app(
         _: dict[str, object] = Depends(current_session),
     ) -> dict[str, object]:
         service.get_project(project_id)
+        try:
+            operation_key = _validate_idempotency_key(operation_key)
+        except InputValidationError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "generation_request_rejected", "message": str(error)},
+            ) from error
         batch = service.web_batch(project_id, operation_key=operation_key)
         if batch is None:
             return {"status": "absent"}
