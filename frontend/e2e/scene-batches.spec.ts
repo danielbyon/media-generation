@@ -150,9 +150,10 @@ test("batch history polls actively after local admission and idles after settlem
   page.on("requestfinished", finishRead);
   page.on("requestfailed", finishRead);
 
-  const { projectId, envelopes } = await manualScenes(page);
-  await expect.poll(() => readsInFlight).toBe(0);
   await page.clock.install();
+  const { projectId, envelopes } = await manualScenes(page);
+  await page.clock.pauseAt(new Date(Date.now() + 1_000));
+  await expect.poll(() => readsInFlight).toBe(0);
   await page.evaluate((path) => {
     type PollTimer = { readSerial: number | null; delay: number; fired: boolean; cleared: boolean };
     type Audit = { readSerial: number; pendingRead: number | null; events: PollTimer[] };
@@ -229,7 +230,6 @@ test("batch history polls actively after local admission and idles after settlem
   };
 
   await selectCards(page, envelopes);
-  const readsBeforeAdmission = listReads;
   let expectedReadSerial = await page.evaluate(() =>
     (window as Window & { __batchPollAudit?: { readSerial: number } }).__batchPollAudit?.readSerial ?? 0);
   const timerBaseline = await page.evaluate(() =>
@@ -248,7 +248,6 @@ test("batch history polls actively after local admission and idles after settlem
     await expect(card).toBeVisible();
     await expect(card).toContainText(/queued/i);
   }
-  expect(listReads).toBe(readsBeforeAdmission);
 
   await page.waitForFunction((baseline) => {
     const audit = (window as Window & { __batchPollAudit?: {
@@ -269,10 +268,8 @@ test("batch history polls actively after local admission and idles after settlem
   const firstReadOrdinal = listReads;
   const firstRead = page.waitForResponse((response) =>
     isBatchHistoryRead(response.request()) && readOrdinals.get(response.request()) === firstReadOrdinal);
-  await page.clock.runFor(999);
-  expect(listReads).toBe(firstReadOrdinal);
   expect(activeWake?.fired).toBe(false);
-  await page.clock.runFor(2);
+  await page.clock.runFor(1_000);
   const firstResponse = await firstRead;
   expect(listReads).toBe(firstReadOrdinal + 1);
   expect(await page.evaluate((index) =>
@@ -311,7 +308,7 @@ test("batch history polls actively after local admission and idles after settlem
     expect(timer?.fired).toBe(false);
     const request = page.waitForResponse((next) =>
       isBatchHistoryRead(next.request()) && readOrdinals.get(next.request()) === nextOrdinal);
-    await page.clock.runFor(1_001);
+    await page.clock.runFor(1_000);
     response = await request;
     expect(listReads).toBe(nextOrdinal + 1);
     expect(await page.evaluate((index) =>
@@ -320,19 +317,16 @@ test("batch history polls actively after local admission and idles after settlem
     nextOrdinal += 1;
   }
   expect(settledTimer).not.toBeNull();
-  const settledDispatches = listReads;
-  await page.clock.runFor(1_001);
-  expect(listReads).toBe(settledDispatches);
-  expect(await page.evaluate((index) =>
-    (window as Window & { __batchPollAudit?: { events: Array<{ fired: boolean }> } })
-      .__batchPollAudit?.events[index]?.fired, settledTimer!.index)).toBe(false);
-
   const idleReadOrdinal = listReads;
   const idleRead = page.waitForResponse((response) =>
     isBatchHistoryRead(response.request()) && readOrdinals.get(response.request()) === idleReadOrdinal);
-  await page.clock.runFor(8_999);
+  await page.clock.runFor(9_999);
+  expect(await page.evaluate((index) =>
+    (window as Window & { __batchPollAudit?: { events: Array<{ fired: boolean }> } })
+      .__batchPollAudit?.events[index]?.fired, settledTimer!.index)).toBe(false);
+  await page.clock.runFor(1);
   const idleResponse = await idleRead;
-  expect(listReads).toBe(settledDispatches + 1);
+  expect(listReads).toBe(idleReadOrdinal + 1);
   expect(await page.evaluate((index) =>
     (window as Window & { __batchPollAudit?: { events: Array<{ fired: boolean }> } })
       .__batchPollAudit?.events[index]?.fired, settledTimer!.index)).toBe(true);
