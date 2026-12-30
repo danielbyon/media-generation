@@ -35,7 +35,15 @@ export function GenerationJobControls({ projectId, csrfToken, receipt, onUpdated
         action === "priority" ? priority : undefined);
       if (receiptState(latestReceipt.current) === receiptState(actionReceipt)) onUpdated(updated);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not update the job. Check its current state before trying again.");
+      const latest = latestReceipt.current;
+      if (
+        latest.job_id === actionReceipt.job_id &&
+        latest.attempt_id === actionReceipt.attempt_id &&
+        (latest.execution_status ?? latest.status) ===
+          (actionReceipt.execution_status ?? actionReceipt.status)
+      ) {
+        setError(cause instanceof Error ? cause.message : "Could not update the job. Check its current state before trying again.");
+      }
     } finally {
       inFlight.current = false;
       setBusy(false);
