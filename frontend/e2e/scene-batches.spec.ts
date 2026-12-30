@@ -132,30 +132,216 @@ async function admittedBatch(page: Page, projectId: string) {
 }
 
 test("batch history polls actively after local admission and idles after settlement", async ({ page }) => {
-  const { projectId, envelopes } = await manualScenes(page);
-  await page.clock.install();
   let listReads = 0;
+  let readsInFlight = 0;
+  const readOrdinals = new WeakMap<object, number>();
+  const pendingReads = new WeakSet<object>();
+  const isBatchHistoryRead = (request: { method(): string; url(): string }) =>
+    request.method() === "GET" && new URL(request.url()).pathname.endsWith("/generation-batches");
   page.on("request", (request) => {
-    if (request.method() === "GET" && new URL(request.url()).pathname === batchPath(projectId)) listReads += 1;
+    if (!isBatchHistoryRead(request)) return;
+    readOrdinals.set(request, listReads++);
+    pendingReads.add(request);
+    readsInFlight += 1;
   });
+  const finishRead = (request: object) => {
+    if (pendingReads.delete(request)) readsInFlight -= 1;
+  };
+  page.on("requestfinished", finishRead);
+  page.on("requestfailed", finishRead);
+
+  const { projectId, envelopes } = await manualScenes(page);
+  await expect.poll(() => readsInFlight).toBe(0);
+  await page.clock.install();
+  await page.evaluate((path) => {
+    type PollTimer = { readSerial: number | null; delay: number; fired: boolean; cleared: boolean };
+    type Audit = { readSerial: number; pendingRead: number | null; events: PollTimer[] };
+    const target = window as Window & { __batchPollAudit?: Audit };
+    const audit: Audit = { readSerial: 0, pendingRead: null, events: [] };
+    target.__batchPollAudit = audit;
+
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? input : null;
+      const url = new URL(request?.url ?? String(input), window.location.href);
+      const method = (init?.method ?? request?.method ?? "GET").toUpperCase();
+      const response = await nativeFetch(input, init);
+      if (method === "GET" && url.pathname === path) {
+        const readSerial = ++audit.readSerial;
+        const originalJson = response.json.bind(response);
+        response.json = async () => {
+          const body = await originalJson();
+          audit.pendingRead = readSerial;
+          return body;
+        };
+      }
+      return response;
+    }) as typeof window.fetch;
+
+    const nativeSetTimeout = window.setTimeout.bind(window);
+    const nativeClearTimeout = window.clearTimeout.bind(window);
+    const timerEvents = new Map<number, PollTimer>();
+    window.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+      const delay = Number(timeout ?? 0);
+      const event = delay === 1_000 || delay === 10_000
+        ? { readSerial: audit.pendingRead, delay, fired: false, cleared: false }
+        : null;
+      let wrapped = handler;
+      let handle = 0;
+      if (event && typeof handler === "function") {
+        wrapped = ((...callbackArgs: unknown[]) => {
+          event.fired = true;
+          timerEvents.delete(handle);
+          return (handler as (...values: unknown[]) => void)(...callbackArgs);
+        }) as TimerHandler;
+      }
+      handle = nativeSetTimeout(wrapped, timeout, ...args) as number;
+      if (event) {
+        audit.events.push(event);
+        timerEvents.set(handle, event);
+        if (event.readSerial !== null) audit.pendingRead = null;
+      }
+      return handle;
+    }) as typeof window.setTimeout;
+    window.clearTimeout = ((handle?: number) => {
+      if (handle === undefined) return;
+      const event = timerEvents.get(handle);
+      if (event) event.cleared = true;
+      timerEvents.delete(handle);
+      nativeClearTimeout(handle);
+    }) as typeof window.clearTimeout;
+  }, batchPath(projectId));
+
+  const timerForRead = async (readSerial: number) => {
+    await page.waitForFunction((serial) => {
+      const audit = (window as Window & { __batchPollAudit?: {
+        events: Array<{ readSerial: number | null }>;
+      } }).__batchPollAudit;
+      return audit?.events.some((event) => event.readSerial === serial) ?? false;
+    }, readSerial);
+    return page.evaluate((serial) => {
+      const audit = (window as Window & { __batchPollAudit?: {
+        events: Array<{ readSerial: number | null; delay: number; fired: boolean; cleared: boolean }>;
+      } }).__batchPollAudit;
+      const index = audit?.events.findIndex((event) => event.readSerial === serial) ?? -1;
+      return index < 0 ? null : { index, ...audit!.events[index] };
+    }, readSerial);
+  };
+
   await selectCards(page, envelopes);
+  const readsBeforeAdmission = listReads;
+  let expectedReadSerial = await page.evaluate(() =>
+    (window as Window & { __batchPollAudit?: { readSerial: number } }).__batchPollAudit?.readSerial ?? 0);
+  const timerBaseline = await page.evaluate(() =>
+    (window as Window & { __batchPollAudit?: { events: unknown[] } }).__batchPollAudit?.events.length ?? 0);
+  const submitted = page.waitForResponse((response) =>
+    response.request().method() === "POST" &&
+    new URL(response.url()).pathname === batchPath(projectId));
   await page.getByTestId("batch-submit").click();
+  const postResponse = await submitted;
+  expect(postResponse.ok()).toBe(true);
+  expect(postResponse.request().headers()["idempotency-key"]).toBeTruthy();
+  const accepted = await postResponse.json() as Batch;
   const history = page.getByTestId("batch-history");
-  await expect(history).toBeVisible();
-  await expect.poll(() => page.evaluate(() => document.querySelectorAll("[data-testid^='batch-slot-']").length))
-    .toBeGreaterThan(0);
-  const readsAfterAdmission = listReads;
+  for (const slot of accepted.slots) {
+    const card = history.getByTestId("batch-slot-" + slot.slot_id);
+    await expect(card).toBeVisible();
+    await expect(card).toContainText(/queued/i);
+  }
+  expect(listReads).toBe(readsBeforeAdmission);
+
+  await page.waitForFunction((baseline) => {
+    const audit = (window as Window & { __batchPollAudit?: {
+      events: Array<{ readSerial: number | null; delay: number; cleared: boolean }>;
+    } }).__batchPollAudit;
+    return audit?.events.some((event, index) =>
+      index >= baseline && event.readSerial === null && event.delay === 1_000 && !event.cleared) ?? false;
+  }, timerBaseline);
+  const activeWake = await page.evaluate((baseline) => {
+    const audit = (window as Window & { __batchPollAudit?: {
+      events: Array<{ readSerial: number | null; delay: number; fired: boolean; cleared: boolean }>;
+    } }).__batchPollAudit;
+    const index = audit?.events.findIndex((event, eventIndex) =>
+      eventIndex >= baseline && event.readSerial === null && event.delay === 1_000 && !event.cleared) ?? -1;
+    return index < 0 ? null : { index, ...audit!.events[index] };
+  }, timerBaseline);
+  expect(activeWake).not.toBeNull();
+  const firstReadOrdinal = listReads;
+  const firstRead = page.waitForResponse((response) =>
+    isBatchHistoryRead(response.request()) && readOrdinals.get(response.request()) === firstReadOrdinal);
+  await page.clock.runFor(999);
+  expect(listReads).toBe(firstReadOrdinal);
+  expect(activeWake?.fired).toBe(false);
+  await page.clock.runFor(2);
+  const firstResponse = await firstRead;
+  expect(listReads).toBe(firstReadOrdinal + 1);
+  expect(await page.evaluate((index) =>
+    (window as Window & { __batchPollAudit?: { events: Array<{ fired: boolean }> } })
+      .__batchPollAudit?.events[index]?.fired, activeWake!.index)).toBe(true);
+
+  let response = firstResponse;
+  let nextOrdinal = firstReadOrdinal + 1;
+  let settledTimer: { index: number; readSerial: number | null; delay: number; fired: boolean; cleared: boolean } | null = null;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    expectedReadSerial += 1;
+    const body = await response.json() as { batches: Batch[] };
+    const current = body.batches.find((batch) => batch.batch_id === accepted.batch_id);
+    expect(current).toBeDefined();
+    const batch = current!;
+    for (const slot of batch.slots) {
+      const card = history.getByTestId("batch-slot-" + slot.slot_id);
+      await expect(card).toBeVisible();
+      if (slot.settled) await expect(card).toContainText(/succeeded/i);
+      else await expect(card).toContainText(/queued|running/i);
+    }
+    const readSerial = expectedReadSerial;
+    await page.waitForFunction((serial) => {
+      const audit = (window as Window & { __batchPollAudit?: { readSerial: number } }).__batchPollAudit;
+      return (audit?.readSerial ?? 0) >= serial;
+    }, readSerial);
+    const timer = await timerForRead(readSerial);
+    expect(timer?.readSerial).toBe(readSerial);
+    if (batch.slots.every((slot) => slot.settled === true)) {
+      expect(batch.slots.every((slot) => slot.execution_status === "succeeded")).toBe(true);
+      expect(timer?.delay).toBe(10_000);
+      settledTimer = timer;
+      break;
+    }
+    expect(timer?.delay).toBe(1_000);
+    expect(timer?.fired).toBe(false);
+    const request = page.waitForResponse((next) =>
+      isBatchHistoryRead(next.request()) && readOrdinals.get(next.request()) === nextOrdinal);
+    await page.clock.runFor(1_001);
+    response = await request;
+    expect(listReads).toBe(nextOrdinal + 1);
+    expect(await page.evaluate((index) =>
+      (window as Window & { __batchPollAudit?: { events: Array<{ fired: boolean }> } })
+        .__batchPollAudit?.events[index]?.fired, timer!.index)).toBe(true);
+    nextOrdinal += 1;
+  }
+  expect(settledTimer).not.toBeNull();
+  const settledDispatches = listReads;
   await page.clock.runFor(1_001);
-  await expect.poll(() => listReads).toBeGreaterThan(readsAfterAdmission);
-  await expect.poll(async () => {
-    const cards = history.locator("[data-testid^='batch-slot-']");
-    return await cards.count() > 0 && await cards.first().getAttribute("data-testid") !== null &&
-      await cards.first().getAttribute("data-testid").then(async () =>
-        (await cards.first().textContent())?.toLowerCase().includes("succeeded") ?? false);
-  }).toBe(true);
-  const settledReads = listReads;
-  await page.clock.runFor(1_001);
-  expect(listReads).toBe(settledReads);
+  expect(listReads).toBe(settledDispatches);
+  expect(await page.evaluate((index) =>
+    (window as Window & { __batchPollAudit?: { events: Array<{ fired: boolean }> } })
+      .__batchPollAudit?.events[index]?.fired, settledTimer!.index)).toBe(false);
+
+  const idleReadOrdinal = listReads;
+  const idleRead = page.waitForResponse((response) =>
+    isBatchHistoryRead(response.request()) && readOrdinals.get(response.request()) === idleReadOrdinal);
+  await page.clock.runFor(8_999);
+  const idleResponse = await idleRead;
+  expect(listReads).toBe(settledDispatches + 1);
+  expect(await page.evaluate((index) =>
+    (window as Window & { __batchPollAudit?: { events: Array<{ fired: boolean }> } })
+      .__batchPollAudit?.events[index]?.fired, settledTimer!.index)).toBe(true);
+  const finalBody = await idleResponse.json() as { batches: Batch[] };
+  const finalBatch = finalBody.batches.find((batch) => batch.batch_id === accepted.batch_id);
+  expect(finalBatch?.slots.every((slot) => slot.settled === true)).toBe(true);
+  for (const slot of finalBatch?.slots ?? []) {
+    await expect(history.getByTestId("batch-slot-" + slot.slot_id)).toContainText(/succeeded/i);
+  }
 });
 
 test("keeps batch history active cadence after a transient read failure", async ({ page }) => {
