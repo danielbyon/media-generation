@@ -1244,6 +1244,8 @@ def test_canceling_a_queued_retry_is_acknowledged_without_another_claim(tmp_path
     hold_worker_after_failure = threading.Event()
     worker_paused = threading.Event()
     release_worker = threading.Event()
+    post_release_scan_returned = threading.Event()
+    post_release_results = []
 
     def controlled_generate(plan, destination):
         nonlocal failed_calls
@@ -1260,10 +1262,14 @@ def test_canceling_a_queued_retry_is_acknowledged_without_another_claim(tmp_path
         work_web_queue = service.work_web_queue
 
         def pause_after_failure(*, workload_demand, claim_control):
+            released_before_call = release_worker.is_set()
             result = work_web_queue(
                 workload_demand=workload_demand, claim_control=claim_control,
             )
-            if hold_worker_after_failure.is_set() and result.get("status") == "complete":
+            if released_before_call:
+                post_release_results.append(result)
+                post_release_scan_returned.set()
+            elif hold_worker_after_failure.is_set() and result.get("status") == "complete":
                 worker_paused.set()
                 if not release_worker.wait(timeout=10):
                     raise TimeoutError("controlled worker pause was not released")
@@ -1304,7 +1310,8 @@ def test_canceling_a_queued_retry_is_acknowledged_without_another_claim(tmp_path
             assert canceled_receipt["attempt_count"] == 1
 
             release_worker.set()
-            time.sleep(0.05)
+            assert post_release_scan_returned.wait(timeout=3)
+            assert post_release_results[0]["status"] == "idle"
             after = _read(client, project_id, retry_batch["batch_id"])["slots"][0]
             assert after["execution_status"] == "canceled"
             assert after["cancellation_state"] == "acknowledged"

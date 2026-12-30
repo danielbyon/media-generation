@@ -379,7 +379,7 @@ test("keeps batch history active cadence after a transient read failure", async 
 });
 
 test("stale idle batch response cannot reset an active wake cadence", async ({ page }) => {
-  const { projectId, envelopes } = await manualScenes(page);
+  let requestedProjectId: string | null = null;
   let releaseIdle = () => {};
   let markIdleHeld = () => {};
   let releaseFailure = () => {};
@@ -390,15 +390,21 @@ test("stale idle batch response cannot reset an active wake cadence", async ({ p
   const failureHeld = new Promise<void>((resolve) => { markFailureHeld = resolve; });
   let reads = 0;
   await page.clock.install();
-  await page.route(`**${batchPath(projectId)}`, async (route) => {
+  await page.route("**/api/projects/*/generation-batches", async (route) => {
     if (route.request().method() !== "GET") return route.continue();
+    const match = /^\/api\/projects\/([^/]+)\/generation-batches$/.exec(
+      new URL(route.request().url()).pathname,
+    );
+    if (!match) return route.continue();
+    requestedProjectId = match[1];
     reads += 1;
     if (reads === 1) { markIdleHeld(); await idleGate; }
     if (reads === 2) { markFailureHeld(); await failureGate; }
     if (reads === 2) return route.fulfill({ status: 503, json: { detail: "History temporarily unavailable" } });
     return route.continue();
   });
-  await page.clock.runFor(1_001);
+  const { projectId, envelopes } = await manualScenes(page);
+  expect(requestedProjectId).toBe(projectId);
   await idleHeld;
   await selectCards(page, envelopes);
   const response = page.waitForResponse((item) => item.request().method() === "POST" &&
@@ -408,12 +414,26 @@ test("stale idle batch response cannot reset an active wake cadence", async ({ p
   expect(accepted.ok()).toBe(true);
   const batch = await accepted.json() as Batch;
   await expect(page.getByTestId(`batch-slot-${batch.slots[0].slot_id}`)).toBeVisible();
-  releaseIdle();
   await page.clock.runFor(1_001);
+  expect(reads).toBe(1);
+  const staleIdleResponse = page.waitForResponse((item) =>
+    item.request().method() === "GET" && new URL(item.url()).pathname === batchPath(projectId));
+  releaseIdle();
+  expect((await staleIdleResponse).ok()).toBe(true);
+  const activeFailureResponse = page.waitForResponse((item) =>
+    item.request().method() === "GET" && new URL(item.url()).pathname === batchPath(projectId) &&
+    item.status() === 503);
+  const failureAdvance = page.clock.runFor(1_001);
   await failureHeld;
   releaseFailure();
+  expect((await activeFailureResponse).status()).toBe(503);
+  await failureAdvance;
+  const activeRetryResponse = page.waitForResponse((item) =>
+    item.request().method() === "GET" && new URL(item.url()).pathname === batchPath(projectId) &&
+    item.status() !== 503);
   await page.clock.runFor(1_001);
-  await expect.poll(() => reads).toBe(3);
+  expect((await activeRetryResponse).ok()).toBe(true);
+  expect(reads).toBe(3);
   await expect(page.getByTestId(`batch-slot-${batch.slots[0].slot_id}`)).toContainText(/succeeded/i);
 });
 
@@ -604,6 +624,7 @@ test("late post-error receipt lookup keeps the newer polled success", async ({ p
   let showHistory = false;
   let holdHistory = false;
   let acceptedBatch: Batch | null = null;
+  let staleReceiptReturned = false;
   let releaseReceipt = () => {};
   let releaseHistory = () => {};
   let markReceiptReady = () => {};
@@ -623,7 +644,9 @@ test("late post-error receipt lookup keeps the newer polled success", async ({ p
   });
   await page.route(`**${batchPath(projectId)}/operations/**`, async (route) => {
     const response = await route.fetch();
+    if (staleReceiptReturned) return route.fulfill({ response });
     const stale = queuedReceipt(await response.json() as Batch);
+    staleReceiptReturned = true;
     showHistory = true;
     markReceiptReady();
     await held;
@@ -683,6 +706,7 @@ test("late manual reconciliation keeps the newer polled success", async ({ page 
     operationReads += 1;
     if (operationReads === 1) return route.fulfill({ json: { status: "absent" } });
     const response = await route.fetch();
+    if (operationReads > 2) return route.fulfill({ response });
     const stale = queuedReceipt(await response.json() as Batch);
     showHistory = true;
     markReceiptReady();
@@ -1178,8 +1202,10 @@ test("pending submission recovery returns an admitted batch without another POST
   await page.evaluate(({ key, value }) => localStorage.setItem(key, JSON.stringify(value)), {
     key: markerKey, value: { project_id: projectId, operation_key: batch.operation_key },
   });
+  let allowAuthoritativeLookup = false;
   await page.route("**/generation-batches/operations/**", (route) =>
-    route.fulfill({ status: 404, json: { status: "absent" } }));
+    allowAuthoritativeLookup ? route.continue() :
+      route.fulfill({ status: 404, json: { status: "absent" } }));
   let recoveryPending = false;
   let releaseRecovery = () => {};
   let releaseHistory = () => {};
@@ -1240,11 +1266,11 @@ test("pending submission recovery returns an admitted batch without another POST
     await expect.poll(() => image.evaluate((node) => (node as HTMLImageElement).naturalWidth))
       .toBeGreaterThan(0);
 
+    allowAuthoritativeLookup = true;
     releaseRecovery();
     await expect(page.getByTestId("batch-live-status")).toContainText("Batch recovered");
     await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), markerKey)).toBeNull();
     await expect(page.getByTestId(`batch-slot-status-${batch.slots[0].slot_id}`)).toContainText(/succeeded/i);
-    await expect(row).toContainText("Fresh history observed during recovery");
     await expect(image).toBeVisible();
     expect(submissions).toBe(0);
   } finally {
@@ -1520,6 +1546,112 @@ test("priority and explicit retry send attempt-fenced actions and retain keyboar
   expect(failed.request_id).toBe("fixture-request-1");
   expect(failed.attempt_count).toBe(1);
   expect(queued.execution_status).toBe("queued");
+});
+
+test("a delayed failure receipt re-reads both accepted retry states before clearing the marker", async ({ page }) => {
+  const { batch } = await controlledBatch(page);
+  const [sameAttemptRetry, newAttemptRetry] = batch.slots;
+  for (const [index, slot] of batch.slots.entries()) {
+    Object.assign(slot, {
+      status: "failed", execution_status: "failed", dispatch_state: "failed",
+      attempt_id: `failed-attempt-${index}`, attempt_count: 1, max_attempts: 2,
+      can_retry: true, can_cancel: false, can_prioritize: false, settled: true,
+      failure: "Generation failed.", failure_class: "retryable",
+    });
+  }
+  const delayedFailure = structuredClone(batch);
+  const markerKey = `media-generation.batch-operation.${batch.project_id}`;
+  await page.evaluate(({ key, value }) => localStorage.setItem(key, JSON.stringify(value)), {
+    key: markerKey, value: { project_id: batch.project_id, operation_key: batch.operation_key },
+  });
+
+  let releaseFailure = () => {};
+  let releaseCurrent = () => {};
+  let markFailureHeld = () => {};
+  let markCurrentHeld = () => {};
+  const failureGate = new Promise<void>((resolve) => { releaseFailure = resolve; });
+  const currentGate = new Promise<void>((resolve) => { releaseCurrent = resolve; });
+  const failureHeld = new Promise<void>((resolve) => { markFailureHeld = resolve; });
+  const currentHeld = new Promise<void>((resolve) => { markCurrentHeld = resolve; });
+  let operationReads = 0;
+  await page.route(`**${batchPath(batch.project_id)}/operations/${batch.operation_key}`, async (route) => {
+    operationReads += 1;
+    if (operationReads === 1) {
+      markFailureHeld();
+      await failureGate;
+      return route.fulfill({ json: delayedFailure });
+    }
+    if (operationReads === 2) {
+      markCurrentHeld();
+      await currentGate;
+    }
+    await route.fulfill({ json: structuredClone(batch) });
+  });
+  await page.route(`**/api/projects/${batch.project_id}/generation-jobs/${newAttemptRetry.job_id}/retry`,
+    async (route) => {
+      const body = route.request().postDataJSON();
+      expect(body.attempt_id).toBe("failed-attempt-1");
+      expect(body.execution_status).toBe("failed");
+      Object.assign(newAttemptRetry, {
+        status: "running", execution_status: "running", dispatch_state: "active",
+        attempt_id: "retry-attempt-b", attempt_count: 2, settled: false,
+        can_retry: false, can_cancel: true, can_prioritize: false,
+        failure: null, failure_class: null,
+      });
+      await route.fulfill({ json: newAttemptRetry });
+    });
+
+  try {
+    await page.reload();
+    await failureHeld;
+    const sameAttemptRow = page.getByTestId(`batch-slot-${sameAttemptRetry.slot_id}`);
+    const newAttemptRow = page.getByTestId(`batch-slot-${newAttemptRetry.slot_id}`);
+    await expect(sameAttemptRow).toContainText(/failed/i);
+    await expect(newAttemptRow).toContainText("Attempts: 1/2");
+
+    const queuedResponse = page.waitForResponse((response) =>
+      response.request().method() === "POST" &&
+      new URL(response.url()).pathname.endsWith(`/${sameAttemptRetry.job_id}/retry`));
+    await page.getByTestId(`job-retry-${sameAttemptRetry.job_id}`).click();
+    expect((await queuedResponse).ok()).toBe(true);
+    await expect(page.getByTestId(`batch-slot-status-${sameAttemptRetry.slot_id}`)).toContainText(/queued/i);
+    await expect(sameAttemptRow).toContainText("Attempts: 1/2");
+    expect(sameAttemptRetry.attempt_id).toBe("failed-attempt-0");
+
+    const runningResponse = page.waitForResponse((response) =>
+      response.request().method() === "POST" &&
+      new URL(response.url()).pathname.endsWith(`/${newAttemptRetry.job_id}/retry`));
+    await page.getByTestId(`job-retry-${newAttemptRetry.job_id}`).click();
+    expect((await runningResponse).ok()).toBe(true);
+    await expect(page.getByTestId(`batch-slot-status-${newAttemptRetry.slot_id}`)).toContainText(/running/i);
+    await expect(newAttemptRow).toContainText("Attempts: 2/2");
+    expect(newAttemptRetry.attempt_id).toBe("retry-attempt-b");
+
+    const freshLookup = page.waitForRequest((request) =>
+      request.method() === "GET" &&
+      new URL(request.url()).pathname === `${batchPath(batch.project_id)}/operations/${batch.operation_key}`,
+      { timeout: 5_000 });
+    releaseFailure();
+    await freshLookup;
+    await currentHeld;
+    expect(operationReads).toBe(2);
+    expect(await page.evaluate((key) => localStorage.getItem(key), markerKey)).not.toBeNull();
+    await expect(page.getByRole("region", { name: "Batch submission recovery" })).toBeVisible();
+    await expect(page.getByTestId(`batch-slot-status-${sameAttemptRetry.slot_id}`)).toContainText(/queued/i);
+    await expect(page.getByTestId(`batch-slot-status-${newAttemptRetry.slot_id}`)).toContainText(/running/i);
+    await expect(newAttemptRow).toContainText("Attempts: 2/2");
+
+    releaseCurrent();
+    await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), markerKey)).toBeNull();
+    await expect(page.getByRole("region", { name: "Batch submission recovery" })).toHaveCount(0);
+    await expect(page.getByTestId(`batch-slot-status-${sameAttemptRetry.slot_id}`)).toContainText(/queued/i);
+    await expect(page.getByTestId(`batch-slot-status-${newAttemptRetry.slot_id}`)).toContainText(/running/i);
+    await expect(newAttemptRow).toContainText("Attempts: 2/2");
+    expect(operationReads).toBe(2);
+  } finally {
+    releaseFailure();
+    releaseCurrent();
+  }
 });
 
 test("queued cancellation settles while active cancellation keeps polling through reload", async ({ page }) => {

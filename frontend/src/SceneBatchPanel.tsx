@@ -116,6 +116,30 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
     setNotice(acceptedNotice ?? "Batch accepted. Each selected revision now has an independent outcome.");
   }
 
+  async function acceptObservedOperation(
+    marker: Marker,
+    batch: GenerationBatch | null,
+    observedEpoch: number,
+    acceptedNotice?: string,
+  ): Promise<"accepted" | "absent" | "stale"> {
+    // A lookup that raced with newer state must be read again before it changes the marker.
+    if (!active.current || pendingRef.current?.operation_key !== marker.operation_key) return "stale";
+    let receipt = batch;
+    let receiptEpoch = observedEpoch;
+    if (receiptEpoch !== epoch.current) {
+      receiptEpoch = epoch.current;
+      receipt = await getGenerationBatchOperation(projectId, marker.operation_key);
+      if (!active.current || pendingRef.current?.operation_key !== marker.operation_key ||
+          receiptEpoch !== epoch.current) return "stale";
+    }
+    if (receipt) {
+      accepted(receipt, receiptEpoch, acceptedNotice);
+      return "accepted";
+    }
+    setAbsent(true);
+    return "absent";
+  }
+
   function applyRefreshedPreviews(
     refreshed: SceneRevisionEnvelope[], unavailableIds: string[] = [],
   ): boolean {
@@ -220,9 +244,8 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
         if (marker && !lock.current) {
           const operationEpoch = epoch.current;
           const batch = await getGenerationBatchOperation(projectId, marker.operation_key);
-          if (!current || pendingRef.current?.operation_key !== marker.operation_key) return;
-          if (batch) accepted(batch, operationEpoch);
-          else setAbsent(true);
+          if (!current) return;
+          await acceptObservedOperation(marker, batch, operationEpoch);
         }
       } catch (cause) { if (current) setHistoryError(errorText(cause)); }
       finally {
@@ -276,8 +299,9 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
         const receiptEpoch = epoch.current;
         const receipt = await getGenerationBatchOperation(projectId, operation.operation_key);
         if (!active.current) return;
-        if (receipt) { accepted(receipt, receiptEpoch); return; }
-        setAbsent(true);
+        const observation = await acceptObservedOperation(operation, receipt, receiptEpoch);
+        if (observation === "accepted") return;
+        if (observation === "stale") { setError(message); return; }
         // Validation rejection admits no prefix. Unknown outcomes retain their identity for reconciliation.
         const definitiveNonAdmission = cause instanceof SceneApiError && (
           ((cause.status === 413 || cause.status === 422) && cause.code === "generation_request_rejected") ||
@@ -368,8 +392,12 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
       const receiptEpoch = epoch.current;
       const batch = await getGenerationBatchOperation(projectId, marker.operation_key);
       if (!active.current) return;
-      if (batch) accepted(batch, receiptEpoch);
-      else { setAbsent(true); setNotice("No accepted receipt is visible. Keep this operation identity until its outcome is resolved."); }
+      const observation = await acceptObservedOperation(marker, batch, receiptEpoch);
+      if (observation === "absent") {
+        setNotice("No accepted receipt is visible. Keep this operation identity until its outcome is resolved.");
+      } else if (observation === "stale" && active.current) {
+        setError("The batch receipt changed while it was being checked. Check it again.");
+      }
     } catch (cause) { if (active.current) setError(errorText(cause)); }
     finally { lock.current = false; if (active.current) setBusy(false); }
   }
@@ -385,7 +413,10 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
       const outcome = await recoverGenerationBatchOperation(projectId, csrfToken, marker.operation_key);
       if (!active.current || pendingRef.current?.operation_key !== marker.operation_key) return;
       if (outcome.status === "accepted") {
-        accepted(outcome.batch, receiptEpoch, "Batch recovered");
+        const observation = await acceptObservedOperation(marker, outcome.batch, receiptEpoch, "Batch recovered");
+        if (observation === "stale" && active.current) {
+          setError("The batch receipt changed while it was being checked. Check it again.");
+        }
         return;
       }
       const raw = localStorage.getItem(storageKey);

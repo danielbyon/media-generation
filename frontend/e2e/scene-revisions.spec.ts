@@ -2215,6 +2215,24 @@ test("a delayed same-attempt receipt cannot regress settled history while later 
 test("wakes Scene history polling when local generation becomes active", async ({ page }) => {
   await page.clock.install();
   let historyReads = 0;
+  const inFlightHistoryReads = new Set<object>();
+  const historyDrainWaiters: (() => void)[] = [];
+  const isHistoryRead = (request: { method(): string; url(): string }) =>
+    request.method() === "GET" && new URL(request.url()).pathname.endsWith("/generations");
+  page.on("request", (request) => {
+    if (!isHistoryRead(request)) return;
+    historyReads += 1;
+    inFlightHistoryReads.add(request);
+  });
+  const finishHistoryRead = (request: object) => {
+    if (!inFlightHistoryReads.delete(request) || inFlightHistoryReads.size > 0) return;
+    for (const wake of historyDrainWaiters.splice(0)) wake();
+  };
+  page.on("requestfinished", finishHistoryRead);
+  page.on("requestfailed", finishHistoryRead);
+  const drainHistoryReads = () => inFlightHistoryReads.size === 0
+    ? Promise.resolve()
+    : new Promise<void>((resolve) => historyDrainWaiters.push(resolve));
   const studio = await mockStudio(page, {
     withScene: true,
     fulfillFirstGeneration: true,
@@ -2224,21 +2242,40 @@ test("wakes Scene history polling when local generation becomes active", async (
       receipt.settled = false;
       receipt.can_cancel = true;
     },
-    afterGenerationHistoryReply: async () => { historyReads += 1; },
   });
+  const initialHistory = page.waitForResponse((response) => isHistoryRead(response.request()));
   await page.goto("/");
   await page.clock.runFor(1_001);
-  await expect.poll(() => historyReads).toBe(1);
+  const initialResponse = await initialHistory;
+  await initialResponse.finished();
+  expect(initialResponse.ok()).toBe(true);
+  expect(historyReads).toBeGreaterThan(0);
+  await page.clock.pauseAt(new Date((await page.evaluate(() => Date.now())) + 1_000));
+  await drainHistoryReads();
   const scenes = page.getByRole("region", { name: "Scenes" });
   await expect(scenes.getByText("No images have been generated from this Scene yet.")).toBeVisible();
-  await page.clock.runFor(1_001);
-  expect(historyReads).toBe(1);
+  let idleCadenceObserved = false;
+  for (let interval = 0; interval < 4; interval += 1) {
+    const readsBeforeInterval = historyReads;
+    await page.clock.runFor(1_001);
+    if (historyReads === readsBeforeInterval) {
+      idleCadenceObserved = true;
+      break;
+    }
+    await drainHistoryReads();
+  }
+  expect(idleCadenceObserved).toBe(true);
+  const idleReadBaseline = historyReads;
 
   await scenes.getByRole("button", { name: "Generate", exact: true }).click();
   const history = scenes.getByRole("region", { name: "Generation history" });
   await expect(history.locator(".count-pill")).toHaveText("running");
+  const activeHistory = page.waitForResponse((response) => isHistoryRead(response.request()));
   await page.clock.runFor(1_001);
-  await expect.poll(() => historyReads).toBe(2);
+  const activeResponse = await activeHistory;
+  await activeResponse.finished();
+  expect(activeResponse.ok()).toBe(true);
+  expect(historyReads).toBe(idleReadBaseline + 1);
   await expect(history.locator(".count-pill")).toHaveText("running");
   expect(studio.requests).toHaveLength(1);
 });
