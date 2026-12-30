@@ -108,6 +108,9 @@ function upsertScene(current: SceneEnvelope[], incoming: SceneEnvelope): SceneEn
   return [...current.filter((item) => item.scene.scene_id !== id), incoming];
 }
 
+const ACTIVE_HISTORY_POLL_MS = 1_000;
+const IDLE_HISTORY_POLL_MS = 10_000;
+
 function upsertGeneration(
   current: SceneGenerationReceipt[],
   receipt: SceneGenerationReceipt,
@@ -209,6 +212,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     restoreInputs: boolean;
   }>>([]);
   const generationHistoryEpochRef = useRef(0);
+  const wakeHistoryPollRef = useRef<(() => void) | null>(null);
   currentProjectIdRef.current = projectId;
 
   // History polling also follows explicit retries after the admission marker has been cleared.
@@ -216,21 +220,53 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     const sceneId = sceneEnvelope?.scene.scene_id;
     if (!sceneId) return;
     let active = true;
-    let timer: ReturnType<typeof setTimeout>;
+    let inFlight = false;
+    let wakeRequested = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let nextPollMs = IDLE_HISTORY_POLL_MS;
+    const schedule = (delay: number) => {
+      if (!active) return;
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(() => { timer = undefined; void pollHistory(); }, delay);
+    };
     async function pollHistory() {
+      if (!active || inFlight) return;
+      inFlight = true;
       const observedEpoch = generationHistoryEpochRef.current;
       try {
         const receipts = await listSceneGenerations(projectId, sceneId!);
-        if (active && observedEpoch === generationHistoryEpochRef.current) setHistory(receipts);
+        if (active && observedEpoch === generationHistoryEpochRef.current) {
+          nextPollMs = receipts.some((receipt) => receipt.settled !== true)
+            ? ACTIVE_HISTORY_POLL_MS : IDLE_HISTORY_POLL_MS;
+          setHistory(receipts);
+        }
       } catch {
         // Keep the last receipt visible; recovery and action errors report failed requests.
       } finally {
-        if (active) timer = setTimeout(() => { void pollHistory(); }, 1000);
+        inFlight = false;
+        if (active) {
+          const delay = wakeRequested ? ACTIVE_HISTORY_POLL_MS : nextPollMs;
+          wakeRequested = false;
+          schedule(delay);
+        }
       }
     }
-    timer = setTimeout(() => { void pollHistory(); }, 1000);
-    return () => { active = false; clearTimeout(timer); };
+    wakeHistoryPollRef.current = () => {
+      nextPollMs = ACTIVE_HISTORY_POLL_MS;
+      if (inFlight) wakeRequested = true;
+      else schedule(ACTIVE_HISTORY_POLL_MS);
+    };
+    schedule(ACTIVE_HISTORY_POLL_MS);
+    return () => {
+      active = false;
+      if (timer !== undefined) clearTimeout(timer);
+      if (wakeHistoryPollRef.current) wakeHistoryPollRef.current = null;
+    };
   }, [projectId, sceneEnvelope?.scene.scene_id]);
+
+  useEffect(() => {
+    if (history.some((receipt) => receipt.settled !== true)) wakeHistoryPollRef.current?.();
+  }, [history.some((receipt) => receipt.settled !== true)]);
 
   function applyGenerationInputs(receipt: SceneGenerationReceipt): void {
     setPromptOverride(receipt.prompt_override ?? "");

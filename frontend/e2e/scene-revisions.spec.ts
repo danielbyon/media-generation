@@ -80,6 +80,9 @@ async function mockStudio(
     beforeGenerationSubmit?: () => Promise<void>;
     beforeFirstGenerationResponse?: () => Promise<void>;
     beforeGenerationHistoryReply?: (sceneId: string, history: Record<string, unknown>[]) => Promise<void>;
+    afterGenerationHistoryReply?: (sceneId: string, history: Record<string, unknown>[]) => Promise<void>;
+    rejectGenerationHistoryRead?: (read: number) => boolean;
+    beforeGenerationControlReply?: (action: string, receipt: Record<string, unknown>) => Promise<void>;
     beforeGenerationOperationLookup?: (lookup: number, operationKey: string) => Promise<void>;
     beforeSceneOperationLookup?: (lookup: number) => Promise<void>;
     beforeSceneRead?: (sceneId: string) => Promise<void>;
@@ -119,6 +122,7 @@ async function mockStudio(
   const sceneOperations = new Map<string, Record<string, any>>();
   let durableReceipt: Record<string, unknown> | null = null;
   let operationLookups = 0;
+  let generationHistoryReads = 0;
   const operationLookupKeys: string[] = [];
   let sceneOperationLookups = 0;
   let sceneSaves = 0;
@@ -272,8 +276,14 @@ async function mockStudio(
         }
       } else if (path.endsWith("/generations") && request.method() === "GET") {
         const history = generationHistory.get(sceneId) ?? [];
+        generationHistoryReads += 1;
         await options.beforeGenerationHistoryReply?.(sceneId, history);
-        await route.fulfill({ json: history });
+        if (options.rejectGenerationHistoryRead?.(generationHistoryReads)) {
+          await route.fulfill({ status: 503, json: { detail: "History temporarily unavailable" } });
+        } else {
+          await route.fulfill({ json: history });
+          await options.afterGenerationHistoryReply?.(sceneId, history);
+        }
       } else if (path.endsWith("/generations") && request.method() === "POST") {
         const body = request.postData() ?? "";
         requests.push({ key: request.headers()["idempotency-key"], body });
@@ -383,9 +393,13 @@ async function mockStudio(
             control_reason: "Cancellation requested; waiting for termination and resource settlement.",
           };
           options.alterCancellationReceipt?.(durableReceipt);
-          controlReceipts.push(durableReceipt);
-          generationHistory.set(String(durableReceipt.scene_id), [durableReceipt]);
-          await route.fulfill({ json: durableReceipt });
+          const cancelReceipt = durableReceipt;
+          await options.beforeGenerationControlReply?.(action, cancelReceipt);
+          controlReceipts.push(cancelReceipt);
+          if (durableReceipt === cancelReceipt) {
+            generationHistory.set(String(cancelReceipt.scene_id), [cancelReceipt]);
+          }
+          await route.fulfill({ json: cancelReceipt });
         }
     } else if (options.withSecondProject && path.startsWith(`/api/projects/${otherProject.project_id}/`)) {
       if (path.endsWith("/scene-runtime")) {
@@ -2143,6 +2157,219 @@ test("a delayed same-attempt receipt cannot regress settled history while later 
     releaseLaterHistory();
     releaseOperationLookup();
   }
+});
+
+test("wakes Scene history polling when local generation becomes active", async ({ page }) => {
+  await page.clock.install();
+  let historyReads = 0;
+  const studio = await mockStudio(page, {
+    withScene: true,
+    fulfillFirstGeneration: true,
+    generationStatus: "running",
+    alterFirstGenerationReceipt: (receipt) => {
+      receipt.attempt_id = "attempt-a";
+      receipt.settled = false;
+      receipt.can_cancel = true;
+    },
+    afterGenerationHistoryReply: async () => { historyReads += 1; },
+  });
+  await page.goto("/");
+  await page.clock.runFor(1_001);
+  await expect.poll(() => historyReads).toBe(1);
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByText("No images have been generated from this Scene yet.")).toBeVisible();
+  await page.clock.runFor(1_001);
+  expect(historyReads).toBe(1);
+
+  await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+  const history = scenes.getByRole("region", { name: "Generation history" });
+  await expect(history.locator(".count-pill")).toHaveText("running");
+  await page.clock.runFor(1_001);
+  await expect.poll(() => historyReads).toBe(2);
+  await expect(history.locator(".count-pill")).toHaveText("running");
+  expect(studio.requests).toHaveLength(1);
+});
+
+test("keeps active Scene history cadence after a transient read failure", async ({ page }) => {
+  await page.clock.install();
+  let successfulReads = 0;
+  let allReads = 0;
+  const studio = await mockStudio(page, {
+    withScene: true, fulfillFirstGeneration: true, generationStatus: "running",
+    rejectGenerationHistoryRead: (read) => read === 2,
+    alterFirstGenerationReceipt: (receipt) => {
+      receipt.attempt_id = "attempt-a"; receipt.settled = false; receipt.can_cancel = true;
+    },
+    afterGenerationHistoryReply: async () => { successfulReads += 1; },
+  });
+  await page.on("request", (request) => {
+    if (request.method() === "GET" && new URL(request.url()).pathname.endsWith("/generations")) allReads += 1;
+  });
+  await page.goto("/");
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+  await expect(scenes.getByRole("region", { name: "Generation history" }).locator(".count-pill")).toHaveText("running");
+  await page.clock.runFor(1_001);
+  expect(allReads).toBeGreaterThanOrEqual(2);
+  expect(successfulReads).toBe(1);
+  await page.clock.runFor(1_001);
+  await expect.poll(() => successfulReads).toBe(2);
+  expect(studio.requests).toHaveLength(1);
+});
+
+test("stale idle Scene history response cannot reset an active wake cadence", async ({ page }) => {
+  await page.clock.install();
+  let releaseIdle = () => {};
+  let markIdleHeld = () => {};
+  let reads = 0;
+  let activeFailureSeen = false;
+  const idleGate = new Promise<void>((resolve) => { releaseIdle = resolve; });
+  const idleHeld = new Promise<void>((resolve) => { markIdleHeld = resolve; });
+  const studio = await mockStudio(page, {
+    withScene: true, fulfillFirstGeneration: true, generationStatus: "running",
+    alterFirstGenerationReceipt: (receipt) => {
+      receipt.attempt_id = "attempt-a"; receipt.settled = false; receipt.can_cancel = true;
+    },
+    beforeGenerationHistoryReply: async () => {
+      reads += 1;
+      if (reads === 2) { markIdleHeld(); await idleGate; }
+      else if (reads === 3) activeFailureSeen = true;
+    },
+    rejectGenerationHistoryRead: (read) => read === 3,
+  });
+  try {
+    await page.goto("/");
+    const scenes = page.getByRole("region", { name: "Scenes" });
+    const generate = scenes.getByRole("button", { name: "Generate", exact: true });
+    await expect(generate).toBeEnabled();
+    const history = scenes.getByRole("region", { name: "Generation history" });
+    await expect(scenes.getByText("No images have been generated from this Scene yet.")).toBeVisible();
+    await page.clock.runFor(1_001);
+    expect(reads).toBe(1);
+    await page.clock.runFor(10_001);
+    await idleHeld;
+    await generate.click();
+    await expect(history.locator(".count-pill")).toHaveText("running");
+    releaseIdle();
+    await page.clock.runFor(1_001);
+    await expect.poll(() => activeFailureSeen).toBe(true);
+    const failedRead = reads;
+    await page.clock.runFor(1_001);
+    await expect.poll(() => reads).toBe(failedRead + 1);
+    await expect(history.locator(".count-pill")).toHaveText("running");
+    expect(studio.requests).toHaveLength(1);
+  } finally { releaseIdle(); }
+});
+
+test("applies a held cancel response after an equivalent history refresh", async ({ page }) => {
+  let releaseCancel = () => {};
+  let markCancelHeld = () => {};
+  let releaseRefresh = () => {};
+  let markRefreshHeld = () => {};
+  let cancelHeld = false;
+  let equivalentRefreshSent = false;
+  let refreshRendered = false;
+  let laterReadsHeld = false;
+  const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+  const cancelReady = new Promise<void>((resolve) => { markCancelHeld = resolve; });
+  const refreshGate = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+  const refreshReady = new Promise<void>((resolve) => { markRefreshHeld = resolve; });
+  const studio = await mockStudio(page, {
+    withScene: true,
+    fulfillFirstGeneration: true,
+    generationStatus: "running",
+    alterFirstGenerationReceipt: (receipt) => {
+      receipt.attempt_id = "attempt-a";
+      receipt.settled = false;
+      receipt.can_cancel = true;
+    },
+    beforeGenerationControlReply: async (action) => {
+      if (action === "cancel") { cancelHeld = true; markCancelHeld(); await cancelGate; }
+    },
+    beforeGenerationHistoryReply: async (_sceneId, receipts) => {
+      if (equivalentRefreshSent && !laterReadsHeld) {
+        laterReadsHeld = true;
+        markRefreshHeld();
+        await refreshGate;
+      }
+      if (cancelHeld && !equivalentRefreshSent && receipts.length === 1) {
+        const target = receipts[0];
+        receipts.push({ ...target, job_id: "job-b", request_id: "request-b",
+          operation_key: "operation-b", attempt_id: "attempt-b", artifact_id: "artifact-b",
+          status: "succeeded", execution_status: "succeeded", settled: true,
+          can_cancel: false, can_retry: false, can_prioritize: false });
+        equivalentRefreshSent = true;
+      }
+    },
+    afterGenerationHistoryReply: async (_sceneId, receipts) => {
+      if (equivalentRefreshSent && receipts.length === 2) refreshRendered = true;
+    },
+    beforeGenerationOperationLookup: async () => {
+      if (cancelHeld) await refreshGate;
+    },
+  });
+  try {
+    await page.goto("/");
+    const scenes = page.getByRole("region", { name: "Scenes" });
+    await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+    const history = scenes.getByRole("region", { name: "Generation history" });
+    await expect(history.locator(".count-pill").first()).toHaveText("running");
+    await history.getByTestId("job-cancel-job-a").click();
+    await cancelReady;
+    await expect(history.locator(".scene-generation-list > li")).toHaveCount(2);
+    await refreshReady;
+    releaseCancel();
+    await expect(history.locator(".count-pill").first()).toHaveText(
+      "Cancellation requested; waiting for termination and resource settlement",
+    );
+  } finally {
+    releaseRefresh();
+    releaseCancel();
+  }
+});
+
+test("ignores a held cancel response after history advances to another attempt", async ({ page }) => {
+  let releaseCancel = () => {};
+  let markCancelHeld = () => {};
+  const gate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+  const held = new Promise<void>((resolve) => { markCancelHeld = resolve; });
+  let attemptA: Record<string, unknown> | null = null;
+  const studio = await mockStudio(page, {
+    withScene: true, fulfillFirstGeneration: true, generationStatus: "running",
+    alterFirstGenerationReceipt: (receipt) => {
+      receipt.attempt_id = "attempt-a"; receipt.attempt_count = 1;
+      receipt.settled = false; receipt.can_cancel = true;
+      attemptA = structuredClone(receipt);
+    },
+    beforeGenerationControlReply: async (action) => {
+      if (action === "cancel") { markCancelHeld(); await gate; }
+    },
+  });
+  try {
+    await page.goto("/");
+    const scenes = page.getByRole("region", { name: "Scenes" });
+    await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+    const history = scenes.getByRole("region", { name: "Generation history" });
+    await expect(history.locator(".count-pill")).toHaveText("running");
+    await history.getByTestId("job-cancel-job-a").click();
+    await held;
+    if (!attemptA) throw new Error("Attempt A receipt was not captured");
+    const prior = attemptA;
+    const provenance = prior.execution_provenance as Record<string, unknown>;
+    const attempts = provenance.attempts as Record<string, unknown>[];
+    const attemptB = { ...prior, attempt_id: "attempt-b", attempt_count: 2,
+      status: "running", execution_status: "running", can_cancel: true,
+      execution_provenance: { ...provenance, attempts: [
+        ...attempts, { attempt_id: "attempt-b", attempt_number: 2, status: "running" },
+      ] } };
+    studio.setDurableReceipt(attemptB, true);
+    await expect(history.locator(".count-pill")).toHaveText("running");
+    await history.getByText("Execution provenance", { exact: true }).click();
+    await expect(history.getByText("Attempt 2 · running", { exact: true })).toBeVisible();
+    releaseCancel();
+    await expect(history.getByTestId("job-cancel-job-a")).toBeEnabled();
+    await expect(history.locator(".count-pill")).toHaveText("running");
+  } finally { releaseCancel(); }
 });
 
 test("an explicit retry with a new attempt replaces the prior terminal attempt", async ({ page }) => {

@@ -131,6 +131,112 @@ async function admittedBatch(page: Page, projectId: string) {
   return { batch: await accepted.json() as Batch, request: accepted.request() };
 }
 
+test("batch history polls actively after local admission and idles after settlement", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  await page.clock.install();
+  let listReads = 0;
+  page.on("request", (request) => {
+    if (request.method() === "GET" && new URL(request.url()).pathname === batchPath(projectId)) listReads += 1;
+  });
+  await selectCards(page, envelopes);
+  await page.getByTestId("batch-submit").click();
+  const history = page.getByTestId("batch-history");
+  await expect(history).toBeVisible();
+  await expect.poll(() => page.evaluate(() => document.querySelectorAll("[data-testid^='batch-slot-']").length))
+    .toBeGreaterThan(0);
+  const readsAfterAdmission = listReads;
+  await page.clock.runFor(1_001);
+  await expect.poll(() => listReads).toBeGreaterThan(readsAfterAdmission);
+  await expect.poll(async () => {
+    const cards = history.locator("[data-testid^='batch-slot-']");
+    return await cards.count() > 0 && await cards.first().getAttribute("data-testid") !== null &&
+      await cards.first().getAttribute("data-testid").then(async () =>
+        (await cards.first().textContent())?.toLowerCase().includes("succeeded") ?? false);
+  }).toBe(true);
+  const settledReads = listReads;
+  await page.clock.runFor(1_001);
+  expect(listReads).toBe(settledReads);
+});
+
+test("keeps batch history active cadence after a transient read failure", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  await page.clock.install();
+  let postAccepted = false;
+  let failedActiveRead = false;
+  let listReads = 0;
+  await page.route(`**${batchPath(projectId)}`, async (route) => {
+    const request = route.request();
+    if (request.method() === "GET") {
+      listReads += 1;
+      if (postAccepted && !failedActiveRead) {
+        failedActiveRead = true;
+        await route.fulfill({ status: 503, json: { detail: "History temporarily unavailable" } });
+        return;
+      }
+    }
+    await route.continue();
+  });
+  await selectCards(page, envelopes);
+  const submitted = page.waitForResponse((response) =>
+    response.request().method() === "POST" && new URL(response.url()).pathname === batchPath(projectId));
+  await page.getByTestId("batch-submit").click();
+  const accepted = await submitted;
+  expect(accepted.ok()).toBe(true);
+  const { slots } = await accepted.json() as Batch;
+  postAccepted = true;
+  const history = page.getByTestId("batch-history");
+  for (const slot of slots) {
+    await expect(history.getByTestId(`batch-slot-${slot.slot_id}`)).toBeVisible();
+  }
+  const countBeforeFailure = listReads;
+  await page.clock.runFor(1_001);
+  await expect.poll(() => failedActiveRead).toBe(true);
+  const countAfterFailure = listReads;
+  expect(countAfterFailure).toBe(countBeforeFailure + 1);
+  await page.clock.runFor(1_001);
+  await expect.poll(() => listReads).toBe(countAfterFailure + 1);
+  await expect(history.getByTestId(`batch-slot-${slots[0].slot_id}`)).toContainText(/succeeded/i);
+});
+
+test("stale idle batch response cannot reset an active wake cadence", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  let releaseIdle = () => {};
+  let markIdleHeld = () => {};
+  let releaseFailure = () => {};
+  let markFailureHeld = () => {};
+  const idleGate = new Promise<void>((resolve) => { releaseIdle = resolve; });
+  const idleHeld = new Promise<void>((resolve) => { markIdleHeld = resolve; });
+  const failureGate = new Promise<void>((resolve) => { releaseFailure = resolve; });
+  const failureHeld = new Promise<void>((resolve) => { markFailureHeld = resolve; });
+  let reads = 0;
+  await page.clock.install();
+  await page.route(`**${batchPath(projectId)}`, async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    reads += 1;
+    if (reads === 1) { markIdleHeld(); await idleGate; }
+    if (reads === 2) { markFailureHeld(); await failureGate; }
+    if (reads === 2) return route.fulfill({ status: 503, json: { detail: "History temporarily unavailable" } });
+    return route.continue();
+  });
+  await page.clock.runFor(1_001);
+  await idleHeld;
+  await selectCards(page, envelopes);
+  const response = page.waitForResponse((item) => item.request().method() === "POST" &&
+    new URL(item.url()).pathname === batchPath(projectId));
+  await page.getByTestId("batch-submit").click();
+  const accepted = await response;
+  expect(accepted.ok()).toBe(true);
+  const batch = await accepted.json() as Batch;
+  await expect(page.getByTestId(`batch-slot-${batch.slots[0].slot_id}`)).toBeVisible();
+  releaseIdle();
+  await page.clock.runFor(1_001);
+  await failureHeld;
+  releaseFailure();
+  await page.clock.runFor(1_001);
+  await expect.poll(() => reads).toBe(3);
+  await expect(page.getByTestId(`batch-slot-${batch.slots[0].slot_id}`)).toContainText(/succeeded/i);
+});
+
 test("manual selection publishes independent outputs and reloads durable batch history", async ({ page }) => {
   const { projectId, envelopes } = await manualScenes(page);
   let submissions = 0;

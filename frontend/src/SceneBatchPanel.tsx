@@ -17,6 +17,8 @@ type Props = {
   defaultDimensions: { width: number | null; height: number | null };
 };
 const markerPrefix = "media-generation.batch-operation.";
+const ACTIVE_BATCH_HISTORY_POLL_MS = 1_000;
+const IDLE_BATCH_HISTORY_POLL_MS = 10_000;
 const errorText = (cause: unknown) => cause instanceof Error ? cause.message : "Could not check the batch.";
 
 /** Only operation identity survives reload; authored input stays in memory. */
@@ -184,15 +186,31 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
     }
   }
 
+  const hasActiveWork = pending !== null || batches.some((batch) =>
+    batch.slots.some((slot) => slot.settled !== true));
+  const wakeBatchPollRef = useRef<(() => void) | null>(null);
+
   useEffect(() => {
     let current = true;
-    let timer: ReturnType<typeof setTimeout>;
+    let inFlight = false;
+    let wakeRequested = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let nextPollMs = IDLE_BATCH_HISTORY_POLL_MS;
+    const schedule = (delay: number) => {
+      if (!current) return;
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(() => { timer = undefined; void poll(); }, delay);
+    };
     async function poll() {
+      if (!current || inFlight) return;
+      inFlight = true;
       const observedEpoch = epoch.current;
       try {
         const history = await listGenerationBatches(projectId);
         if (!current) return;
         if (observedEpoch === epoch.current) {
+          nextPollMs = history.some((batch) => batch.slots.some((slot) => slot.settled !== true)) ||
+            pendingRef.current !== null ? ACTIVE_BATCH_HISTORY_POLL_MS : IDLE_BATCH_HISTORY_POLL_MS;
           epoch.current += 1;
           batchesRef.current = history;
           setBatches(history);
@@ -207,11 +225,31 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
           else setAbsent(true);
         }
       } catch (cause) { if (current) setHistoryError(errorText(cause)); }
-      finally { if (current) timer = setTimeout(() => { void poll(); }, 1000); }
+      finally {
+        inFlight = false;
+        if (current) {
+          const delay = wakeRequested ? ACTIVE_BATCH_HISTORY_POLL_MS : nextPollMs;
+          wakeRequested = false;
+          schedule(delay);
+        }
+      }
     }
+    wakeBatchPollRef.current = () => {
+      nextPollMs = ACTIVE_BATCH_HISTORY_POLL_MS;
+      if (inFlight) wakeRequested = true;
+      else schedule(ACTIVE_BATCH_HISTORY_POLL_MS);
+    };
     void poll();
-    return () => { current = false; clearTimeout(timer); };
+    return () => {
+      current = false;
+      if (timer !== undefined) clearTimeout(timer);
+      wakeBatchPollRef.current = null;
+    };
   }, [projectId]);
+
+  useEffect(() => {
+    if (hasActiveWork) wakeBatchPollRef.current?.();
+  }, [hasActiveWork]);
 
   function edit(id: string, field: keyof Inputs, value: string) {
     setInputs((current) => ({ ...current, [id]: { ...(current[id] ?? defaults), [field]: value } }));

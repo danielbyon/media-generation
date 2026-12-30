@@ -17,6 +17,7 @@ export function GenerationJobControls({ projectId, csrfToken, receipt, onUpdated
   const inFlight = useRef(false);
   const latestReceipt = useRef(receipt);
   latestReceipt.current = receipt;
+  const receiptState = (value: SceneGenerationReceipt) => JSON.stringify(value);
   const job = receipt.job_id ?? "pending";
   const reasonId = useId();
   const priority = receipt.priority === "elevated" ? "normal" : "elevated";
@@ -32,7 +33,7 @@ export function GenerationJobControls({ projectId, csrfToken, receipt, onUpdated
     try {
       const updated = await controlGenerationJob(projectId, csrfToken, actionReceipt, action,
         action === "priority" ? priority : undefined);
-      if (latestReceipt.current === actionReceipt) onUpdated(updated);
+      if (receiptState(latestReceipt.current) === receiptState(actionReceipt)) onUpdated(updated);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not update the job. Check its current state before trying again.");
     } finally {
