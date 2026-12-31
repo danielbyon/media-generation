@@ -2391,6 +2391,115 @@ for (const staleReceiptCase of staleGenerationReceiptCases) {
   });
 }
 
+test("continues polling after history rejects a stale operator-action receipt", async ({ page }) => {
+  let releaseFirstLookup = () => {};
+  let markFirstLookupHeld = () => {};
+  const firstLookupGate = new Promise<void>((resolve) => { releaseFirstLookup = resolve; });
+  const firstLookupHeld = new Promise<void>((resolve) => { markFirstLookupHeld = resolve; });
+  let authoritativeReceipt: Record<string, unknown> | null = null;
+  let publishAuthoritativeReceipt = () => {};
+  const prompt = "operator attention receipt must not stop the current recovery poll";
+  const studio = await mockStudio(page, {
+    withScene: true,
+    fulfillFirstGeneration: true,
+    generationStatus: "running",
+    alterFirstGenerationReceipt: (receipt) => {
+      receipt.attempt_id = "attempt-a";
+      receipt.attempt_count = 1;
+      receipt.settled = false;
+      receipt.can_cancel = true;
+    },
+    beforeGenerationOperationLookup: async (lookup) => {
+      if (lookup === 1) {
+        markFirstLookupHeld();
+        await firstLookupGate;
+      } else if (lookup === 2) {
+        publishAuthoritativeReceipt();
+      }
+    },
+  });
+  publishAuthoritativeReceipt = () => {
+    if (authoritativeReceipt !== null) studio.setDurableReceipt(authoritativeReceipt);
+  };
+
+  try {
+    await page.goto("/");
+    const scenes = page.getByRole("region", { name: "Scenes" });
+    await scenes.getByLabel(/Exact prompt override/).fill(prompt);
+    await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+    await firstLookupHeld;
+
+    const payload = JSON.parse(studio.requests[0].body) as Record<string, unknown>;
+    const operationKey = studio.requests[0].key;
+    const authoritativeSuccess = makeReceipt(
+      payload, "scene-a", operationKey, "succeeded", "complete",
+    );
+    const provenance = authoritativeSuccess.execution_provenance as Record<string, unknown>;
+    const attempts = provenance.attempts as Record<string, unknown>[];
+    const firstAttempt = attempts[0];
+    authoritativeSuccess.attempt_id = "attempt-b";
+    authoritativeSuccess.attempt_count = 2;
+    authoritativeSuccess.max_attempts = 2;
+    authoritativeSuccess.settled = true;
+    authoritativeSuccess.can_retry = false;
+    authoritativeSuccess.retry_eligible = false;
+    authoritativeSuccess.artifact_id = "artifact-b";
+    provenance.attempts = [
+      { ...firstAttempt, attempt_id: "attempt-a", attempt_number: 1, status: "failed" },
+      { ...firstAttempt, attempt_id: "attempt-b", attempt_number: 2, status: "succeeded" },
+    ];
+    (provenance.output as Record<string, unknown>).artifact_id = "artifact-b";
+    authoritativeReceipt = authoritativeSuccess;
+    studio.setDurableReceipt(authoritativeSuccess, true);
+
+    const history = scenes.getByRole("region", { name: "Generation history" });
+    await expect(history.locator(".count-pill")).toHaveText("succeeded");
+    const image = history.getByRole("img");
+    await expect(image).toBeVisible();
+
+    const staleOperatorReceipt = makeReceipt(
+      payload, "scene-a", operationKey, "running", "attention_required",
+      "Stale attempt requires operator attention.",
+    );
+    Object.assign(staleOperatorReceipt, {
+      attempt_id: "attempt-a",
+      attempt_count: 1,
+      settled: false,
+      operator_action_required: true,
+      actionable_reason: "Stale attempt requires operator attention.",
+    });
+    studio.setDurableReceipt(staleOperatorReceipt);
+
+    const operationLookup = (response: { request(): { method(): string }; url(): string }) =>
+      response.request().method() === "GET" &&
+      new URL(response.url()).pathname.includes("/generation-operations/");
+    const staleResponsePromise = page.waitForResponse(operationLookup);
+    releaseFirstLookup();
+    const staleResponse = await staleResponsePromise;
+    expect((await staleResponse.json() as Record<string, unknown>).attempt_id).toBe("attempt-a");
+    await expect(history.locator(".count-pill")).toHaveText("succeeded");
+    await expect(image).toBeVisible();
+    await expect(scenes.getByText(
+      "Stale attempt requires operator attention.", { exact: true },
+    )).toHaveCount(0);
+
+    const authoritativeResponsePromise = page.waitForResponse(operationLookup);
+    const authoritativeResponse = await authoritativeResponsePromise;
+    expect((await authoritativeResponse.json() as Record<string, unknown>)).toMatchObject({
+      attempt_id: "attempt-b",
+      execution_status: "succeeded",
+      artifact_id: "artifact-b",
+    });
+    await expect(scenes.getByRole("region", { name: "Generation recovery" })).toHaveCount(0);
+    await expect(history.locator(".count-pill")).toHaveText("succeeded");
+    await expect(image).toBeVisible();
+    expect(studio.operationLookups).toBe(2);
+    expect(studio.requests).toHaveLength(1);
+  } finally {
+    releaseFirstLookup();
+  }
+});
+
 test("wakes Scene history polling when local generation becomes active", async ({ page }) => {
   await page.clock.install();
   let historyReads = 0;
@@ -2505,17 +2614,39 @@ test("stale idle Scene history response cannot reset an active wake cadence", as
   let markIdleHeld = () => {};
   let reads = 0;
   let activeFailureSeen = false;
+  let markActiveFailureRead = () => {};
+  let markFollowingRead = () => {};
+  let heldIdleReply: Record<string, unknown>[] | null = null;
+  let releasedIdleReply: Record<string, unknown>[] | null = null;
+  let markIdleReplyFulfilled = () => {};
   const idleGate = new Promise<void>((resolve) => { releaseIdle = resolve; });
   const idleHeld = new Promise<void>((resolve) => { markIdleHeld = resolve; });
+  const idleReplyFulfilled = new Promise<void>((resolve) => { markIdleReplyFulfilled = resolve; });
+  const activeFailureRead = new Promise<void>((resolve) => { markActiveFailureRead = resolve; });
+  const followingRead = new Promise<void>((resolve) => { markFollowingRead = resolve; });
   const studio = await mockStudio(page, {
     withScene: true, fulfillFirstGeneration: true, generationStatus: "running",
     alterFirstGenerationReceipt: (receipt) => {
       receipt.attempt_id = "attempt-a"; receipt.settled = false; receipt.can_cancel = true;
     },
-    beforeGenerationHistoryReply: async () => {
+    beforeGenerationHistoryReply: async (_sceneId, history) => {
       reads += 1;
-      if (reads === 2) { markIdleHeld(); await idleGate; }
-      else if (reads === 3) activeFailureSeen = true;
+      if (reads === 2) {
+        heldIdleReply = structuredClone(history);
+        markIdleHeld();
+        await idleGate;
+      } else if (reads === 3) {
+        activeFailureSeen = true;
+        markActiveFailureRead();
+      } else if (reads === 4) {
+        markFollowingRead();
+      }
+    },
+    afterGenerationHistoryReply: async (_sceneId, history) => {
+      if (reads === 2) {
+        releasedIdleReply = structuredClone(history);
+        markIdleReplyFulfilled();
+      }
     },
     rejectGenerationHistoryRead: (read) => read === 3,
   });
@@ -2530,14 +2661,19 @@ test("stale idle Scene history response cannot reset an active wake cadence", as
     expect(reads).toBe(1);
     await page.clock.runFor(10_001);
     await idleHeld;
+    expect(heldIdleReply).toEqual([]);
     await generate.click();
     await expect(history.locator(".count-pill")).toHaveText("running");
     releaseIdle();
+    await idleReplyFulfilled;
+    expect(releasedIdleReply).toEqual([]);
     await page.clock.runFor(1_001);
-    await expect.poll(() => activeFailureSeen).toBe(true);
-    const failedRead = reads;
+    await activeFailureRead;
+    expect(activeFailureSeen).toBe(true);
+    expect(reads).toBe(3);
     await page.clock.runFor(1_001);
-    await expect.poll(() => reads).toBe(failedRead + 1);
+    await followingRead;
+    expect(reads).toBe(4);
     await expect(history.locator(".count-pill")).toHaveText("running");
     expect(studio.requests).toHaveLength(1);
   } finally { releaseIdle(); }

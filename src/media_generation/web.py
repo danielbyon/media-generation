@@ -3650,6 +3650,8 @@ def create_app(
         dispatch_execution_status, dispatch_status = scene_generation_dispatch_status(
             job.job_id, job.execution_status or job.status
         )
+        if dispatch_status.get("reason_code") == "claim_evidence_malformed":
+            raise generation_receipt_unreconciled()
         provenance = scene_generation_provenance(job.job_id)
         return scene_generation_receipt(
             request_record.request,

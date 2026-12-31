@@ -300,6 +300,8 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
             receipt.dispatch_reason ??
             "Operator attention is required before this generation can continue.",
         );
+        setRecoveryState(nextState);
+        return false;
       }
       setRecoveryState(nextState);
       return true;
@@ -632,8 +634,8 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
               return;
             }
             if (!receiptAwaitsCancellationSettlement(receipt) && receiptNeedsOperatorAction(receipt)) {
-              await acceptReceipt(currentMarker, receipt, stored);
-              return;
+              const keepPolling = await acceptReceipt(currentMarker, receipt, stored);
+              if (!keepPolling) return;
             }
             if (receiptIsTerminal(receipt)) {
               const keepPolling = await acceptReceipt(currentMarker, receipt, stored);
