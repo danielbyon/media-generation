@@ -78,10 +78,11 @@ test("real Studio selection and session survive creator navigation and browser h
   const creatorRequests: string[] = [];
   const creatorExternalAttempts: string[] = [];
   const stylesheetResponses: Array<{ path: string; body: Promise<Buffer> }> = [];
-  let recordingCreatorRequests = false;
+  const creatorUrl = new URL("/?workspace=creator", origin).href;
   let generationRequests = 0;
   page.on("request", (request) => {
     const url = new URL(request.url());
+    const recordingCreatorRequests = page.url() === creatorUrl;
     if (recordingCreatorRequests && url.origin !== origin) {
       creatorExternalAttempts.push(`${request.resourceType()} ${url.origin}`);
       return;
@@ -109,8 +110,7 @@ test("real Studio selection and session survive creator navigation and browser h
   const selectedId = await page.evaluate((key) => sessionStorage.getItem(key), selectionKey);
   expect(selectedId).toBeTruthy();
 
-  recordingCreatorRequests = true;
-  await page.goto("/?workspace=creator");
+  await page.goto(creatorUrl);
   await expect(page.getByRole("heading", { name: secondName, exact: true })).toBeVisible();
   await expect(page.locator(".creator-project[aria-current=true]")).toContainText(secondName);
   await expect(page.locator(".app-shell")).toHaveCount(0);
@@ -119,7 +119,6 @@ test("real Studio selection and session survive creator navigation and browser h
   expect(new Set(creatorRequests)).toEqual(new Set(["GET /api/auth/session", "GET /api/projects"]));
   expect(creatorExternalAttempts).toEqual([]);
 
-  recordingCreatorRequests = false;
   await page.getByRole("link", { name: "Back to Studio" }).click();
   await expect(page.getByRole("heading", { name: secondName, exact: true })).toBeVisible();
   await page.goBack();
