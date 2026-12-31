@@ -2571,60 +2571,63 @@ test("wakes Scene history polling when local generation becomes active", async (
 
 test("keeps active Scene history cadence after a transient read failure", async ({ page }) => {
   await page.clock.install();
-  let historyReads = 0;
-  let successfulReads = 0;
-  let markActiveFailure = () => {};
-  let markActiveSuccess = () => {};
-  const activeFailure = new Promise<void>((resolve) => { markActiveFailure = resolve; });
-  const activeSuccess = new Promise<void>((resolve) => { markActiveSuccess = resolve; });
+  const nextHistory = () => page.waitForResponse((response) =>
+    response.request().method() === "GET" && new URL(response.url()).pathname.endsWith("/generations"));
+  let reads = 0;
+  let baseline: number | undefined;
   const studio = await mockStudio(page, {
     withScene: true, fulfillFirstGeneration: true, generationStatus: "running",
-    rejectGenerationHistoryRead: (read) => {
-      if (read === 2) markActiveFailure();
-      return read === 2;
-    },
+    rejectGenerationHistoryRead: (read) => baseline !== undefined && read === baseline + 1,
     alterFirstGenerationReceipt: (receipt) => {
       receipt.attempt_id = "attempt-a"; receipt.settled = false; receipt.can_cancel = true;
     },
-    beforeGenerationHistoryReply: async () => { historyReads += 1; },
-    afterGenerationHistoryReply: async () => {
-      successfulReads += 1;
-      if (historyReads > 2) markActiveSuccess();
+    beforeGenerationHistoryReply: async () => {
+      reads += 1;
+      // Pause before the initial history reply lets the Scene arm its mount timer.
+      if (reads === 1) await page.clock.pauseAt(new Date((await page.evaluate(() => Date.now())) + 1_000));
     },
   });
-  // Observe the failed response at the route boundary rather than counting browser request dispatch.
-  const scenes = page.getByRole("region", { name: "Scenes" });
+  const initial = nextHistory();
   await page.goto("/");
-  await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+  await (await initial).finished();
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  const generate = scenes.getByRole("button", { name: "Generate", exact: true });
+  await expect(generate).toBeEnabled();
+  await expect(scenes.getByText("No images have been generated from this Scene yet.")).toBeVisible();
+  const mountPoll = nextHistory();
+  await page.clock.runFor(1_001);
+  expect(await (await mountPoll).json()).toEqual([]);
+  baseline = reads;
+
+  await generate.click();
   const history = scenes.getByRole("region", { name: "Generation history" });
   await expect(history.locator(".count-pill")).toHaveText("running");
+  const failed = nextHistory();
   await page.clock.runFor(1_001);
-  await expect.poll(() => historyReads).toBe(2);
-  await activeFailure;
-  expect(successfulReads).toBe(1);
+  const failure = await failed;
+  await failure.finished();
+  expect(failure.status()).toBe(503);
+  expect(reads).toBe(baseline + 1);
+  const retry = nextHistory();
   await page.clock.runFor(1_001);
-  await activeSuccess;
-  expect(historyReads).toBe(3);
-  expect(successfulReads).toBe(2);
+  const recovered = await retry;
+  await recovered.finished();
+  expect(recovered.ok()).toBe(true);
+  expect(reads).toBe(baseline + 2);
   expect(studio.requests).toHaveLength(1);
 });
 
 test("stale idle Scene history response cannot reset an active wake cadence", async ({ page }) => {
   await page.clock.install();
+  const nextHistory = () => page.waitForResponse((response) =>
+    response.request().method() === "GET" && new URL(response.url()).pathname.endsWith("/generations"));
+  let reads = 0;
+  let baseline: number | undefined;
   let releaseIdle = () => {};
   let markIdleHeld = () => {};
-  let reads = 0;
-  let activeFailureSeen = false;
-  let markActiveFailureRead = () => {};
-  let markFollowingRead = () => {};
   let heldIdleReply: Record<string, unknown>[] | null = null;
-  let releasedIdleReply: Record<string, unknown>[] | null = null;
-  let markIdleReplyFulfilled = () => {};
   const idleGate = new Promise<void>((resolve) => { releaseIdle = resolve; });
   const idleHeld = new Promise<void>((resolve) => { markIdleHeld = resolve; });
-  const idleReplyFulfilled = new Promise<void>((resolve) => { markIdleReplyFulfilled = resolve; });
-  const activeFailureRead = new Promise<void>((resolve) => { markActiveFailureRead = resolve; });
-  const followingRead = new Promise<void>((resolve) => { markFollowingRead = resolve; });
   const studio = await mockStudio(page, {
     withScene: true, fulfillFirstGeneration: true, generationStatus: "running",
     alterFirstGenerationReceipt: (receipt) => {
@@ -2632,49 +2635,50 @@ test("stale idle Scene history response cannot reset an active wake cadence", as
     },
     beforeGenerationHistoryReply: async (_sceneId, history) => {
       reads += 1;
-      if (reads === 2) {
+      // Pause before the initial history reply lets the Scene arm its mount timer.
+      if (reads === 1) await page.clock.pauseAt(new Date((await page.evaluate(() => Date.now())) + 1_000));
+      if (baseline !== undefined && reads === baseline + 1) {
         heldIdleReply = structuredClone(history);
         markIdleHeld();
         await idleGate;
-      } else if (reads === 3) {
-        activeFailureSeen = true;
-        markActiveFailureRead();
-      } else if (reads === 4) {
-        markFollowingRead();
       }
     },
-    afterGenerationHistoryReply: async (_sceneId, history) => {
-      if (reads === 2) {
-        releasedIdleReply = structuredClone(history);
-        markIdleReplyFulfilled();
-      }
-    },
-    rejectGenerationHistoryRead: (read) => read === 3,
+    rejectGenerationHistoryRead: (read) => baseline !== undefined && read === baseline + 2,
   });
   try {
+    const initial = nextHistory();
     await page.goto("/");
+    await (await initial).finished();
     const scenes = page.getByRole("region", { name: "Scenes" });
     const generate = scenes.getByRole("button", { name: "Generate", exact: true });
     await expect(generate).toBeEnabled();
-    const history = scenes.getByRole("region", { name: "Generation history" });
     await expect(scenes.getByText("No images have been generated from this Scene yet.")).toBeVisible();
+    const mountPoll = nextHistory();
     await page.clock.runFor(1_001);
-    expect(reads).toBe(1);
+    expect(await (await mountPoll).json()).toEqual([]);
+    baseline = reads;
+    const history = scenes.getByRole("region", { name: "Generation history" });
+    const idle = nextHistory();
     await page.clock.runFor(10_001);
     await idleHeld;
     expect(heldIdleReply).toEqual([]);
     await generate.click();
     await expect(history.locator(".count-pill")).toHaveText("running");
+    expect(reads).toBe(baseline + 1);
     releaseIdle();
-    await idleReplyFulfilled;
-    expect(releasedIdleReply).toEqual([]);
+    expect(await (await idle).json()).toEqual([]);
+    const failed = nextHistory();
     await page.clock.runFor(1_001);
-    await activeFailureRead;
-    expect(activeFailureSeen).toBe(true);
-    expect(reads).toBe(3);
+    const failure = await failed;
+    await failure.finished();
+    expect(failure.status()).toBe(503);
+    expect(reads).toBe(baseline + 2);
+    const retry = nextHistory();
     await page.clock.runFor(1_001);
-    await followingRead;
-    expect(reads).toBe(4);
+    const recovered = await retry;
+    await recovered.finished();
+    expect(recovered.ok()).toBe(true);
+    expect(reads).toBe(baseline + 3);
     await expect(history.locator(".count-pill")).toHaveText("running");
     expect(studio.requests).toHaveLength(1);
   } finally { releaseIdle(); }
