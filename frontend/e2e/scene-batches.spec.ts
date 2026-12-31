@@ -912,6 +912,7 @@ test("preserves a refreshed preview when an older card load finishes later", asy
   const freshDigest = "b".repeat(64);
   const freshPrompt = "Preview refreshed while the card list was loading.";
   await page.getByTestId(`batch-select-${unavailableId}`).check();
+  await expect(page.getByTestId("batch-submit")).toBeEnabled();
 
   let unavailableReads = 0;
   await page.route(
