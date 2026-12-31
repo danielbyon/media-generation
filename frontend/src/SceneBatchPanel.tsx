@@ -61,6 +61,8 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
   const [loading, setLoading] = useState(true);
   const pendingRef = useRef<Pending | null>(null);
   const batchesRef = useRef<GenerationBatch[]>([]);
+  // The list owns card membership; newer per-card preview results own their preview fields.
+  const previewUpdatesDuringCardLoadRef = useRef(new Map<string, SceneRevisionEnvelope | null>());
   const lock = useRef(false);
   const epoch = useRef(0);
   const active = useRef(true);
@@ -152,6 +154,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
 
   useEffect(() => {
     let current = true;
+    previewUpdatesDuringCardLoadRef.current.clear();
     setLoading(true);
     async function load() {
       try {
@@ -164,7 +167,22 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
           }
           groups.push(group);
         }
-        if (current) setCards(groups.flat());
+        if (current) {
+          const loadedCards = groups.flat();
+          const previewUpdates = new Map(previewUpdatesDuringCardLoadRef.current);
+          previewUpdatesDuringCardLoadRef.current.clear();
+          setCards(loadedCards.map((card) => {
+            const key = `${projectId}\u0000${card.revision.scene_id}\u0000${card.revision.revision_id}`;
+            if (!previewUpdates.has(key)) return card;
+            return previewUpdates.get(key) ?? {
+              ...card,
+              preview_digest: null,
+              effective_scene_snapshot: null,
+              compiled_prompt: null,
+              preview_error: "The current preview could not be loaded. Refresh it before submitting.",
+            };
+          }));
+        }
       } catch (cause) { if (current) setError(errorText(cause)); }
       finally { if (current) setLoading(false); }
     }
@@ -232,16 +250,27 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
   }
 
   function applyRefreshedPreviews(
-    refreshed: SceneRevisionEnvelope[], unavailableIds: string[] = [],
+    refreshed: SceneRevisionEnvelope[],
+    unavailable: Pick<GenerationBatchItem, "scene_id" | "scene_revision_id">[] = [],
   ): boolean {
     const refreshedByIdentity = new Map<string, SceneRevisionEnvelope>(refreshed.map((card) =>
       [`${card.revision.scene_id}\u0000${card.revision.revision_id}`, card] as const));
-    const unavailable = [...new Set([
-      ...unavailableIds,
+    const unavailableIds = [...new Set([
+      ...unavailable.map((item) => item.scene_revision_id),
       ...refreshed.filter((card) => !card.preview_digest || !!card.preview_error)
         .map((card) => card.revision.revision_id),
     ])];
-    const unavailableSet = new Set(unavailable);
+    const unavailableSet = new Set(unavailableIds);
+    for (const card of refreshed) {
+      previewUpdatesDuringCardLoadRef.current.set(
+        `${projectId}\u0000${card.revision.scene_id}\u0000${card.revision.revision_id}`, card,
+      );
+    }
+    for (const item of unavailable) {
+      previewUpdatesDuringCardLoadRef.current.set(
+        `${projectId}\u0000${item.scene_id}\u0000${item.scene_revision_id}`, null,
+      );
+    }
     setCards((current) => current.map((card) => {
       const identity = `${card.revision.scene_id}\u0000${card.revision.revision_id}`;
       const replacement = refreshedByIdentity.get(identity);
@@ -257,14 +286,19 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
     // Keep pending refreshes for cards this response did not cover.
     setPreviewRefreshRequired((current) => [...new Set([
       ...current.filter((revisionId) => !refreshedIds.has(revisionId)),
-      ...unavailable,
+      ...unavailableIds,
     ])]);
-    return unavailable.length === 0;
+    return unavailableIds.length === 0;
   }
 
   function markPreviewsUnavailable(items: Pick<GenerationBatchItem, "scene_id" | "scene_revision_id">[]) {
     const revisionIds = [...new Set(items.map((item) => item.scene_revision_id))];
     const affected = new Set(revisionIds);
+    for (const item of items) {
+      previewUpdatesDuringCardLoadRef.current.set(
+        `${projectId}\u0000${item.scene_id}\u0000${item.scene_revision_id}`, null,
+      );
+    }
     setPreviewRefreshRequired(revisionIds);
     setCards((current) => current.map((card) => affected.has(card.revision.revision_id)
       ? { ...card, preview_digest: null, effective_scene_snapshot: null, compiled_prompt: null,
@@ -287,7 +321,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
       if (!active.current) return;
       const refreshed = results.filter((card): card is SceneRevisionEnvelope => card !== null);
       const unavailable = targets.flatMap((card, index) => results[index] === null
-        ? [card.revision.revision_id] : []);
+        ? [{ scene_id: card.revision.scene_id, scene_revision_id: card.revision.revision_id }] : []);
       if (applyRefreshedPreviews(refreshed, unavailable)) {
         setNotice("The current previews are loaded. Review them before submitting again.");
       } else {
@@ -410,7 +444,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
               if (!active.current) return;
               const refreshed = results.filter((card): card is SceneRevisionEnvelope => card !== null);
               const unavailable = submittedItems.flatMap((item, index) => results[index] === null
-                ? [item.scene_revision_id] : []);
+                ? [{ scene_id: item.scene_id, scene_revision_id: item.scene_revision_id }] : []);
               if (applyRefreshedPreviews(refreshed, unavailable)) {
                 setNotice("The selected Scene preview changed. Review the refreshed preview before submitting again.");
                 message = "The selected Scene preview changed. Review the refreshed preview, then submit again.";

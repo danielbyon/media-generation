@@ -903,6 +903,109 @@ test("keeps an unrelated failed preview refresh available after another selectio
   expect(submissions).toBe(2);
 });
 
+test("preserves a refreshed preview when an older card load finishes later", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  const unavailable = envelopes[0];
+  const healthy = envelopes[1];
+  const unavailableId = unavailable.revision.revision_id;
+  const healthyId = healthy.revision.revision_id;
+  const freshDigest = "b".repeat(64);
+  const freshPrompt = "Preview refreshed while the card list was loading.";
+  await page.getByTestId(`batch-select-${unavailableId}`).check();
+
+  let unavailableReads = 0;
+  await page.route(
+    `**/api/projects/${projectId}/scenes/${unavailable.scene.scene_id}/revisions/${unavailableId}`,
+    async (route) => {
+      unavailableReads += 1;
+      if (unavailableReads === 1) {
+        return route.fulfill({ status: 503, json: { detail: "Preview refresh unavailable." } });
+      }
+      const response = await route.fetch();
+      const revision = await response.json() as Record<string, any>;
+      if (unavailableReads === 2) {
+        return route.fulfill({ response, json: {
+          ...revision,
+          compiled_prompt: null,
+          preview_digest: null,
+          effective_scene_snapshot: null,
+          preview_error: "The older card load has no preview.",
+        } });
+      }
+      return route.fulfill({ response, json: {
+        ...revision,
+        compiled_prompt: freshPrompt,
+        preview_digest: freshDigest,
+        effective_scene_snapshot: revision.effective_scene_snapshot
+          ? { ...revision.effective_scene_snapshot, snapshot_digest: freshDigest }
+          : revision.effective_scene_snapshot,
+        preview_error: null,
+      } });
+    },
+  );
+
+  let releaseOlderLoad!: () => void;
+  const olderLoadGate = new Promise<void>((resolve) => { releaseOlderLoad = resolve; });
+  let olderLoadStarted!: () => void;
+  const olderLoad = new Promise<void>((resolve) => { olderLoadStarted = resolve; });
+  await page.route(
+    `**/api/projects/${projectId}/scenes/${healthy.scene.scene_id}/revisions/${healthyId}`,
+    async (route) => {
+      olderLoadStarted();
+      await olderLoadGate;
+      await route.continue();
+    },
+  );
+
+  let submissions = 0;
+  await page.route(`**${batchPath(projectId)}`, async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    submissions += 1;
+    expect((route.request().postDataJSON() as { items: { scene_revision_id: string }[] }).items)
+      .toEqual([{ scene_revision_id: unavailableId, scene_id: unavailable.scene.scene_id,
+        preview_digest: unavailable.preview_digest, prompt_override: null, seed: null, width: 64, height: 64 }]);
+    return route.fulfill({ status: 409, json: {
+      detail: { code: "scene_preview_stale", message: "The selected Scene preview is stale." },
+    } });
+  });
+  await page.route(`**${batchPath(projectId)}/operations/**`, async (route) =>
+    route.fulfill({ json: { status: "absent" } }));
+
+  try {
+    const staleSubmission = page.waitForResponse((response) =>
+      response.request().method() === "POST" && new URL(response.url()).pathname === batchPath(projectId));
+    await page.getByTestId("batch-submit").click();
+    expect((await staleSubmission).status()).toBe(409);
+    const refresh = page.getByRole("button", { name: "Refresh selected previews", exact: true });
+    await expect(refresh).toBeVisible();
+
+    const scenes = page.getByRole("region", { name: "Scenes" });
+    await scenes.getByLabel("Activity", { exact: true }).fill("walking after the preview repair");
+    const savedRevision = page.waitForResponse((response) =>
+      response.request().method() === "POST" &&
+      new URL(response.url()).pathname === `/api/projects/${projectId}/scenes/${healthy.scene.scene_id}/revisions`);
+    await scenes.getByRole("button", { name: "Save Revision" }).click();
+    expect((await savedRevision).status()).toBe(201);
+
+    await olderLoad;
+    expect(unavailableReads).toBe(2);
+    const card = page.getByTestId(`batch-card-${unavailableId}`);
+    await refresh.click();
+    await card.getByText("Saved prompt", { exact: true }).click();
+    await expect(card.locator("pre")).toHaveText(freshPrompt);
+    expect(unavailableReads).toBe(3);
+    await expect(refresh).toHaveCount(0);
+
+    releaseOlderLoad();
+    await expect(page.getByTestId("batch-submit")).toBeEnabled();
+    await expect(card.locator("pre")).toHaveText(freshPrompt);
+    await expect(card).not.toContainText("The older card load has no preview.");
+    expect(submissions).toBe(1);
+  } finally {
+    releaseOlderLoad();
+  }
+});
+
 test("allows a healthy subset after an unavailable selected preview is deselected", async ({ page }) => {
   const { projectId, envelopes } = await manualScenes(page);
   const unavailable = envelopes[0];
