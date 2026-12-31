@@ -2474,6 +2474,8 @@ test("continues polling after history rejects a stale operator-action receipt", 
       response.request().method() === "GET" &&
       new URL(response.url()).pathname.includes("/generation-operations/");
     const staleResponsePromise = page.waitForResponse(operationLookup);
+    const authoritativeResponsePromise = page.waitForResponse(async (response) =>
+      operationLookup(response) && (await response.json()).attempt_id === "attempt-b");
     releaseFirstLookup();
     const staleResponse = await staleResponsePromise;
     expect((await staleResponse.json() as Record<string, unknown>).attempt_id).toBe("attempt-a");
@@ -2483,7 +2485,6 @@ test("continues polling after history rejects a stale operator-action receipt", 
       "Stale attempt requires operator attention.", { exact: true },
     )).toHaveCount(0);
 
-    const authoritativeResponsePromise = page.waitForResponse(operationLookup);
     const authoritativeResponse = await authoritativeResponsePromise;
     expect((await authoritativeResponse.json() as Record<string, unknown>)).toMatchObject({
       attempt_id: "attempt-b",

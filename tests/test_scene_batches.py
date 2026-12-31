@@ -1136,69 +1136,69 @@ def test_batch_receipt_keeps_readable_sibling_when_stored_request_is_malformed(
         assert "generation request contains unknown fields" not in response.text
 
 
+@pytest.mark.parametrize("status", ["queued", "running", "succeeded", "failed", "canceled"])
 def test_batch_receipt_keeps_readable_sibling_when_admission_profile_is_malformed(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, status
 ):
-    worker_entered = threading.Event()
-    release_worker = threading.Event()
-    original_generation_work = GenerationService.work_web_queue
-
-    def hold_first_generation_claim(service, **kwargs):
-        if not worker_entered.is_set():
-            worker_entered.set()
-            if not release_worker.wait(timeout=5):
-                raise TimeoutError("controlled generation worker was not released")
-        return original_generation_work(service, **kwargs)
-
-    monkeypatch.setattr(GenerationService, "work_web_queue", hold_first_generation_claim)
-    with _client(tmp_path) as client:
+    with _blocked_client(tmp_path, monkeypatch) as (client, started, release):
+        csrf = _login(client)
+        project_id, documents = _scenes(client, csrf, 2)
+        batch = _accepted(_submit(client, csrf, project_id, [_item(d) for d in documents]))
+        assert started.wait(timeout=3)
         service = client.app.state.service
-        malformed_job_id = None
-        original_profile_json = None
+        if status == "failed":
+            from media_generation.errors import RetryableGenerationError
+
+            def fail_second(plan, destination):
+                raise RetryableGenerationError("controlled second slot failure")
+
+            monkeypatch.setattr(service.adapter, "generate", fail_second)
+        if status == "canceled":
+            queued = _read(client, project_id, batch["batch_id"])["slots"][1]
+            assert _mutate(client, csrf, project_id, queued, "cancel").status_code == 200
+        if status in {"queued", "running"}:
+            current = _read(client, project_id, batch["batch_id"])
+        else:
+            release.set()
+            current = _settled(client, project_id, batch["batch_id"])
+
+        target = 0 if status == "running" else 1
+        malformed_slot = current["slots"][target]
+        sibling = current["slots"][1 - target]
+        assert malformed_slot["execution_status"] == status
+        malformed_job_id = malformed_slot["job_id"]
+        with service._store._connection(transaction=True) as connection:
+            original = connection.execute(
+                "SELECT admission_profile_json FROM execution_admissions WHERE job_id = ?",
+                (malformed_job_id,),
+            ).fetchone()[0]
+            connection.execute(
+                "UPDATE execution_admissions SET admission_profile_json = ? WHERE job_id = ?",
+                ("{", malformed_job_id),
+            )
         try:
-            assert worker_entered.wait(timeout=3)
-            csrf = _login(client)
-            project_id, documents = _scenes(client, csrf, 2)
-            batch = _accepted(_submit(client, csrf, project_id, [_item(d) for d in documents]))
-            malformed_slot = batch["slots"][1]
-            malformed_job_id = malformed_slot["job_id"]
+            response = client.get(_endpoint(project_id))
+        finally:
             with service._store._connection(transaction=True) as connection:
-                row = connection.execute(
-                    "SELECT admission_profile_json FROM execution_admissions WHERE job_id = ?",
-                    (malformed_job_id,),
-                ).fetchone()
-                assert row is not None
-                original_profile_json = str(row["admission_profile_json"])
                 connection.execute(
                     "UPDATE execution_admissions SET admission_profile_json = ? WHERE job_id = ?",
-                    ("{", malformed_job_id),
+                    (original, malformed_job_id),
                 )
 
-            response = client.get(_endpoint(project_id))
-            assert response.status_code == 200, response.text
-            observed = next(
-                item for item in response.json()["batches"]
-                if item["batch_id"] == batch["batch_id"]
-            )
-            readable, unresolved = observed["slots"]
-            assert readable["job_id"] == batch["slots"][0]["job_id"]
-            assert readable.get("receipt_unresolved") is not True
-            assert unresolved["slot_id"] == malformed_slot["slot_id"]
-            assert unresolved["job_id"] == malformed_job_id
-            assert unresolved["receipt_unresolved"] is True
-            assert unresolved["artifact_id"] is None
-            assert unresolved["can_retry"] is False
-            assert unresolved["can_cancel"] is False
-            assert unresolved["can_prioritize"] is False
-        finally:
-            if malformed_job_id is not None and original_profile_json is not None:
-                with service._store._connection(transaction=True) as connection:
-                    connection.execute(
-                        "UPDATE execution_admissions SET admission_profile_json = ? "
-                        "WHERE job_id = ?",
-                        (original_profile_json, malformed_job_id),
-                    )
-            release_worker.set()
+        assert response.status_code == 200, response.text
+        slots = response.json()["batches"][0]["slots"]
+        readable, unresolved = slots[1 - target], slots[target]
+        assert readable["job_id"] == sibling["job_id"]
+        assert readable["execution_status"] == sibling["execution_status"]
+        assert readable["artifact_id"] == sibling["artifact_id"]
+        assert readable.get("receipt_unresolved") is not True
+        assert unresolved["slot_id"] == malformed_slot["slot_id"]
+        assert unresolved["job_id"] == malformed_job_id
+        assert unresolved["receipt_unresolved"] is True
+        assert unresolved["artifact_id"] is None
+        assert unresolved["can_retry"] is False
+        assert unresolved["can_cancel"] is False
+        assert unresolved["can_prioritize"] is False
 
 
 def test_batch_operation_receipt_accepts_encoded_slash_key_with_project_scope(tmp_path):

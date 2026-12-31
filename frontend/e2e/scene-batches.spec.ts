@@ -404,7 +404,14 @@ test("stale idle batch response cannot reset an active wake cadence", async ({ p
     if (!match) return route.continue();
     if (match[1] !== requestedProjectId) return route.continue();
     reads += 1;
-    if (reads === 1) { markIdleHeld(); await idleGate; }
+    if (reads === 1) {
+      const response = await route.fetch();
+      expect(response.ok()).toBe(true);
+      expect(await response.json()).toEqual({ batches: [] });
+      markIdleHeld();
+      await idleGate;
+      return route.fulfill({ response });
+    }
     if (reads === 2) { markFailureHeld(); await failureGate; }
     if (reads === 2) return route.fulfill({ status: 503, json: { detail: "History temporarily unavailable" } });
     return route.continue();
@@ -425,7 +432,7 @@ test("stale idle batch response cannot reset an active wake cadence", async ({ p
   const staleIdleResponse = page.waitForResponse((item) =>
     item.request().method() === "GET" && new URL(item.url()).pathname === batchPath(projectId));
   releaseIdle();
-  expect((await staleIdleResponse).ok()).toBe(true);
+  expect(await (await staleIdleResponse).json()).toEqual({ batches: [] });
   const activeFailureResponse = page.waitForResponse((item) =>
     item.request().method() === "GET" && new URL(item.url()).pathname === batchPath(projectId) &&
     item.status() === 503);
