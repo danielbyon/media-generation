@@ -52,7 +52,8 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
   const [batches, setBatches] = useState<GenerationBatch[]>([]);
   const [pending, setPending] = useState<Pending | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<string | { operationKey: string; message: string }>("");
+  const errorMessage = typeof error === "string" ? error : error.message;
   const [historyError, setHistoryError] = useState("");
   const [notice, setNotice] = useState("");
   const [absent, setAbsent] = useState(false);
@@ -217,6 +218,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
       return;
     }
     if (marker.cleared && matchingPending) {
+      setError((current) => typeof current !== "string" && current.operationKey === batch.operation_key ? "" : current);
       pendingRef.current = null;
       setPending(null);
       setAbsent(false);
@@ -426,7 +428,12 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
         if (!active.current) return;
         const observation = await acceptObservedOperation(operation, receipt, receiptEpoch);
         if (observation === "accepted") return;
-        if (observation === "stale") { setError(message); return; }
+        if (observation === "stale") {
+          if (pendingRef.current?.operation_key === operation.operation_key) {
+            setError({ operationKey: operation.operation_key, message });
+          }
+          return;
+        }
         // Validation rejection admits no prefix. Unknown outcomes retain their identity for reconciliation.
         const definitiveNonAdmission = cause instanceof SceneApiError && (
           ((cause.status === 413 || cause.status === 422) && cause.code === "generation_request_rejected") ||
@@ -473,7 +480,8 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
       } catch (reconciliationError) {
         setHistoryError(errorText(reconciliationError));
       }
-      setError(message);
+      setError(pendingRef.current?.operation_key === operation.operation_key
+        ? { operationKey: operation.operation_key, message } : message);
     } finally {
       lock.current = false;
       if (active.current) setBusy(false);
@@ -627,7 +635,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
     <h3 id="batch-title">Batch generation</h3>
     <p>Select saved revisions in the order you want to submit them. Nothing is selected by default. Admission accepts the whole selection or rejects it; accepted jobs finish independently.</p>
     {loading && <p aria-live="polite">Loading saved revision cards…</p>}
-    {error && <p role="alert" className="notice error" data-testid="batch-submission-error">{error}</p>}
+    {errorMessage && <p role="alert" className="notice error" data-testid="batch-submission-error">{errorMessage}</p>}
     {markerProblem && <section aria-label="Batch marker recovery">
       <p>{markerProblem.message}</p>
       {markerProblem.discardable && <button type="button" className="secondary-button" disabled={busy}

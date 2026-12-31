@@ -687,6 +687,59 @@ test("late post-error receipt lookup keeps the newer polled success", async ({ p
   }
 });
 
+for (const cardLoadFails of [false, true]) {
+  const outcome = cardLoadFails ? "preserves a newer card load error" : "clears its submission error";
+  test(`polling accepts a lost batch reply and ${outcome}`, async ({ page }) => {
+    const { projectId, envelopes } = await manualScenes(page);
+    const [selected] = envelopes;
+    await selectCards(page, [selected]);
+    const markerKey = `media-generation.batch-operation.${projectId}`;
+    let releaseReceipt!: () => void;
+    const held = new Promise<void>((resolve) => { releaseReceipt = resolve; });
+    const submitted: string[] = [];
+    let firstLookup = true;
+    await page.route(`**${batchPath(projectId)}`, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      submitted.push(route.request().headers()["idempotency-key"]);
+      const response = await route.fetch();
+      expect(response.status()).toBe(202);
+      return route.fulfill({ status: 503, json: { detail: "Admission reply unavailable" } });
+    });
+    await page.route(`**${batchPath(projectId)}/operations/**`, async (route) => {
+      expect(new URL(route.request().url()).pathname).toBe(`${batchPath(projectId)}/operations/${submitted[0]}`);
+      if (firstLookup) {
+        firstLookup = false;
+        return route.fulfill({ status: 503, json: { detail: "Receipt temporarily unavailable" } });
+      }
+      await held;
+      return route.continue();
+    });
+    try {
+      await page.getByTestId("batch-submit").click();
+      const error = page.getByTestId("batch-submission-error");
+      await expect(error).toHaveText("Admission reply unavailable");
+      expect(await page.evaluate((key) => JSON.parse(localStorage.getItem(key)!), markerKey))
+        .toEqual({ project_id: projectId, operation_key: submitted[0] });
+      if (cardLoadFails) {
+        await page.route(`**/api/projects/${projectId}/scenes/${selected.scene.scene_id}/revisions/${selected.revision.revision_id}`,
+          (route) => route.fulfill({ status: 503, json: { detail: "Card preview unavailable" } }));
+        const scenes = page.getByRole("region", { name: "Scenes" });
+        await scenes.getByLabel("Activity", { exact: true }).fill("walking through the orchard");
+        await scenes.getByRole("button", { name: "Save Revision" }).click();
+        await expect(error).toHaveText("Card preview unavailable");
+      }
+      releaseReceipt();
+      await expect(page.getByTestId("batch-live-status")).toContainText("Batch accepted.");
+      expect(await page.evaluate((key) => localStorage.getItem(key), markerKey)).toBeNull();
+      if (cardLoadFails) await expect(error).toHaveText("Card preview unavailable");
+      else await expect(error).toHaveCount(0);
+      expect(submitted).toHaveLength(1);
+    } finally {
+      releaseReceipt();
+    }
+  });
+}
+
 test("late manual reconciliation keeps the newer polled success", async ({ page }) => {
   const { projectId, envelopes } = await manualScenes(page);
   await selectCards(page, envelopes);
