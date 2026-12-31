@@ -1137,8 +1137,12 @@ def test_batch_receipt_keeps_readable_sibling_when_stored_request_is_malformed(
 
 
 @pytest.mark.parametrize("status", ["queued", "running", "succeeded", "failed", "canceled"])
-def test_batch_receipt_keeps_readable_sibling_when_admission_profile_is_malformed(
-    tmp_path, monkeypatch, status
+@pytest.mark.parametrize(
+    "column, malformed",
+    [("admission_profile_json", "{"), ("unknown_reasons_json", "null")],
+)
+def test_batch_receipt_keeps_readable_sibling_when_admission_evidence_is_malformed(
+    tmp_path, monkeypatch, status, column, malformed
 ):
     with _blocked_client(tmp_path, monkeypatch) as (client, started, release):
         csrf = _login(client)
@@ -1169,19 +1173,19 @@ def test_batch_receipt_keeps_readable_sibling_when_admission_profile_is_malforme
         malformed_job_id = malformed_slot["job_id"]
         with service._store._connection(transaction=True) as connection:
             original = connection.execute(
-                "SELECT admission_profile_json FROM execution_admissions WHERE job_id = ?",
+                f"SELECT {column} FROM execution_admissions WHERE job_id = ?",
                 (malformed_job_id,),
             ).fetchone()[0]
             connection.execute(
-                "UPDATE execution_admissions SET admission_profile_json = ? WHERE job_id = ?",
-                ("{", malformed_job_id),
+                f"UPDATE execution_admissions SET {column} = ? WHERE job_id = ?",
+                (malformed, malformed_job_id),
             )
         try:
             response = client.get(_endpoint(project_id))
         finally:
             with service._store._connection(transaction=True) as connection:
                 connection.execute(
-                    "UPDATE execution_admissions SET admission_profile_json = ? WHERE job_id = ?",
+                    f"UPDATE execution_admissions SET {column} = ? WHERE job_id = ?",
                     (original, malformed_job_id),
                 )
 

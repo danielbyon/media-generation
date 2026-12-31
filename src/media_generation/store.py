@@ -7198,7 +7198,7 @@ resource.reason AS resource_reason
             privacy_compliance = _stored_privacy_compliance(job_row, job.adapter_id)
             try:
                 admission_record = AdmissionPersistence.snapshot(connection, job_id)
-            except ValueError as error:
+            except (TypeError, ValueError) as error:
                 raise BackendEvidenceError("stored admission evidence is malformed") from error
             backend_execution = None
             current_attempt_id = job_row["current_attempt_id"]

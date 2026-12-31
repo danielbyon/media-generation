@@ -3223,6 +3223,70 @@ test("stores accepted receipt identity and stops polling when worker attention i
   expect(JSON.stringify(markers)).not.toContain(prompt);
 });
 
+for (const staleStatus of ["running", "queued"]) {
+  test(`preserves pending cancellation after a delayed ${staleStatus} receipt`, async ({ page }) => {
+    let releaseFirst = () => {};
+    let releaseSettlement = () => {};
+    let releaseHistory = () => {};
+    const first = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const settlement = new Promise<void>((resolve) => { releaseSettlement = resolve; });
+    const historyGate = new Promise<void>((resolve) => { releaseHistory = resolve; });
+    let staleReceipt: Record<string, unknown>;
+    const studio = await mockStudio(page, {
+      withScene: true,
+      fulfillFirstGeneration: true,
+      generationStatus: "running",
+      alterFirstGenerationReceipt: (receipt) => {
+        Object.assign(receipt, {
+          attempt_id: "attempt-a", attempt_count: 1, settled: false, artifact_id: null,
+          can_cancel: true, can_retry: false, can_prioritize: false,
+        });
+        staleReceipt = { ...receipt, status: staleStatus, execution_status: staleStatus };
+      },
+      beforeGenerationOperationLookup: (lookup) => lookup === 1 ? first : settlement,
+      beforeGenerationHistoryReply: async (_, receipts) => {
+        if (receipts.length) await historyGate;
+      },
+    });
+    try {
+      await page.goto("/");
+      const scenes = page.getByRole("region", { name: "Scenes" });
+      const history = scenes.getByRole("region", { name: "Generation history" });
+      const operation = "**/generation-operations/*";
+      const firstLookup = page.waitForRequest(operation);
+      await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+      await firstLookup;
+      await history.getByTestId("job-cancel-job-a").click();
+      const badge = history.locator(".count-pill");
+      const pending = "Cancellation requested; waiting for termination and resource settlement";
+      await expect(badge).toHaveText(pending);
+
+      const nextLookup = page.waitForRequest(operation);
+      studio.setDurableReceipt(staleReceipt!);
+      releaseFirst();
+      await nextLookup;
+      await expect(badge).toHaveText(pending);
+      await expect(history).toContainText("Cancellation: requested · Not settled");
+      for (const action of ["cancel", "retry", "priority"]) {
+        await expect(history.getByTestId(`job-${action}-job-a`)).toBeDisabled();
+      }
+
+      studio.setDurableReceipt({
+        ...studio.controlReceipts[0], cancellation_state: "acknowledged",
+        settled: true, resource_state: "available", control_reason: null,
+      }, true);
+      releaseSettlement();
+      await expect(badge).toHaveText("canceled");
+      await expect(history).toContainText("Cancellation: acknowledged · Settled");
+      expect(studio.controlRequests).toHaveLength(1);
+    } finally {
+      releaseFirst();
+      releaseSettlement();
+      releaseHistory();
+    }
+  });
+}
+
 test("keeps a normal single-generation cancellation pending until termination settles", async ({ page }) => {
   test.setTimeout(15_000);
   const studio = await mockStudio(page, {

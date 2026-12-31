@@ -161,6 +161,9 @@ function upsertGeneration(
       !isAuthorizedRetryReceipt(existing, receipt)
     ) return current;
     if (
+      currentStatus === "canceled" && (incomingStatus === "queued" || incomingStatus === "running")
+    ) return current;
+    if (
       currentStatus === "queued" && incomingStatus !== "queued" && incomingStatus !== "canceled"
     ) return current;
   }
