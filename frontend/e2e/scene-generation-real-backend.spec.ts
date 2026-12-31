@@ -84,7 +84,24 @@ test("installed wheel saves and reopens a Scene generation with its exact prompt
     mimeType: "image/png",
     buffer: readFileSync(join(process.env.E2E_DATA_ROOT!, "reference.png")),
   });
-  await page.getByRole("button", { name: "Upload reference" }).click();
+  const upload = async (name: "Upload reference" | "Retry import") => {
+    const response = page.waitForResponse((item) =>
+      item.request().method() === "POST" &&
+      /\/api\/projects\/[^/]+\/reference-imports$/.test(new URL(item.url()).pathname));
+    await page.getByRole("button", { name, exact: true }).click();
+    return response;
+  };
+  let imported = await upload("Upload reference");
+  if (imported.status() === 503 && imported.headers()["retry-after"] === "1") {
+    expect(await imported.json()).toEqual({ detail: "request rejected" });
+    const operationId = imported.request().headers()["x-reference-import-id"];
+    expect(operationId).toBeTruthy();
+    await page.getByRole("button", { name: "Check status", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Retry import", exact: true })).toBeEnabled();
+    imported = await upload("Retry import");
+    expect(imported.request().headers()["x-reference-import-id"]).toBe(operationId);
+  }
+  expect(imported.status()).toBe(201);
   await expect(page.getByRole("status")).toContainText("Imported scene-reference.png.");
   const referenceChoice = page.locator('input[aria-label^="Use reference "]').first();
   await referenceChoice.check();
