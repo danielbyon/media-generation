@@ -923,6 +923,60 @@ def test_batch_receipt_keeps_readable_siblings_when_one_output_needs_reconciliat
         assert "private backend diagnostic" not in response.text
 
 
+@pytest.mark.parametrize("malformation", ["unknown field", "invalid JSON"])
+def test_batch_receipt_keeps_readable_sibling_when_stored_request_is_malformed(
+    tmp_path, malformation
+):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project_id, documents = _scenes(client, csrf, 2)
+        batch = _accepted(_submit(client, csrf, project_id, [_item(d) for d in documents]))
+        final = _settled(client, project_id, batch["batch_id"])
+        service = client.app.state.service
+        unreadable_slot = final["slots"][1]
+        operation = service.get_scene_generation_operation(
+            project_id, unreadable_slot["operation_key"]
+        )
+        assert operation is not None
+        request_record, _ = operation
+        malformed_request = request_record.request.to_dict()
+        malformed_request["unexpected_field"] = "invalid persisted request"
+        malformed_json = (
+            "{"
+            if malformation == "invalid JSON"
+            else json.dumps(malformed_request, ensure_ascii=False, sort_keys=True)
+        )
+        with service._store._connection(transaction=True) as connection:
+            trigger = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+                "AND name = 'generation_requests_immutable_update'"
+            ).fetchone()
+            assert trigger is not None
+            connection.execute("DROP TRIGGER generation_requests_immutable_update")
+            connection.execute(
+                "UPDATE generation_requests SET canonical_json = ? WHERE request_id = ?",
+                (malformed_json, request_record.request_id),
+            )
+            connection.execute(trigger[0])
+
+        response = client.get(_endpoint(project_id))
+        assert response.status_code == 200, response.text
+        observed = next(
+            item for item in response.json()["batches"]
+            if item["batch_id"] == batch["batch_id"]
+        )
+        readable = observed["slots"][0]
+        unresolved = observed["slots"][1]
+        assert readable["artifact_id"] == final["slots"][0]["artifact_id"]
+        assert readable.get("receipt_unresolved") is not True
+        assert unresolved["slot_id"] == unreadable_slot["slot_id"]
+        assert unresolved["job_id"] == unreadable_slot["job_id"]
+        assert unresolved["receipt_unresolved"] is True
+        assert unresolved["artifact_id"] is None
+        assert unresolved["can_retry"] is False
+        assert "generation request contains unknown fields" not in response.text
+
+
 def test_batch_operation_receipt_accepts_encoded_slash_key_with_project_scope(tmp_path):
     with _client(tmp_path) as client:
         csrf = _login(client)

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
 import type { SceneEnvelope, SceneGenerationReceipt } from "../src/sceneApi";
 
 type Slot = SceneGenerationReceipt & {
@@ -90,7 +90,7 @@ async function manualScenes(page: Page) {
     expect(response.status()).toBe(201);
     envelopes.push(await response.json() as SceneEnvelope);
   }
-  return { projectId: project.project_id, envelopes };
+  return { projectId: project.project_id, envelopes, projectName: name };
 }
 
 async function selectCards(page: Page, envelopes: SceneEnvelope[]) {
@@ -390,13 +390,19 @@ test("stale idle batch response cannot reset an active wake cadence", async ({ p
   const failureHeld = new Promise<void>((resolve) => { markFailureHeld = resolve; });
   let reads = 0;
   await page.clock.install();
+  await page.route("**/api/projects", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    const response = await route.fetch();
+    requestedProjectId = ((await response.json()) as { project_id: string }).project_id;
+    return route.fulfill({ response });
+  });
   await page.route("**/api/projects/*/generation-batches", async (route) => {
     if (route.request().method() !== "GET") return route.continue();
     const match = /^\/api\/projects\/([^/]+)\/generation-batches$/.exec(
       new URL(route.request().url()).pathname,
     );
     if (!match) return route.continue();
-    requestedProjectId = match[1];
+    if (match[1] !== requestedProjectId) return route.continue();
     reads += 1;
     if (reads === 1) { markIdleHeld(); await idleGate; }
     if (reads === 2) { markFailureHeld(); await failureGate; }
@@ -1188,6 +1194,125 @@ test("untyped rejection keeps the operation marker locked for reconciliation", a
   await page.reload();
   expect(await page.evaluate((key) => localStorage.getItem(key), markerKey)).not.toBeNull();
   await expect(page.getByTestId("batch-submit")).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Discard unreadable local marker" })).toHaveCount(0);
+});
+
+test("explicitly clears an unreadable local marker without sending a batch", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  const markerKey = `media-generation.batch-operation.${projectId}`;
+  const unreadable = "{not valid JSON";
+  let submissions = 0;
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === batchPath(projectId)) {
+      submissions += 1;
+    }
+  });
+  await page.evaluate(({ key, value }) => localStorage.setItem(key, value), {
+    key: markerKey, value: unreadable,
+  });
+  await page.reload();
+
+  const recovery = page.getByRole("region", { name: "Batch marker recovery" });
+  await expect(recovery).toContainText("no readable operation identity");
+  await expect(page.getByTestId("batch-submit")).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Discard unreadable local marker" })).toBeVisible();
+  expect(await page.evaluate((key) => localStorage.getItem(key), markerKey)).toBe(unreadable);
+
+  await page.getByRole("button", { name: "Discard unreadable local marker" }).click();
+  await expect(page.getByText(
+    "Unreadable local batch marker cleared. This did not cancel or verify a server operation.",
+    { exact: true },
+  )).toBeVisible();
+  expect(await page.evaluate((key) => localStorage.getItem(key), markerKey)).toBeNull();
+  await selectCards(page, [envelopes[0]]);
+  await expect(page.getByTestId("batch-submit")).toBeEnabled();
+  expect(submissions).toBe(0);
+});
+
+test("serializes batch marker reservations across same-project tabs", async ({ page }) => {
+  const { projectId, envelopes, projectName } = await manualScenes(page);
+  const secondPage = await page.context().newPage();
+  const origin = new URL(page.url()).origin;
+  await secondPage.route("**/*", async (route) => {
+    if (new URL(route.request().url()).origin !== origin) return route.abort("blockedbyclient");
+    return route.continue();
+  });
+  await secondPage.goto("/");
+  const projectChoice = secondPage.getByRole("button", { name: new RegExp(projectName) });
+  await expect(projectChoice).toBeVisible();
+  await projectChoice.click();
+  await expect(secondPage.getByTestId(`batch-select-${envelopes[0].revision.revision_id}`)).toBeEnabled();
+  await selectCards(page, [envelopes[0]]);
+  await selectCards(secondPage, [envelopes[0]]);
+
+  const storageKey = `media-generation.batch-operation.${projectId}`;
+  let releaseAdmission = () => {};
+  let releaseMarkerLock = () => {};
+  let markAdmissionReady = () => {};
+  const admissionHeld = new Promise<void>((resolve) => { releaseAdmission = resolve; });
+  const markerLockHeld = new Promise<void>((resolve) => { releaseMarkerLock = resolve; });
+  const admissionReady = new Promise<void>((resolve) => { markAdmissionReady = resolve; });
+  let submissions = 0;
+  const operationKeys: string[] = [];
+  const interceptAdmission = async (route: Route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    submissions += 1;
+    operationKeys.push(route.request().headers()["idempotency-key"] ?? "");
+    const response = await route.fetch();
+    markAdmissionReady();
+    await admissionHeld;
+    return route.fulfill({ response });
+  };
+  await page.route(`**${batchPath(projectId)}`, interceptAdmission);
+  await secondPage.route(`**${batchPath(projectId)}`, interceptAdmission);
+
+  try {
+    await page.evaluate(async (name) => {
+      let signalEntered = () => {};
+      let release = () => {};
+      const entered = new Promise<void>((resolve) => { signalEntered = resolve; });
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const target = window as Window & { __releaseBatchMarkerLock?: () => void };
+      target.__releaseBatchMarkerLock = release;
+      void navigator.locks.request(name, { mode: "exclusive" }, async () => {
+        signalEntered();
+        await held;
+      });
+      await entered;
+    }, storageKey);
+
+    await Promise.all([
+      page.getByTestId("batch-submit").click(),
+      secondPage.getByTestId("batch-submit").click(),
+    ]);
+    await expect.poll(async () => page.evaluate(async (name) =>
+      (await navigator.locks.query()).pending.filter((request) => request.name === name).length,
+    storageKey)).toBe(2);
+
+    await page.evaluate(() => {
+      const target = window as Window & { __releaseBatchMarkerLock?: () => void };
+      target.__releaseBatchMarkerLock?.();
+    });
+    await admissionReady;
+    await expect.poll(async () => {
+      const alerts = await Promise.all([page, secondPage].map((candidate) =>
+        candidate.locator('[data-testid="batch-submission-error"]').evaluateAll((nodes) =>
+          nodes.map((node) => node.textContent ?? ""))));
+      return alerts.flat().some((message) => message.includes("Another batch operation needs reconciliation."));
+    }).toBe(true);
+    expect(submissions).toBe(1);
+    expect(operationKeys).toHaveLength(1);
+    expect(operationKeys[0]).toBeTruthy();
+    expect(await page.evaluate((key) => localStorage.getItem(key), storageKey)).not.toBeNull();
+
+    releaseAdmission();
+    await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), storageKey)).toBeNull();
+    expect(submissions).toBe(1);
+  } finally {
+    releaseMarkerLock();
+    releaseAdmission();
+    await secondPage.close();
+  }
 });
 
 test("pending submission recovery returns an admitted batch without another POST", async ({ page }) => {

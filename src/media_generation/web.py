@@ -3632,8 +3632,15 @@ def create_app(
     def generation_operation_receipt(
         project_id: str, operation_key: str
     ) -> dict[str, object]:
-        """Read a project-scoped operation through the common receipt projection."""
-        operation = service.get_scene_generation_operation(project_id, operation_key)
+        """Project an operation receipt and isolate invalid stored requests.
+
+        Batch callers can mark an unreadable slot unresolved while returning
+        receipts for its readable siblings.
+        """
+        try:
+            operation = service.get_scene_generation_operation(project_id, operation_key)
+        except (InputValidationError, UnicodeError, ValueError, TypeError) as error:
+            raise generation_receipt_unreconciled() from error
         if operation is None:
             raise HTTPException(status_code=503, detail={
                 "code": "generation_receipt_unreconciled",
