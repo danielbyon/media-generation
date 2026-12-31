@@ -240,6 +240,8 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
   const [width, setWidth] = useState(64);
   const [height, setHeight] = useState(64);
   const [history, setHistory] = useState<SceneGenerationReceipt[]>([]);
+  // Async receipt callbacks use this ref to report whether the current history accepted a receipt.
+  const generationHistoryRef = useRef<SceneGenerationReceipt[]>([]);
   const [runtimeInfo, setRuntimeInfo] = useState<SceneRuntimeInfo | null>(null);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -289,6 +291,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
         })) {
           nextPollMs = receipts.some((receipt) => receipt.settled !== true)
             ? ACTIVE_HISTORY_POLL_MS : IDLE_HISTORY_POLL_MS;
+          generationHistoryRef.current = receipts;
           setHistory(receipts);
         }
       } catch {
@@ -326,21 +329,26 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     if (receipt.height) setHeight(receipt.height);
   }
 
-  function handleGenerationReceipt(receipt: SceneGenerationReceipt, restoreInputs: boolean): void {
-    if (receipt.project_id !== projectId) return;
+  function handleGenerationReceipt(receipt: SceneGenerationReceipt, restoreInputs: boolean): boolean {
+    if (receipt.project_id !== projectId) return false;
     const selectedSceneId = displayedSceneIdRef.current;
     if (selectedSceneId === null || receipt.scene_id !== selectedSceneId) {
       pendingGenerationReceiptsRef.current.push({
         receipt,
         restoreInputs: restoreInputs && selectedSceneId === null && !sceneSelectionInitializedRef.current,
       });
-      return;
+      return true;
     }
-    setHistory((current) => upsertGeneration(current, receipt));
+    const current = generationHistoryRef.current;
+    const updated = upsertGeneration(current, receipt);
+    if (updated === current) return false;
+    generationHistoryRef.current = updated;
+    setHistory(updated);
     generationHistoryEpochRef.current += 1;
     if (restoreInputs && receipt.scene_revision_id === selectedRevisionIdRef.current) {
       applyGenerationInputs(receipt);
     }
+    return true;
   }
 
   function markWorkspaceIntent(): void {
@@ -413,10 +421,12 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     setParentSceneId(envelope.revision.parent_scene_id);
     setCharacterId(envelope.revision.character_binding.character_id);
     setCharacterRevisionId(envelope.revision.character_binding.revision_id);
-    setHistory(recoveredReceipts.reduce(
+    const recoveredHistory = recoveredReceipts.reduce(
       (current, { receipt }) => upsertGeneration(current, receipt),
       generations,
-    ));
+    );
+    generationHistoryRef.current = recoveredHistory;
+    setHistory(recoveredHistory);
     for (const { receipt, restoreInputs } of recoveredReceipts) {
       if (restoreInputs && receipt.scene_revision_id === envelope.revision.revision_id) {
         applyGenerationInputs(receipt);
@@ -522,6 +532,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     setSeed("");
     setWidth(64);
     setHeight(64);
+    generationHistoryRef.current = [];
     setHistory([]);
     setError("");
     setMessage("");
@@ -1361,7 +1372,10 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
                     showStatus={false}
                   onUpdated={(receipt) => {
                     generationHistoryEpochRef.current += 1;
-                    setHistory((current) => current.map((entry) => entry.job_id === receipt.job_id ? receipt : entry));
+                    const updated = generationHistoryRef.current.map((entry) =>
+                      entry.job_id === receipt.job_id ? receipt : entry);
+                    generationHistoryRef.current = updated;
+                    setHistory(updated);
                   }} />
                   {(item.dispatch_state || item.worker_state) && (
                     <p className="muted">

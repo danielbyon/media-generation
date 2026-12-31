@@ -23,8 +23,9 @@ type Callbacks = {
   setError: Dispatch<SetStateAction<string>>;
   setMessage: Dispatch<SetStateAction<string>>;
   onSceneSaved: (envelope: SceneEnvelope) => void;
-  onGenerationAccepted: (receipt: SceneGenerationReceipt) => void;
-  onGenerationReconciled: (receipt: SceneGenerationReceipt) => void;
+  /** Returns true when history accepted the receipt or queued it for its Scene selection. */
+  onGenerationAccepted: (receipt: SceneGenerationReceipt) => boolean;
+  onGenerationReconciled: (receipt: SceneGenerationReceipt) => boolean;
   buildGenerationPayload: (
     revision: SceneRevision,
     continuation?: SceneSaveContinuation | null,

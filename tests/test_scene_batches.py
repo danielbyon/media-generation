@@ -978,6 +978,68 @@ def test_invalid_final_item_rejects_entire_batch_without_runnable_prefix(tmp_pat
         assert len(repaired["slots"]) == 2
 
 
+def test_web_batch_admission_rolls_back_when_second_slot_admission_fails(tmp_path, monkeypatch):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project_id, documents = _scenes(client, csrf, 2)
+        service = client.app.state.service
+        operation_key = str(uuid4())
+        admit = service._admit_canonical_request
+        calls = 0
+
+        def fail_second_admission(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("injected second slot admission failure")
+            result = admit(*args, **kwargs)
+            if calls == 1:
+                assert result.created
+            return result
+
+        monkeypatch.setattr(service, "_admit_canonical_request", fail_second_admission)
+        with pytest.raises(RuntimeError, match="injected second slot admission failure"):
+            _submit(
+                client,
+                csrf,
+                project_id,
+                [_item(document) for document in documents],
+                operation_key,
+            )
+
+        assert calls == 2
+        assert client.get(_endpoint(project_id)).json()["batches"] == []
+        assert client.get(f"{_endpoint(project_id)}/operations/{operation_key}").json() == {
+            "status": "absent",
+        }
+        assert all(_history(client, project_id, document) == [] for document in documents)
+        with service._store._connection() as connection:
+            assert connection.execute(
+                "SELECT count(*) FROM generation_batches"
+            ).fetchone()[0] == 0
+            assert connection.execute(
+                "SELECT count(*) FROM generation_batch_slots"
+            ).fetchone()[0] == 0
+            assert connection.execute(
+                "SELECT count(*) FROM generation_jobs"
+            ).fetchone()[0] == 0
+
+        monkeypatch.setattr(service, "_admit_canonical_request", admit)
+        repaired = _accepted(
+            _submit(
+                client,
+                csrf,
+                project_id,
+                [_item(document) for document in documents],
+                operation_key,
+            )
+        )
+        assert len(repaired["slots"]) == 2
+        replayed = client.get(f"{_endpoint(project_id)}/operations/{operation_key}")
+        assert replayed.status_code == 200, replayed.text
+        assert _identity(replayed.json()) == _identity(repaired)
+
+
 def test_batch_receipt_keeps_readable_siblings_when_one_output_needs_reconciliation(
     tmp_path, monkeypatch,
 ):

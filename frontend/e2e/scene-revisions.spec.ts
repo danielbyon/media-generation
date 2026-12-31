@@ -2220,8 +2220,10 @@ test("a delayed same-attempt receipt cannot regress settled history while later 
 
     postReleased = true;
     releasePostResponse();
-    await expect(scenes.getByText("Generation was durably admitted: running.", { exact: true })).toBeVisible();
     await operationLookupHeld;
+    await expect(scenes.getByText(
+      "Generation was durably admitted: running.", { exact: true },
+    )).toHaveCount(0);
     await expect(history.locator(".count-pill")).toHaveText("succeeded");
     await expect(image).toBeVisible();
     expect(studio.requests).toHaveLength(1);
@@ -2231,6 +2233,163 @@ test("a delayed same-attempt receipt cannot regress settled history while later 
     releaseOperationLookup();
   }
 });
+
+const staleGenerationReceiptCases: {
+  name: string;
+  prepare: (receipt: Record<string, unknown>) => void;
+  staleNotice: string;
+}[] = [
+  {
+    name: "terminal failure",
+    prepare: (receipt) => Object.assign(receipt, {
+      attempt_id: "attempt-a",
+      attempt_count: 1,
+      max_attempts: 2,
+      status: "failed",
+      execution_status: "failed",
+      settled: true,
+      retry_eligible: true,
+      can_retry: true,
+      failure_class: "retryable",
+    }),
+    staleNotice: "Generation finished with status “failed”.",
+  },
+  {
+    name: "unsettled cancellation",
+    prepare: (receipt) => Object.assign(receipt, {
+      attempt_id: "attempt-a",
+      attempt_count: 1,
+      max_attempts: 2,
+      status: "canceled",
+      execution_status: "canceled",
+      settled: false,
+      cancellation_state: "requested",
+      resource_state: "claimed",
+      can_cancel: false,
+      can_retry: false,
+      operator_action_required: false,
+      worker_operator_action_required: false,
+    }),
+    staleNotice: "Generation: canceled; waiting for settlement.",
+  },
+  {
+    name: "operator attention",
+    prepare: (receipt) => Object.assign(receipt, {
+      attempt_id: "attempt-a",
+      attempt_count: 1,
+      max_attempts: 2,
+      status: "running",
+      execution_status: "running",
+      settled: false,
+      operator_action_required: true,
+      actionable_reason: "Stale attempt requires operator attention.",
+    }),
+    staleNotice: "Stale attempt requires operator attention.",
+  },
+];
+
+for (const staleReceiptCase of staleGenerationReceiptCases) {
+  test(`a stale ${staleReceiptCase.name} receipt cannot replace newer history`, async ({ page }) => {
+    let releasePostResponse = () => {};
+    let markPostResponseHeld = () => {};
+    let releaseOperationLookup = () => {};
+    let markOperationLookupHeld = () => {};
+    let releaseLaterHistory = () => {};
+    let markLaterHistoryHeld = () => {};
+    const postResponseGate = new Promise<void>((resolve) => { releasePostResponse = resolve; });
+    const postResponseHeld = new Promise<void>((resolve) => { markPostResponseHeld = resolve; });
+    const operationLookupGate = new Promise<void>((resolve) => { releaseOperationLookup = resolve; });
+    const operationLookupHeld = new Promise<void>((resolve) => { markOperationLookupHeld = resolve; });
+    const laterHistoryGate = new Promise<void>((resolve) => { releaseLaterHistory = resolve; });
+    const laterHistoryHeld = new Promise<void>((resolve) => { markLaterHistoryHeld = resolve; });
+    let successfulHistoryReplies = 0;
+    const prompt = `stale ${staleReceiptCase.name} must not replace active recovery`;
+    const studio = await mockStudio(page, {
+      withScene: true,
+      fulfillFirstGeneration: true,
+      generationStatus: "failed",
+      alterFirstGenerationReceipt: staleReceiptCase.prepare,
+      beforeFirstGenerationResponse: async () => {
+        markPostResponseHeld();
+        await postResponseGate;
+      },
+      beforeGenerationOperationLookup: async () => {
+        markOperationLookupHeld();
+        await operationLookupGate;
+      },
+      beforeGenerationHistoryReply: async (_sceneId, history) => {
+        if (!history.some((receipt) => receipt.execution_status === "succeeded")) return;
+        successfulHistoryReplies += 1;
+        if (successfulHistoryReplies > 1) {
+          markLaterHistoryHeld();
+          await laterHistoryGate;
+        }
+      },
+    });
+
+    try {
+      await page.goto("/");
+      const scenes = page.getByRole("region", { name: "Scenes" });
+      await scenes.getByLabel(/Exact prompt override/).fill(prompt);
+      await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+      await postResponseHeld;
+
+      const payload = JSON.parse(studio.requests[0].body) as Record<string, unknown>;
+      const newerSuccess = makeReceipt(
+        payload, "scene-a", studio.requests[0].key, "succeeded", "complete",
+      );
+      const provenance = newerSuccess.execution_provenance as Record<string, unknown>;
+      const attempts = provenance.attempts as Record<string, unknown>[];
+      const firstAttempt = attempts[0];
+      newerSuccess.attempt_id = "attempt-b";
+      newerSuccess.attempt_count = 2;
+      newerSuccess.max_attempts = 2;
+      newerSuccess.settled = true;
+      newerSuccess.can_retry = false;
+      newerSuccess.retry_eligible = false;
+      newerSuccess.artifact_id = "artifact-b";
+      provenance.attempts = [
+        { ...firstAttempt, attempt_id: "attempt-a", attempt_number: 1, status: "failed" },
+        { ...firstAttempt, attempt_id: "attempt-b", attempt_number: 2, status: "succeeded" },
+      ];
+      (provenance.output as Record<string, unknown>).artifact_id = "artifact-b";
+      studio.setDurableReceipt(newerSuccess, true);
+
+      const history = scenes.getByRole("region", { name: "Generation history" });
+      await expect(history.locator(".count-pill")).toHaveText("succeeded");
+      const image = history.getByRole("img");
+      await expect(image).toBeVisible();
+      await laterHistoryHeld;
+
+      const delayedPost = page.waitForResponse((response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.endsWith("/generations"),
+      );
+      releasePostResponse();
+      expect((await delayedPost).status()).toBe(200);
+      await operationLookupHeld;
+      const recovery = scenes.getByRole("region", { name: "Generation recovery" });
+      await expect(recovery).toContainText(
+        "The request is durably recorded. This Scene checks its authenticated status until execution finishes.",
+      );
+      await expect(scenes.getByText(staleReceiptCase.staleNotice, { exact: true })).toHaveCount(0);
+      await expect(history.locator(".count-pill")).toHaveText("succeeded");
+      await expect(image).toBeVisible();
+
+      releaseOperationLookup();
+      await expect(recovery).toHaveCount(0);
+      await expect(scenes.getByText(
+        "Generation finished with status “succeeded”.", { exact: true },
+      )).toBeVisible();
+      await expect(history.locator(".count-pill")).toHaveText("succeeded");
+      await expect(image).toBeVisible();
+    } finally {
+      releasePostResponse();
+      releaseOperationLookup();
+      releaseLaterHistory();
+    }
+  });
+}
 
 test("wakes Scene history polling when local generation becomes active", async ({ page }) => {
   await page.clock.install();
@@ -2800,6 +2959,9 @@ test("recovery accepts a queued same-attempt retry and ignores older attempt rec
     await retryResponse;
     expect(studio.controlReceipts[0].attempt_id).toBe("attempt-a");
     expect(studio.controlReceipts[0].attempt_count).toBe(1);
+    await expect(scenes.getByText(
+      "Generation: queued; waiting for a terminal result.", { exact: true },
+    )).toBeVisible();
     const staleRunningReceipt = {
       ...failedReceipt,
       status: "running",
@@ -2831,9 +2993,22 @@ test("recovery accepts a queued same-attempt retry and ignores older attempt rec
       attempt_id: "attempt-a", attempt_count: 1, execution_status: "running",
     });
     await expect(scenes.getByText(
-      "Generation: running; waiting for a terminal result.", { exact: true },
+      "Generation: queued; waiting for a terminal result.", { exact: true },
     )).toBeVisible();
     await expect(history.locator(".count-pill")).toHaveText("queued");
+
+    const staleRecoveryResponse = page.waitForResponse((response) =>
+      response.request().method() === "GET" &&
+      new URL(response.url()).pathname.includes("/generation-operations/"),
+    );
+    await scenes.getByRole("button", { name: "Check receipt", exact: true }).click();
+    const staleRecoveryLookup = await staleRecoveryResponse;
+    expect(await staleRecoveryLookup.json()).toMatchObject({
+      attempt_id: "attempt-a", attempt_count: 1, execution_status: "running",
+    });
+    await expect(scenes.getByText(
+      "Generation: queued; waiting for a terminal result.", { exact: true },
+    )).toBeVisible();
 
     studio.setDurableReceipt(staleInitialQueuedReceipt, false);
     const staleInitialResponse = page.waitForResponse((response) =>

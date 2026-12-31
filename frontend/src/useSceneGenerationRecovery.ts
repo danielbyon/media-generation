@@ -41,8 +41,8 @@ type Callbacks = {
   csrfToken: string;
   setError: Dispatch<SetStateAction<string>>;
   setMessage: Dispatch<SetStateAction<string>>;
-  onGenerationAccepted: (receipt: SceneGenerationReceipt) => void;
-  onGenerationReconciled: (receipt: SceneGenerationReceipt) => void;
+  onGenerationAccepted: (receipt: SceneGenerationReceipt) => boolean;
+  onGenerationReconciled: (receipt: SceneGenerationReceipt) => boolean;
 };
 
 type RecoverySnapshot = { recoverySceneId?: string };
@@ -194,6 +194,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
     explicitlyReconciled = false,
     restoreInputsOnTerminal = false,
   ): Promise<boolean> {
+    // True means the existing poll should continue checking this operation.
     const callbacks = callbacksRef.current;
     const isCurrent = isCurrentScene(marker);
     if (
@@ -249,25 +250,33 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
     }
     clearSceneGenerationPayload(admittedMarker);
     if (receiptIsTerminal(receipt)) {
+      const historyAccepted = callbacks.projectId === marker.project_id &&
+        (restoreInputsOnTerminal
+          ? callbacks.onGenerationAccepted(receipt)
+          : callbacks.onGenerationReconciled(receipt));
+      if (!historyAccepted) {
+        if (callbacks.projectId !== marker.project_id) return false;
+        setOperationMarker(admittedMarker);
+        setRecoveryState("polling");
+        return true;
+      }
       clearSceneGenerationOperation(admittedMarker);
       setOperationMarker(null);
       setRecoveryState(null);
-      if (callbacks.projectId === marker.project_id) {
-        if (restoreInputsOnTerminal) callbacks.onGenerationAccepted(receipt);
-        callbacks.onGenerationReconciled(receipt);
-        if (isCurrent) {
-          callbacks.setMessage(
-            `Generation finished with status “${receiptExecutionStatus(receipt)}”.`,
-          );
-        }
+      if (isCurrent) {
+        callbacks.setMessage(
+          `Generation finished with status “${receiptExecutionStatus(receipt)}”.`,
+        );
       }
-      return true;
+      return false;
     }
     setOperationMarker(admittedMarker);
     if (receiptAwaitsCancellationSettlement(receipt)) {
       setRecoveryState("polling");
-      if (callbacks.projectId === marker.project_id) {
-        callbacks.onGenerationAccepted(receipt);
+      if (
+        callbacks.projectId === marker.project_id &&
+        callbacks.onGenerationAccepted(receipt)
+      ) {
         callbacks.setMessage(
           `Generation: ${generationStatus(receipt)}; waiting for settlement.`,
         );
@@ -281,23 +290,27 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
         : receipt.dispatch_state === "blocked"
           ? "blocked"
           : "attention_required";
-      setRecoveryState(nextState);
       if (callbacks.projectId === marker.project_id) {
-        callbacks.onGenerationAccepted(receipt);
+        if (!callbacks.onGenerationAccepted(receipt)) {
+          setRecoveryState("polling");
+          return true;
+        }
         callbacks.setError(
           receipt.actionable_reason ??
             receipt.dispatch_reason ??
             "Operator attention is required before this generation can continue.",
         );
       }
+      setRecoveryState(nextState);
       return true;
     }
     setRecoveryState("polling");
     if (!isCurrent) return true;
-    callbacks.onGenerationAccepted(receipt);
-    callbacks.setMessage(
-      `Generation was durably admitted: ${generationStatus(receipt)}.`,
-    );
+    if (callbacks.onGenerationAccepted(receipt)) {
+      callbacks.setMessage(
+        `Generation was durably admitted: ${generationStatus(receipt)}.`,
+      );
+    }
     return true;
   }
 
@@ -623,15 +636,16 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
               return;
             }
             if (receiptIsTerminal(receipt)) {
-              await acceptReceipt(currentMarker, receipt, stored);
-              return;
+              const keepPolling = await acceptReceipt(currentMarker, receipt, stored);
+              if (!keepPolling) return;
             }
             if (executionStatus !== lastObservedStatus) {
-              lastObservedStatus = executionStatus;
-              callbacksRef.current.onGenerationAccepted(receipt);
-              callbacksRef.current.setMessage(
-                `Generation: ${generationStatus(receipt)}; waiting for a terminal result.`,
-              );
+              if (callbacksRef.current.onGenerationAccepted(receipt)) {
+                lastObservedStatus = executionStatus;
+                callbacksRef.current.setMessage(
+                  `Generation: ${generationStatus(receipt)}; waiting for a terminal result.`,
+                );
+              }
             }
           }
         } catch (cause) {
