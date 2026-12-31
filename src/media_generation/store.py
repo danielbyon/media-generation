@@ -8615,21 +8615,37 @@ resource.reason AS resource_reason
     def get_scene_generation_operation(
         self, project_id: str, operation_key: str, *, web_owned: bool = False
     ) -> tuple[GenerationRequestRecord, GenerationJob] | None:
-        """Read one admitted generation receipt through its Project binding."""
-        with self._connection() as connection:
-            row = connection.execute(
-                """SELECT jobs.request_id, jobs.job_id
-                   FROM generation_jobs AS jobs
-                   JOIN generation_scene_bindings AS bindings
-                     ON bindings.request_id = jobs.request_id
-                   JOIN scene_revisions AS revisions
-                     ON revisions.project_id = bindings.project_id
-                    AND revisions.scene_id = bindings.scene_id
-                    AND revisions.revision_id = bindings.scene_revision_id
-                    AND revisions.snapshot_digest = bindings.scene_revision_digest
-                   WHERE bindings.project_id = ? AND COALESCE(jobs.web_operation_key, jobs.idempotency_key) = ? AND jobs.web_owned = ?""",
-                (project_id, operation_key, int(web_owned)),
-            ).fetchone()
+        """Read a Project-bound receipt by its effective stored operation key.
+
+        An idempotency key matches only when no web key is set or both keys agree.
+        """
+        key_predicates = (
+            (
+                "jobs.idempotency_key = ? AND "
+                "(jobs.web_operation_key IS NULL OR jobs.web_operation_key = ?)",
+                (operation_key, operation_key),
+            ),
+            ("jobs.web_operation_key = ?", (operation_key,)),
+        )
+        with self._connection(read_transaction=True) as connection:
+            row = None
+            for key_predicate, key_parameters in key_predicates:
+                row = connection.execute(
+                    f"""SELECT jobs.request_id, jobs.job_id
+                        FROM generation_jobs AS jobs
+                        JOIN generation_scene_bindings AS bindings
+                          ON bindings.request_id = jobs.request_id
+                        JOIN scene_revisions AS revisions
+                          ON revisions.project_id = bindings.project_id
+                         AND revisions.scene_id = bindings.scene_id
+                         AND revisions.revision_id = bindings.scene_revision_id
+                         AND revisions.snapshot_digest = bindings.scene_revision_digest
+                        WHERE bindings.project_id = ? AND jobs.web_owned = ?
+                          AND {key_predicate}""",
+                    (project_id, int(web_owned), *key_parameters),
+                ).fetchone()
+                if row is not None:
+                    break
         if row is None:
             return None
         return (

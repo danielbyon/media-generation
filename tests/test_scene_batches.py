@@ -849,6 +849,21 @@ def test_batch_operation_lookup_normalizes_accepted_whitespace_key(tmp_path):
         assert _identity(lookup.json()) == _identity(accepted)
         assert lookup.json()["operation_key"] == raw_key.strip()
 
+        history = _read(client, project_id, accepted["batch_id"])
+        slot = history["slots"][0]
+        with client.app.state.service._store._connection(
+            read_transaction=True
+        ) as connection:
+            persisted = connection.execute(
+                "SELECT web_owned, web_operation_key, idempotency_key "
+                "FROM generation_jobs WHERE job_id = ?",
+                (slot["job_id"],),
+            ).fetchone()
+        assert persisted is not None
+        assert persisted["web_owned"] == 1
+        assert persisted["web_operation_key"] == slot["operation_key"]
+        assert persisted["idempotency_key"] == slot["operation_key"]
+
 
 @pytest.mark.parametrize("single_first", [False, True])
 def test_single_caller_key_cannot_alias_a_batch_slot(tmp_path, single_first):

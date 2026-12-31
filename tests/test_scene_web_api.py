@@ -250,6 +250,70 @@ def _scene_generation_with_artifact(client, csrf: str) -> tuple[dict, dict, dict
     return project, scene, generated
 
 
+def test_generation_operation_lookup_preserves_owner_key_and_nullable_fallback(
+    tmp_path,
+) -> None:
+    with _client(tmp_path, adapter=DeterministicCpuAdapter()) as client:
+        csrf = _login(client)
+        project, _, receipt = _scene_generation_with_artifact(client, csrf)
+        service = client.app.state.service
+        store = service._store
+        project_id = project["project_id"]
+        operation_key = receipt["operation_key"]
+
+        operation = service.get_scene_generation_operation(project_id, operation_key)
+        assert operation is not None
+        request_record, job = operation
+        with store._connection(read_transaction=True) as connection:
+            persisted = connection.execute(
+                "SELECT web_owned, web_operation_key, idempotency_key "
+                "FROM generation_jobs WHERE job_id = ?",
+                (job.job_id,),
+            ).fetchone()
+        assert persisted is not None
+        assert persisted["web_owned"] == 1
+        assert persisted["web_operation_key"] == operation_key
+        legacy_key = str(persisted["idempotency_key"])
+        assert legacy_key != operation_key
+
+        assert store.get_scene_generation_operation(
+            project_id, legacy_key, web_owned=True
+        ) is None
+        assert store.get_scene_generation_operation(
+            project_id, operation_key, web_owned=False
+        ) is None
+        other_project, _ = _project_and_character(client, csrf)
+        assert store.get_scene_generation_operation(
+            other_project["project_id"], operation_key, web_owned=True
+        ) is None
+
+        with store._connection(transaction=True) as connection:
+            trigger = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+                "AND name = 'generation_web_identity_immutable'"
+            ).fetchone()
+            assert trigger is not None
+            connection.execute("DROP TRIGGER generation_web_identity_immutable")
+            connection.execute(
+                "UPDATE generation_jobs SET web_operation_key = NULL WHERE job_id = ?",
+                (job.job_id,),
+            )
+            connection.execute(trigger[0])
+
+        legacy_operation = store.get_scene_generation_operation(
+            project_id, legacy_key, web_owned=True
+        )
+        assert legacy_operation is not None
+        assert legacy_operation[0].request_id == request_record.request_id
+        assert legacy_operation[1].job_id == job.job_id
+        assert store.get_scene_generation_operation(
+            project_id, operation_key, web_owned=True
+        ) is None
+        assert store.get_scene_generation_operation(
+            project_id, legacy_key, web_owned=False
+        ) is None
+
+
 def test_legacy_scene_generation_receipts_without_snapshots_remain_readable(
     tmp_path, monkeypatch,
 ) -> None:
