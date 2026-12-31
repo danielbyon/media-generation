@@ -4183,7 +4183,19 @@ def test_scene_generation_post_replays_receipt_before_loading_revisions(
 def test_scene_generation_post_recovers_a_concurrent_receipt_winner(
     tmp_path, monkeypatch
 ) -> None:
-    with _client(tmp_path) as client:
+    adapter = DeterministicCpuAdapter()
+    release_generation = threading.Event()
+    generation_gate_expired = threading.Event()
+    original_generate = adapter.generate
+
+    def blocked_generate(plan, destination):
+        if not release_generation.wait(timeout=3):
+            generation_gate_expired.set()
+            raise TimeoutError("test generation was not released")
+        return original_generate(plan, destination)
+
+    monkeypatch.setattr(adapter, "generate", blocked_generate)
+    with _client(tmp_path, adapter=adapter) as client:
         csrf = _login(client)
         headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
         project, character = _project_and_character(client, csrf)
@@ -4246,17 +4258,21 @@ def test_scene_generation_post_recovers_a_concurrent_receipt_winner(
             raise web.SceneNotFoundError("revision lookup raced with receipt creation")
 
         monkeypatch.setattr(scene_profiles, "get_revision", winner_then_missing)
-        response = client.post(
-            f"/api/projects/{project_id}/scenes/{scene_id}/generations",
-            headers={**headers, "Idempotency-Key": operation_key},
-            json={
-                "scene_revision_id": revision_id,
-                "preview_digest": created["preview_digest"],
-            },
-        )
+        try:
+            response = client.post(
+                f"/api/projects/{project_id}/scenes/{scene_id}/generations",
+                headers={**headers, "Idempotency-Key": operation_key},
+                json={
+                    "scene_revision_id": revision_id,
+                    "preview_digest": created["preview_digest"],
+                },
+            )
+        finally:
+            release_generation.set()
 
     assert len(winner_ids) == 1
-    assert response.status_code == 202
+    assert not generation_gate_expired.is_set(), "worker completion raced the accepted receipt"
+    assert response.status_code == 202, response.text
     assert response.json()["job_id"] == winner_ids[0]
 
 
