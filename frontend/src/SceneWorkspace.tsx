@@ -3,6 +3,7 @@ import type { ChangeEvent } from "react";
 import type { CharacterRevision, CharacterSummary } from "./characterApi";
 import { SceneBatchPanel } from "./SceneBatchPanel";
 import { GenerationJobControls } from "./GenerationJobControls";
+import { canApplySceneHistoryResponse } from "./sceneHistoryAcceptance";
 import { generationStatus } from "./sceneApi";
 import { ScenePlanningPanel } from "./ScenePlanningPanel";
 import {
@@ -235,7 +236,14 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
       const observedEpoch = generationHistoryEpochRef.current;
       try {
         const receipts = await listSceneGenerations(projectId, sceneId!);
-        if (active && observedEpoch === generationHistoryEpochRef.current) {
+        // Selection updates this ref before the old polling effect is cleaned up.
+        if (canApplySceneHistoryResponse({
+          active,
+          requestedSceneId: sceneId!,
+          selectedSceneId: displayedSceneIdRef.current,
+          requestEpoch: observedEpoch,
+          currentEpoch: generationHistoryEpochRef.current,
+        })) {
           nextPollMs = receipts.some((receipt) => receipt.settled !== true)
             ? ACTIVE_HISTORY_POLL_MS : IDLE_HISTORY_POLL_MS;
           setHistory(receipts);

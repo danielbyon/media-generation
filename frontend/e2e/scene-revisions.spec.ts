@@ -961,8 +961,10 @@ test("ignores a late Scene A history response after switching to Scene B", async
   let holdA = false;
   let releaseA = () => {};
   let markAStarted = () => {};
+  let markReleasedAfterSceneB = () => {};
   const gate = new Promise<void>((resolve) => { releaseA = resolve; });
   const started = new Promise<void>((resolve) => { markAStarted = resolve; });
+  const releasedAfterSceneB = new Promise<void>((resolve) => { markReleasedAfterSceneB = resolve; });
   const historyPaths: string[] = [];
   const studio = await mockStudio(page, { withScene: true, withSecondScene: true,
     beforeGenerationHistoryReply: async (sceneId, receipts) => {
@@ -996,13 +998,30 @@ test("ignores a late Scene A history response after switching to Scene B", async
     const sceneAResponseFinished = page.waitForEvent("requestfinished", (request) =>
       new URL(request.url()).pathname === "/api/projects/project-a/scenes/scene-a/generations",
     );
+    await page.exposeFunction("releaseSceneAAfterSceneBRendered", () => {
+      releaseA();
+      markReleasedAfterSceneB();
+    });
+    await page.evaluate(() => {
+      const observer = new MutationObserver(() => {
+        const sceneBIsSelected = Array.from(document.querySelectorAll("select"))
+          .some((picker) => picker.value === "scene-b");
+        const sceneBIsRendered = Array.from(document.querySelectorAll("input"))
+          .some((input) => input.value === "sleeping");
+        if (!sceneBIsSelected || !sceneBIsRendered) return;
+        observer.disconnect();
+        const bridge = window as Window & { releaseSceneAAfterSceneBRendered: () => Promise<void> };
+        void bridge.releaseSceneAAfterSceneBRendered();
+      });
+      observer.observe(document.body, { childList: true, subtree: true, attributes: true });
+    });
     await picker.selectOption("scene-b");
+    await releasedAfterSceneB;
+    await sceneAResponseFinished;
     await expect(picker).toHaveValue("scene-b");
     await expect(history).toContainText("No images have been generated from this Scene yet.");
     await expect(history.getByRole("img")).toHaveCount(0);
     expect(historyPaths).toContain("/api/projects/project-a/scenes/scene-b/generations");
-    releaseA();
-    await sceneAResponseFinished;
     await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
     await expect(history).toContainText("No images have been generated from this Scene yet.");
     await expect(history.getByRole("img")).toHaveCount(0);
@@ -2434,8 +2453,20 @@ test("applies a held cancel response after an equivalent history refresh", async
 test("ignores a held cancel response after history advances to another attempt", async ({ page }) => {
   let releaseCancel = () => {};
   let markCancelHeld = () => {};
-  const gate = new Promise<void>((resolve) => { releaseCancel = resolve; });
-  const held = new Promise<void>((resolve) => { markCancelHeld = resolve; });
+  let releaseHistory = () => {};
+  let markHistoryHeld = () => {};
+  let markAttemptBHistory = () => {};
+  let releaseOperationLookups = () => {};
+  let markOperationLookupHeld = () => {};
+  const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+  const cancelHeld = new Promise<void>((resolve) => { markCancelHeld = resolve; });
+  const historyGate = new Promise<void>((resolve) => { releaseHistory = resolve; });
+  const historyHeld = new Promise<void>((resolve) => { markHistoryHeld = resolve; });
+  const attemptBHistory = new Promise<void>((resolve) => { markAttemptBHistory = resolve; });
+  const operationGate = new Promise<void>((resolve) => { releaseOperationLookups = resolve; });
+  const operationLookupHeld = new Promise<void>((resolve) => { markOperationLookupHeld = resolve; });
+  let operationReadHeld = false;
+  let holdLaterHistory = false;
   let attemptA: Record<string, unknown> | null = null;
   const studio = await mockStudio(page, {
     withScene: true, fulfillFirstGeneration: true, generationStatus: "running",
@@ -2445,17 +2476,27 @@ test("ignores a held cancel response after history advances to another attempt",
       attemptA = structuredClone(receipt);
     },
     beforeGenerationControlReply: async (action) => {
-      if (action === "cancel") { markCancelHeld(); await gate; }
+      if (action === "cancel") { markCancelHeld(); await cancelGate; }
+    },
+    beforeGenerationHistoryReply: async (_sceneId, receipts) => {
+      if (holdLaterHistory) { markHistoryHeld(); await historyGate; }
+      if (receipts.some((receipt) => receipt.attempt_id === "attempt-b")) markAttemptBHistory();
+    },
+    beforeGenerationOperationLookup: async () => {
+      if (!operationReadHeld) { operationReadHeld = true; markOperationLookupHeld(); }
+      await operationGate;
     },
   });
   try {
+    await page.clock.install();
     await page.goto("/");
     const scenes = page.getByRole("region", { name: "Scenes" });
     await scenes.getByRole("button", { name: "Generate", exact: true }).click();
     const history = scenes.getByRole("region", { name: "Generation history" });
     await expect(history.locator(".count-pill")).toHaveText("running");
+    await operationLookupHeld;
     await history.getByTestId("job-cancel-job-a").click();
-    await held;
+    await cancelHeld;
     if (!attemptA) throw new Error("Attempt A receipt was not captured");
     const prior = attemptA;
     const provenance = prior.execution_provenance as Record<string, unknown>;
@@ -2466,13 +2507,85 @@ test("ignores a held cancel response after history advances to another attempt",
         ...attempts, { attempt_id: "attempt-b", attempt_number: 2, status: "running" },
       ] } };
     studio.setDurableReceipt(attemptB, true);
+    await page.clock.runFor(1_001);
+    await attemptBHistory;
     await expect(history.locator(".count-pill")).toHaveText("running");
     await history.getByText("Execution provenance", { exact: true }).click();
     await expect(history.getByText("Attempt 2 · running", { exact: true })).toBeVisible();
+    holdLaterHistory = true;
+    await page.clock.runFor(1_001);
+    await historyHeld;
     releaseCancel();
     await expect(history.getByTestId("job-cancel-job-a")).toBeEnabled();
+    await expect(history.getByText("Attempt 2 · running", { exact: true })).toBeVisible();
+    await expect(history.getByText("Cancellation requested; waiting for termination and resource settlement", { exact: true })).toHaveCount(0);
+  } finally {
+    releaseCancel();
+    releaseHistory();
+    releaseOperationLookups();
+  }
+});
+
+test("clears a displayed control error after history advances to another attempt", async ({ page }) => {
+  let markAttemptBHistory = () => {};
+  let releaseOperationLookups = () => {};
+  let markOperationLookupHeld = () => {};
+  const attemptBHistory = new Promise<void>((resolve) => { markAttemptBHistory = resolve; });
+  const operationGate = new Promise<void>((resolve) => { releaseOperationLookups = resolve; });
+  const operationLookupHeld = new Promise<void>((resolve) => { markOperationLookupHeld = resolve; });
+  let operationReadHeld = false;
+  let attemptA: Record<string, unknown> | null = null;
+  const studio = await mockStudio(page, {
+    withScene: true, fulfillFirstGeneration: true, generationStatus: "running",
+    alterFirstGenerationReceipt: (receipt) => {
+      receipt.attempt_id = "attempt-a"; receipt.attempt_count = 1;
+      receipt.settled = false; receipt.can_cancel = true;
+      attemptA = structuredClone(receipt);
+    },
+    beforeGenerationHistoryReply: async (_sceneId, receipts) => {
+      if (receipts.some((receipt) => receipt.attempt_id === "attempt-b")) markAttemptBHistory();
+    },
+    beforeGenerationOperationLookup: async () => {
+      if (!operationReadHeld) { operationReadHeld = true; markOperationLookupHeld(); }
+      await operationGate;
+    },
+  });
+  await page.route("**/api/projects/project-a/generation-jobs/job-a/cancel", async (route) => {
+    await route.fulfill({ status: 409, json: { detail: "Attempt A changed before cancellation." } });
+  });
+  try {
+    await page.clock.install();
+    await page.goto("/");
+    const scenes = page.getByRole("region", { name: "Scenes" });
+    await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+    const history = scenes.getByRole("region", { name: "Generation history" });
     await expect(history.locator(".count-pill")).toHaveText("running");
-  } finally { releaseCancel(); }
+    await operationLookupHeld;
+    await history.getByTestId("job-cancel-job-a").click();
+    await expect(history.getByText("Attempt A changed before cancellation.", { exact: true })).toBeVisible();
+    if (!attemptA) throw new Error("Attempt A receipt was not captured");
+    const prior = attemptA;
+    const attemptB = {
+      ...prior,
+      attempt_id: "attempt-b", attempt_count: 2,
+      status: "running", execution_status: "running", settled: false,
+      can_cancel: true,
+      execution_provenance: {
+        attempts: [
+          { attempt_id: "attempt-a", attempt_number: 1, status: "failed" },
+          { attempt_id: "attempt-b", attempt_number: 2, status: "running" },
+        ],
+      },
+    };
+    studio.setDurableReceipt(attemptB, true);
+    await page.clock.runFor(1_001);
+    await attemptBHistory;
+    await history.getByText("Execution provenance", { exact: true }).click();
+    await expect(history.getByText("Attempt 2 · running", { exact: true })).toBeVisible();
+    await expect(history.getByText("Attempt A changed before cancellation.", { exact: true })).toHaveCount(0);
+  } finally {
+    releaseOperationLookups();
+  }
 });
 
 test("does not show a stale control error after history advances to another attempt", async ({ page }) => {

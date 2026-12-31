@@ -10,13 +10,26 @@ type Props = {
   showStatus?: boolean;
 };
 
+type ReceiptControlError = { identity: string; message: string };
+
+/** Tie a control error to the job attempt and execution state that produced it. */
+function receiptControlIdentity(projectId: string, receipt: SceneGenerationReceipt): string {
+  return JSON.stringify([
+    projectId,
+    receipt.job_id ?? null,
+    receipt.attempt_id ?? null,
+    receipt.execution_status ?? receipt.status,
+  ]);
+}
+
 /** Server eligibility and attempt identity fence every action, including stale browser views. */
 export function GenerationJobControls({ projectId, csrfToken, receipt, onUpdated, showStatus = true }: Props) {
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReceiptControlError | null>(null);
   const inFlight = useRef(false);
   const latestReceipt = useRef(receipt);
   latestReceipt.current = receipt;
+  const currentControlIdentity = receiptControlIdentity(projectId, receipt);
   const receiptState = (value: SceneGenerationReceipt) => JSON.stringify(value);
   const job = receipt.job_id ?? "pending";
   const reasonId = useId();
@@ -28,21 +41,20 @@ export function GenerationJobControls({ projectId, csrfToken, receipt, onUpdated
     if (inFlight.current || !allowed[action] || !receipt.job_id) return;
     inFlight.current = true;
     const actionReceipt = receipt;
+    const actionIdentity = receiptControlIdentity(projectId, actionReceipt);
     setBusy(true);
-    setError("");
+    setError(null);
     try {
       const updated = await controlGenerationJob(projectId, csrfToken, actionReceipt, action,
         action === "priority" ? priority : undefined);
       if (receiptState(latestReceipt.current) === receiptState(actionReceipt)) onUpdated(updated);
     } catch (cause) {
       const latest = latestReceipt.current;
-      if (
-        latest.job_id === actionReceipt.job_id &&
-        latest.attempt_id === actionReceipt.attempt_id &&
-        (latest.execution_status ?? latest.status) ===
-          (actionReceipt.execution_status ?? actionReceipt.status)
-      ) {
-        setError(cause instanceof Error ? cause.message : "Could not update the job. Check its current state before trying again.");
+      if (receiptControlIdentity(projectId, latest) === actionIdentity) {
+        setError({
+          identity: actionIdentity,
+          message: cause instanceof Error ? cause.message : "Could not update the job. Check its current state before trying again.",
+        });
       }
     } finally {
       inFlight.current = false;
@@ -76,6 +88,7 @@ export function GenerationJobControls({ projectId, csrfToken, receipt, onUpdated
       {!allowed.priority && " Priority can change only while eligible work is queued."}
       {allowed.priority && " Elevated jobs run before normal eligible generations, without interrupting active work or changing inference scheduling."}
     </p>
-    {error && <p role="alert" className="notice error">{error}</p>}
+    {error?.identity === currentControlIdentity &&
+      <p role="alert" className="notice error">{error.message}</p>}
   </div>;
 }
