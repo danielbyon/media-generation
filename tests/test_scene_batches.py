@@ -741,6 +741,88 @@ def test_batch_concurrent_duplicate_rechecks_acceptance_after_resolution_race(
         assert len(client.get(_endpoint(project_id)).json()["batches"]) == 1
 
 
+@pytest.mark.parametrize("winner_matches_intent", [True, False])
+def test_batch_reconciles_concurrent_winner_after_historical_cycle_conflict(
+    tmp_path, monkeypatch, winner_matches_intent,
+):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project, character = _project_and_character(client, csrf)
+        project_id = project["project_id"]
+        service = SceneService(client.app.state.service._store)
+        character_id = character["character"]["character_id"]
+        character_revision_id = character["revision"]["revision_id"]
+        parent_a = service.create_scene(
+            project_id=project_id, character_id=character_id,
+            character_revision_id=character_revision_id, operation_key=str(uuid4()),
+            activity="A",
+        )
+        child_b1 = service.create_scene(
+            project_id=project_id, character_id=character_id,
+            character_revision_id=character_revision_id, operation_key=str(uuid4()),
+            parent_scene_id=parent_a.scene_id, activity_state=SceneFieldState.INHERIT,
+        )
+        preview_b1, _ = service.preview(project_id, child_b1.scene_id, child_b1.revision_id)
+        item = {
+            "scene_id": child_b1.scene_id,
+            "scene_revision_id": child_b1.revision_id,
+            "preview_digest": preview_b1.snapshot_digest,
+            "prompt_override": "original operation intent",
+        }
+        winner_item = item if winner_matches_intent else {
+            **item, "prompt_override": "different accepted intent",
+        }
+        key = str(uuid4())
+        entered, release = threading.Event(), threading.Event()
+        lock = threading.Lock()
+        first = True
+        resolve = GenerationService._resolve_scene_request
+
+        def pause_first(service, request):
+            nonlocal first
+            with lock:
+                pause, first = first, False
+            if pause:
+                entered.set()
+                if not release.wait(timeout=5):
+                    raise TimeoutError("controlled resolution was not released")
+            return resolve(service, request)
+
+        monkeypatch.setattr(GenerationService, "_resolve_scene_request", pause_first)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(_submit, client, csrf, project_id, [item], key)
+            try:
+                assert entered.wait(timeout=3)
+                winner = _accepted(_submit(client, csrf, project_id, [winner_item], key))
+                child_b2 = service.save_revision(
+                    project_id=project_id, scene_id=child_b1.scene_id,
+                    expected_current_revision_id=child_b1.revision_id,
+                    character_id=character_id, character_revision_id=character_revision_id,
+                    operation_key=str(uuid4()), parent_scene_id=None, activity="B2",
+                )
+                service.save_revision(
+                    project_id=project_id, scene_id=parent_a.scene_id,
+                    expected_current_revision_id=parent_a.revision_id,
+                    character_id=character_id, character_revision_id=character_revision_id,
+                    operation_key=str(uuid4()), parent_scene_id=child_b1.scene_id,
+                    activity="A2",
+                )
+                assert child_b2.scene_id == child_b1.scene_id
+            finally:
+                release.set()
+            reconciled = pending.result(timeout=5)
+
+        if winner_matches_intent:
+            assert _identity(_accepted(reconciled)) == _identity(winner)
+        else:
+            assert reconciled.status_code == 409, reconciled.text
+            operation = client.get(f"{_endpoint(project_id)}/operations/{quote(key, safe='')}")
+            assert operation.status_code == 200, operation.text
+            assert _identity(operation.json()) == _identity(winner)
+        assert len(client.get(_endpoint(project_id)).json()["batches"]) == 1
+        assert len(_history(client, project_id, {"scene": {"scene_id": child_b1.scene_id}})) == 1
+
+
 def test_batch_key_rejects_changed_order_or_intent_without_admitting_more_jobs(tmp_path):
     with _client(tmp_path) as client:
         csrf = _login(client)

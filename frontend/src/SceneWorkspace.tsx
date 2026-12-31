@@ -112,14 +112,57 @@ function upsertScene(current: SceneEnvelope[], incoming: SceneEnvelope): SceneEn
 const ACTIVE_HISTORY_POLL_MS = 1_000;
 const IDLE_HISTORY_POLL_MS = 10_000;
 
+function hasSameAttemptIdentity(
+  current: SceneGenerationReceipt,
+  incoming: SceneGenerationReceipt,
+): boolean {
+  return Boolean(
+    current.job_id && current.job_id === incoming.job_id &&
+    current.attempt_id && current.attempt_id === incoming.attempt_id &&
+    current.attempt_count !== undefined && current.attempt_count === incoming.attempt_count &&
+    current.project_id === incoming.project_id && current.scene_id === incoming.scene_id &&
+    current.request_id && current.request_id === incoming.request_id &&
+    current.request_digest && current.request_digest === incoming.request_digest &&
+    current.operation_key && current.operation_key === incoming.operation_key
+  );
+}
+
+// A retry keeps the failed attempt ID until the worker claims its replacement.
+function isAuthorizedRetryReceipt(
+  current: SceneGenerationReceipt,
+  incoming: SceneGenerationReceipt,
+): boolean {
+  return hasSameAttemptIdentity(current, incoming) &&
+    current.settled === true &&
+    (current.execution_status ?? current.status) === "failed" &&
+    current.can_retry === true &&
+    incoming.settled !== true &&
+    (incoming.execution_status ?? incoming.status) === "queued" &&
+    incoming.can_retry === false;
+}
+
 function upsertGeneration(
   current: SceneGenerationReceipt[],
   receipt: SceneGenerationReceipt,
 ): SceneGenerationReceipt[] {
   const identity = receipt.job_id ?? receipt.request_id;
   const existing = current.find((item) => (item.job_id ?? item.request_id) === identity);
-  if (existing && existing.attempt_id === receipt.attempt_id && existing.settled && !receipt.settled) {
-    return current;
+  // Initial receipts can lack an attempt ID, so attempt count also rejects older snapshots.
+  if (
+    existing?.attempt_count !== undefined &&
+    receipt.attempt_count !== undefined &&
+    receipt.attempt_count < existing.attempt_count
+  ) return current;
+  if (existing && existing.attempt_id === receipt.attempt_id) {
+    const currentStatus = existing.execution_status ?? existing.status;
+    const incomingStatus = receipt.execution_status ?? receipt.status;
+    if (
+      existing.settled && receipt.settled !== true &&
+      !isAuthorizedRetryReceipt(existing, receipt)
+    ) return current;
+    if (
+      currentStatus === "queued" && incomingStatus !== "queued" && incomingStatus !== "canceled"
+    ) return current;
   }
   return [
     receipt,

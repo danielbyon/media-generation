@@ -584,7 +584,15 @@ class GenerationService:
                 binding = request.scene_revision_binding
                 if binding is None or binding.project_id != project_id:
                     raise InputValidationError("invalid project binding")
-                requests.append(self._resolve_scene_request(request))
+                try:
+                    resolved = self._resolve_scene_request(request)
+                except SceneConflictError:
+                    # If a matching batch was accepted during ancestry resolution, return its receipt.
+                    existing = accepted()
+                    if existing is None:
+                        raise
+                    return existing
+                requests.append(resolved)
             demands = None if workload_demand is None else {
                 request.output_slot: workload_demand for request in requests
             }
