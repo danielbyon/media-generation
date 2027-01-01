@@ -1023,6 +1023,15 @@ def test_web_batch_admission_rolls_back_when_second_slot_admission_fails(tmp_pat
             assert connection.execute(
                 "SELECT count(*) FROM generation_jobs"
             ).fetchone()[0] == 0
+            for table in (
+                "generation_requests",
+                "generation_scene_bindings",
+                "execution_jobs",
+                "execution_admissions",
+            ):
+                assert connection.execute(
+                    f"SELECT count(*) FROM {table}"
+                ).fetchone()[0] == 0, f"{table} rows survived rollback"
 
         monkeypatch.setattr(service, "_admit_canonical_request", admit)
         repaired = _accepted(
