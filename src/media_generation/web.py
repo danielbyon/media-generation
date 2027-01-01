@@ -1665,6 +1665,23 @@ def create_app(
                 {"detail": "scene generation request is invalid"},
                 status_code=422,
             )
+        if (
+            request.method == "POST"
+            and _GENERATION_BATCH_PATH.fullmatch(request.url.path)
+            and any(
+                tuple(item.get("loc", ()))[:1] == ("body",)
+                for item in error.errors()
+            )
+        ):
+            return JSONResponse(
+                {
+                    "detail": {
+                        "code": "generation_request_rejected",
+                        "message": "generation selection was rejected",
+                    }
+                },
+                status_code=422,
+            )
         if request.url.path == "/api/auth/login":
             return JSONResponse(
                 {"detail": "invalid login request"},

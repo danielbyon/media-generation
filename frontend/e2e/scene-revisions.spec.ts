@@ -1972,6 +1972,95 @@ test("keeps a reconciliation marker when the temporary payload is lost", async (
   expect(await page.evaluate(() => Object.keys(localStorage).filter((key) => key.includes("scene-generation-operation")))).toEqual([]);
 });
 
+test("keeps missing-payload reconciliation available after a stale absence lookup", async ({ page }) => {
+  const operationKey = "missing-payload-stale-absence";
+  const payload = {
+    scene_revision_id: "scene-rev-1",
+    preview_digest: "a".repeat(64),
+    prompt_override: "unavailable original prompt",
+    seed: null,
+    width: 64,
+    height: 64,
+  };
+  const beforeHistory = makeReceipt(payload, "scene-a", "history-before", "succeeded", "complete");
+  Object.assign(beforeHistory, {
+    job_id: "job-history-before", settled: true, resource_state: "available", can_retry: false,
+  });
+  let historyReplies = 0;
+  let markInitialHistoryPoll = () => {};
+  const initialHistoryPoll = new Promise<void>((resolve) => { markInitialHistoryPoll = resolve; });
+  let markStaleLookupStarted = () => {};
+  const staleLookupStarted = new Promise<void>((resolve) => { markStaleLookupStarted = resolve; });
+  let releaseStaleLookup = () => {};
+  const staleLookupGate = new Promise<void>((resolve) => { releaseStaleLookup = resolve; });
+  const studio = await mockStudio(page, {
+    withScene: true,
+    snapshotGenerationOperationBeforeWait: true,
+    matchOperationLookupKey: true,
+    beforeGenerationOperationLookup: async (lookup, key) => {
+      if (lookup === 2 && key === operationKey) {
+        markStaleLookupStarted();
+        await staleLookupGate;
+      }
+    },
+    afterGenerationHistoryReply: async () => {
+      historyReplies += 1;
+      if (historyReplies >= 2) markInitialHistoryPoll();
+    },
+  });
+  studio.setDurableReceipt(beforeHistory, true);
+  await seedOperation(page, "scene-a", "scene-rev-1", operationKey, null, undefined, {
+    includePayload: false,
+  });
+
+  try {
+    await page.clock.install({ time: new Date("2026-02-01T00:00:00Z") });
+    await page.goto("/");
+    const scenes = page.getByRole("region", { name: "Scenes" });
+    const reconcile = scenes.getByRole("button", { name: "Reconcile missing payload" });
+    const history = scenes.getByRole("region", { name: "Generation history" });
+    await expect(reconcile).toBeVisible();
+    await expect(history).toContainText("Job job-history-before: succeeded");
+    await initialHistoryPoll;
+    expect(studio.operationLookups).toBe(1);
+
+    await reconcile.click();
+    await staleLookupStarted;
+    await expect(reconcile).toBeDisabled();
+    const afterHistory = makeReceipt(payload, "scene-a", "history-after", "succeeded", "complete");
+    Object.assign(afterHistory, {
+      job_id: "job-history-after", settled: true, resource_state: "available", can_retry: false,
+    });
+    studio.setDurableReceipt(afterHistory, true);
+    await page.clock.runFor(10_001);
+    await expect(history).toContainText("Job job-history-after: succeeded");
+
+    releaseStaleLookup();
+    await expect(reconcile).toBeEnabled();
+    expect(studio.operationLookups).toBe(2);
+    const storedMarkers = await page.evaluate(() => Object.entries(localStorage).filter(
+      ([key]) => key.includes("scene-generation-operation"),
+    ));
+    expect(storedMarkers).toHaveLength(1);
+    expect(JSON.stringify(storedMarkers)).toContain(operationKey);
+
+    studio.setDurableReceipt(makeReceipt(payload, "scene-a", operationKey, "running", "waiting"));
+    await reconcile.click();
+    const confirmIdentity = scenes.getByRole("button", { name: "Confirm receipt identity" });
+    await expect(confirmIdentity).toBeVisible();
+    await confirmIdentity.click();
+    await expect(confirmIdentity).toHaveCount(0);
+    await expect(scenes).toContainText(
+      "The request is durably recorded. This Scene checks its authenticated status until execution finishes.",
+    );
+    expect(studio.operationLookupKeys.slice(0, 4)).toEqual([
+      operationKey, operationKey, operationKey, operationKey,
+    ]);
+  } finally {
+    releaseStaleLookup();
+  }
+});
+
 test("keeps generation recovery blocked when receipt lookup returns unexpected JSON", async ({ page }) => {
   const studio = await mockStudio(page, { withScene: true });
   studio.setDurableReceipt({ unexpected: "receipt response" });

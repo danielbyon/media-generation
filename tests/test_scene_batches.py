@@ -1153,6 +1153,12 @@ def test_batch_receipt_keeps_readable_sibling_when_stored_request_is_malformed(
         ("generation_jobs", "effective_parameters_json", "3"),
         ("execution_jobs", "privacy_compliance_json", "{"),
         ("execution_jobs", "privacy_compliance_json", "null"),
+        pytest.param(
+            "execution_jobs",
+            "privacy_compliance_json",
+            {"status": []},
+            id="unhashable-privacy-status",
+        ),
     ],
 )
 def test_batch_receipt_keeps_readable_sibling_when_job_evidence_is_malformed(
@@ -1181,9 +1187,14 @@ def test_batch_receipt_keeps_readable_sibling_when_job_evidence_is_malformed(
             original = connection.execute(
                 f"SELECT {column} FROM {table} WHERE job_id = ?", (job_id,)
             ).fetchone()[0]
+            stored_value = persisted_value
+            if isinstance(persisted_value, dict):
+                malformed_record = json.loads(original)
+                malformed_record.update(persisted_value)
+                stored_value = json.dumps(malformed_record, separators=(",", ":"))
             connection.execute(
                 f"UPDATE {table} SET {column} = ? WHERE job_id = ?",
-                (persisted_value, job_id),
+                (stored_value, job_id),
             )
         try:
             response = client.get(_endpoint(project_id))
@@ -1355,6 +1366,34 @@ def test_batch_route_returns_typed_dimension_rejection_without_admission(tmp_pat
         assert client.get(_endpoint(project_id)).json()["batches"] == []
         operation = client.get(
             f"{_endpoint(project_id)}/operations/{operation_key}"
+        )
+        assert operation.status_code == 200
+        assert operation.json() == {"status": "absent"}
+
+
+def test_batch_rejects_non_object_body_without_echo_or_admission(tmp_path):
+    with _client(tmp_path) as client:
+        csrf = _login(client)
+        project_id, _ = _scenes(client, csrf, 1)
+        operation_key = str(uuid4())
+        private_marker = "private-malformed-batch-body"
+        response = client.post(
+            _endpoint(project_id),
+            headers=_headers(csrf, operation_key),
+            json=[{"prompt": private_marker}],
+        )
+
+        assert response.status_code == 422
+        assert response.json() == {
+            "detail": {
+                "code": "generation_request_rejected",
+                "message": "generation selection was rejected",
+            }
+        }
+        assert private_marker not in response.text
+        assert client.get(_endpoint(project_id)).json()["batches"] == []
+        operation = client.get(
+            f"{_endpoint(project_id)}/operations/{quote(operation_key, safe='')}"
         )
         assert operation.status_code == 200
         assert operation.json() == {"status": "absent"}

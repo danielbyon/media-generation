@@ -9171,7 +9171,13 @@ def _decode_stored_privacy_compliance(
         raise MalformedStoredPrivacyEvidenceError(
             _MALFORMED_STORED_PRIVACY_EVIDENCE
         ) from error
-    if not is_privacy_compliance_record(payload) or payload.get("adapter_id") != adapter_id:
+    try:
+        valid_record = is_privacy_compliance_record(payload)
+    except (TypeError, ValueError) as error:
+        raise MalformedStoredPrivacyEvidenceError(
+            _MALFORMED_STORED_PRIVACY_EVIDENCE
+        ) from error
+    if not valid_record or payload.get("adapter_id") != adapter_id:
         raise MalformedStoredPrivacyEvidenceError(_MALFORMED_STORED_PRIVACY_EVIDENCE)
     return payload
 

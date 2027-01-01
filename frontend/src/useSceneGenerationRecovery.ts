@@ -596,7 +596,6 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
         operationMarker.operation_key,
       );
       if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
-        resumeAfterStaleRead(operationMarker);
         return;
       }
       if (isDurableReceipt(receipt)) {
@@ -609,7 +608,6 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
       setMessage("The server confirms no receipt exists. The unavailable payload was not replayed; reconciliation is complete.");
     } catch (cause) {
       if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
-        resumeAfterStaleRead(operationMarker);
         return;
       }
       if (pauseForAuthentication(cause)) return;
