@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { controlGenerationJob, generationStatus } from "./sceneApi";
 import type { SceneGenerationReceipt } from "./sceneApi";
 
@@ -7,6 +7,7 @@ type Props = {
   csrfToken: string;
   receipt: SceneGenerationReceipt;
   onUpdated: (receipt: SceneGenerationReceipt) => void;
+  onRefresh: () => void;
   showStatus?: boolean;
 };
 
@@ -22,13 +23,20 @@ function receiptControlIdentity(projectId: string, receipt: SceneGenerationRecei
   ]);
 }
 
-/** Server eligibility and attempt identity fence every action, including stale browser views. */
-export function GenerationJobControls({ projectId, csrfToken, receipt, onUpdated, showStatus = true }: Props) {
+/** Accept control results only for the same project, job, attempt, and status; reread history when metadata alone changed. */
+export function GenerationJobControls({ projectId, csrfToken, receipt, onUpdated, onRefresh, showStatus = true }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ReceiptControlError | null>(null);
   const inFlight = useRef(false);
+  const mounted = useRef(false);
+  const latestProjectId = useRef(projectId);
+  latestProjectId.current = projectId;
   const latestReceipt = useRef(receipt);
   latestReceipt.current = receipt;
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const currentControlIdentity = receiptControlIdentity(projectId, receipt);
   const receiptState = (value: SceneGenerationReceipt) => JSON.stringify(value);
   const job = receipt.job_id ?? "pending";
@@ -41,13 +49,17 @@ export function GenerationJobControls({ projectId, csrfToken, receipt, onUpdated
     if (inFlight.current || !allowed[action] || !receipt.job_id) return;
     inFlight.current = true;
     const actionReceipt = receipt;
+    const actionProjectId = projectId;
     const actionIdentity = receiptControlIdentity(projectId, actionReceipt);
     setBusy(true);
     setError(null);
     try {
       const updated = await controlGenerationJob(projectId, csrfToken, actionReceipt, action,
         action === "priority" ? priority : undefined);
-      if (receiptState(latestReceipt.current) === receiptState(actionReceipt)) onUpdated(updated);
+      if (!mounted.current || latestProjectId.current !== actionProjectId) return;
+      const latest = latestReceipt.current;
+      if (receiptState(latest) === receiptState(actionReceipt)) onUpdated(updated);
+      else if (receiptControlIdentity(actionProjectId, latest) === actionIdentity) onRefresh();
     } catch (cause) {
       const latest = latestReceipt.current;
       if (receiptControlIdentity(projectId, latest) === actionIdentity) {

@@ -2684,6 +2684,82 @@ test("stale idle Scene history response cannot reset an active wake cadence", as
   } finally { releaseIdle(); }
 });
 
+test("refreshes Scene history after metadata changes during a retry", async ({ page }) => {
+  test.setTimeout(20_000);
+  let releaseRetryResponse = () => {};
+  let markRetryResponseHeld = () => {};
+  let markMetadataHistoryRead = () => {};
+  const retryResponseGate = new Promise<void>((resolve) => { releaseRetryResponse = resolve; });
+  const retryResponseHeld = new Promise<void>((resolve) => { markRetryResponseHeld = resolve; });
+  const metadataHistoryRead = new Promise<void>((resolve) => { markMetadataHistoryRead = resolve; });
+  const metadataReason = "Worker metadata changed while retry was pending.";
+  let injectMetadataChange = false;
+  let queuedHistoryReads = 0;
+  const studio = await mockStudio(page, {
+    withScene: true,
+    fulfillFirstGeneration: true,
+    generationStatus: "failed",
+    alterFirstGenerationReceipt: (receipt) => {
+      receipt.attempt_id = "attempt-a";
+      receipt.attempt_count = 1;
+      receipt.settled = true;
+      receipt.retry_eligible = true;
+      receipt.can_retry = true;
+    },
+    beforeGenerationControlReply: async (action) => {
+      if (action === "retry") {
+        markRetryResponseHeld();
+        await retryResponseGate;
+      }
+    },
+    beforeGenerationHistoryReply: async (_sceneId, receipts) => {
+      if (receipts.some((receipt) => receipt.execution_status === "queued")) {
+        queuedHistoryReads += 1;
+      }
+      if (!injectMetadataChange) return;
+      const failed = receipts.find((receipt) => receipt.job_id === "job-a");
+      if (!failed) return;
+      failed.control_reason = metadataReason;
+      injectMetadataChange = false;
+      markMetadataHistoryRead();
+    },
+  });
+  try {
+    await page.clock.install({ time: new Date("2026-01-06T00:00:00Z") });
+    await page.goto("/");
+    const scenes = page.getByRole("region", { name: "Scenes" });
+    await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+    const history = scenes.getByRole("region", { name: "Generation history" });
+    await expect(history.locator(".count-pill")).toHaveText("failed");
+    await history.getByTestId("job-retry-job-a").click();
+    await retryResponseHeld;
+
+    injectMetadataChange = true;
+    await page.clock.runFor(1_001);
+    await metadataHistoryRead;
+    await expect(history.getByTestId("job-control-reason-job-a")).toContainText(metadataReason);
+
+    const retryResponse = page.waitForResponse((response) =>
+      response.request().method() === "POST" &&
+      new URL(response.url()).pathname.endsWith("/generation-jobs/job-a/retry"),
+    );
+    releaseRetryResponse();
+    const acceptedRetry = await retryResponse;
+    expect(acceptedRetry.status()).toBe(200);
+    expect(await acceptedRetry.json()).toMatchObject({
+      attempt_id: "attempt-a", status: "queued", execution_status: "queued",
+    });
+
+    await page.clock.runFor(1_001);
+    await expect(history.locator(".count-pill")).toHaveText("queued");
+    expect(queuedHistoryReads).toBe(1);
+    expect(studio.controlRequests).toHaveLength(1);
+    expect(studio.controlRequests[0].action).toBe("retry");
+  } finally {
+    releaseRetryResponse();
+  }
+});
+
 test("applies a held cancel response after an equivalent history refresh", async ({ page }) => {
   let releaseCancel = () => {};
   let markCancelHeld = () => {};

@@ -1373,6 +1373,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
                   </div>
                   <GenerationJobControls projectId={projectId} csrfToken={csrfToken} receipt={item}
                     showStatus={false}
+                    onRefresh={() => wakeHistoryPollRef.current?.()}
                   onUpdated={(receipt) => {
                     generationHistoryEpochRef.current += 1;
                     const updated = generationHistoryRef.current.map((entry) =>

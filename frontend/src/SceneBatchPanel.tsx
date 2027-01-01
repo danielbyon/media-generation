@@ -706,7 +706,8 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
               : `Position ${slot.ordinal + 1}`}</strong>
             <p data-testid={`batch-slot-status-${slot.slot_id}`}>{generationStatus(slot)}</p>
             {slot.receipt_unresolved && <p className="notice" role="status">This slot needs reconciliation. No control or output is available.</p>}
-            {!slot.receipt_unresolved && <GenerationJobControls projectId={projectId} csrfToken={csrfToken} receipt={slot} onUpdated={updated} />}
+            {!slot.receipt_unresolved && <GenerationJobControls projectId={projectId} csrfToken={csrfToken} receipt={slot}
+              onUpdated={updated} onRefresh={() => wakeBatchPollRef.current?.()} />}
             {!slot.receipt_unresolved && (slot.actionable_reason || slot.worker_actionable_reason) && <p className="notice">{slot.actionable_reason ?? slot.worker_actionable_reason}</p>}
             {!slot.receipt_unresolved && prompt !== undefined && <details><summary>Submitted prompt</summary><pre>{prompt}</pre></details>}
             {!slot.receipt_unresolved && slot.seed !== undefined && <p>Seed {slot.seed ?? "automatic"}</p>}
