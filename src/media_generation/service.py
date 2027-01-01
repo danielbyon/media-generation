@@ -1243,6 +1243,9 @@ class GenerationService:
     ) -> SubmissionResult:
         """Admit work, then synchronously execute one matching local attempt.
 
+        The web worker cannot claim jobs admitted by synchronous submission,
+        so web-owned services must use the worker-backed enqueue path.
+
         Existing successful jobs remain directly inspectable and reusable. An
         occupied or quarantined heavyweight resource returns a specific error
         while leaving the newly admitted job queued for a later worker or
@@ -1259,6 +1262,10 @@ class GenerationService:
         containment contract. Incomplete publications also retain their
         diagnostic and recovery context.
         """
+        if self._web_owned:
+            raise IdempotencyConflictError(
+                "web-owned services cannot submit synchronously"
+            )
         queued = self._admit(
             idempotency_key,
             request,

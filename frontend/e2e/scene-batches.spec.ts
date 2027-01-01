@@ -246,7 +246,7 @@ test("batch history polls actively after local admission and idles after settlem
   for (const slot of accepted.slots) {
     const card = history.getByTestId("batch-slot-" + slot.slot_id);
     await expect(card).toBeVisible();
-    await expect(card).toContainText(/queued/i);
+    await expect(history.getByTestId(`batch-slot-status-${slot.slot_id}`)).toHaveText(/^(queued|running)$/);
   }
 
   await page.waitForFunction((baseline) => {
