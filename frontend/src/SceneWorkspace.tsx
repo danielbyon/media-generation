@@ -401,7 +401,13 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     envelope: SceneEnvelope,
     revisions: SceneRevision[],
     generations: SceneGenerationReceipt[],
+    refreshRead?: { historyEpoch: number; targetWasDisplayed: boolean },
   ): void {
+    // A job control can update history while the parallel Scene reads are pending.
+    const keepNewerHistory =
+      refreshRead?.targetWasDisplayed === true &&
+      displayedSceneIdRef.current === envelope.scene.scene_id &&
+      generationHistoryEpochRef.current !== refreshRead.historyEpoch;
     sceneSelectionInitializedRef.current = true;
     displayedSceneIdRef.current = envelope.scene.scene_id;
     selectedRevisionIdRef.current = envelope.revision.revision_id;
@@ -426,10 +432,12 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     setCharacterRevisionId(envelope.revision.character_binding.revision_id);
     const recoveredHistory = recoveredReceipts.reduce(
       (current, { receipt }) => upsertGeneration(current, receipt),
-      generations,
+      keepNewerHistory ? generationHistoryRef.current : generations,
     );
     generationHistoryRef.current = recoveredHistory;
     setHistory(recoveredHistory);
+    generationHistoryEpochRef.current += 1;
+    if (keepNewerHistory) wakeHistoryPollRef.current?.();
     for (const { receipt, restoreInputs } of recoveredReceipts) {
       if (restoreInputs && receipt.scene_revision_id === envelope.revision.revision_id) {
         applyGenerationInputs(receipt);
@@ -442,6 +450,10 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     options: { shouldApplyToWorkspace?: () => boolean } = {},
   ): Promise<boolean> {
     const requestedProjectId = projectId;
+    const refreshRead = {
+      historyEpoch: generationHistoryEpochRef.current,
+      targetWasDisplayed: displayedSceneIdRef.current === sceneId,
+    };
     const [envelope, revisions, generations] = await Promise.all([
       getScene(projectId, sceneId),
       listSceneRevisions(projectId, sceneId),
@@ -449,7 +461,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     ]);
     if (currentProjectIdRef.current !== requestedProjectId) return false;
     const applyToWorkspace = options.shouldApplyToWorkspace?.() ?? true;
-    if (applyToWorkspace) applySceneData(envelope, revisions, generations);
+    if (applyToWorkspace) applySceneData(envelope, revisions, generations, refreshRead);
     setScenes((current) => upsertScene(current, envelope));
     return applyToWorkspace;
   }
@@ -715,7 +727,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     const revisions = sameScene
       ? [envelope.revision, ...sceneRevisions.filter((item) => item.revision_id !== envelope.revision.revision_id)]
       : [envelope.revision];
-    applySceneData(envelope, revisions, sameScene ? history : []);
+    applySceneData(envelope, revisions, sameScene ? generationHistoryRef.current : []);
     setScenes((current) => upsertScene(current, envelope));
   }
 

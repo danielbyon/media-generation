@@ -2760,6 +2760,102 @@ test("refreshes Scene history after metadata changes during a retry", async ({ p
   }
 });
 
+test("keeps a successful Cancel receipt across a held same-Scene refresh", async ({ page }) => {
+  let holdSameSceneRefresh = false;
+  let holdFollowupHistory = false;
+  let cancelStarted = false;
+  let sceneReadIsHeld = false;
+  let releaseSceneRead = () => {};
+  let markSceneReadHeld = () => {};
+  let markStaleHistoryCaptured = () => {};
+  let releaseFollowupHistory = () => {};
+  let releaseOperationLookup = () => {};
+  const sceneReadGate = new Promise<void>((resolve) => { releaseSceneRead = resolve; });
+  const sceneReadHeld = new Promise<void>((resolve) => { markSceneReadHeld = resolve; });
+  const staleHistoryCaptured = new Promise<void>((resolve) => { markStaleHistoryCaptured = resolve; });
+  const followupHistoryGate = new Promise<void>((resolve) => { releaseFollowupHistory = resolve; });
+  const operationLookupGate = new Promise<void>((resolve) => { releaseOperationLookup = resolve; });
+  const studio = await mockStudio(page, {
+    withScene: true,
+    beforeSceneRead: async (sceneId) => {
+      if (holdSameSceneRefresh && !sceneReadIsHeld && sceneId === "scene-a") {
+        sceneReadIsHeld = true;
+        markSceneReadHeld();
+        await sceneReadGate;
+      }
+    },
+    beforeGenerationControlReply: async (action) => {
+      if (action === "cancel") cancelStarted = true;
+    },
+    beforeGenerationOperationLookup: async () => {
+      if (cancelStarted) await operationLookupGate;
+    },
+    beforeGenerationHistoryReply: async () => {
+      if (holdFollowupHistory) await followupHistoryGate;
+    },
+    afterGenerationHistoryReply: async (sceneId, receipts) => {
+      if (holdSameSceneRefresh && sceneReadIsHeld && sceneId === "scene-a" &&
+          receipts.some((receipt) => receipt.execution_status === "queued")) {
+        holdSameSceneRefresh = false;
+        holdFollowupHistory = true;
+        markStaleHistoryCaptured();
+      }
+    },
+  });
+  try {
+    await page.clock.install({ time: new Date("2026-02-01T00:00:00Z") });
+    await page.goto("/");
+    const scenes = page.getByRole("region", { name: "Scenes" });
+    const history = scenes.getByRole("region", { name: "Generation history" });
+    const receipt = makeReceipt({
+      scene_revision_id: "scene-rev-1",
+      preview_digest: "a".repeat(64),
+      seed: 19,
+      width: 64,
+      height: 64,
+    }, "scene-a", "operation-a", "queued");
+    Object.assign(receipt, {
+      attempt_id: "attempt-a",
+      attempt_count: 1,
+      settled: false,
+      can_cancel: true,
+      can_retry: false,
+      artifact_id: null,
+    });
+    studio.setDurableReceipt(receipt, true);
+    await page.clock.runFor(1_001);
+    await expect(history.locator(".count-pill").first()).toHaveText("queued");
+
+    holdSameSceneRefresh = true;
+    await scenes.getByRole("combobox", { name: "Saved Scenes" }).selectOption("scene-a");
+    await sceneReadHeld;
+    await staleHistoryCaptured;
+    const saveRevision = scenes.getByRole("button", { name: "Save Revision", exact: true });
+    await expect(saveRevision).toBeDisabled();
+
+    const cancel = history.getByTestId("job-cancel-job-a");
+    await expect(cancel).toBeEnabled();
+    await cancel.click();
+    await expect(cancel).toBeDisabled();
+    await expect(history.locator(".count-pill").first()).toContainText(
+      "Cancellation requested; waiting for termination and resource settlement",
+    );
+    expect(studio.controlRequests).toHaveLength(1);
+    expect(studio.controlRequests[0].action).toBe("cancel");
+    expect(studio.controlReceipts).toHaveLength(1);
+
+    releaseSceneRead();
+    await expect(saveRevision).toBeEnabled();
+    await expect(history.locator(".count-pill").first()).toContainText(
+      "Cancellation requested; waiting for termination and resource settlement",
+    );
+  } finally {
+    releaseSceneRead();
+    releaseFollowupHistory();
+    releaseOperationLookup();
+  }
+});
+
 test("applies a held cancel response after an equivalent history refresh", async ({ page }) => {
   let releaseCancel = () => {};
   let markCancelHeld = () => {};
