@@ -2270,7 +2270,7 @@ const staleGenerationReceiptCases: {
       operator_action_required: false,
       worker_operator_action_required: false,
     }),
-    staleNotice: "Generation: canceled; waiting for settlement.",
+    staleNotice: "Generation: Cancellation requested; waiting for termination and resource settlement; waiting for settlement.",
   },
   {
     name: "operator attention",
