@@ -7202,6 +7202,9 @@ resource.reason AS resource_reason
             privacy_compliance = _stored_privacy_compliance(job_row, job.adapter_id)
             try:
                 admission_record = AdmissionPersistence.snapshot(connection, job_id)
+                admission = (
+                    None if admission_record is None else admission_record.to_dict()
+                )
             except (TypeError, ValueError) as error:
                 raise BackendEvidenceError("stored admission evidence is malformed") from error
             backend_execution = None
@@ -7240,9 +7243,7 @@ resource.reason AS resource_reason
                 "attempt": None if not attempts else attempts[-1],
                 "attempts": attempts,
                 "artifact": None if artifact is None else artifact.to_dict(),
-                "admission": (
-                    None if admission_record is None else admission_record.to_dict()
-                ),
+                "admission": admission,
                 "backend_execution": backend_execution,
                 "execution": {
                     "status": execution_status,

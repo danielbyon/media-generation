@@ -26,6 +26,7 @@ type Callbacks = {
   /** Returns true when history accepted the receipt or queued it for its Scene selection. */
   onGenerationAccepted: (receipt: SceneGenerationReceipt) => boolean;
   onGenerationReconciled: (receipt: SceneGenerationReceipt) => boolean;
+  getGenerationHistoryEpoch: () => number;
   buildGenerationPayload: (
     revision: SceneRevision,
     continuation?: SceneSaveContinuation | null,
@@ -45,6 +46,7 @@ export function useSceneRecovery(callbacks: Callbacks) {
     setMessage: callbacks.setMessage,
     onGenerationAccepted: callbacks.onGenerationAccepted,
     onGenerationReconciled: callbacks.onGenerationReconciled,
+    getGenerationHistoryEpoch: callbacks.getGenerationHistoryEpoch,
   });
   const generationRef = useRef(generation);
   generationRef.current = generation;

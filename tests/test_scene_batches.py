@@ -1147,11 +1147,17 @@ def test_batch_receipt_keeps_readable_sibling_when_stored_request_is_malformed(
 
 @pytest.mark.parametrize("status", ["queued", "running", "succeeded", "failed", "canceled"])
 @pytest.mark.parametrize(
-    "column, malformed",
-    [("admission_profile_json", "{"), ("unknown_reasons_json", "null")],
+    "column, persisted_value, should_be_unresolved",
+    [
+        ("admission_profile_json", "{", True),
+        ("unknown_reasons_json", "null", True),
+        ("required_bytes_json", "null", True),
+        ("required_bytes_json", "3", True),
+        ("required_bytes_json", "{}", False),
+    ],
 )
 def test_batch_receipt_keeps_readable_sibling_when_admission_evidence_is_malformed(
-    tmp_path, monkeypatch, status, column, malformed
+    tmp_path, monkeypatch, status, column, persisted_value, should_be_unresolved
 ):
     with _blocked_client(tmp_path, monkeypatch) as (client, started, release):
         csrf = _login(client)
@@ -1187,7 +1193,7 @@ def test_batch_receipt_keeps_readable_sibling_when_admission_evidence_is_malform
             ).fetchone()[0]
             connection.execute(
                 f"UPDATE execution_admissions SET {column} = ? WHERE job_id = ?",
-                (malformed, malformed_job_id),
+                (persisted_value, malformed_job_id),
             )
         try:
             response = client.get(_endpoint(project_id))
@@ -1205,6 +1211,11 @@ def test_batch_receipt_keeps_readable_sibling_when_admission_evidence_is_malform
         assert readable["execution_status"] == sibling["execution_status"]
         assert readable["artifact_id"] == sibling["artifact_id"]
         assert readable.get("receipt_unresolved") is not True
+        if not should_be_unresolved:
+            assert unresolved["job_id"] == malformed_job_id
+            assert unresolved["execution_status"] == status
+            assert unresolved.get("receipt_unresolved") is not True
+            return
         assert unresolved["slot_id"] == malformed_slot["slot_id"]
         assert unresolved["job_id"] == malformed_job_id
         assert unresolved["receipt_unresolved"] is True

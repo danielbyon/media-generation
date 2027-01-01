@@ -84,6 +84,7 @@ async function mockStudio(
     rejectGenerationHistoryRead?: (read: number) => boolean;
     beforeGenerationControlReply?: (action: string, receipt: Record<string, unknown>) => Promise<void>;
     beforeGenerationOperationLookup?: (lookup: number, operationKey: string) => Promise<void>;
+    snapshotGenerationOperationBeforeWait?: boolean;
     beforeSceneOperationLookup?: (lookup: number) => Promise<void>;
     beforeSceneRead?: (sceneId: string) => Promise<void>;
   } = {},
@@ -348,10 +349,17 @@ async function mockStudio(
       operationLookups++;
       const operationKey = decodeURIComponent(path.slice(path.lastIndexOf("/") + 1));
       operationLookupKeys.push(operationKey);
+      const receiptAtRead = options.snapshotGenerationOperationBeforeWait
+        ? durableReceipt !== null && (!options.admitOnFirstPost || operationLookups > 1)
+          ? structuredClone(durableReceipt)
+          : { status: "absent" }
+        : undefined;
       await options.beforeGenerationOperationLookup?.(operationLookups, operationKey);
-      const receiptVisible = durableReceipt &&
+      const receiptVisible = durableReceipt !== null &&
         (!options.admitOnFirstPost || operationLookups > 1);
-      await route.fulfill({ json: receiptVisible ? durableReceipt : { status: "absent" } });
+      await route.fulfill({
+        json: receiptAtRead ?? (receiptVisible ? durableReceipt : { status: "absent" }),
+      });
       } else if (path.includes("/generation-jobs/") && request.method() === "POST") {
         const action = path.split("/").at(-1) ?? "";
         controlRequests.push({ action, body: request.postData() ?? "" });
@@ -376,6 +384,13 @@ async function mockStudio(
               attempts: [{ ...previousAttempt, attempt_id: "attempt-a", attempt_number: 1, status: "failed" }],
             },
           };
+          await options.beforeGenerationControlReply?.(action, durableReceipt);
+          controlReceipts.push(durableReceipt);
+          generationHistory.set(String(durableReceipt.scene_id), [durableReceipt]);
+          await route.fulfill({ json: durableReceipt });
+        } else if (action === "priority") {
+          const body = JSON.parse(request.postData() ?? "{}") as Record<string, unknown>;
+          durableReceipt = { ...durableReceipt, priority: body.priority };
           await options.beforeGenerationControlReply?.(action, durableReceipt);
           controlReceipts.push(durableReceipt);
           generationHistory.set(String(durableReceipt.scene_id), [durableReceipt]);
@@ -2760,6 +2775,112 @@ test("refreshes Scene history after metadata changes during a retry", async ({ p
   }
 });
 
+test("an accepted history poll protects newer receipts from a held same-Scene refresh", async ({ page }) => {
+  let holdSameSceneRefresh = false;
+  let sceneReadIsHeld = false;
+  let staleHistoryCapturedOnce = false;
+  let releaseSceneRead = () => {};
+  let markSceneReadHeld = () => {};
+  let markStaleHistoryCaptured = () => {};
+  const sceneReadGate = new Promise<void>((resolve) => { releaseSceneRead = resolve; });
+  const sceneReadHeld = new Promise<void>((resolve) => { markSceneReadHeld = resolve; });
+  const staleHistoryCaptured = new Promise<void>((resolve) => { markStaleHistoryCaptured = resolve; });
+  const studio = await mockStudio(page, {
+    withScene: true,
+    beforeSceneRead: async (sceneId) => {
+      if (holdSameSceneRefresh && !sceneReadIsHeld && sceneId === "scene-a") {
+        sceneReadIsHeld = true;
+        markSceneReadHeld();
+        await sceneReadGate;
+      }
+    },
+    afterGenerationHistoryReply: async (sceneId, receipts) => {
+      if (holdSameSceneRefresh && sceneReadIsHeld && !staleHistoryCapturedOnce &&
+          sceneId === "scene-a" && receipts.some((receipt) => receipt.execution_status === "queued")) {
+        staleHistoryCapturedOnce = true;
+        markStaleHistoryCaptured();
+      }
+    },
+  });
+  const queuedReceipt = makeReceipt({
+    scene_revision_id: "scene-rev-1",
+    preview_digest: "a".repeat(64),
+    seed: 19,
+    width: 64,
+    height: 64,
+  }, "scene-a", "operation-a", "queued");
+  Object.assign(queuedReceipt, {
+    attempt_id: "attempt-a",
+    attempt_count: 1,
+    max_attempts: 2,
+    settled: false,
+    can_cancel: true,
+    can_retry: false,
+    artifact_id: null,
+  });
+  studio.setDurableReceipt(queuedReceipt, true);
+  try {
+    await page.clock.install({ time: new Date("2026-02-01T00:00:00Z") });
+    await page.goto("/");
+    const scenes = page.getByRole("region", { name: "Scenes" });
+    const history = scenes.getByRole("region", { name: "Generation history" });
+    const firstPoll = page.waitForResponse((response) =>
+      response.request().method() === "GET" &&
+      new URL(response.url()).pathname === `/api/projects/${project.project_id}/scenes/scene-a/generations`,
+    );
+    await page.clock.runFor(1_001);
+    expect((await firstPoll).status()).toBe(200);
+    await expect(history.locator(".count-pill").first()).toHaveText("queued");
+
+    holdSameSceneRefresh = true;
+    await scenes.getByRole("combobox", { name: "Saved Scenes" }).selectOption("scene-a");
+    await sceneReadHeld;
+    await staleHistoryCaptured;
+
+    const succeededReceipt = makeReceipt({
+      scene_revision_id: "scene-rev-1",
+      preview_digest: "a".repeat(64),
+      seed: 19,
+      width: 64,
+      height: 64,
+    }, "scene-a", "operation-a", "succeeded");
+    Object.assign(succeededReceipt, {
+      attempt_id: "attempt-a",
+      attempt_count: 1,
+      max_attempts: 2,
+      settled: true,
+      can_cancel: false,
+      can_retry: false,
+      priority: "normal",
+    });
+    studio.setDurableReceipt(succeededReceipt, true);
+    const successPoll = page.waitForResponse((response) =>
+      response.request().method() === "GET" &&
+      new URL(response.url()).pathname === `/api/projects/${project.project_id}/scenes/scene-a/generations`,
+    );
+    await page.clock.runFor(1_001);
+    expect((await successPoll).status()).toBe(200);
+    await expect(history.locator(".count-pill").first()).toHaveText("succeeded");
+    const outputImage = history.getByRole("img");
+    await expect(outputImage).toHaveCount(1);
+    await outputImage.scrollIntoViewIfNeeded();
+    await expect(outputImage).toBeVisible();
+    await outputImage.evaluate((image: HTMLImageElement) => image.decode());
+    expect(await outputImage.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
+
+    const sceneRefreshResponse = page.waitForResponse((response) =>
+      response.request().method() === "GET" &&
+      new URL(response.url()).pathname === `/api/projects/${project.project_id}/scenes/scene-a`,
+    );
+    releaseSceneRead();
+    expect((await sceneRefreshResponse).status()).toBe(200);
+    await expect(history.locator(".count-pill").first()).toHaveText("succeeded");
+    await expect(outputImage).toBeVisible();
+  } finally {
+    releaseSceneRead();
+  }
+});
+
 test("keeps a successful Cancel receipt across a held same-Scene refresh", async ({ page }) => {
   let holdSameSceneRefresh = false;
   let holdFollowupHistory = false;
@@ -3174,6 +3295,69 @@ test("an explicit retry with a new attempt replaces the prior terminal attempt",
   expect(studio.requests).toHaveLength(1);
   } finally {
     releaseBackground();
+  }
+});
+
+test("a held operation lookup cannot undo an accepted priority update", async ({ page }) => {
+  let releaseOperationLookup = () => {};
+  let markOperationLookupHeld = () => {};
+  const operationLookupGate = new Promise<void>((resolve) => { releaseOperationLookup = resolve; });
+  const operationLookupHeld = new Promise<void>((resolve) => { markOperationLookupHeld = resolve; });
+  const operationKey = "priority-epoch-operation";
+  const studio = await mockStudio(page, {
+    withScene: true,
+    snapshotGenerationOperationBeforeWait: true,
+    beforeGenerationOperationLookup: async (lookup, key) => {
+      if (lookup === 2 && key === operationKey) {
+        markOperationLookupHeld();
+        await operationLookupGate;
+      }
+    },
+  });
+  const runningReceipt = makeReceipt({
+    scene_revision_id: "scene-rev-1",
+    preview_digest: "a".repeat(64),
+    prompt_override: "priority freshness",
+    seed: null,
+    width: 64,
+    height: 64,
+  }, "scene-a", operationKey, "running");
+  Object.assign(runningReceipt, {
+    attempt_id: "attempt-a",
+    attempt_count: 1,
+    max_attempts: 2,
+    settled: false,
+    can_cancel: false,
+    can_retry: false,
+    can_prioritize: true,
+    priority: "normal",
+    artifact_id: null,
+  });
+  await seedOperation(page, "scene-a", "scene-rev-1", operationKey, "priority freshness");
+  studio.setDurableReceipt(runningReceipt, true);
+  try {
+    await page.clock.install({ time: new Date("2026-02-01T00:00:00Z") });
+    await page.goto("/");
+    await operationLookupHeld;
+    const history = page.getByRole("region", { name: "Scenes" })
+      .getByRole("region", { name: "Generation history" });
+    const priority = history.getByText("Priority: normal · Attempts: 1/2", { exact: true });
+    await expect(priority).toBeVisible();
+    await history.getByTestId("job-priority-job-a").click();
+    await expect(history.getByText("Priority: elevated · Attempts: 1/2", { exact: true })).toBeVisible();
+    expect(studio.controlRequests).toHaveLength(1);
+    expect(studio.controlRequests[0].action).toBe("priority");
+
+    const staleLookupResponse = page.waitForResponse((response) =>
+      response.request().method() === "GET" &&
+      new URL(response.url()).pathname ===
+        `/api/projects/${project.project_id}/generation-operations/${encodeURIComponent(operationKey)}`,
+    );
+    releaseOperationLookup();
+    expect((await staleLookupResponse).status()).toBe(200);
+    await expect(history.getByText("Priority: elevated · Attempts: 1/2", { exact: true })).toBeVisible();
+  } finally {
+    releaseOperationLookup();
   }
 });
 

@@ -294,7 +294,12 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
         })) {
           nextPollMs = receipts.some((receipt) => receipt.settled !== true)
             ? ACTIVE_HISTORY_POLL_MS : IDLE_HISTORY_POLL_MS;
+          const historyChanged = JSON.stringify(generationHistoryRef.current) !== JSON.stringify(receipts);
           generationHistoryRef.current = receipts;
+          if (historyChanged) {
+            // Only changed receipt snapshots invalidate other reads.
+            generationHistoryEpochRef.current += 1;
+          }
           setHistory(receipts);
         }
       } catch {
@@ -368,6 +373,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     onSceneSaved: applySavedScene,
     onGenerationAccepted: (receipt) => handleGenerationReceipt(receipt, true),
     onGenerationReconciled: (receipt) => handleGenerationReceipt(receipt, false),
+    getGenerationHistoryEpoch: () => generationHistoryEpochRef.current,
     buildGenerationPayload,
   });
   const {
