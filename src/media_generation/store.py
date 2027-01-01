@@ -88,6 +88,8 @@ from .errors import (
     BackendEvidenceError,
     GenerationError,
     IdempotencyConflictError,
+    InputValidationError,
+    MalformedStoredPrivacyEvidenceError,
     RecordNotFoundError,
     ScenePromptReviewStaleError,
     ScenePreviewStaleError,
@@ -8017,6 +8019,8 @@ resource.reason AS resource_reason
     @staticmethod
     def _job_from_row(row: sqlite3.Row) -> GenerationJob:
         effective_parameters = json.loads(str(row["effective_parameters_json"]))
+        if not isinstance(effective_parameters, dict):
+            raise InputValidationError("stored effective parameters are malformed")
         effective_parameters.pop(_RESOLVED_OUTPUT_DIRECTORY_KEY, None)
         columns = row.keys()
         execution_status = (
@@ -9160,13 +9164,15 @@ def _decode_stored_privacy_compliance(
     raw: object,
     adapter_id: str,
 ) -> dict[str, object]:
-    """Decode non-NULL durable evidence or reject it as malformed."""
+    """Decode durable privacy evidence or reject it with a typed failure."""
     try:
         payload = json.loads(str(raw))
     except (TypeError, ValueError) as error:
-        raise GenerationError(_MALFORMED_STORED_PRIVACY_EVIDENCE) from error
+        raise MalformedStoredPrivacyEvidenceError(
+            _MALFORMED_STORED_PRIVACY_EVIDENCE
+        ) from error
     if not is_privacy_compliance_record(payload) or payload.get("adapter_id") != adapter_id:
-            raise GenerationError(_MALFORMED_STORED_PRIVACY_EVIDENCE)
+        raise MalformedStoredPrivacyEvidenceError(_MALFORMED_STORED_PRIVACY_EVIDENCE)
     return payload
 
 

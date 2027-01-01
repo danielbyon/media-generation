@@ -1145,6 +1145,71 @@ def test_batch_receipt_keeps_readable_sibling_when_stored_request_is_malformed(
         assert "generation request contains unknown fields" not in response.text
 
 
+@pytest.mark.parametrize("status", ["queued", "running", "succeeded"])
+@pytest.mark.parametrize(
+    "table, column, persisted_value",
+    [
+        ("generation_jobs", "effective_parameters_json", "null"),
+        ("generation_jobs", "effective_parameters_json", "3"),
+        ("execution_jobs", "privacy_compliance_json", "{"),
+        ("execution_jobs", "privacy_compliance_json", "null"),
+    ],
+)
+def test_batch_receipt_keeps_readable_sibling_when_job_evidence_is_malformed(
+    tmp_path, monkeypatch, status, table, column, persisted_value
+):
+    with _blocked_client(tmp_path, monkeypatch) as (client, started, release):
+        csrf = _login(client)
+        project_id, documents = _scenes(client, csrf, 2)
+        batch = _accepted(_submit(client, csrf, project_id, [_item(doc) for doc in documents]))
+        assert started.wait(timeout=3)
+        service = client.app.state.service
+        if status == "succeeded":
+            release.set()
+            current = _settled(client, project_id, batch["batch_id"])
+        elif status == "running":
+            current = _read(client, project_id, batch["batch_id"])
+        else:
+            current = _read(client, project_id, batch["batch_id"])
+
+        target = 0 if status == "running" else 1
+        malformed_slot = current["slots"][target]
+        sibling = current["slots"][1 - target]
+        assert malformed_slot["execution_status"] == status
+        job_id = malformed_slot["job_id"]
+        with service._store._connection(transaction=True) as connection:
+            original = connection.execute(
+                f"SELECT {column} FROM {table} WHERE job_id = ?", (job_id,)
+            ).fetchone()[0]
+            connection.execute(
+                f"UPDATE {table} SET {column} = ? WHERE job_id = ?",
+                (persisted_value, job_id),
+            )
+        try:
+            response = client.get(_endpoint(project_id))
+        finally:
+            with service._store._connection(transaction=True) as connection:
+                connection.execute(
+                    f"UPDATE {table} SET {column} = ? WHERE job_id = ?",
+                    (original, job_id),
+                )
+
+        assert response.status_code == 200, response.text
+        observed = response.json()["batches"][0]["slots"]
+        readable, unresolved = observed[1 - target], observed[target]
+        assert readable["job_id"] == sibling["job_id"]
+        assert readable["execution_status"] == sibling["execution_status"]
+        assert readable["artifact_id"] == sibling["artifact_id"]
+        assert readable.get("receipt_unresolved") is not True
+        assert unresolved["slot_id"] == malformed_slot["slot_id"]
+        assert unresolved["job_id"] == job_id
+        assert unresolved["receipt_unresolved"] is True
+        assert unresolved["artifact_id"] is None
+        assert unresolved["can_retry"] is False
+        assert unresolved["can_cancel"] is False
+        assert unresolved["can_prioritize"] is False
+
+
 @pytest.mark.parametrize("status", ["queued", "running", "succeeded", "failed", "canceled"])
 @pytest.mark.parametrize(
     "column, persisted_value, should_be_unresolved",

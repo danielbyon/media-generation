@@ -85,6 +85,7 @@ async function mockStudio(
     beforeGenerationControlReply?: (action: string, receipt: Record<string, unknown>) => Promise<void>;
     beforeGenerationOperationLookup?: (lookup: number, operationKey: string) => Promise<void>;
     snapshotGenerationOperationBeforeWait?: boolean;
+    matchOperationLookupKey?: boolean;
     beforeSceneOperationLookup?: (lookup: number) => Promise<void>;
     beforeSceneRead?: (sceneId: string, envelope: Record<string, any>) => Promise<void>;
   } = {},
@@ -350,12 +351,15 @@ async function mockStudio(
       const operationKey = decodeURIComponent(path.slice(path.lastIndexOf("/") + 1));
       operationLookupKeys.push(operationKey);
       const receiptAtRead = options.snapshotGenerationOperationBeforeWait
-        ? durableReceipt !== null && (!options.admitOnFirstPost || operationLookups > 1)
+        ? durableReceipt !== null &&
+          (!options.matchOperationLookupKey || durableReceipt.operation_key === operationKey) &&
+          (!options.admitOnFirstPost || operationLookups > 1)
           ? structuredClone(durableReceipt)
           : { status: "absent" }
         : undefined;
       await options.beforeGenerationOperationLookup?.(operationLookups, operationKey);
       const receiptVisible = durableReceipt !== null &&
+        (!options.matchOperationLookupKey || durableReceipt.operation_key === operationKey) &&
         (!options.admitOnFirstPost || operationLookups > 1);
       await route.fulfill({
         json: receiptAtRead ?? (receiptVisible ? durableReceipt : { status: "absent" }),
@@ -2385,7 +2389,7 @@ for (const staleReceiptCase of staleGenerationReceiptCases) {
       await operationLookupHeld;
       const recovery = scenes.getByRole("region", { name: "Generation recovery" });
       await expect(recovery).toContainText(
-        "The request is durably recorded. This Scene checks its authenticated status until execution finishes.",
+      "Checking the server receipt before offering replay…",
       );
       await expect(scenes.getByText(staleReceiptCase.staleNotice, { exact: true })).toHaveCount(0);
       await expect(history.locator(".count-pill")).toHaveText("succeeded");
@@ -3338,11 +3342,174 @@ test("an explicit retry with a new attempt replaces the prior terminal attempt",
   }
 });
 
+test("a delayed admission response reconciles a newer priority receipt", async ({ page }) => {
+  let releasePostResponse = () => {};
+  let markPostResponseHeld = () => {};
+  let releaseOperationLookup = () => {};
+  let markPostReconciliationLookupHeld = () => {};
+  let releaseHistoryReply = () => {};
+  let markHistoryReplyHeld = () => {};
+  let holdOperationLookups = false;
+  let holdHistoryReplies = false;
+  let postResponseObserved = false;
+  const postResponseGate = new Promise<void>((resolve) => { releasePostResponse = resolve; });
+  const postResponseHeld = new Promise<void>((resolve) => { markPostResponseHeld = resolve; });
+  const operationLookupGate = new Promise<void>((resolve) => { releaseOperationLookup = resolve; });
+  const postReconciliationLookupHeld = new Promise<void>((resolve) => {
+    markPostReconciliationLookupHeld = resolve;
+  });
+  const historyReplyGate = new Promise<void>((resolve) => { releaseHistoryReply = resolve; });
+  const historyReplyHeld = new Promise<void>((resolve) => { markHistoryReplyHeld = resolve; });
+  let operationKey = "";
+  const studio = await mockStudio(page, {
+    withScene: true,
+    fulfillFirstGeneration: true,
+    generationStatus: "queued",
+    snapshotGenerationOperationBeforeWait: true,
+    alterFirstGenerationReceipt: (receipt) => {
+      receipt.attempt_id = "attempt-a";
+      receipt.attempt_count = 1;
+      receipt.max_attempts = 2;
+      receipt.status = "queued";
+      receipt.execution_status = "queued";
+      receipt.settled = false;
+      receipt.can_cancel = true;
+      receipt.can_prioritize = true;
+      receipt.priority = "normal";
+      receipt.artifact_id = null;
+    },
+    beforeFirstGenerationResponse: async () => {
+      markPostResponseHeld();
+      await postResponseGate;
+    },
+    beforeGenerationOperationLookup: async (_lookup, key) => {
+      if (!holdOperationLookups || key !== operationKey) return;
+      if (postResponseObserved) markPostReconciliationLookupHeld();
+      await operationLookupGate;
+    },
+    beforeGenerationHistoryReply: async () => {
+      if (!holdHistoryReplies) return;
+      markHistoryReplyHeld();
+      await historyReplyGate;
+    },
+  });
+  try {
+    await page.clock.install({ time: new Date("2026-02-02T00:00:00Z") });
+    await page.goto("/");
+    const scenes = page.getByRole("region", { name: "Scenes" });
+    const history = scenes.getByRole("region", { name: "Generation history" });
+    await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+    await postResponseHeld;
+    operationKey = studio.requests[0].key;
+    await page.clock.runFor(1_001);
+    await expect(history.getByText("Priority: normal · Attempts: 1/2", { exact: true })).toBeVisible();
+
+    holdOperationLookups = true;
+    holdHistoryReplies = true;
+    await history.getByTestId("job-priority-job-a").click();
+    await expect(history.getByText("Priority: elevated · Attempts: 1/2", { exact: true })).toBeVisible();
+    expect(studio.controlRequests).toHaveLength(1);
+    expect(studio.controlRequests[0].action).toBe("priority");
+
+    const postResponse = page.waitForResponse((response) =>
+      response.request().method() === "POST" &&
+      new URL(response.url()).pathname ===
+        `/api/projects/${project.project_id}/scenes/scene-a/generations`,
+    );
+    const observedPostResponse = postResponse.then((response) => {
+      postResponseObserved = true;
+      return response;
+    });
+    releasePostResponse();
+    expect((await observedPostResponse).status()).toBe(200);
+    await postReconciliationLookupHeld;
+    await expect(history.getByText("Priority: elevated · Attempts: 1/2", { exact: true })).toBeVisible();
+    expect(studio.requests).toHaveLength(1);
+  } finally {
+    releasePostResponse();
+    releaseOperationLookup();
+    releaseHistoryReply();
+  }
+});
+
+test("a definite rejection clears its marker after fresh absence", async ({ page }) => {
+  let releaseFirstLookup = () => {};
+  let markFirstLookupHeld = () => {};
+  let markFreshLookupStarted = () => {};
+  let markExternalHistoryReturned = () => {};
+  const firstLookupGate = new Promise<void>((resolve) => { releaseFirstLookup = resolve; });
+  const firstLookupHeld = new Promise<void>((resolve) => { markFirstLookupHeld = resolve; });
+  const freshLookupStarted = new Promise<void>((resolve) => { markFreshLookupStarted = resolve; });
+  const externalHistoryReturned = new Promise<void>((resolve) => { markExternalHistoryReturned = resolve; });
+  const otherOperationKey = "another-tab-operation";
+  let rejectedKey = "";
+  const studio = await mockStudio(page, {
+    withScene: true,
+    rejectFirstGenerationStatus: 422,
+    snapshotGenerationOperationBeforeWait: true,
+    matchOperationLookupKey: true,
+    beforeGenerationOperationLookup: async (lookup, key) => {
+      if (lookup === 1) {
+        rejectedKey = key;
+        markFirstLookupHeld();
+        await firstLookupGate;
+      } else if (key === rejectedKey && lookup === 2) {
+        markFreshLookupStarted();
+      }
+    },
+    afterGenerationHistoryReply: async (_sceneId, entries) => {
+      if (entries.some((entry) => entry.operation_key === otherOperationKey)) {
+        markExternalHistoryReturned();
+      }
+    },
+  });
+  try {
+    await page.clock.install({ time: new Date("2026-02-03T00:00:00Z") });
+    await page.goto("/");
+    const scenes = page.getByRole("region", { name: "Scenes" });
+    const history = scenes.getByRole("region", { name: "Generation history" });
+    await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+    await firstLookupHeld;
+    expect(studio.requests[0].key).toBe(rejectedKey);
+    const externalReceipt = makeReceipt(
+      JSON.parse(studio.requests[0].body) as Record<string, unknown>,
+      "scene-a",
+      otherOperationKey,
+      "running",
+    );
+    externalReceipt.job_id = "job-external";
+    externalReceipt.control_reason = "External operation advanced history";
+    studio.setDurableReceipt(externalReceipt, true);
+    await page.clock.runFor(1_001);
+    await externalHistoryReturned;
+    await expect(history.getByText(/External operation advanced history/)).toBeVisible();
+
+    releaseFirstLookup();
+    await freshLookupStarted;
+    await expect(scenes.getByRole("alert")).toHaveText("The generation request was rejected before admission.");
+    await expect(scenes.getByRole("button", { name: "Generate", exact: true })).toBeEnabled();
+    expect(studio.operationLookupKeys.filter((key) => key === rejectedKey)).toHaveLength(2);
+    expect(studio.requests).toHaveLength(1);
+  } finally {
+    releaseFirstLookup();
+  }
+});
+
 test("a held operation lookup cannot undo an accepted priority update", async ({ page }) => {
   let releaseOperationLookup = () => {};
   let markOperationLookupHeld = () => {};
+  let releaseLaterOperationLookup = () => {};
+  let markLaterOperationLookupHeld = () => {};
+  let releaseHistoryReply = () => {};
+  let markHistoryReplyHeld = () => {};
+  let holdLaterOperationLookups = false;
+  let holdHistoryReplies = false;
   const operationLookupGate = new Promise<void>((resolve) => { releaseOperationLookup = resolve; });
   const operationLookupHeld = new Promise<void>((resolve) => { markOperationLookupHeld = resolve; });
+  const laterOperationLookupGate = new Promise<void>((resolve) => { releaseLaterOperationLookup = resolve; });
+  const laterOperationLookupHeld = new Promise<void>((resolve) => { markLaterOperationLookupHeld = resolve; });
+  const historyReplyGate = new Promise<void>((resolve) => { releaseHistoryReply = resolve; });
+  const historyReplyHeld = new Promise<void>((resolve) => { markHistoryReplyHeld = resolve; });
   const operationKey = "priority-epoch-operation";
   const studio = await mockStudio(page, {
     withScene: true,
@@ -3351,18 +3518,28 @@ test("a held operation lookup cannot undo an accepted priority update", async ({
       if (lookup === 2 && key === operationKey) {
         markOperationLookupHeld();
         await operationLookupGate;
+      } else if (lookup >= 3 && key === operationKey && holdLaterOperationLookups) {
+        markLaterOperationLookupHeld();
+        await laterOperationLookupGate;
       }
     },
+    beforeGenerationHistoryReply: async () => {
+      if (!holdHistoryReplies) return;
+      markHistoryReplyHeld();
+      await historyReplyGate;
+    },
   });
-  const runningReceipt = makeReceipt({
+  const queuedReceipt = makeReceipt({
     scene_revision_id: "scene-rev-1",
     preview_digest: "a".repeat(64),
     prompt_override: "priority freshness",
     seed: null,
     width: 64,
     height: 64,
-  }, "scene-a", operationKey, "running");
-  Object.assign(runningReceipt, {
+  }, "scene-a", operationKey, "queued");
+  Object.assign(queuedReceipt, {
+    status: "queued",
+    execution_status: "queued",
     attempt_id: "attempt-a",
     attempt_count: 1,
     max_attempts: 2,
@@ -3372,9 +3549,10 @@ test("a held operation lookup cannot undo an accepted priority update", async ({
     can_prioritize: true,
     priority: "normal",
     artifact_id: null,
+    settled: false,
   });
   await seedOperation(page, "scene-a", "scene-rev-1", operationKey, "priority freshness");
-  studio.setDurableReceipt(runningReceipt, true);
+  studio.setDurableReceipt(queuedReceipt, true);
   try {
     await page.clock.install({ time: new Date("2026-02-01T00:00:00Z") });
     await page.goto("/");
@@ -3393,11 +3571,17 @@ test("a held operation lookup cannot undo an accepted priority update", async ({
       new URL(response.url()).pathname ===
         `/api/projects/${project.project_id}/generation-operations/${encodeURIComponent(operationKey)}`,
     );
+    holdLaterOperationLookups = true;
+    holdHistoryReplies = true;
     releaseOperationLookup();
     expect((await staleLookupResponse).status()).toBe(200);
+    await page.clock.runFor(1_001);
+    await laterOperationLookupHeld;
     await expect(history.getByText("Priority: elevated · Attempts: 1/2", { exact: true })).toBeVisible();
   } finally {
     releaseOperationLookup();
+    releaseLaterOperationLookup();
+    releaseHistoryReply();
   }
 });
 

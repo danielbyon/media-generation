@@ -178,5 +178,9 @@ class BackendEvidenceError(GenerationError):
     """
 
 
+class MalformedStoredPrivacyEvidenceError(BackendEvidenceError):
+    """Persisted privacy evidence cannot be decoded or trusted."""
+
+
 class AmbiguousBackendOutcome(BackendEvidenceError):
     """A backend accepted or may have accepted work whose outcome is unknown."""

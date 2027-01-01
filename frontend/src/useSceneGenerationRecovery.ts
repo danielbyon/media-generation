@@ -337,6 +337,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
     body: string,
   ): Promise<void> {
     const { projectId, csrfToken, setError, setMessage } = callbacksRef.current;
+    const submissionHistoryEpoch = callbacksRef.current.getGenerationHistoryEpoch();
     setOperationMarker(marker);
     setRecoveryState("checking");
     setError("");
@@ -352,12 +353,47 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
       if (!receipt.durable_admission) {
         throw new Error("The server did not confirm durable admission.");
       }
+      if (!isCurrentHistoryEpoch(submissionHistoryEpoch)) {
+        const reconciliationEpoch = callbacksRef.current.getGenerationHistoryEpoch();
+        let currentReceipt: SceneGenerationReceipt | { status: "absent" };
+        try {
+          currentReceipt = await getSceneGenerationOperation(
+            marker.project_id,
+            marker.operation_key,
+          );
+        } catch (cause) {
+          if (!isCurrentHistoryEpoch(reconciliationEpoch)) {
+            resumeAfterStaleRead(marker);
+            return;
+          }
+          if (pauseForAuthentication(cause)) return;
+          setRecoveryState("check_failed");
+          setError("The admission response is stale and its current receipt could not be checked.");
+          return;
+        }
+        if (!isCurrentHistoryEpoch(reconciliationEpoch)) {
+          resumeAfterStaleRead(marker);
+          return;
+        }
+        if (!isDurableReceipt(currentReceipt)) {
+          setRecoveryState("check_failed");
+          setError("Admission was confirmed, but the current receipt is absent. Check the operation before continuing.");
+          return;
+        }
+        await acceptReceipt(marker, currentReceipt, readSceneGenerationPayload(marker), {
+          restoreInputsOnTerminal: true,
+          observedHistoryEpoch: reconciliationEpoch,
+        });
+        return;
+      }
       await acceptReceipt(marker, receipt, readSceneGenerationPayload(marker), {
         restoreInputsOnTerminal: true,
+        observedHistoryEpoch: submissionHistoryEpoch,
       });
       return;
     } catch (cause) {
-      const observedHistoryEpoch = callbacksRef.current.getGenerationHistoryEpoch();
+      const definitiveRejection = cause instanceof SceneApiError && cause.status === 422;
+      let observedHistoryEpoch = callbacksRef.current.getGenerationHistoryEpoch();
       let receipt: SceneGenerationReceipt | { status: "absent" };
       try {
         receipt = await getSceneGenerationOperation(marker.project_id, marker.operation_key);
@@ -372,8 +408,29 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
         return;
       }
       if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
-        resumeAfterStaleRead(marker);
-        return;
+        if (!definitiveRejection) {
+          resumeAfterStaleRead(marker);
+          return;
+        }
+        observedHistoryEpoch = callbacksRef.current.getGenerationHistoryEpoch();
+        try {
+          receipt = await getSceneGenerationOperation(marker.project_id, marker.operation_key);
+        } catch (cause) {
+          if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
+            setRecoveryState("check_failed");
+            setError("The rejected submission changed while its receipt was being checked. Check it before continuing.");
+            return;
+          }
+          if (pauseForAuthentication(cause)) return;
+          setRecoveryState("check_failed");
+          setError("The request was rejected, but its current receipt could not be checked.");
+          return;
+        }
+        if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
+          setRecoveryState("check_failed");
+          setError("The rejected submission changed while its receipt was being checked. Check it before continuing.");
+          return;
+        }
       }
       if (isDurableReceipt(receipt)) {
         await acceptReceipt(marker, receipt, readSceneGenerationPayload(marker), {
