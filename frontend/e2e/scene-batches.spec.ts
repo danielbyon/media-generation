@@ -688,7 +688,7 @@ test("late post-error receipt lookup keeps the newer polled success", async ({ p
 });
 
 for (const cardLoadFails of [false, true]) {
-  const outcome = cardLoadFails ? "preserves a newer card load error" : "clears its submission error";
+  const outcome = cardLoadFails ? "keeps card-load and submission errors separate" : "clears its submission error";
   test(`polling accepts a lost batch reply and ${outcome}`, async ({ page }) => {
     const { projectId, envelopes } = await manualScenes(page);
     const [selected] = envelopes;
@@ -721,17 +721,40 @@ for (const cardLoadFails of [false, true]) {
       expect(await page.evaluate((key) => JSON.parse(localStorage.getItem(key)!), markerKey))
         .toEqual({ project_id: projectId, operation_key: submitted[0] });
       if (cardLoadFails) {
-        await page.route(`**/api/projects/${projectId}/scenes/${selected.scene.scene_id}/revisions/${selected.revision.revision_id}`,
-          (route) => route.fulfill({ status: 503, json: { detail: "Card preview unavailable" } }));
+        const cardPath = `/api/projects/${projectId}/scenes/${selected.scene.scene_id}/revisions/${selected.revision.revision_id}`;
+        let cardReads = 0;
+        await page.route(`**${cardPath}`, async (route) => {
+          cardReads += 1;
+          if (cardReads === 1) {
+            return route.fulfill({ status: 503, json: { detail: "Card preview unavailable" } });
+          }
+          return route.continue();
+        });
         const scenes = page.getByRole("region", { name: "Scenes" });
         await scenes.getByLabel("Activity", { exact: true }).fill("walking through the orchard");
         await scenes.getByRole("button", { name: "Save Revision" }).click();
-        await expect(error).toHaveText("Card preview unavailable");
+        const cardLoadError = page.getByTestId("batch-card-load-error");
+        await expect(cardLoadError).toHaveText("Card preview unavailable");
+        await expect(error).toHaveText("Admission reply unavailable");
+
+        const refreshedCard = page.waitForResponse((response) =>
+          response.request().method() === "GET" &&
+          new URL(response.url()).pathname === cardPath &&
+          response.status() === 200,
+        );
+        await scenes.getByLabel("Activity", { exact: true }).fill("walking through the garden");
+        await scenes.getByRole("button", { name: "Save Revision" }).click();
+        await refreshedCard;
+        await expect(cardLoadError).toHaveCount(0);
+        await expect(error).toHaveText("Admission reply unavailable");
       }
       releaseReceipt();
       await expect(page.getByTestId("batch-live-status")).toContainText("Batch accepted.");
       expect(await page.evaluate((key) => localStorage.getItem(key), markerKey)).toBeNull();
-      if (cardLoadFails) await expect(error).toHaveText("Card preview unavailable");
+      if (cardLoadFails) {
+        await expect(page.getByTestId("batch-card-load-error")).toHaveCount(0);
+        await expect(error).toHaveCount(0);
+      }
       else await expect(error).toHaveCount(0);
       expect(submitted).toHaveLength(1);
     } finally {

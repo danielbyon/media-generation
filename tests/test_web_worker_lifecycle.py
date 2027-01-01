@@ -653,6 +653,24 @@ def test_web_dispatch_status_distinguishes_saved_busy_admission_from_active_clai
 
     active = _queue_generation(service, "active-reservation")
     waiting = _queue_generation(service, "waiting-for-reservation")
+    web_service = GenerationService(
+        tmp_path / "studio.sqlite3",
+        tmp_path / "media",
+        DeterministicCpuAdapter(),
+        admission_profile=_admission_profile(8 * GIB),
+    )
+    web_service._web_owned = True
+    web_waiting = _queue_generation(web_service, "web-waiting-for-reservation")
+
+    available_status = service.web_dispatch_status(waiting.job_id, _demand())
+    assert available_status["dispatch_state"] == "blocked"
+    assert available_status["reason_code"] == "different_owner"
+    assert available_status["actionable_reason"] == (
+        "Use the authorized headless worker for this generation."
+    )
+    web_available_status = web_service.web_dispatch_status(web_waiting.job_id, _demand())
+    assert web_available_status["dispatch_state"] == "waiting"
+
     _, adapter_configuration_json, _, privacy_compliance_json = (
         service._current_privacy_snapshot()
     )
@@ -673,12 +691,72 @@ def test_web_dispatch_status_distinguishes_saved_busy_admission_from_active_clai
 
     waiting_status = service.web_dispatch_status(waiting.job_id, _demand())
 
-    assert waiting_status["dispatch_state"] == "waiting"
-    assert waiting_status["reason_code"] == "resource_busy"
+    assert waiting_status["dispatch_state"] == "blocked"
+    assert waiting_status["reason_code"] == "different_owner"
     assert waiting_status["actionable_reason"] == (
+        "Use the authorized headless worker for this generation."
+    )
+
+    web_waiting_status = web_service.web_dispatch_status(web_waiting.job_id, _demand())
+    assert web_waiting_status["dispatch_state"] == "waiting"
+    assert web_waiting_status["reason_code"] == "resource_busy"
+    assert web_waiting_status["actionable_reason"] == (
         "Wait for the active execution to release the shared resource."
     )
-    assert waiting_status["operator_action_required"] is False
+    assert web_waiting_status["operator_action_required"] is False
+
+    active_status = service.web_dispatch_status(active.job_id, _demand())
+    assert active_status["dispatch_state"] == "active"
+    assert active_status["resource_state"] == "claimed"
+
+    with service._store._connection(transaction=True) as connection:
+        resource = connection.execute(
+            "SELECT state, job_id, attempt_id, owner_id, reason, updated_at "
+            "FROM execution_resource WHERE id=1"
+        ).fetchone()
+        assert resource is not None
+        resource_values = tuple(resource[key] for key in (
+            "state", "job_id", "attempt_id", "owner_id", "reason", "updated_at"
+        ))
+        connection.execute(
+            "UPDATE execution_resource SET state='quarantined', reason=? WHERE id=1",
+            ("controlled quarantine",),
+        )
+    try:
+        quarantined_status = web_service.web_dispatch_status(web_waiting.job_id, _demand())
+        assert quarantined_status["dispatch_state"] == "attention_required"
+        assert quarantined_status["reason_code"] == "resource_quarantined"
+        assert quarantined_status["operator_action_required"] is True
+
+        running_quarantined = service.web_dispatch_status(active.job_id, _demand())
+        assert running_quarantined["dispatch_state"] == "attention_required"
+        assert running_quarantined["reason_code"] == "resource_quarantined"
+        assert running_quarantined["operator_action_required"] is True
+
+        with service._store._connection(transaction=True) as connection:
+            connection.execute("DELETE FROM execution_resource WHERE id=1")
+        running_unavailable = service.web_dispatch_status(active.job_id, _demand())
+        assert running_unavailable["dispatch_state"] == "attention_required"
+        assert running_unavailable["reason_code"] == "execution_resource_unavailable"
+        assert running_unavailable["operator_action_required"] is True
+    finally:
+        with service._store._connection(transaction=True) as connection:
+            resource = connection.execute(
+                "SELECT 1 FROM execution_resource WHERE id=1"
+            ).fetchone()
+            if resource is None:
+                connection.execute(
+                    "INSERT INTO execution_resource "
+                    "(id, state, job_id, attempt_id, owner_id, reason, updated_at) "
+                    "VALUES (1, ?, ?, ?, ?, ?, ?)" ,
+                    resource_values,
+                )
+            else:
+                connection.execute(
+                    "UPDATE execution_resource SET state=?, job_id=?, attempt_id=?, "
+                    "owner_id=?, reason=?, updated_at=? WHERE id=1",
+                    resource_values,
+                )
 
 
 def test_web_worker_fails_closed_on_malformed_incompatible_admission(tmp_path) -> None:

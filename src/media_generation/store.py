@@ -4306,7 +4306,10 @@ END"""
         selected_workload_demand_json: str | None,
         allow_not_required: bool,
     ) -> tuple[str | None, dict[str, object]]:
-        """Read current job status and queue compatibility in one transaction."""
+        """Read queue compatibility and resource state in one transaction.
+
+        Quarantine and unavailable resource states take precedence over ownership.
+        """
         with self._connection(read_transaction=True) as connection:
             row = connection.execute(
                 """SELECT jobs.*, jobs.status AS generation_status,
@@ -4378,7 +4381,7 @@ END"""
                 "admission_decision": row["admission_decision"],
                 "resource_state": resource_state,
             }
-            if status["dispatch_state"] == "waiting":
+            if status["dispatch_state"] in {"waiting", "active"}:
                 if resource_state == "quarantined":
                     return execution_status, {
                         **_claim_attention_status(
@@ -4389,15 +4392,7 @@ END"""
                         ),
                         "_receipt_observation": status["_receipt_observation"],
                     }
-                if resource_state == "claimed":
-                    return execution_status, {
-                        **status,
-                        "reason_code": "resource_busy",
-                        "reason": "Wait for the active execution to release the shared resource.",
-                        "actionable_reason": "Wait for the active execution to release the shared resource.",
-                        "operator_action_required": False,
-                    }
-                if resource_state != "available":
+                if resource_state not in {"available", "claimed"}:
                     return execution_status, {
                         **_claim_attention_status(
                         "execution_resource_unavailable",
@@ -4407,14 +4402,23 @@ END"""
                         ),
                         "_receipt_observation": status["_receipt_observation"],
                     }
-            if not row["web_owned"] and status["dispatch_state"] == "waiting":
-                status = {
-                    **status,
-                    "dispatch_state": "blocked",
-                    "reason_code": "different_owner",
-                    "reason": "This generation belongs to the headless worker.",
-                    "actionable_reason": "Use the authorized headless worker for this generation.",
-                }
+                if status["dispatch_state"] == "waiting":
+                    if not row["web_owned"]:
+                        return execution_status, {
+                            **status,
+                            "dispatch_state": "blocked",
+                            "reason_code": "different_owner",
+                            "reason": "This generation belongs to the headless worker.",
+                            "actionable_reason": "Use the authorized headless worker for this generation.",
+                        }
+                    if resource_state == "claimed":
+                        return execution_status, {
+                            **status,
+                            "reason_code": "resource_busy",
+                            "reason": "Wait for the active execution to release the shared resource.",
+                            "actionable_reason": "Wait for the active execution to release the shared resource.",
+                            "operator_action_required": False,
+                        }
             return execution_status, status
 
     def prepare_metal_restart_recovery(

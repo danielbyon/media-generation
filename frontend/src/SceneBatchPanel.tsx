@@ -55,6 +55,8 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
   const [error, setError] = useState<string | { operationKey: string; message: string }>("");
   const errorMessage = typeof error === "string" ? error : error.message;
   const [historyError, setHistoryError] = useState("");
+  // Card reloads keep their error separate from operation status.
+  const [cardLoadError, setCardLoadError] = useState("");
   const [notice, setNotice] = useState("");
   const [absent, setAbsent] = useState(false);
   const [markerProblem, setMarkerProblem] = useState<MarkerProblem | null>(null);
@@ -183,8 +185,9 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
               preview_error: "The current preview could not be loaded. Refresh it before submitting.",
             };
           }));
+          setCardLoadError("");
         }
-      } catch (cause) { if (current) setError(errorText(cause)); }
+      } catch (cause) { if (current) setCardLoadError(errorText(cause)); }
       finally { if (current) setLoading(false); }
     }
     void load();
@@ -635,6 +638,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
     <h3 id="batch-title">Batch generation</h3>
     <p>Select saved revisions in the order you want to submit them. Nothing is selected by default. Admission accepts the whole selection or rejects it; accepted jobs finish independently.</p>
     {loading && <p aria-live="polite">Loading saved revision cards…</p>}
+    {cardLoadError && <p role="alert" className="notice error" data-testid="batch-card-load-error">{cardLoadError}</p>}
     {errorMessage && <p role="alert" className="notice error" data-testid="batch-submission-error">{errorMessage}</p>}
     {markerProblem && <section aria-label="Batch marker recovery">
       <p>{markerProblem.message}</p>
