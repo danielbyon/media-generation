@@ -2872,19 +2872,33 @@ test("an accepted history poll protects newer receipts from a held same-Scene re
   let holdSameSceneRefresh = false;
   let sceneReadIsHeld = false;
   let staleHistoryCapturedOnce = false;
+  let holdLaterHistoryReplies = false;
   let releaseSceneRead = () => {};
+  let releaseLaterHistoryReply = () => {};
   let markSceneReadHeld = () => {};
+  let markLaterHistoryReplyHeld = () => {};
   let markStaleHistoryCaptured = () => {};
   const sceneReadGate = new Promise<void>((resolve) => { releaseSceneRead = resolve; });
+  // Keep a later poll from repairing a stale history overwrite before the assertion.
+  const laterHistoryReplyGate = new Promise<void>((resolve) => { releaseLaterHistoryReply = resolve; });
+  const laterHistoryReplyHeld = new Promise<void>((resolve) => { markLaterHistoryReplyHeld = resolve; });
   const sceneReadHeld = new Promise<void>((resolve) => { markSceneReadHeld = resolve; });
   const staleHistoryCaptured = new Promise<void>((resolve) => { markStaleHistoryCaptured = resolve; });
   const studio = await mockStudio(page, {
     withScene: true,
-    beforeSceneRead: async (sceneId) => {
+    beforeSceneRead: async (sceneId, envelope) => {
       if (holdSameSceneRefresh && !sceneReadIsHeld && sceneId === "scene-a") {
         sceneReadIsHeld = true;
+        envelope.revision.activity = "refreshed after accepted poll";
+        envelope.compiled_prompt = "Character: species — fox\nActivity: refreshed after accepted poll";
         markSceneReadHeld();
         await sceneReadGate;
+      }
+    },
+    beforeGenerationHistoryReply: async (sceneId) => {
+      if (holdLaterHistoryReplies && sceneId === "scene-a") {
+        markLaterHistoryReplyHeld();
+        await laterHistoryReplyGate;
       }
     },
     afterGenerationHistoryReply: async (sceneId, receipts) => {
@@ -2965,12 +2979,17 @@ test("an accepted history poll protects newer receipts from a held same-Scene re
       response.request().method() === "GET" &&
       new URL(response.url()).pathname === `/api/projects/${project.project_id}/scenes/scene-a`,
     );
+    holdLaterHistoryReplies = true;
     releaseSceneRead();
     expect((await sceneRefreshResponse).status()).toBe(200);
+    await expect(scenes.getByLabel("Activity", { exact: true })).toHaveValue("refreshed after accepted poll");
+    await page.clock.runFor(1_001);
+    await laterHistoryReplyHeld;
     await expect(history.locator(".count-pill").first()).toHaveText("succeeded");
     await expect(outputImage).toBeVisible();
   } finally {
     releaseSceneRead();
+    releaseLaterHistoryReply();
   }
 });
 

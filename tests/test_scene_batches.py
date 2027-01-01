@@ -275,6 +275,35 @@ def _identity(batch):
     ]
 
 
+def _stable_identity(batch):
+    """Return durable batch and slot identifiers available before reconciliation."""
+    return batch["batch_id"], [
+        (slot["slot_id"], slot["job_id"], slot["ordinal"])
+        for slot in batch["slots"]
+    ]
+
+
+def _same_identity(first, second):
+    """Allow omitted request IDs only on explicitly unresolved receipt slots."""
+    if _stable_identity(first) != _stable_identity(second):
+        return False
+    for first_slot, second_slot in zip(first["slots"], second["slots"]):
+        for slot in (first_slot, second_slot):
+            if "request_id" not in slot and not (
+                slot.get("receipt_unresolved") is True
+                and slot.get("status") == "unresolved"
+                and slot.get("execution_status") == "unresolved"
+            ):
+                return False
+        if (
+            "request_id" in first_slot
+            and "request_id" in second_slot
+            and first_slot["request_id"] != second_slot["request_id"]
+        ):
+            return False
+    return True
+
+
 def _history(client, project_id, document):
     response = client.get(
         f"/api/projects/{project_id}/scenes/{document['scene']['scene_id']}/generations"
@@ -323,6 +352,7 @@ def test_batch_selects_only_submitted_revisions_and_preserves_order(tmp_path):
         items = [_item(documents[2], prompt_override="  Café 雪\nexact  "), _item(documents[0])]
         batch = _accepted(_submit(client, csrf, project_id, items))
         result = _settled(client, project_id, batch["batch_id"])
+        assert _stable_identity(batch) == _stable_identity(result)
         assert [s["scene_id"] for s in result["slots"]] == [i["scene_id"] for i in items]
         assert [s["ordinal"] for s in result["slots"]] == sorted(s["ordinal"] for s in result["slots"])
         assert len({s["ordinal"] for s in result["slots"]}) == 2
@@ -336,7 +366,7 @@ def test_batch_selects_only_submitted_revisions_and_preserves_order(tmp_path):
             assert saved.json()["revision"] == document["revision"]
         listing = client.get(_endpoint(project_id))
         assert listing.status_code == 200
-        assert [_identity(b) for b in listing.json()["batches"]] == [_identity(batch)]
+        assert [_identity(b) for b in listing.json()["batches"]] == [_identity(result)]
 
 
 def test_lifespan_worker_orders_priority_and_claims_eligible_inference(tmp_path, monkeypatch):
@@ -568,7 +598,7 @@ def test_batch_replay_after_parent_edit_and_lost_client_acknowledgment(tmp_path)
         accepted = operation.json()
         edit_parent()
         replay = _accepted(_submit(client, csrf, project_id, [item], key))
-        assert _identity(replay) == _identity(accepted)
+        assert _same_identity(replay, accepted)
         assert replay["slots"][0]["preview_digest"] == item["preview_digest"]
         fresh = _submit(client, csrf, project_id, [item])
         assert fresh.status_code == 409, fresh.text
@@ -698,7 +728,7 @@ def test_locked_inherited_field_conflict_is_typed_nonadmission_and_key_reusable(
             "preview_digest": fresh.snapshot_digest,
             "prompt_override": "corrected locked ancestry control",
         }], key))
-        assert _identity(replay) == _identity(accepted)
+        assert _same_identity(replay, accepted)
 
 
 @pytest.mark.parametrize("edit_during_resolution", [False, True])
@@ -735,7 +765,7 @@ def test_batch_concurrent_duplicate_rechecks_acceptance_after_resolution_race(
             finally:
                 release.set()
             recovered = _accepted(pending.result(timeout=5))
-        assert _identity(recovered) == _identity(winner)
+        assert _same_identity(recovered, winner)
         result = _settled(client, project_id, winner["batch_id"])
         assert result["slots"][0]["attempt_count"] == 1
         assert len(client.get(_endpoint(project_id)).json()["batches"]) == 1
@@ -813,12 +843,12 @@ def test_batch_reconciles_concurrent_winner_after_historical_cycle_conflict(
             reconciled = pending.result(timeout=5)
 
         if winner_matches_intent:
-            assert _identity(_accepted(reconciled)) == _identity(winner)
+            assert _same_identity(_accepted(reconciled), winner)
         else:
             assert reconciled.status_code == 409, reconciled.text
             operation = client.get(f"{_endpoint(project_id)}/operations/{quote(key, safe='')}")
             assert operation.status_code == 200, operation.text
-            assert _identity(operation.json()) == _identity(winner)
+            assert _same_identity(operation.json(), winner)
         assert len(client.get(_endpoint(project_id)).json()["batches"]) == 1
         assert len(_history(client, project_id, {"scene": {"scene_id": child_b1.scene_id}})) == 1
 
@@ -832,7 +862,7 @@ def test_batch_key_rejects_changed_order_or_intent_without_admitting_more_jobs(t
         for changed in (list(reversed(items)), [items[0], {**items[1], "seed": 42}]):
             response = _submit(client, csrf, project_id, changed, key)
             assert response.status_code == 409, response.text
-        assert _identity(_read(client, project_id, accepted["batch_id"])) == _identity(accepted)
+        assert _same_identity(_read(client, project_id, accepted["batch_id"]), accepted)
         assert all(len(_history(client, project_id, d)) == 1 for d in documents)
 
 
@@ -846,7 +876,7 @@ def test_batch_operation_lookup_normalizes_accepted_whitespace_key(tmp_path):
             f"{_endpoint(project_id)}/operations/{quote(raw_key, safe='')}",
         )
         assert lookup.status_code == 200, lookup.text
-        assert _identity(lookup.json()) == _identity(accepted)
+        assert _same_identity(lookup.json(), accepted)
         assert lookup.json()["operation_key"] == raw_key.strip()
 
         history = _read(client, project_id, accepted["batch_id"])
@@ -920,7 +950,7 @@ def test_direct_batch_prepare_cannot_claim_project_scoped_web_slot_identity(tmp_
         slots = service._store.get_generation_batch_slots(accepted["batch_id"])
         assert slots[0]["idempotency_key"].startswith("web-slot-")
         replay = _accepted(_submit(client, csrf, project_id, [_item(documents[0])], operation_key))
-        assert _identity(replay) == _identity(accepted)
+        assert _same_identity(replay, accepted)
         other = _accepted(_submit(client, csrf, other_project_id, [_item(other_documents[0])], operation_key))
         assert other["batch_id"] != accepted["batch_id"]
         other_slot = service._store.get_generation_batch_slots(other["batch_id"])[0]
@@ -1046,7 +1076,7 @@ def test_web_batch_admission_rolls_back_when_second_slot_admission_fails(tmp_pat
         assert len(repaired["slots"]) == 2
         replayed = client.get(f"{_endpoint(project_id)}/operations/{operation_key}")
         assert replayed.status_code == 200, replayed.text
-        assert _identity(replayed.json()) == _identity(repaired)
+        assert _same_identity(replayed.json(), repaired)
 
 
 def test_batch_receipt_keeps_readable_siblings_when_one_output_needs_reconciliation(
@@ -1080,6 +1110,14 @@ def test_batch_receipt_keeps_readable_siblings_when_one_output_needs_reconciliat
         assert slots[0].get("receipt_unresolved") is not True
         assert slots[0]["can_cancel"] in (True, False)
         assert slots[1]["receipt_unresolved"] is True
+        assert "request_id" not in slots[1]
+        assert _same_identity(response.json(), final)
+        resolved_without_request_id = {
+            **final,
+            "slots": [dict(slot) for slot in final["slots"]],
+        }
+        resolved_without_request_id["slots"][1].pop("request_id")
+        assert not _same_identity(resolved_without_request_id, final)
         assert slots[1]["artifact_id"] is None
         assert slots[1]["can_cancel"] is False
         assert slots[1]["can_retry"] is False
@@ -1838,6 +1876,7 @@ def test_explicit_retry_preserves_logical_slot_and_successful_sibling(tmp_path, 
             _item(documents[1], prompt_override="retry this scene"),
         ]))
         partial = _settled(client, project_id, batch["batch_id"])
+        assert _stable_identity(batch) == _stable_identity(partial)
         successful, failed = partial["slots"]
         assert successful["execution_status"] == "succeeded"
         assert failed["execution_status"] == "failed"
@@ -1852,7 +1891,7 @@ def test_explicit_retry_preserves_logical_slot_and_successful_sibling(tmp_path, 
             _item(documents[0], prompt_override="preserve this success"),
             _item(documents[1], prompt_override="retry this scene"),
         ], batch["operation_key"]))
-        assert _identity(replay) == _identity(batch)
+        assert _same_identity(replay, partial)
         assert replay["slots"][1]["attempt_count"] == 1
         assert calls.count("retry this scene") == 1
         retried = _mutate(client, csrf, project_id, failed, "retry")
