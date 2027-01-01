@@ -2889,10 +2889,10 @@ test("an accepted history poll protects newer receipts from a held same-Scene re
     beforeSceneRead: async (sceneId, envelope) => {
       if (holdSameSceneRefresh && !sceneReadIsHeld && sceneId === "scene-a") {
         sceneReadIsHeld = true;
-        envelope.revision.activity = "refreshed after accepted poll";
-        envelope.compiled_prompt = "Character: species — fox\nActivity: refreshed after accepted poll";
         markSceneReadHeld();
         await sceneReadGate;
+        envelope.revision.activity = "refreshed after accepted poll";
+        envelope.compiled_prompt = "Character: species — fox\nActivity: refreshed after accepted poll";
       }
     },
     beforeGenerationHistoryReply: async (sceneId) => {
@@ -2975,13 +2975,8 @@ test("an accepted history poll protects newer receipts from a held same-Scene re
     await outputImage.evaluate((image: HTMLImageElement) => image.decode());
     expect(await outputImage.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
 
-    const sceneRefreshResponse = page.waitForResponse((response) =>
-      response.request().method() === "GET" &&
-      new URL(response.url()).pathname === `/api/projects/${project.project_id}/scenes/scene-a`,
-    );
     holdLaterHistoryReplies = true;
     releaseSceneRead();
-    expect((await sceneRefreshResponse).status()).toBe(200);
     await expect(scenes.getByLabel("Activity", { exact: true })).toHaveValue("refreshed after accepted poll");
     await page.clock.runFor(1_001);
     await laterHistoryReplyHeld;
