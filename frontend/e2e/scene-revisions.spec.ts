@@ -86,7 +86,7 @@ async function mockStudio(
     beforeGenerationOperationLookup?: (lookup: number, operationKey: string) => Promise<void>;
     snapshotGenerationOperationBeforeWait?: boolean;
     beforeSceneOperationLookup?: (lookup: number) => Promise<void>;
-    beforeSceneRead?: (sceneId: string) => Promise<void>;
+    beforeSceneRead?: (sceneId: string, envelope: Record<string, any>) => Promise<void>;
   } = {},
 ): Promise<MockStudio> {
   let sceneEnvelopes: Record<string, any>[] = options.withScene
@@ -276,7 +276,7 @@ async function mockStudio(
           }
         }
       } else if (path.endsWith("/generations") && request.method() === "GET") {
-        const history = generationHistory.get(sceneId) ?? [];
+        const history = structuredClone(generationHistory.get(sceneId) ?? []);
         generationHistoryReads += 1;
         await options.beforeGenerationHistoryReply?.(sceneId, history);
         if (options.rejectGenerationHistoryRead?.(generationHistoryReads)) {
@@ -338,7 +338,7 @@ async function mockStudio(
         } else if (options.rejectSceneReadAfterSave && sceneSaves > 0) {
           await route.fulfill({ status: 503, json: { detail: "Scene detail unavailable" } });
         } else {
-          await options.beforeSceneRead?.(sceneId);
+          await options.beforeSceneRead?.(sceneId, envelope);
           previewDigestsReturned.push(envelope.preview_digest);
           await route.fulfill({ json: envelope });
         }
@@ -2882,25 +2882,34 @@ test("an accepted history poll protects newer receipts from a held same-Scene re
 });
 
 test("keeps a successful Cancel receipt across a held same-Scene refresh", async ({ page }) => {
-  let holdSameSceneRefresh = false;
-  let holdFollowupHistory = false;
+  let holdSelectionRefresh = false;
+  let selectionSceneReadIsHeld = false;
+  let selectionHistoryReadIsHeld = false;
+  let drainingHistoryRead = false;
   let cancelStarted = false;
-  let sceneReadIsHeld = false;
+  let historyReadCount = 0;
+  let staleQueuedHistory: Record<string, unknown>[] | null = null;
   let releaseSceneRead = () => {};
   let markSceneReadHeld = () => {};
-  let markStaleHistoryCaptured = () => {};
-  let releaseFollowupHistory = () => {};
+  let releaseHistoryRead = () => {};
+  let markHistoryReadHeld = () => {};
+  let markDrainedHistoryDelivered = () => {};
+  let markStaleHistoryDelivered = () => {};
   let releaseOperationLookup = () => {};
   const sceneReadGate = new Promise<void>((resolve) => { releaseSceneRead = resolve; });
   const sceneReadHeld = new Promise<void>((resolve) => { markSceneReadHeld = resolve; });
-  const staleHistoryCaptured = new Promise<void>((resolve) => { markStaleHistoryCaptured = resolve; });
-  const followupHistoryGate = new Promise<void>((resolve) => { releaseFollowupHistory = resolve; });
+  const historyReadGate = new Promise<void>((resolve) => { releaseHistoryRead = resolve; });
+  const historyReadHeld = new Promise<void>((resolve) => { markHistoryReadHeld = resolve; });
+  const drainedHistoryDelivered = new Promise<void>((resolve) => { markDrainedHistoryDelivered = resolve; });
+  const staleHistoryDelivered = new Promise<void>((resolve) => { markStaleHistoryDelivered = resolve; });
   const operationLookupGate = new Promise<void>((resolve) => { releaseOperationLookup = resolve; });
   const studio = await mockStudio(page, {
     withScene: true,
-    beforeSceneRead: async (sceneId) => {
-      if (holdSameSceneRefresh && !sceneReadIsHeld && sceneId === "scene-a") {
-        sceneReadIsHeld = true;
+    beforeSceneRead: async (sceneId, envelope) => {
+      if (holdSelectionRefresh && !selectionSceneReadIsHeld && sceneId === "scene-a") {
+        selectionSceneReadIsHeld = true;
+        envelope.revision.activity = "refreshed after Cancel";
+        envelope.compiled_prompt = "Character: species — fox\nActivity: refreshed after Cancel";
         markSceneReadHeld();
         await sceneReadGate;
       }
@@ -2911,15 +2920,32 @@ test("keeps a successful Cancel receipt across a held same-Scene refresh", async
     beforeGenerationOperationLookup: async () => {
       if (cancelStarted) await operationLookupGate;
     },
-    beforeGenerationHistoryReply: async () => {
-      if (holdFollowupHistory) await followupHistoryGate;
+    beforeGenerationHistoryReply: async (sceneId, history) => {
+      historyReadCount += 1;
+      if (
+        holdSelectionRefresh &&
+        !selectionHistoryReadIsHeld &&
+        sceneId === "scene-a" &&
+        history.some((receipt) => receipt.job_id === "job-a" &&
+          receipt.attempt_id === "attempt-a" && receipt.execution_status === "queued")
+      ) {
+        selectionHistoryReadIsHeld = true;
+        staleQueuedHistory = history;
+        markHistoryReadHeld();
+        await historyReadGate;
+      }
     },
-    afterGenerationHistoryReply: async (sceneId, receipts) => {
-      if (holdSameSceneRefresh && sceneReadIsHeld && sceneId === "scene-a" &&
-          receipts.some((receipt) => receipt.execution_status === "queued")) {
-        holdSameSceneRefresh = false;
-        holdFollowupHistory = true;
-        markStaleHistoryCaptured();
+    afterGenerationHistoryReply: async (sceneId, history) => {
+      if (
+        sceneId !== "scene-a" ||
+        !history.some((receipt) => receipt.job_id === "job-a" &&
+          receipt.attempt_id === "attempt-a" && receipt.execution_status === "queued")
+      ) return;
+      if (drainingHistoryRead) {
+        drainingHistoryRead = false;
+        markDrainedHistoryDelivered();
+      } else if (selectionHistoryReadIsHeld && history === staleQueuedHistory) {
+        markStaleHistoryDelivered();
       }
     },
   });
@@ -2947,12 +2973,17 @@ test("keeps a successful Cancel receipt across a held same-Scene refresh", async
     await page.clock.runFor(1_001);
     await expect(history.locator(".count-pill").first()).toHaveText("queued");
 
-    holdSameSceneRefresh = true;
+    drainingHistoryRead = true;
+    await page.clock.pauseAt(new Date((await page.evaluate(() => Date.now())) + 1_000));
+    await drainedHistoryDelivered;
+    const initialHistoryReadCount = historyReadCount;
+
+    holdSelectionRefresh = true;
     await scenes.getByRole("combobox", { name: "Saved Scenes" }).selectOption("scene-a");
     await sceneReadHeld;
-    await staleHistoryCaptured;
-    const saveRevision = scenes.getByRole("button", { name: "Save Revision", exact: true });
-    await expect(saveRevision).toBeDisabled();
+    await historyReadHeld;
+    expect(historyReadCount).toBe(initialHistoryReadCount + 1);
+    holdSelectionRefresh = false;
 
     const cancel = history.getByTestId("job-cancel-job-a");
     await expect(cancel).toBeEnabled();
@@ -2965,14 +2996,23 @@ test("keeps a successful Cancel receipt across a held same-Scene refresh", async
     expect(studio.controlRequests[0].action).toBe("cancel");
     expect(studio.controlReceipts).toHaveLength(1);
 
+    releaseHistoryRead();
+    await staleHistoryDelivered;
+    expect(staleQueuedHistory).toEqual([
+      expect.objectContaining({
+        job_id: "job-a",
+        attempt_id: "attempt-a",
+        execution_status: "queued",
+      }),
+    ]);
     releaseSceneRead();
-    await expect(saveRevision).toBeEnabled();
+    await expect(scenes.getByLabel("Activity", { exact: true })).toHaveValue("refreshed after Cancel");
     await expect(history.locator(".count-pill").first()).toContainText(
       "Cancellation requested; waiting for termination and resource settlement",
     );
   } finally {
     releaseSceneRead();
-    releaseFollowupHistory();
+    releaseHistoryRead();
     releaseOperationLookup();
   }
 });
