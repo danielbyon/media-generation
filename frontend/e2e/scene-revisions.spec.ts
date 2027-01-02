@@ -2097,70 +2097,139 @@ test("accepts a matching durable receipt before recovery status polling", async 
   let releaseInitialLookup = () => {};
   let markInitialLookupHeld = () => {};
   let markRecoveryPollLookup = () => {};
+  let releaseHistory = () => {};
+  let markHistoryReadHeld = () => {};
+  let markAdmissionReceiptPrepared = () => {};
+  let holdHistoryReads = false;
+  let operationLookupKey: string | null = null;
+  let firstReceipt: Record<string, unknown> | null = null;
+  let studio: MockStudio;
   const initialLookupGate = new Promise<void>((resolve) => { releaseInitialLookup = resolve; });
   const initialLookupHeld = new Promise<void>((resolve) => { markInitialLookupHeld = resolve; });
   const recoveryPollLookup = new Promise<void>((resolve) => { markRecoveryPollLookup = resolve; });
-  const studio = await mockStudio(page, {
+  const historyGate = new Promise<void>((resolve) => { releaseHistory = resolve; });
+  const historyReadHeld = new Promise<void>((resolve) => { markHistoryReadHeld = resolve; });
+  const admissionReceiptPrepared = new Promise<void>((resolve) => { markAdmissionReceiptPrepared = resolve; });
+  studio = await mockStudio(page, {
     withScene: true,
     admitOnFirstPost: true,
     generationStatus: "queued",
     matchOperationLookupKey: true,
     snapshotGenerationOperationBeforeWait: true,
+    alterFirstGenerationReceipt: (receipt) => {
+      firstReceipt = structuredClone(receipt);
+      operationLookupKey = String(receipt.operation_key);
+    },
+    beforeGenerationHistoryReply: async (_sceneId, history) => {
+      const currentOperationKey = operationLookupKey;
+      if (currentOperationKey === null) return;
+      if (!holdHistoryReads && history.some((receipt) =>
+        receipt.operation_key === currentOperationKey && receipt.execution_status === "queued")) {
+        holdHistoryReads = true;
+        return;
+      }
+      if (!holdHistoryReads) return;
+      markHistoryReadHeld();
+      await historyGate;
+    },
     beforeGenerationOperationLookup: async (lookup) => {
       if (lookup === 1) {
         markInitialLookupHeld();
         await initialLookupGate;
       } else if (lookup === 2) {
         markRecoveryPollLookup();
+      } else if (lookup === 3) {
+        if (firstReceipt === null) throw new Error("The accepted request receipt was not captured.");
+        const settled = structuredClone(firstReceipt);
+        settled.status = "succeeded";
+        settled.execution_status = "succeeded";
+        settled.settled = true;
+        settled.attempt_id = "attempt-a";
+        settled.attempt_count = 1;
+        settled.max_attempts = 3;
+        const provenance = settled.execution_provenance as Record<string, unknown>;
+        provenance.attempts = (provenance.attempts as Record<string, unknown>[]).map((attempt) => ({
+          ...attempt,
+          status: "succeeded",
+        }));
+        studio.setDurableReceipt(settled, true);
+        markAdmissionReceiptPrepared();
       }
     },
   });
 
-  const initialHistory = page.waitForResponse((response) =>
-    response.request().method() === "GET" &&
-    new URL(response.url()).pathname.endsWith("/generations"));
-  await page.goto("/");
-  expect(await (await initialHistory).json()).toEqual([]);
-  const initialLookup = page.waitForResponse((response) =>
-    response.request().method() === "GET" &&
-    new URL(response.url()).pathname.includes("/generation-operations/"));
-  await page.getByRole("region", { name: "Scenes" })
-    .getByRole("button", { name: "Generate", exact: true }).click();
-  await initialLookupHeld;
-  expect(studio.requests).toHaveLength(1);
-  const operationKey = studio.requests[0].key;
+  try {
+    const initialHistory = page.waitForResponse((response) =>
+      response.request().method() === "GET" &&
+      new URL(response.url()).pathname.endsWith("/generations"));
+    await page.goto("/");
+    expect(await (await initialHistory).json()).toEqual([]);
+    const initialLookup = page.waitForResponse((response) =>
+      response.request().method() === "GET" &&
+      new URL(response.url()).pathname.includes("/generation-operations/"));
+    await page.getByRole("region", { name: "Scenes" })
+      .getByRole("button", { name: "Generate", exact: true }).click();
+    await initialLookupHeld;
+    expect(studio.requests).toHaveLength(1);
+    const operationKey = studio.requests[0].key;
+    expect(operationLookupKey).toBe(operationKey);
 
-  const refreshedHistory = page.waitForResponse(async (response) => {
-    if (
-      response.request().method() !== "GET" ||
-      !new URL(response.url()).pathname.endsWith("/generations")
-    ) return false;
-    const receipts = await response.json() as Record<string, unknown>[];
-    return receipts.some((item) =>
-      item.operation_key === operationKey && item.execution_status === "queued");
-  });
-  await page.clock.runFor(10_000);
-  await refreshedHistory;
-  const scenes = page.getByRole("region", { name: "Scenes" });
-  await expect(scenes.getByRole("region", { name: "Generation history" }))
-    .toContainText("Job job-a: queued");
-
-  releaseInitialLookup();
-  expect(await (await initialLookup).json()).toEqual({ status: "absent" });
-  await recoveryPollLookup;
-  const markerKey = `media-generation.scene-generation-operation.${project.project_id}.${operationKey}`;
-  await expect.poll(() => page.evaluate((key) => JSON.parse(localStorage.getItem(key) ?? "null"), markerKey))
-    .toMatchObject({
-      durable_admission: true,
-      admission_uncertain: false,
-      request_id: "request-a",
-      job_id: "job-a",
-      request_digest: "d".repeat(64),
+    const refreshedHistory = page.waitForResponse(async (response) => {
+      if (
+        response.request().method() !== "GET" ||
+        !new URL(response.url()).pathname.endsWith("/generations")
+      ) return false;
+      const receipts = await response.json() as Record<string, unknown>[];
+      return receipts.some((item) =>
+        item.operation_key === operationKey && item.execution_status === "queued");
     });
-  await expect.poll(() => page.evaluate((key) => sessionStorage.getItem(key),
-    `media-generation.scene-generation-payload.${project.project_id}.${operationKey}`)).toBeNull();
-  expect(studio.requests).toHaveLength(1);
-  expect(studio.requests[0].key).toBe(operationKey);
+    await page.clock.runFor(10_000);
+    await refreshedHistory;
+    const scenes = page.getByRole("region", { name: "Scenes" });
+    const history = scenes.getByRole("region", { name: "Generation history" });
+    await expect(history).toContainText("Job job-a: queued");
+    await page.clock.runFor(1_000);
+    await historyReadHeld;
+
+    releaseInitialLookup();
+    expect(await (await initialLookup).json()).toEqual({ status: "absent" });
+    await recoveryPollLookup;
+    const markerKey = `media-generation.scene-generation-operation.${project.project_id}.${operationKey}`;
+    await expect.poll(() => page.evaluate((key) => JSON.parse(localStorage.getItem(key) ?? "null"), markerKey))
+      .toMatchObject({
+        durable_admission: true,
+        admission_uncertain: false,
+        request_id: "request-a",
+        job_id: "job-a",
+        request_digest: "d".repeat(64),
+      });
+    await expect.poll(() => page.evaluate((key) => sessionStorage.getItem(key),
+      `media-generation.scene-generation-payload.${project.project_id}.${operationKey}`)).toBeNull();
+    expect(studio.requests).toHaveLength(1);
+    expect(studio.requests[0].key).toBe(operationKey);
+
+    const settledLookup = page.waitForResponse(async (response) => {
+      if (
+        response.request().method() !== "GET" ||
+        !new URL(response.url()).pathname.includes("/generation-operations/")
+      ) return false;
+      const receipt = await response.json() as { operation_key?: string; execution_status?: string };
+      return receipt.operation_key === operationKey && receipt.execution_status === "succeeded";
+    });
+    await page.clock.runFor(2_000);
+    await admissionReceiptPrepared;
+    await settledLookup;
+    await expect(history).toContainText("Job job-a: succeeded");
+    await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), markerKey)).toBeNull();
+    expect(await page.evaluate((key) => sessionStorage.getItem(key),
+      `media-generation.scene-generation-payload.${project.project_id}.${operationKey}`)).toBeNull();
+    expect(studio.requests).toHaveLength(1);
+    await historyReadHeld;
+    await expect(history).toContainText("Job job-a: succeeded");
+  } finally {
+    releaseInitialLookup();
+    releaseHistory();
+  }
 });
 
 test("rescans durable markers after the current tab operation clears", async ({ page }) => {

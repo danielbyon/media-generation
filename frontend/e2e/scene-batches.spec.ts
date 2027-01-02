@@ -152,11 +152,24 @@ test("batch history polls actively after local admission and idles after settlem
 
   await page.clock.install();
   const { projectId, envelopes } = await manualScenes(page);
+  let initialAdmission: Batch | null = null;
+  let keepHistoryQueued = true;
   await page.route(`**${batchPath(projectId)}`, async (route) => {
+    if (route.request().method() === "GET" && initialAdmission !== null && keepHistoryQueued) {
+      const response = await route.fetch();
+      const body = await response.json() as { batches: Batch[] };
+      return route.fulfill({ response, json: {
+        ...body,
+        batches: body.batches.map((batch) => batch.batch_id === initialAdmission!.batch_id
+          ? queuedReceipt(initialAdmission!)
+          : batch),
+      } });
+    }
     if (route.request().method() !== "POST") return route.continue();
     const response = await route.fetch();
     const batch = await response.json() as Batch;
-    return route.fulfill({ response, json: queuedReceipt(batch) });
+    initialAdmission = queuedReceipt(batch);
+    return route.fulfill({ response, json: initialAdmission });
   });
   await page.clock.pauseAt(new Date(Date.now() + 1_000));
   await expect.poll(() => readsInFlight).toBe(0);
@@ -277,6 +290,7 @@ test("batch history polls actively after local admission and idles after settlem
   expect(activeWake?.fired).toBe(false);
   await page.clock.runFor(1_000);
   const firstResponse = await firstRead;
+  keepHistoryQueued = false;
   expect(listReads).toBe(firstReadOrdinal + 1);
   expect(await page.evaluate((index) =>
     (window as Window & { __batchPollAudit?: { events: Array<{ fired: boolean }> } })
@@ -834,6 +848,111 @@ test("late manual reconciliation keeps the newer polled success", async ({ page 
   }
 });
 
+test("retries a failed revision-card reload without losing batch edits", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  for (const envelope of envelopes) {
+    await expect(page.getByTestId(`batch-card-${envelope.revision.revision_id}`)).toBeVisible();
+  }
+  await expect(page.getByText("Loading saved revision cards…", { exact: true })).toHaveCount(0);
+  const selected = envelopes[0];
+  const staleCard = envelopes[1];
+  const selectedId = selected.revision.revision_id;
+  const prompt = "Keep this batch edit while revision cards reload.";
+  await selectCards(page, [selected]);
+  await page.getByTestId(`batch-override-${selectedId}`).fill(prompt);
+
+  let staleCardReads = 0;
+  await page.route(
+    `**/api/projects/${projectId}/scenes/${staleCard.scene.scene_id}/revisions/${staleCard.revision.revision_id}`,
+    async (route) => {
+      staleCardReads += 1;
+      if (staleCardReads === 1) {
+        return route.fulfill({ status: 503, json: { detail: "Saved revision temporarily unavailable." } });
+      }
+      await route.continue();
+    },
+  );
+
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await scenes.getByLabel("Activity", { exact: true }).fill("a new revision starts a card reload");
+  const saved = page.waitForResponse((response) =>
+    response.request().method() === "POST" &&
+    /\/api\/projects\/[^/]+\/scenes\/[^/]+\/revisions$/.test(new URL(response.url()).pathname));
+  await scenes.getByRole("button", { name: "Save Revision" }).click();
+  const savedRevision = await saved;
+  expect(savedRevision.status()).toBe(201);
+  const newRevision = await savedRevision.json() as SceneEnvelope;
+
+  const loadError = page.getByTestId("batch-card-load-error");
+  await expect(loadError).toBeVisible();
+  await expect(page.getByTestId(`batch-select-${selectedId}`)).toBeChecked();
+  await expect(page.getByTestId(`batch-override-${selectedId}`)).toHaveValue(prompt);
+  expect(staleCardReads).toBe(1);
+
+  await page.getByRole("button", { name: "Retry loading saved revisions", exact: true }).click();
+  await expect(loadError).toHaveCount(0);
+  await expect(page.getByTestId(`batch-card-${newRevision.revision.revision_id}`)).toBeVisible();
+  await expect(page.getByTestId(`batch-select-${selectedId}`)).toBeChecked();
+  await expect(page.getByTestId(`batch-override-${selectedId}`)).toHaveValue(prompt);
+  expect(staleCardReads).toBe(2);
+});
+
+test("refreshes an initially unavailable preview without losing other batch edits", async ({ page }) => {
+  const { projectId, envelopes } = await manualScenes(page);
+  for (const envelope of envelopes) {
+    await expect(page.getByTestId(`batch-card-${envelope.revision.revision_id}`)).toBeVisible();
+  }
+  await expect(page.getByText("Loading saved revision cards…", { exact: true })).toHaveCount(0);
+  const selected = envelopes[0];
+  const unavailable = envelopes[1];
+  const selectedId = selected.revision.revision_id;
+  const unavailableId = unavailable.revision.revision_id;
+  const prompt = "Keep this batch edit while an unavailable preview is refreshed.";
+  await selectCards(page, [selected]);
+  await page.getByTestId(`batch-override-${selectedId}`).fill(prompt);
+
+  let unavailableReads = 0;
+  await page.route(
+    `**/api/projects/${projectId}/scenes/${unavailable.scene.scene_id}/revisions/${unavailableId}`,
+    async (route) => {
+      unavailableReads += 1;
+      if (unavailableReads !== 1) return route.continue();
+      return route.fulfill({ json: {
+        ...unavailable,
+        preview_digest: null,
+        effective_scene_snapshot: null,
+        compiled_prompt: null,
+        preview_error: "The preview is temporarily unavailable.",
+      } });
+    },
+  );
+
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await scenes.getByLabel("Activity", { exact: true }).fill("a new revision refreshes saved cards");
+  const saved = page.waitForResponse((response) =>
+    response.request().method() === "POST" &&
+    /\/api\/projects\/[^/]+\/scenes\/[^/]+\/revisions$/.test(new URL(response.url()).pathname));
+  await scenes.getByRole("button", { name: "Save Revision" }).click();
+  expect((await saved).status()).toBe(201);
+
+  const unavailableCard = page.getByTestId(`batch-card-${unavailableId}`);
+  await expect(unavailableCard).toContainText("The preview is temporarily unavailable.");
+  const refresh = page.getByRole("button", { name: "Refresh unavailable previews", exact: true });
+  await expect(refresh).toBeVisible();
+  await expect(page.getByText("Loading saved revision cards…", { exact: true })).toHaveCount(0);
+  await expect(page.getByTestId(`batch-select-${unavailableId}`)).toBeDisabled();
+  await expect(page.getByTestId(`batch-select-${selectedId}`)).toBeChecked();
+  await expect(page.getByTestId(`batch-override-${selectedId}`)).toHaveValue(prompt);
+  expect(unavailableReads).toBe(1);
+
+  await refresh.click();
+  await expect(page.getByTestId(`batch-select-${unavailableId}`)).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Refresh unavailable previews", exact: true })).toHaveCount(0);
+  await expect(page.getByTestId(`batch-select-${selectedId}`)).toBeChecked();
+  await expect(page.getByTestId(`batch-override-${selectedId}`)).toHaveValue(prompt);
+  expect(unavailableReads).toBe(2);
+});
+
 test("refreshes selected previews after typed stale nonadmission and requires explicit resubmission", async ({ page }) => {
   const { projectId, envelopes } = await manualScenes(page);
   const selected = envelopes[0];
@@ -934,27 +1053,23 @@ test("keeps an unrelated failed preview refresh available after another selectio
       if (unavailableReads === 1) {
         return route.fulfill({ status: 503, json: { detail: "Preview refresh unavailable." } });
       }
-      const response = await route.fetch();
-      const revision = await response.json() as Record<string, any>;
-      return route.fulfill({ response, json: {
-        ...revision,
+      return route.fulfill({ json: {
+        ...unavailable,
         preview_digest: freshDigest,
-        effective_scene_snapshot: revision.effective_scene_snapshot
-          ? { ...revision.effective_scene_snapshot, snapshot_digest: freshDigest }
-          : revision.effective_scene_snapshot,
+        effective_scene_snapshot: unavailable.effective_scene_snapshot
+          ? { ...unavailable.effective_scene_snapshot, snapshot_digest: freshDigest }
+          : unavailable.effective_scene_snapshot,
       } });
     });
   await page.route(`**/api/projects/${projectId}/scenes/${healthy.scene.scene_id}/revisions/${healthyId}`,
     async (route) => {
       healthyReads += 1;
-      const response = await route.fetch();
-      const revision = await response.json() as Record<string, any>;
-      return route.fulfill({ response, json: {
-        ...revision,
+      return route.fulfill({ json: {
+        ...healthy,
         preview_digest: freshDigest,
-        effective_scene_snapshot: revision.effective_scene_snapshot
-          ? { ...revision.effective_scene_snapshot, snapshot_digest: freshDigest }
-          : revision.effective_scene_snapshot,
+        effective_scene_snapshot: healthy.effective_scene_snapshot
+          ? { ...healthy.effective_scene_snapshot, snapshot_digest: freshDigest }
+          : healthy.effective_scene_snapshot,
       } });
     });
 
@@ -983,10 +1098,10 @@ test("keeps an unrelated failed preview refresh available after another selectio
   await page.getByTestId("batch-submit").click();
   await expect.poll(() => submissions).toBe(2);
   await expect.poll(() => healthyReads).toBe(2);
-  await expect(page.getByRole("button", { name: "Refresh selected previews", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Refresh unavailable previews", exact: true })).toBeVisible();
   expect(unavailableReads).toBe(1);
 
-  await page.getByRole("button", { name: "Refresh selected previews", exact: true }).click();
+  await page.getByRole("button", { name: "Refresh unavailable previews", exact: true }).click();
   await expect.poll(() => unavailableReads).toBe(2);
   await expect(page.getByRole("button", { name: "Refresh selected previews", exact: true })).toHaveCount(0);
   expect(submissions).toBe(2);
@@ -1864,6 +1979,27 @@ test("priority and explicit retry send attempt-fenced actions and retain keyboar
   expect(failed.request_id).toBe("fixture-request-1");
   expect(failed.attempt_count).toBe(1);
   expect(queued.execution_status).toBe("queued");
+});
+
+test("shows a specific retry blocker without redundant eligibility guidance", async ({ page }) => {
+  const { batch } = await controlledBatch(page);
+  const claimed = batch.slots[0];
+  const otherwiseEligible = batch.slots[1];
+  for (const slot of [claimed, otherwiseEligible]) {
+    Object.assign(slot, { status: "failed", execution_status: "failed", attempt_id: `attempt-${slot.slot_id}`,
+      attempt_count: 1, max_attempts: 2, can_retry: false, can_cancel: false, can_prioritize: false,
+      settled: true, failure: "Generation failed.", failure_class: "retryable" });
+  }
+  claimed.control_reason = "The shared generation resource is claimed by another job; retry when it is released.";
+  otherwiseEligible.control_reason = null;
+
+  await page.reload();
+
+  const claimedReason = page.getByTestId(`job-control-reason-${claimed.job_id}`);
+  await expect(claimedReason).toContainText(claimed.control_reason!);
+  await expect(claimedReason).not.toContainText("Retry requires a safely settled eligible failure and a remaining attempt.");
+  await expect(page.getByTestId(`job-control-reason-${otherwiseEligible.job_id}`))
+    .toContainText("Retry requires a safely settled eligible failure and a remaining attempt.");
 });
 
 test("a delayed failure receipt re-reads both accepted retry states before clearing the marker", async ({ page }) => {

@@ -62,6 +62,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
   const [markerProblem, setMarkerProblem] = useState<MarkerProblem | null>(null);
   const [previewRefreshRequired, setPreviewRefreshRequired] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
+  const [cardLoadRetry, setCardLoadRetry] = useState(0);
   const pendingRef = useRef<Pending | null>(null);
   const batchesRef = useRef<GenerationBatch[]>([]);
   // The list owns card membership; newer per-card preview results own their preview fields.
@@ -174,7 +175,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
           const loadedCards = groups.flat();
           const previewUpdates = new Map(previewUpdatesDuringCardLoadRef.current);
           previewUpdatesDuringCardLoadRef.current.clear();
-          setCards(loadedCards.map((card) => {
+          const cardsToDisplay = loadedCards.map((card) => {
             const key = `${projectId}\u0000${card.revision.scene_id}\u0000${card.revision.revision_id}`;
             if (!previewUpdates.has(key)) return card;
             return previewUpdates.get(key) ?? {
@@ -184,7 +185,19 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
               compiled_prompt: null,
               preview_error: "The current preview could not be loaded. Refresh it before submitting.",
             };
-          }));
+          });
+          setCards(cardsToDisplay);
+          const loadedRevisionIds = new Set(cardsToDisplay.map((card) => card.revision.revision_id));
+          const usablePreviewIds = new Set(cardsToDisplay
+            .filter((card) => !!card.preview_digest && !card.preview_error)
+            .map((card) => card.revision.revision_id));
+          const unavailablePreviewIds = cardsToDisplay
+            .filter((card) => !card.preview_digest || !!card.preview_error)
+            .map((card) => card.revision.revision_id);
+          setPreviewRefreshRequired((currentIds) => [...new Set([
+            ...currentIds.filter((id) => loadedRevisionIds.has(id) && !usablePreviewIds.has(id)),
+            ...unavailablePreviewIds,
+          ])]);
           setCardLoadError("");
         }
       } catch (cause) { if (current) setCardLoadError(errorText(cause)); }
@@ -192,7 +205,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
     }
     void load();
     return () => { current = false; };
-  }, [projectId, sceneVersion]);
+  }, [cardLoadRetry, projectId, sceneVersion]);
 
   function record(batch: GenerationBatch) {
     const next = [batch, ...batchesRef.current.filter((item) => item.batch_id !== batch.batch_id)];
@@ -633,12 +646,21 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
     const card = cards.find((item) => item.revision.revision_id === id);
     return !!card?.preview_digest && !card.preview_error && !previewRefreshRequired.includes(id);
   });
+  const previewRefreshLabel = previewRefreshRequired.some((id) => selected.includes(id))
+    ? "Refresh selected previews"
+    : "Refresh unavailable previews";
 
   return <section className="scene-batch-panel" aria-labelledby="batch-title">
     <h3 id="batch-title">Batch generation</h3>
     <p>Select saved revisions in the order you want to submit them. Nothing is selected by default. Admission accepts the whole selection or rejects it; accepted jobs finish independently.</p>
     {loading && <p aria-live="polite">Loading saved revision cards…</p>}
-    {cardLoadError && <p role="alert" className="notice error" data-testid="batch-card-load-error">{cardLoadError}</p>}
+    {cardLoadError && <div role="alert" className="notice error" data-testid="batch-card-load-error">
+      <p>{cardLoadError}</p>
+      <button type="button" className="secondary-button" disabled={busy || loading || !!pending}
+        onClick={() => { setLoading(true); setCardLoadRetry((current) => current + 1); }}>
+        Retry loading saved revisions
+      </button>
+    </div>}
     {errorMessage && <p role="alert" className="notice error" data-testid="batch-submission-error">{errorMessage}</p>}
     {markerProblem && <section aria-label="Batch marker recovery">
       <p>{markerProblem.message}</p>
@@ -678,7 +700,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
     {!loading && !cards.length && <p>Save a Scene revision to select it here.</p>}
     <p>{selected.length} selected. Overrides and dimensions apply only to these requests; saved revisions stay unchanged.</p>
     {previewRefreshRequired.length > 0 && <button type="button" className="secondary-button"
-      disabled={busy || !!pending} onClick={() => { void retryPreviewRefresh(); }}>Refresh selected previews</button>}
+      disabled={busy || !!pending} onClick={() => { void retryPreviewRefresh(); }}>{previewRefreshLabel}</button>}
     <button type="button" className="primary-button" data-testid="batch-submit"
       disabled={busy || loading || !!pending || !!markerProblem || selected.length === 0 || !selectedPreviewsReady}
       onClick={() => { void submit(); }}>Generate selected revisions</button>

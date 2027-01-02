@@ -96,7 +96,7 @@ export function GenerationJobControls({ projectId, csrfToken, receipt, onUpdated
     <p id={reasonId} data-testid={`job-control-reason-${job}`} className="muted">
       {receipt.control_reason}
       {!allowed.cancel && " Cancellation is unavailable for this job in its current state or adapter."}
-      {!allowed.retry && " Retry requires a safely settled eligible failure and a remaining attempt."}
+      {!allowed.retry && !receipt.control_reason && " Retry requires a safely settled eligible failure and a remaining attempt."}
       {!allowed.priority && " Priority can change only while eligible work is queued."}
       {allowed.priority && " Elevated jobs run before normal eligible generations, without interrupting active work or changing inference scheduling."}
     </p>

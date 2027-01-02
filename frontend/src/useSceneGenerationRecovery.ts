@@ -919,6 +919,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
     recoveryState,
   ]);
 
+  // Restart polling when admission changes the marker's receipt recovery path.
   useEffect(() => {
     const marker = operationMarker;
     if (marker === null) return;
@@ -1029,6 +1030,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
   }, [
     callbacks.activeSceneId,
     callbacks.projectId,
+    operationMarker?.durable_admission,
     operationMarker?.operation_key,
     operationMarker?.project_id,
     operationMarker?.scene_id,
