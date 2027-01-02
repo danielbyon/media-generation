@@ -797,12 +797,22 @@ for (const manualAction of ["Check batch receipt", "Recover pending submission"]
     const operationPath = `${batchPath(projectId)}/operations/${encodeURIComponent(batch.operation_key)}`;
     const cardPath = `/api/projects/${projectId}/scenes/${envelopes[0].scene.scene_id}/revisions/${envelopes[0].revision.revision_id}`;
     let operationReads = 0;
+    let signalCheckLookupStarted!: () => void;
+    const checkLookupStarted = new Promise<void>((resolve) => {
+      signalCheckLookupStarted = resolve;
+    });
+    let releaseFailedCheck!: () => void;
+    const failedCheckGate = new Promise<void>((resolve) => {
+      releaseFailedCheck = resolve;
+    });
     await page.route(`**${operationPath}`, async (route) => {
       operationReads += 1;
       if (operationReads === 1) {
         return route.fulfill({ status: 404, json: { status: "absent" } });
       }
       if (manualAction === "Check batch receipt" && operationReads === 2) {
+        signalCheckLookupStarted();
+        await failedCheckGate;
         return route.fulfill({ status: 503, json: { detail: "Receipt temporarily unavailable" } });
       }
       return route.continue();
@@ -829,8 +839,13 @@ for (const manualAction of ["Check batch receipt", "Recover pending submission"]
         response.request().method() === "GET" &&
         new URL(response.url()).pathname === operationPath && response.status() === 503,
       );
-      await checkReceipt.click();
-      await expect(checkReceipt).toBeDisabled();
+      try {
+        await checkReceipt.click();
+        await checkLookupStarted;
+        await expect(checkReceipt).toBeDisabled();
+      } finally {
+        releaseFailedCheck();
+      }
       await failedCheck;
       await expect(operationError).toHaveText("Receipt temporarily unavailable");
       await expect(checkReceipt).toBeEnabled();
