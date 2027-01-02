@@ -805,6 +805,22 @@ for (const manualAction of ["Check batch receipt", "Recover pending submission"]
     const failedCheckGate = new Promise<void>((resolve) => {
       releaseFailedCheck = resolve;
     });
+    let signalRecoveryStarted!: () => void;
+    const recoveryStarted = new Promise<void>((resolve) => {
+      signalRecoveryStarted = resolve;
+    });
+    let releaseFailedRecovery!: () => void;
+    const failedRecoveryGate = new Promise<void>((resolve) => {
+      releaseFailedRecovery = resolve;
+    });
+    let signalAcceptedPollReady!: () => void;
+    const acceptedPollReady = new Promise<void>((resolve) => {
+      signalAcceptedPollReady = resolve;
+    });
+    let releaseAcceptedPollResponse = () => {};
+    const acceptedPollGate = new Promise<void>((resolve) => {
+      releaseAcceptedPollResponse = resolve;
+    });
     await page.route(`**${operationPath}`, async (route) => {
       operationReads += 1;
       if (operationReads === 1) {
@@ -815,13 +831,23 @@ for (const manualAction of ["Check batch receipt", "Recover pending submission"]
         await failedCheckGate;
         return route.fulfill({ status: 503, json: { detail: "Receipt temporarily unavailable" } });
       }
+      if (manualAction === "Recover pending submission" && operationReads === 2) {
+        const response = await route.fetch();
+        expect(response.status()).toBe(200);
+        signalAcceptedPollReady();
+        await acceptedPollGate;
+        return route.fulfill({ response });
+      }
       return route.continue();
     });
     await page.route(`**${cardPath}`, (route) =>
       route.fulfill({ status: 503, json: { detail: "Card preview unavailable" } }));
     if (manualAction === "Recover pending submission") {
-      await page.route(`**${batchPath(projectId)}/recover`, (route) =>
-        route.fulfill({ status: 503, json: { detail: "Receipt temporarily unavailable" } }));
+      await page.route(`**${batchPath(projectId)}/recover`, async (route) => {
+        signalRecoveryStarted();
+        await failedRecoveryGate;
+        return route.fulfill({ status: 503, json: { detail: "Receipt temporarily unavailable" } });
+      });
     }
 
     const initialLookup = page.waitForResponse((response) =>
@@ -833,6 +859,7 @@ for (const manualAction of ["Check batch receipt", "Recover pending submission"]
     await expect(page.getByTestId("batch-card-load-error").locator("p"))
       .toHaveText("Card preview unavailable");
     const operationError = page.getByTestId("batch-submission-error");
+    let acceptedPollResponse: Promise<Response> | null = null;
     if (manualAction === "Check batch receipt") {
       const checkReceipt = page.getByRole("button", { name: manualAction });
       const failedCheck = page.waitForResponse((response) =>
@@ -855,14 +882,26 @@ for (const manualAction of ["Check batch receipt", "Recover pending submission"]
         response.request().method() === "POST" &&
         new URL(response.url()).pathname === `${batchPath(projectId)}/recover` && response.status() === 503,
       );
-      await recoverSubmission.click();
-      await expect(recoverSubmission).toBeDisabled();
-      await failedRecovery;
-      await expect(operationError).toHaveText("Receipt temporarily unavailable");
-      await expect(recoverSubmission).toBeEnabled();
+      try {
+        await recoverSubmission.click();
+        await recoveryStarted;
+        await expect(recoverSubmission).toBeDisabled();
+        releaseFailedRecovery();
+        await failedRecovery;
+        await expect(operationError).toHaveText("Receipt temporarily unavailable");
+        await expect(recoverSubmission).toBeEnabled();
+        await acceptedPollReady;
+        acceptedPollResponse = page.waitForResponse((response) =>
+          response.request().method() === "GET" &&
+          new URL(response.url()).pathname === operationPath && response.status() === 200,
+        );
+      } finally {
+        releaseFailedRecovery();
+        releaseAcceptedPollResponse();
+      }
     }
 
-    const acceptedPoll = page.waitForResponse((response) =>
+    const acceptedPoll = acceptedPollResponse ?? page.waitForResponse((response) =>
       response.request().method() === "GET" &&
       new URL(response.url()).pathname === operationPath && response.status() === 200,
     );
