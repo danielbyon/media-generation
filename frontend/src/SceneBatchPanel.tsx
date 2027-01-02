@@ -122,6 +122,20 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
       : "The saved batch marker is unreadable and must be explicitly cleared before submitting.");
   }
 
+  // Keep receipt failures tied to the marker that produced them.
+  function setOperationError(operationKey: string, message: string) {
+    if (pendingRef.current?.operation_key === operationKey) {
+      setError({ operationKey, message });
+    }
+  }
+
+  // Clearing one receipt error must leave unrelated validation and storage errors visible.
+  function clearOperationError(operationKey: string) {
+    setError((current) =>
+      typeof current !== "string" && current.operationKey === operationKey ? "" : current,
+    );
+  }
+
   useEffect(() => {
     active.current = true;
     try {
@@ -234,7 +248,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
       return;
     }
     if (marker.cleared && matchingPending) {
-      setError((current) => typeof current !== "string" && current.operationKey === batch.operation_key ? "" : current);
+      clearOperationError(batch.operation_key);
       pendingRef.current = null;
       setPending(null);
       setAbsent(false);
@@ -549,6 +563,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
   async function reconcile() {
     const marker = pendingRef.current;
     if (!marker || lock.current) return;
+    clearOperationError(marker.operation_key);
     setBusy(true);
     lock.current = true;
     try {
@@ -559,9 +574,9 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
       if (observation === "absent") {
         setNotice("No accepted receipt is visible. Keep this operation identity until its outcome is resolved.");
       } else if (observation === "stale" && active.current) {
-        setError("The batch receipt changed while it was being checked. Check it again.");
+        setOperationError(marker.operation_key, "The batch receipt changed while it was being checked. Check it again.");
       }
-    } catch (cause) { if (active.current) setError(errorText(cause)); }
+    } catch (cause) { if (active.current) setOperationError(marker.operation_key, errorText(cause)); }
     finally { lock.current = false; if (active.current) setBusy(false); }
   }
 
@@ -570,7 +585,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
     if (!marker || lock.current) return;
     lock.current = true;
     setBusy(true);
-    setError("");
+    clearOperationError(marker.operation_key);
     const receiptEpoch = epoch.current;
     try {
       const outcome = await recoverGenerationBatchOperation(projectId, csrfToken, marker.operation_key);
@@ -578,7 +593,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
       if (outcome.status === "accepted") {
         const observation = await acceptObservedOperation(marker, outcome.batch, receiptEpoch, "Batch recovered");
         if (observation === "stale" && active.current) {
-          setError("The batch receipt changed while it was being checked. Check it again.");
+          setOperationError(marker.operation_key, "The batch receipt changed while it was being checked. Check it again.");
         }
         return;
       }
@@ -595,7 +610,7 @@ export function SceneBatchPanel({ projectId, csrfToken, scenes, defaultDimension
         setNotice("Pending submission discarded; you can submit again");
       }
     } catch (cause) {
-      if (active.current) setError(errorText(cause));
+      if (active.current) setOperationError(marker.operation_key, errorText(cause));
     } finally {
       lock.current = false;
       if (active.current) setBusy(false);

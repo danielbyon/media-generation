@@ -754,7 +754,8 @@ for (const cardLoadFails of [false, true]) {
         await scenes.getByLabel("Activity", { exact: true }).fill("walking through the orchard");
         await scenes.getByRole("button", { name: "Save Revision" }).click();
         const cardLoadError = page.getByTestId("batch-card-load-error");
-        await expect(cardLoadError).toHaveText("Card preview unavailable");
+        await expect(cardLoadError.locator("p")).toHaveText("Card preview unavailable");
+        await expect(cardLoadError.getByRole("button", { name: "Retry loading saved revisions" })).toBeDisabled();
         await expect(error).toHaveText("Admission reply unavailable");
 
         const refreshedCard = page.waitForResponse((response) =>
@@ -780,6 +781,84 @@ for (const cardLoadFails of [false, true]) {
     } finally {
       releaseReceipt();
     }
+  });
+}
+
+for (const manualAction of ["Check batch receipt", "Recover pending submission"] as const) {
+  test(`${manualAction} errors clear when polling accepts the batch`, async ({ page }) => {
+    await page.clock.install();
+    const { projectId, envelopes } = await manualScenes(page);
+    await selectCards(page, [envelopes[0]]);
+    const { batch } = await admittedBatch(page, projectId);
+    const markerKey = `media-generation.batch-operation.${projectId}`;
+    await page.evaluate(({ key, value }) => localStorage.setItem(key, JSON.stringify(value)), {
+      key: markerKey, value: { project_id: projectId, operation_key: batch.operation_key },
+    });
+    const operationPath = `${batchPath(projectId)}/operations/${encodeURIComponent(batch.operation_key)}`;
+    const cardPath = `/api/projects/${projectId}/scenes/${envelopes[0].scene.scene_id}/revisions/${envelopes[0].revision.revision_id}`;
+    let operationReads = 0;
+    await page.route(`**${operationPath}`, async (route) => {
+      operationReads += 1;
+      if (operationReads === 1) {
+        return route.fulfill({ status: 404, json: { status: "absent" } });
+      }
+      if (manualAction === "Check batch receipt" && operationReads === 2) {
+        return route.fulfill({ status: 503, json: { detail: "Receipt temporarily unavailable" } });
+      }
+      return route.continue();
+    });
+    await page.route(`**${cardPath}`, (route) =>
+      route.fulfill({ status: 503, json: { detail: "Card preview unavailable" } }));
+    if (manualAction === "Recover pending submission") {
+      await page.route(`**${batchPath(projectId)}/recover`, (route) =>
+        route.fulfill({ status: 503, json: { detail: "Receipt temporarily unavailable" } }));
+    }
+
+    const initialLookup = page.waitForResponse((response) =>
+      response.request().method() === "GET" &&
+      new URL(response.url()).pathname === operationPath && response.status() === 404,
+    );
+    await page.reload();
+    await initialLookup;
+    await expect(page.getByTestId("batch-card-load-error").locator("p"))
+      .toHaveText("Card preview unavailable");
+    const operationError = page.getByTestId("batch-submission-error");
+    if (manualAction === "Check batch receipt") {
+      const checkReceipt = page.getByRole("button", { name: manualAction });
+      const failedCheck = page.waitForResponse((response) =>
+        response.request().method() === "GET" &&
+        new URL(response.url()).pathname === operationPath && response.status() === 503,
+      );
+      await checkReceipt.click();
+      await expect(checkReceipt).toBeDisabled();
+      await failedCheck;
+      await expect(operationError).toHaveText("Receipt temporarily unavailable");
+      await expect(checkReceipt).toBeEnabled();
+    } else {
+      const recoverSubmission = page.getByRole("button", { name: manualAction });
+      const failedRecovery = page.waitForResponse((response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === `${batchPath(projectId)}/recover` && response.status() === 503,
+      );
+      await recoverSubmission.click();
+      await expect(recoverSubmission).toBeDisabled();
+      await failedRecovery;
+      await expect(operationError).toHaveText("Receipt temporarily unavailable");
+      await expect(recoverSubmission).toBeEnabled();
+    }
+
+    const acceptedPoll = page.waitForResponse((response) =>
+      response.request().method() === "GET" &&
+      new URL(response.url()).pathname === operationPath && response.status() === 200,
+    );
+    await page.clock.runFor(1_000);
+    const receipt = await acceptedPoll;
+    expect((await receipt.json() as Batch).operation_key).toBe(batch.operation_key);
+    await expect(page.getByTestId("batch-live-status")).toContainText("Batch accepted.");
+    await expect(operationError).toHaveCount(0);
+    await expect(page.getByTestId("batch-card-load-error").locator("p"))
+      .toHaveText("Card preview unavailable");
+    expect(await page.evaluate((key) => localStorage.getItem(key), markerKey)).toBeNull();
   });
 }
 

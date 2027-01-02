@@ -381,7 +381,7 @@ async function mockStudio(
           const provenance = durableReceipt.execution_provenance as Record<string, unknown>;
           const attempts = provenance.attempts as Record<string, unknown>[];
           const previousAttempt = attempts[0] ?? {};
-          durableReceipt = {
+          const retryReceipt = {
             ...durableReceipt,
             status: "queued",
             execution_status: "queued",
@@ -396,10 +396,11 @@ async function mockStudio(
               attempts: [{ ...previousAttempt, attempt_id: "attempt-a", attempt_number: 1, status: "failed" }],
             },
           };
-          await options.beforeGenerationControlReply?.(action, durableReceipt);
-          controlReceipts.push(durableReceipt);
-          generationHistory.set(String(durableReceipt.scene_id), [durableReceipt]);
-          await route.fulfill({ json: durableReceipt });
+          durableReceipt = retryReceipt;
+          await options.beforeGenerationControlReply?.(action, retryReceipt);
+          controlReceipts.push(retryReceipt);
+          generationHistory.set(String(retryReceipt.scene_id), [retryReceipt]);
+          await route.fulfill({ json: retryReceipt });
         } else if (action === "priority") {
           const body = JSON.parse(request.postData() ?? "{}") as Record<string, unknown>;
           durableReceipt = { ...durableReceipt, priority: body.priority };
@@ -4903,6 +4904,130 @@ test("recovery accepts a queued same-attempt retry and ignores older attempt rec
     releaseOperationLookup();
     releaseRetryResponse();
     releaseHistoryReply();
+  }
+});
+
+test("accepts a same-attempt retry after a cached failure says retry is unavailable", async ({ page }) => {
+  let releaseRetryResponse = () => {};
+  let markRetryResponseHeld = () => {};
+  const retryResponseGate = new Promise<void>((resolve) => { releaseRetryResponse = resolve; });
+  const retryResponseHeld = new Promise<void>((resolve) => { markRetryResponseHeld = resolve; });
+  let historyReads = 0;
+  const studio = await mockStudio(page, {
+    withScene: true,
+    fulfillFirstGeneration: true,
+    generationStatus: "failed",
+    alterFirstGenerationReceipt: (receipt) => Object.assign(receipt, {
+      attempt_id: "attempt-a",
+      attempt_count: 1,
+      max_attempts: 2,
+      settled: true,
+      retry_eligible: true,
+      can_retry: true,
+      failure_class: "retryable",
+      failure: "Attempt A failed before the retry became available.",
+      artifact_id: null,
+    }),
+    beforeGenerationControlReply: async (action) => {
+      if (action !== "retry") return;
+      markRetryResponseHeld();
+      await retryResponseGate;
+    },
+    beforeGenerationHistoryReply: async () => { historyReads += 1; },
+  });
+  try {
+    await page.clock.install({ time: new Date("2026-01-06T00:00:00Z") });
+    await page.goto("/");
+    const scenes = page.getByRole("region", { name: "Scenes" });
+    await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+    const history = scenes.getByRole("region", { name: "Generation history" });
+    await expect(history.locator(".count-pill")).toHaveText("failed");
+    const retry = history.getByTestId("job-retry-job-a");
+    await expect(retry).toBeEnabled();
+
+    const retryControlResponse = page.waitForResponse((response) =>
+      response.request().method() === "POST" &&
+      new URL(response.url()).pathname.endsWith("/generation-jobs/job-a/retry"),
+    );
+    await retry.click();
+    await retryResponseHeld;
+
+    const failedUnavailable = {
+      ...makeReceipt(
+        JSON.parse(studio.requests[0].body) as Record<string, unknown>,
+        "scene-a", studio.requests[0].key, "failed", "waiting",
+      ),
+      attempt_id: "attempt-a",
+      attempt_count: 1,
+      max_attempts: 2,
+      settled: true,
+      retry_eligible: true,
+      can_retry: false,
+      resource_state: "claimed",
+      control_reason: "The shared generation resource is claimed by another job.",
+      failure_class: "retryable",
+      failure: "Attempt A failed before the retry became available.",
+      artifact_id: null,
+    };
+    studio.setDurableReceipt(failedUnavailable, true);
+    const historyPath =
+      `/api/projects/${project.project_id}/scenes/scene-a/generations`;
+    const unavailableHistoryResponse = page.waitForResponse((response) =>
+      response.request().method() === "GET" && new URL(response.url()).pathname === historyPath,
+    );
+    const readsBeforeUnavailable = historyReads;
+    await page.clock.runFor(10_000);
+    const unavailableHistory = await unavailableHistoryResponse;
+    expect(historyReads).toBeGreaterThan(readsBeforeUnavailable);
+    expect(unavailableHistory.status()).toBe(200);
+    expect(await unavailableHistory.json()).toMatchObject([{
+      attempt_id: "attempt-a", attempt_count: 1, execution_status: "failed", can_retry: false,
+    }]);
+    await expect(history.locator(".count-pill")).toHaveText("failed");
+    await expect(history.getByTestId("job-control-reason-job-a")).toContainText(
+      "The shared generation resource is claimed by another job.",
+    );
+    expect(studio.controlRequests).toHaveLength(1);
+    expect(studio.requests).toHaveLength(1);
+
+    const queuedRetry = {
+      ...makeReceipt(
+        JSON.parse(studio.requests[0].body) as Record<string, unknown>,
+        "scene-a", studio.requests[0].key, "queued", "waiting",
+      ),
+      attempt_id: "attempt-a",
+      attempt_count: 1,
+      max_attempts: 2,
+      settled: false,
+      can_retry: false,
+      control_reason: null,
+      failure: null,
+      artifact_id: null,
+    };
+    studio.setDurableReceipt(queuedRetry, true);
+    const acceptedHistoryResponse = page.waitForResponse((response) =>
+      response.request().method() === "GET" && new URL(response.url()).pathname === historyPath,
+    );
+    releaseRetryResponse();
+    const controlResponse = await retryControlResponse;
+    expect(controlResponse.status()).toBe(200);
+    expect(await controlResponse.json()).toMatchObject({
+      attempt_id: "attempt-a", attempt_count: 1, execution_status: "queued", can_retry: false,
+    });
+    await page.clock.runFor(1_000);
+    const acceptedHistory = await acceptedHistoryResponse;
+    expect(await acceptedHistory.json()).toMatchObject([{
+      attempt_id: "attempt-a", attempt_count: 1, execution_status: "queued", can_retry: false,
+    }]);
+    await expect(history.locator(".count-pill")).toHaveText("queued");
+    expect(studio.controlRequests).toHaveLength(1);
+    expect(studio.controlReceipts).toHaveLength(1);
+    expect(studio.controlReceipts[0]).toMatchObject({
+      attempt_id: "attempt-a", attempt_count: 1, execution_status: "queued",
+    });
+    expect(studio.requests).toHaveLength(1);
+  } finally {
+    releaseRetryResponse();
   }
 });
 

@@ -130,7 +130,8 @@ function hasSameAttemptIdentity(
   );
 }
 
-// A retry keeps the failed attempt ID until the worker claims its replacement.
+// A queued retry keeps the failed attempt ID until the worker claims its replacement.
+// The old failure's can_retry flag may be stale after another tab submits that retry.
 function isAuthorizedRetryReceipt(
   current: SceneGenerationReceipt,
   incoming: SceneGenerationReceipt,
@@ -138,7 +139,6 @@ function isAuthorizedRetryReceipt(
   return hasSameAttemptIdentity(current, incoming) &&
     current.settled === true &&
     (current.execution_status ?? current.status) === "failed" &&
-    current.can_retry === true &&
     incoming.settled !== true &&
     (incoming.execution_status ?? incoming.status) === "queued" &&
     incoming.can_retry === false;
