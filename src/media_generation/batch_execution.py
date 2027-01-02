@@ -125,7 +125,8 @@ def _slot_id(batch_key: str, ordinal: int) -> str:
 
 def _service_idempotency_key(batch_key: str, ordinal: int) -> str:
     digest = hashlib.sha256(batch_key.encode("utf-8")).hexdigest()
-    return f"batch-{digest}-{ordinal}"
+    prefix = "web-slot" if batch_key.startswith("web-selection:") else "batch"
+    return f"{prefix}-{digest}-{ordinal}"
 
 
 class GenerationBatchService:
@@ -147,7 +148,7 @@ class GenerationBatchService:
             raise ValueError("claim_lease_seconds must be a positive integer")
         self.generation_service = generation_service
         self.database_path = generation_service.database_path
-        self._store = SQLiteStore(self.database_path)
+        self._store = generation_service._store
         self._claim_lease = timedelta(seconds=claim_lease_seconds)
         self._claim_renewal_interval = min(
             1.0, max(0.01, self._claim_lease.total_seconds() / 3)
@@ -162,7 +163,42 @@ class GenerationBatchService:
         max_attempts: int = 1,
     ) -> dict[str, object]:
         """Persist a complete batch manifest, then run its slots in order."""
+        if _validate_batch_key(batch_key).startswith("web-selection:"):
+            raise InputValidationError("reserved web selection key")
+        if self.generation_service._web_owned:
+            raise IdempotencyConflictError(
+                "web-owned services cannot submit generic batches"
+            )
+        batch_id, demands = self.prepare(
+            batch_key, requests, workload_demands=workload_demands, max_attempts=max_attempts
+        )
+        return self._run(
+            batch_id,
+            demands,
+            allow_retry=False,
+        )
+
+    def prepare(
+        self,
+        batch_key: str,
+        requests: Sequence[GenerationRequest],
+        *,
+        workload_demands: Mapping[str, WorkloadDemand] | None,
+        max_attempts: int,
+        web_identity: tuple[str, str, str] | None = None,
+    ) -> tuple[str, dict[str, WorkloadDemand | None]]:
+        """Record ordinary ordered slots without invoking a worker or adapter.
+
+        Web-owned selection keys and identities are reserved for the web service's
+        private admission path.
+        """
         batch_key = _validate_batch_key(batch_key)
+        if batch_key.startswith("web-selection:") or web_identity is not None:
+            raise InputValidationError("reserved web selection identity")
+        if self.generation_service._web_owned:
+            raise IdempotencyConflictError(
+                "web-owned services cannot prepare generic batches"
+            )
         max_attempts = _positive_integer(max_attempts, label="max_attempts")
         request_list = tuple(requests)
         if not request_list:
@@ -183,6 +219,61 @@ class GenerationBatchService:
             raise InputValidationError(
                 "batch requests cannot supply reviewed or accepted Scene metadata"
             )
+        return self._prepare(
+            batch_key, request_list, workload_demands=workload_demands,
+            max_attempts=max_attempts, web_identity=web_identity,
+            allow_resolved_web_selection=False,
+        )
+
+    def _prepare_resolved_web_selection(
+        self,
+        batch_key: str,
+        requests: Sequence[GenerationRequest],
+        *,
+        workload_demands: Mapping[str, WorkloadDemand] | None,
+        max_attempts: int,
+        web_identity: tuple[str, str, str],
+    ) -> tuple[str, dict[str, WorkloadDemand | None]]:
+        expected_key = "web-selection:" + hashlib.sha256(
+            _canonical_json([web_identity[0], web_identity[1]]).encode()
+        ).hexdigest() if len(web_identity) == 3 else ""
+        if not self.generation_service._web_owned or batch_key != expected_key:
+            raise InputValidationError("resolved Scene metadata requires web selection ownership")
+        if not web_identity or len(web_identity) != 3:
+            raise InputValidationError("resolved Scene metadata requires web selection identity")
+        return self._prepare(
+            batch_key, tuple(requests), workload_demands=workload_demands,
+            max_attempts=max_attempts, web_identity=web_identity,
+            allow_resolved_web_selection=True,
+        )
+
+    def _prepare(
+        self, batch_key: str, request_list: Sequence[GenerationRequest], *,
+        workload_demands: Mapping[str, WorkloadDemand] | None, max_attempts: int,
+        web_identity: tuple[str, str, str] | None, allow_resolved_web_selection: bool,
+    ) -> tuple[str, dict[str, WorkloadDemand | None]]:
+        """Validate batch metadata and atomically record ordered slots."""
+        batch_key = _validate_batch_key(batch_key)
+        max_attempts = _positive_integer(max_attempts, label="max_attempts")
+        request_list = tuple(request_list)
+        if not request_list:
+            raise InputValidationError("a batch must contain at least one request")
+        if any(not isinstance(request, GenerationRequest) for request in request_list):
+            raise InputValidationError("batch requests must be GenerationRequest values")
+        for request in request_list:
+            resolved = request.scene_authored_intent_digest is not None or request.effective_scene_snapshot_json is not None
+            forbidden_review = any(value is not None for value in (
+                request.prompt_review_digest, request.scene_effective_prompt,
+                request.scene_prompt_formatter_version, request.scene_prompt_mode,
+                request.scene_prompt_adapter_id,
+                request.scene_prompt_adapter_configuration_fingerprint,
+            ))
+            if forbidden_review or (resolved and not allow_resolved_web_selection):
+                raise InputValidationError("batch requests cannot supply reviewed or accepted Scene metadata")
+            if allow_resolved_web_selection and resolved and (
+                request.scene_authored_intent_digest is None or request.effective_scene_snapshot_json is None
+            ):
+                raise InputValidationError("resolved Scene metadata must be complete")
         request_documents = [_request_document(request) for request in request_list]
         output_slots = [str(document.get("output_slot", "")) for document in request_documents]
         if any(not output_slot for output_slot in output_slots):
@@ -261,16 +352,13 @@ class GenerationBatchService:
             execution_identity_json=execution_identity_json,
             max_attempts=max_attempts,
             slots=slots,
+            web_identity=web_identity,
             timestamp=_timestamp(_now()),
         )
-        return self._run(
-            batch_id,
-            {
-                str(slot["slot_id"]): demands[index]
-                for index, slot in enumerate(slots)
-            },
-            allow_retry=False,
-        )
+        return batch_id, {
+            str(slot["slot_id"]): demands[index]
+            for index, slot in enumerate(slots)
+        }
 
     def resume(
         self,
@@ -512,6 +600,8 @@ class GenerationBatchService:
         *,
         allow_retry: bool,
     ) -> dict[str, object]:
+        if self.generation_service._web_owned:
+            raise IdempotencyConflictError("web-owned services cannot run generic batch coordination")
         owner = str(uuid.uuid4())
         now = _now()
         claimed = self._store.claim_generation_batch(

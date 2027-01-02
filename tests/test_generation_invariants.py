@@ -664,6 +664,45 @@ def test_idempotent_reuse_rejects_changed_output_directory(tmp_path: Path) -> No
         different_directory_retry.submit("output-directory-retry", request)
 
 
+def test_web_owned_service_rejects_synchronous_submit_before_persisting(
+    tmp_path: Path,
+) -> None:
+    """Reject synchronous submission before a web-owned service writes a job."""
+    database = tmp_path / "studio.sqlite3"
+    service = GenerationService(
+        database,
+        tmp_path / "artifacts",
+        adapter=cpu_adapter(),
+        web_owned=True,
+    )
+    request = GenerationRequest(
+        prompt="A glass greenhouse",
+        seed=19,
+        width=48,
+        height=48,
+    )
+    raised: Exception | None = None
+    try:
+        service.submit("web-owned-sync-submit", request)
+    except Exception as error:
+        raised = error
+
+    with sqlite3.connect(database) as connection:
+        counts = tuple(
+            connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            for table in (
+                "generation_requests",
+                "generation_jobs",
+                "execution_jobs",
+                "execution_admissions",
+            )
+        )
+    assert counts == (0, 0, 0, 0), (
+        f"web-owned synchronous submit persisted admission rows before rejecting: {counts}"
+    )
+    assert isinstance(raised, IdempotencyConflictError)
+
+
 @pytest.mark.parametrize(
     ("second_adapter_overrides", "expect_conflict"),
     [

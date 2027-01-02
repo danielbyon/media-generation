@@ -94,7 +94,22 @@ export type SceneGenerationPayload = {
   height: number;
 };
 
-export type SceneGenerationReceipt = {
+export type GenerationControls = {
+  priority?: "normal" | "elevated";
+  attempt_count?: number;
+  max_attempts?: number;
+  attempt_id?: string | null;
+  can_retry?: boolean;
+  can_cancel?: boolean;
+  can_prioritize?: boolean;
+  control_reason?: string | null;
+  cancellation_state?: string | null;
+  settled?: boolean;
+  failure?: string | null;
+  receipt_unresolved?: boolean;
+  failure_class?: "retryable" | "terminal" | "crash" | "canceled" | "ambiguous" | null;
+};
+export type SceneGenerationReceipt = GenerationControls & {
   durable_admission?: boolean;
   status: string;
   execution_status?: string;
@@ -136,6 +151,12 @@ export type SceneGenerationMarker = {
   operation_key: string;
   created_at: string;
   durable_admission?: boolean;
+  /** True while a submitted operation has no confirmed admission or rejection yet. */
+  admission_uncertain?: boolean;
+  /** A 422 rejection is kept until a current receipt lookup confirms absence. */
+  admission_rejection_status?: 422;
+  /** A stale preview rejection stays actionable after a current absent lookup. */
+  admission_rejection_code?: "scene_prompt_review_stale" | "scene_preview_stale";
   request_id?: string;
   job_id?: string;
   request_digest?: string;
@@ -195,6 +216,8 @@ export type SceneRuntimeInfo = {
     max_width: number;
     min_height: number;
     max_height: number;
+    default_width?: number | null;
+    default_height?: number | null;
     dimension_multiple: number;
     supports_references: boolean;
     max_references: number;
@@ -252,7 +275,7 @@ const SCENE_TAB_HEARTBEAT_INTERVAL_MS = 15_000;
 const SCENE_TAB_LEASE_MS = 60_000;
 
 export class SceneApiError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly code?: string) {
     super(message);
     this.name = "SceneApiError";
   }
@@ -344,8 +367,14 @@ function scenePreviewFields(value: Record<string, unknown>): Pick<
 async function requestJson(path: string, init: RequestInit = {}): Promise<unknown> {
   const response = await fetch(path, { credentials: "same-origin", ...init });
   if (!response.ok) {
-    const body = (await response.json().catch(() => null)) as { detail?: string } | null;
-    throw new SceneApiError(body?.detail ?? `Request failed (${response.status})`, response.status);
+    const body = (await response.json().catch(() => null)) as { detail?: unknown; code?: unknown } | null;
+    const detail = isRecord(body?.detail) ? body.detail : null;
+    throw new SceneApiError(
+      typeof body?.detail === "string" ? body.detail
+        : typeof detail?.message === "string" ? detail.message : `Request failed (${response.status})`,
+      response.status, typeof detail?.code === "string" ? detail.code
+        : typeof body?.code === "string" ? body.code : undefined,
+    );
   }
   if (response.status === 204) return null;
   return response.json();
@@ -501,6 +530,8 @@ export async function getSceneRuntimeInfo(projectId: string): Promise<SceneRunti
     !/^sha256:[0-9a-f]{64}$/.test(identity.configuration_sha256) ||
     !isRecord(limits) ||
     integerLimits.some((key) => !Number.isSafeInteger(limits[key])) ||
+    ["default_width", "default_height"].some((key) =>
+      limits[key] !== undefined && limits[key] !== null && !Number.isSafeInteger(limits[key])) ||
     typeof limits.supports_references !== "boolean" ||
     typeof limits.supports_editing !== "boolean" ||
     !Array.isArray(limits.supported_operations) ||
@@ -726,6 +757,12 @@ function operationKeysFromLocalStorage(metadataPrefix: string): Set<string> {
 export function readSceneGenerationMarker(projectId: string): SceneGenerationMarker | null {
   try {
     const ownedOperationKeys = operationKeysFromSession(operationOwnerStoragePrefix(projectId));
+    // A removed local marker must not let its stale session owner hide other operations.
+    for (const operationKey of ownedOperationKeys) {
+      if (window.localStorage.getItem(operationStorageKey(projectId, operationKey)) === null) {
+        ownedOperationKeys.delete(operationKey);
+      }
+    }
     const candidateKeys = ownedOperationKeys.size > 0
       ? ownedOperationKeys
       : operationKeysFromLocalStorage(operationStoragePrefix(projectId));
@@ -775,6 +812,16 @@ export function readSceneGenerationMarker(projectId: string): SceneGenerationMar
           operation_key: value.operation_key,
           created_at: value.created_at,
           durable_admission: value.durable_admission === true,
+          ...(typeof value.admission_uncertain === "boolean"
+            ? { admission_uncertain: value.admission_uncertain }
+            : {}),
+          ...(value.admission_rejection_status === 422
+            ? { admission_rejection_status: 422 as const }
+            : {}),
+          ...(value.admission_rejection_code === "scene_prompt_review_stale" ||
+              value.admission_rejection_code === "scene_preview_stale"
+            ? { admission_rejection_code: value.admission_rejection_code }
+            : {}),
           ...(typeof value.request_id === "string" ? { request_id: value.request_id } : {}),
           ...(typeof value.job_id === "string" ? { job_id: value.job_id } : {}),
           ...(typeof value.request_digest === "string" && /^[0-9a-f]{64}$/.test(value.request_digest)
@@ -793,28 +840,53 @@ export function readSceneGenerationMarker(projectId: string): SceneGenerationMar
   }
 }
 
+/** Save a recovery marker without discarding the prior same-key record on failure. */
 export function writeSceneGenerationOperation(
   marker: SceneGenerationMarker,
   body: string,
 ): void {
   const stored: StoredSceneGeneration = { ...marker, body };
+  const payloadKey = payloadStorageKey(marker);
+  const ownerKey = operationOwnerStorageKey(marker.project_id, marker.operation_key);
+  const markerKey = operationStorageKey(marker.project_id, marker.operation_key);
+  let previous: {
+    payload: string | null;
+    owner: string | null;
+    marker: string | null;
+  };
   try {
-    const ownerTabId = sceneOperationTabId();
-    window.sessionStorage.setItem(payloadStorageKey(marker), JSON.stringify(stored));
-    window.sessionStorage.setItem(operationOwnerStorageKey(marker.project_id, marker.operation_key), "1");
-    window.localStorage.setItem(
-      operationStorageKey(marker.project_id, marker.operation_key),
-      JSON.stringify({ ...marker, owner_tab_id: ownerTabId }),
-    );
-    markSceneTabActive(ownerTabId);
+    previous = {
+      payload: window.sessionStorage.getItem(payloadKey),
+      owner: window.sessionStorage.getItem(ownerKey),
+      marker: window.localStorage.getItem(markerKey),
+    };
   } catch (error) {
-    try {
-      window.sessionStorage.removeItem(payloadStorageKey(marker));
-      window.sessionStorage.removeItem(operationOwnerStorageKey(marker.project_id, marker.operation_key));
-      markSceneTabActive(sceneOperationTabId());
-    } catch { /* Browser storage can be unavailable in restricted contexts. */ }
     throw new Error("The exact request could not be saved for recovery; nothing was submitted.", {
       cause: error,
+    });
+  }
+  try {
+    const ownerTabId = sceneOperationTabId();
+    window.sessionStorage.setItem(payloadKey, JSON.stringify(stored));
+    window.sessionStorage.setItem(ownerKey, "1");
+    window.localStorage.setItem(markerKey, JSON.stringify({ ...marker, owner_tab_id: ownerTabId }));
+    markSceneTabActive(ownerTabId);
+  } catch (error) {
+    let restoreError: unknown;
+    for (const [storage, key, value] of [
+      [window.sessionStorage, payloadKey, previous.payload],
+      [window.sessionStorage, ownerKey, previous.owner],
+      [window.localStorage, markerKey, previous.marker],
+    ] as const) {
+      try {
+        if (value === null) storage.removeItem(key);
+        else storage.setItem(key, value);
+      } catch (cause) {
+        restoreError ??= cause;
+      }
+    }
+    throw new Error("The exact request could not be saved for recovery; nothing was submitted.", {
+      cause: restoreError ?? error,
     });
   }
 }
@@ -867,6 +939,9 @@ export function markSceneGenerationAdmitted(
   const admitted = {
     ...marker,
     durable_admission: true,
+    admission_uncertain: false,
+    admission_rejection_status: undefined,
+    admission_rejection_code: undefined,
     request_id: receipt.request_id,
     job_id: receipt.job_id,
     request_digest: receipt.request_digest,
@@ -896,12 +971,50 @@ export function markSceneGenerationAdmitted(
   }
 }
 
-export function clearSceneGenerationPayload(marker: SceneGenerationMarker): void {
+/** Removes the saved request body or replaces it with a marker-only record. */
+export function clearSceneGenerationPayload(marker: SceneGenerationMarker): boolean {
+  const key = payloadStorageKey(marker);
+  let cleared = false;
   try {
-    window.sessionStorage.removeItem(payloadStorageKey(marker));
+    window.sessionStorage.removeItem(key);
+    cleared = true;
+  } catch {
+    try {
+      window.sessionStorage.setItem(key, JSON.stringify(marker));
+      cleared = true;
+    } catch {
+      // The caller can remove the matching operation record to prevent replay after reload.
+    }
+  }
+  try {
     markSceneTabActive(sceneOperationTabId());
   } catch {
-    // The operation marker stays available if session storage is unavailable.
+    // Session storage may be unavailable even when browser-local recovery data remains readable.
+  }
+  return cleared;
+}
+
+/** Removes a matching operation record when its saved payload cannot be cleared. */
+export function clearSceneGenerationOperationMarker(marker: SceneGenerationMarker): boolean {
+  try {
+    const key = operationStorageKey(marker.project_id, marker.operation_key);
+    const raw = window.localStorage.getItem(key);
+    const stored: unknown = raw === null ? null : JSON.parse(raw);
+    if (
+      !isRecord(stored) ||
+      stored.project_id !== marker.project_id ||
+      stored.scene_id !== marker.scene_id ||
+      stored.scene_revision_id !== marker.scene_revision_id ||
+      stored.operation_key !== marker.operation_key ||
+      stored.created_at !== marker.created_at ||
+      (stored.request_id !== undefined && stored.request_id !== marker.request_id) ||
+      (stored.job_id !== undefined && stored.job_id !== marker.job_id) ||
+      (stored.request_digest !== undefined && stored.request_digest !== marker.request_digest)
+    ) return false;
+    window.localStorage.removeItem(key);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -1137,4 +1250,96 @@ function unwrapSceneRevision(value: unknown): SceneRevision {
 function sceneFieldState(value: unknown, fieldValue: unknown): SceneFieldState {
   if (value === "inherit" || value === "replace" || value === "clear") return value;
   return typeof fieldValue === "string" ? "replace" : "inherit";
+}
+
+export type GenerationBatchSlot = SceneGenerationReceipt & { slot_id: string; ordinal: number };
+export type GenerationBatch = {
+  batch_id: string;
+  project_id: string;
+  operation_key: string;
+  slots: GenerationBatchSlot[];
+};
+export type GenerationBatchItem = SceneGenerationPayload & { scene_id: string };
+
+function parseGenerationBatch(value: unknown): GenerationBatch {
+  if (!isRecord(value) || typeof value.batch_id !== "string" ||
+      typeof value.project_id !== "string" || typeof value.operation_key !== "string" ||
+      !Array.isArray(value.slots)) throw new Error("Invalid batch receipt.");
+  const slots = value.slots.map((slot: unknown) => {
+    if (!isRecord(slot) || typeof slot.slot_id !== "string" ||
+        !Number.isInteger(slot.ordinal)) throw new Error("Invalid batch slot receipt.");
+    return { ...parseDurableGenerationReceipt(slot), slot_id: slot.slot_id,
+      ordinal: slot.ordinal as number };
+  });
+  return { batch_id: value.batch_id, project_id: value.project_id,
+    operation_key: value.operation_key, slots };
+}
+
+export async function listGenerationBatches(projectId: string): Promise<GenerationBatch[]> {
+  const value = await requestJson(`/api/projects/${encodeURIComponent(projectId)}/generation-batches`);
+  if (!isRecord(value) || !Array.isArray(value.batches)) throw new Error("Invalid batch history.");
+  const batches = value.batches.map(parseGenerationBatch);
+  if (batches.some((batch) => batch.project_id !== projectId)) throw new Error("Batch project mismatch.");
+  return batches;
+}
+
+export async function getGenerationBatchOperation(projectId: string, key: string): Promise<GenerationBatch | null> {
+  const value = await requestJson(`/api/projects/${encodeURIComponent(projectId)}/generation-batches/operations/${encodeURIComponent(key)}`);
+  if (isRecord(value) && value.status === "absent") return null;
+  const batch = parseGenerationBatch(value);
+  if (batch.project_id !== projectId || batch.operation_key !== key) throw new Error("Batch operation identity mismatch.");
+  return batch;
+}
+
+export async function submitGenerationBatch(projectId: string, csrfToken: string, key: string, body: string): Promise<GenerationBatch> {
+  const batch = parseGenerationBatch(await requestJson(`/api/projects/${encodeURIComponent(projectId)}/generation-batches`, {
+    method: "POST", headers: jsonHeaders(csrfToken, key), body,
+  }));
+  if (batch.project_id !== projectId || batch.operation_key !== key) throw new Error("Batch operation identity mismatch.");
+  return batch;
+}
+
+export async function recoverGenerationBatchOperation(projectId: string, csrfToken: string, key: string): Promise<
+  { status: "accepted"; batch: GenerationBatch } |
+  { status: "discarded"; project_id: string; operation_key: string }
+> {
+  const value = await requestJson(
+    `/api/projects/${encodeURIComponent(projectId)}/generation-batches/recover`,
+    { method: "POST", headers: jsonHeaders(csrfToken, key) },
+  );
+  if (!isRecord(value)) throw new Error("Invalid batch recovery response.");
+  if (value.status === "accepted") {
+    const batch = parseGenerationBatch(value.batch);
+    if (batch.project_id !== projectId || batch.operation_key !== key) {
+      throw new Error("Batch recovery identity mismatch.");
+    }
+    if (!batch.batch_id.trim() || batch.slots.length === 0) {
+      throw new Error("Invalid batch recovery response.");
+    }
+    return { status: "accepted", batch };
+  }
+  if (value.status === "discarded" && value.project_id === projectId && value.operation_key === key) {
+    return { status: "discarded", project_id: projectId, operation_key: key };
+  }
+  throw new Error("Invalid batch recovery response.");
+}
+
+export async function controlGenerationJob(projectId: string, csrfToken: string,
+  receipt: SceneGenerationReceipt, action: "cancel" | "retry" | "priority",
+  priority?: "normal" | "elevated"): Promise<SceneGenerationReceipt> {
+  if (!receipt.job_id) throw new Error("The job has not been admitted.");
+  const updated = parseDurableGenerationReceipt(await requestJson(
+    `/api/projects/${encodeURIComponent(projectId)}/generation-jobs/${encodeURIComponent(receipt.job_id)}/${action}`, {
+      method: "POST", headers: jsonHeaders(csrfToken),
+      body: JSON.stringify({ attempt_id: receipt.attempt_id ?? null,
+        execution_status: receipt.execution_status ?? receipt.status, ...(priority ? { priority } : {}) }),
+    }));
+  if (updated.project_id !== projectId || updated.job_id !== receipt.job_id) throw new Error("Job identity mismatch.");
+  return updated;
+}
+
+export function generationStatus(receipt: SceneGenerationReceipt): string {
+  const status = receipt.execution_status ?? receipt.status;
+  return status === "canceled" && receipt.settled !== true
+    ? "Cancellation requested; waiting for termination and resource settlement" : status;
 }

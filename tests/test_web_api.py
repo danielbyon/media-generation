@@ -879,7 +879,7 @@ def test_project_and_character_reference_routes_share_transfer_capacity(
                 },
                 files={"file": ("reference.png", content, "image/png")},
             )
-            assert response.status_code == 201
+            assert response.status_code == 201, response.text
             artifacts.append(response.json()["artifact"])
 
         assert operation_ids[0] != operation_ids[1]
@@ -1018,7 +1018,25 @@ def test_project_and_character_reference_routes_share_transfer_capacity(
 def test_reference_upload_with_active_transfers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second_owner: str | None
 ) -> None:
-    with _client(tmp_path) as client:
+    client = _client(tmp_path)
+    startup_ready = threading.Event()
+    service = client.app.state.service
+    work_web_queue = service.work_web_queue
+
+    def signal_startup_ready(*, workload_demand, claim_control):
+        startup_ready.set()
+        return work_web_queue(
+            workload_demand=workload_demand,
+            claim_control=claim_control,
+        )
+
+    service.work_web_queue = signal_startup_ready
+    with client:
+        assert startup_ready.wait(timeout=5), client.app.state.reconciliation
+        startup_state = dict(client.app.state.reconciliation)
+        assert startup_state["worker_state"] == "ready", startup_state
+        assert startup_state["imports_blocked"] is False, startup_state
+
         def project(name: str) -> str:
             response = client.post("/api/projects", headers=headers, json={"name": name})
             assert response.status_code == 201
@@ -1034,7 +1052,15 @@ def test_reference_upload_with_active_transfers(
 
         def image(project_id: str):
             seed = client.send(upload(project_id, str(uuid4())))
-            assert seed.status_code == 201
+            assert seed.status_code == 201, {
+                "status": seed.status_code,
+                "detail": seed.json().get("detail"),
+                "retry_after": seed.headers.get("retry-after"),
+                "reconciliation": {
+                    key: client.app.state.reconciliation.get(key)
+                    for key in ("status", "worker_state", "imports_blocked")
+                },
+            }
             artifact_id = seed.json()["artifact"]["artifact_id"]
             return client.build_request(
                 "GET", f"/api/projects/{project_id}/references/{artifact_id}/image"
@@ -1068,8 +1094,6 @@ def test_reference_upload_with_active_transfers(
         worker: ContextVar[str] = ContextVar("worker")
         owners: Queue[str] = Queue()
         release = threading.Event()
-        service = client.app.state.service
-
         def hold(method, kind: str):
             def observed(project_id, *args):
                 # Both service calls run after admission. Record only fixture labels.
@@ -1116,6 +1140,89 @@ def test_reference_upload_with_active_transfers(
         assert slots._value == web.MAX_CONCURRENT_TRANSFERS == 2
         status = client.send(lookup)
         assert status.status_code == (404 if second_owner else 200)
+
+
+def test_reference_upload_waits_for_startup_reconciliation(tmp_path: Path) -> None:
+    client = _client(tmp_path)
+    service = client.app.state.service
+    reconciliation_entered = threading.Event()
+    release_reconciliation = threading.Event()
+    startup_ready = threading.Event()
+    reconcile = service.reconcile
+    work_web_queue = service.work_web_queue
+
+    def hold_reconciliation():
+        reconciliation_entered.set()
+        if not release_reconciliation.wait(timeout=5):
+            raise TimeoutError("test did not release startup reconciliation")
+        return reconcile()
+
+    def signal_startup_ready(*, workload_demand, claim_control):
+        startup_ready.set()
+        return work_web_queue(
+            workload_demand=workload_demand,
+            claim_control=claim_control,
+        )
+
+    service.reconcile = hold_reconciliation
+    service.work_web_queue = signal_startup_ready
+    try:
+        with client:
+            try:
+                assert reconciliation_entered.wait(timeout=5), client.app.state.reconciliation
+                blocked_state = dict(client.app.state.reconciliation)
+                assert blocked_state["worker_state"] == "recovering", blocked_state
+                assert blocked_state["imports_blocked"] is True, blocked_state
+
+                headers = {"Origin": ORIGIN, "X-CSRF-Token": _login(client)}
+                project = client.post(
+                    "/api/projects", headers=headers, json={"name": "Earlier"}
+                )
+                assert project.status_code == 201
+                project_id = project.json()["project_id"]
+                operation_id = str(uuid4())
+                upload_url = f"/api/projects/{project_id}/reference-imports"
+                upload_headers = {
+                    **headers,
+                    "X-Reference-Import-ID": operation_id,
+                }
+                image = _png_bytes()
+
+                blocked = client.post(
+                    upload_url,
+                    headers=upload_headers,
+                    files={"file": ("reference.png", image, "image/png")},
+                )
+                assert blocked.status_code == 503, {
+                    "status": blocked.status_code,
+                    "detail": blocked.json().get("detail"),
+                    "retry_after": blocked.headers.get("retry-after"),
+                    "reconciliation": blocked_state,
+                }
+                assert blocked.json() == {"detail": "reference uploads are paused"}
+                assert blocked.headers.get("retry-after") is None
+
+                release_reconciliation.set()
+                assert startup_ready.wait(timeout=5), client.app.state.reconciliation
+                ready_state = dict(client.app.state.reconciliation)
+                assert ready_state["worker_state"] == "ready", ready_state
+                assert ready_state["imports_blocked"] is False, ready_state
+
+                accepted = client.post(
+                    upload_url,
+                    headers=upload_headers,
+                    files={"file": ("reference.png", image, "image/png")},
+                )
+                assert accepted.status_code == 201, {
+                    "status": accepted.status_code,
+                    "detail": accepted.json().get("detail"),
+                    "retry_after": accepted.headers.get("retry-after"),
+                    "reconciliation": ready_state,
+                }
+            finally:
+                release_reconciliation.set()
+    finally:
+        release_reconciliation.set()
 
 
 def test_exhausted_transfer_capacity_returns_retryable_overload() -> None:

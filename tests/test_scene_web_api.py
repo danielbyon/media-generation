@@ -250,6 +250,70 @@ def _scene_generation_with_artifact(client, csrf: str) -> tuple[dict, dict, dict
     return project, scene, generated
 
 
+def test_generation_operation_lookup_preserves_owner_key_and_nullable_fallback(
+    tmp_path,
+) -> None:
+    with _client(tmp_path, adapter=DeterministicCpuAdapter()) as client:
+        csrf = _login(client)
+        project, _, receipt = _scene_generation_with_artifact(client, csrf)
+        service = client.app.state.service
+        store = service._store
+        project_id = project["project_id"]
+        operation_key = receipt["operation_key"]
+
+        operation = service.get_scene_generation_operation(project_id, operation_key)
+        assert operation is not None
+        request_record, job = operation
+        with store._connection(read_transaction=True) as connection:
+            persisted = connection.execute(
+                "SELECT web_owned, web_operation_key, idempotency_key "
+                "FROM generation_jobs WHERE job_id = ?",
+                (job.job_id,),
+            ).fetchone()
+        assert persisted is not None
+        assert persisted["web_owned"] == 1
+        assert persisted["web_operation_key"] == operation_key
+        legacy_key = str(persisted["idempotency_key"])
+        assert legacy_key != operation_key
+
+        assert store.get_scene_generation_operation(
+            project_id, legacy_key, web_owned=True
+        ) is None
+        assert store.get_scene_generation_operation(
+            project_id, operation_key, web_owned=False
+        ) is None
+        other_project, _ = _project_and_character(client, csrf)
+        assert store.get_scene_generation_operation(
+            other_project["project_id"], operation_key, web_owned=True
+        ) is None
+
+        with store._connection(transaction=True) as connection:
+            trigger = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+                "AND name = 'generation_web_identity_immutable'"
+            ).fetchone()
+            assert trigger is not None
+            connection.execute("DROP TRIGGER generation_web_identity_immutable")
+            connection.execute(
+                "UPDATE generation_jobs SET web_operation_key = NULL WHERE job_id = ?",
+                (job.job_id,),
+            )
+            connection.execute(trigger[0])
+
+        legacy_operation = store.get_scene_generation_operation(
+            project_id, legacy_key, web_owned=True
+        )
+        assert legacy_operation is not None
+        assert legacy_operation[0].request_id == request_record.request_id
+        assert legacy_operation[1].job_id == job.job_id
+        assert store.get_scene_generation_operation(
+            project_id, operation_key, web_owned=True
+        ) is None
+        assert store.get_scene_generation_operation(
+            project_id, legacy_key, web_owned=False
+        ) is None
+
+
 def test_legacy_scene_generation_receipts_without_snapshots_remain_readable(
     tmp_path, monkeypatch,
 ) -> None:
@@ -3113,6 +3177,7 @@ def test_scene_generation_receipts_reconcile_publication_across_read_boundaries(
             tmp_path / "application" / "studio.sqlite3",
             tmp_path / "media",
             adapter,
+            web_owned=True,
         )
         persisted = service.get_scene_generation_operation(project_id, operation_key)
         assert persisted is not None
@@ -3161,6 +3226,7 @@ def test_startup_retries_busy_recovery_before_claiming_queued_generation(
         tmp_path / "application" / "studio.sqlite3",
         tmp_path / "media",
         adapter,
+        web_owned=True,
     )
     service.enqueue(str(uuid4()), GenerationRequest("queued before startup"))
     with client:
@@ -3414,6 +3480,8 @@ def test_scene_runtime_exposes_only_safe_adapter_identity(tmp_path) -> None:
                 "min_height": 1,
                 "max_width": 256,
                 "max_height": 256,
+                "default_width": 64,
+                "default_height": 64,
                 "dimension_multiple": 1,
                 "supports_references": True,
                 "max_references": 4,
@@ -3424,6 +3492,41 @@ def test_scene_runtime_exposes_only_safe_adapter_identity(tmp_path) -> None:
         }
         assert runtime["configuration_identity"]["configuration_sha256"].startswith("sha256:")
         assert "configuration" not in runtime
+
+
+def test_scene_runtime_uses_metal_default_only_when_supported(tmp_path, monkeypatch) -> None:
+    with _client(tmp_path) as client:
+        project, _character = _project_and_character(client, _login(client))
+        service = client.app.state.service
+        monkeypatch.setattr(service, "_supports_metal_scene_prompt_review", lambda: True)
+        unsupported = client.get(
+            f"/api/projects/{project['project_id']}/scene-runtime"
+        ).json()
+        assert unsupported["workload_limits"]["default_width"] is None
+        assert unsupported["workload_limits"]["default_height"] is None
+        monkeypatch.setattr(
+            service.adapter,
+            "capabilities",
+            replace(
+                service.adapter.capabilities,
+                max_width=512,
+                max_height=512,
+                dimension_multiple=8,
+            ),
+        )
+        metal = client.get(
+            f"/api/projects/{project['project_id']}/scene-runtime"
+        ).json()
+        assert metal["workload_limits"]["default_width"] == 512
+        assert metal["workload_limits"]["default_height"] == 512
+
+        monkeypatch.setattr(service, "_supports_metal_scene_prompt_review", lambda: False)
+        monkeypatch.setattr(service.adapter, "adapter_id", "unrecognized-adapter")
+        unknown = client.get(
+            f"/api/projects/{project['project_id']}/scene-runtime"
+        ).json()
+        assert unknown["workload_limits"]["default_width"] is None
+        assert unknown["workload_limits"]["default_height"] is None
 
 
 def test_scene_runtime_exposes_metal_prompt_formatter_version(
@@ -4144,7 +4247,19 @@ def test_scene_generation_post_replays_receipt_before_loading_revisions(
 def test_scene_generation_post_recovers_a_concurrent_receipt_winner(
     tmp_path, monkeypatch
 ) -> None:
-    with _client(tmp_path) as client:
+    adapter = DeterministicCpuAdapter()
+    release_generation = threading.Event()
+    generation_gate_expired = threading.Event()
+    original_generate = adapter.generate
+
+    def blocked_generate(plan, destination):
+        if not release_generation.wait(timeout=3):
+            generation_gate_expired.set()
+            raise TimeoutError("test generation was not released")
+        return original_generate(plan, destination)
+
+    monkeypatch.setattr(adapter, "generate", blocked_generate)
+    with _client(tmp_path, adapter=adapter) as client:
         csrf = _login(client)
         headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
         project, character = _project_and_character(client, csrf)
@@ -4207,17 +4322,21 @@ def test_scene_generation_post_recovers_a_concurrent_receipt_winner(
             raise web.SceneNotFoundError("revision lookup raced with receipt creation")
 
         monkeypatch.setattr(scene_profiles, "get_revision", winner_then_missing)
-        response = client.post(
-            f"/api/projects/{project_id}/scenes/{scene_id}/generations",
-            headers={**headers, "Idempotency-Key": operation_key},
-            json={
-                "scene_revision_id": revision_id,
-                "preview_digest": created["preview_digest"],
-            },
-        )
+        try:
+            response = client.post(
+                f"/api/projects/{project_id}/scenes/{scene_id}/generations",
+                headers={**headers, "Idempotency-Key": operation_key},
+                json={
+                    "scene_revision_id": revision_id,
+                    "preview_digest": created["preview_digest"],
+                },
+            )
+        finally:
+            release_generation.set()
 
     assert len(winner_ids) == 1
-    assert response.status_code == 202
+    assert not generation_gate_expired.is_set(), "worker completion raced the accepted receipt"
+    assert response.status_code == 202, response.text
     assert response.json()["job_id"] == winner_ids[0]
 
 

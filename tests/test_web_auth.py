@@ -229,19 +229,31 @@ def test_password_work_capacity_is_shared_and_released_after_hashing(
 
 def test_cancelled_login_holds_capacity_until_verification_finishes(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     auth = OwnerAuthenticator(SQLiteStore(tmp_path / "studio.sqlite3"))
     auth.set_password(PASSWORD)
-    started = threading.Barrier(web_auth.PASSWORD_WORK_LIMIT + 1)
+    started = threading.Semaphore(0)
+    finished = threading.Semaphore(0)
     release = threading.Event()
-    finished = threading.Barrier(web_auth.PASSWORD_WORK_LIMIT + 1)
 
     def blocked_verify(password: str, password_hash: str) -> bool:
-        started.wait(timeout=5)
-        assert release.wait(timeout=5)
-        finished.wait(timeout=5)
+        if password == PASSWORD:
+            return True
+        started.release()
+        release.wait()
         return False
 
+    async def observed_dispatch(operation, *args, **kwargs):
+        def run():
+            try:
+                return operation(*args, **kwargs)
+            finally:
+                finished.release()
+
+        return await asyncio.to_thread(run)
+
+    monkeypatch.setattr(web_auth, "run_in_threadpool", observed_dispatch)
     auth._password_hash = SimpleNamespace(verify=blocked_verify)
 
     async def attempt() -> None:
@@ -249,8 +261,12 @@ def test_cancelled_login_holds_capacity_until_verification_finishes(
             asyncio.create_task(auth.login("wrong password", "192.0.2.20"))
             for _ in range(web_auth.PASSWORD_WORK_LIMIT)
         ]
+        started_count = 0
         try:
-            await asyncio.to_thread(started.wait, 5)
+            for _ in pending:
+                acknowledged = await asyncio.to_thread(started.acquire, True, 5)
+                assert acknowledged, "password verifier did not start before the watchdog expired"
+                started_count += 1
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
@@ -258,7 +274,16 @@ def test_cancelled_login_holds_capacity_until_verification_finishes(
                 await auth.login(PASSWORD, "192.0.2.21")
         finally:
             release.set()
-            await asyncio.to_thread(finished.wait, 5)
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for _ in range(started_count):
+                acknowledged = await asyncio.to_thread(finished.acquire, True, 5)
+                assert acknowledged, "password verifier did not finish after the release gate opened"
+
+        credentials = await auth.login(PASSWORD, "192.0.2.21")
+        assert auth.session(credentials.token) is not None
 
     asyncio.run(attempt())
 

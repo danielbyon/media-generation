@@ -403,6 +403,7 @@ def test_web_worker_skips_valid_incompatible_admission_and_claims_next(tmp_path)
         adapter,
         admission_profile=web_profile,
     )
+    web_service._web_owned = True
     incompatible = _queue_generation(earlier, "earlier-profile")
     compatible = _queue_generation(web_service, "web-profile")
     control = ExecutionClaimControl()
@@ -438,6 +439,7 @@ def test_web_worker_skips_valid_incompatible_adapter_configuration(tmp_path) -> 
         DeterministicCpuAdapter(),
         admission_profile=profile,
     )
+    selected._web_owned = True
     incompatible = _queue_generation(earlier, "different-adapter-configuration")
     compatible = _queue_generation(selected, "selected-adapter-configuration")
 
@@ -476,6 +478,7 @@ def test_web_worker_skips_valid_incompatible_adapter_identity(tmp_path) -> None:
         DeterministicCpuAdapter(),
         admission_profile=profile,
     )
+    selected._web_owned = True
     incompatible = _queue_generation(earlier, "different-adapter-identity")
     compatible = _queue_generation(selected, "selected-adapter-identity")
 
@@ -519,6 +522,7 @@ def test_web_worker_skips_valid_incompatible_privacy_evidence(tmp_path) -> None:
         DeterministicCpuAdapter(),
         admission_profile=_admission_profile(8 * GIB),
     )
+    selected._web_owned = True
     incompatible = _queue_generation(earlier, "different-privacy-evidence")
     compatible = _queue_generation(selected, "selected-privacy-evidence")
 
@@ -550,6 +554,7 @@ def test_web_worker_skips_valid_incompatible_containment_contract(tmp_path) -> N
         database, tmp_path / "media", DeterministicCpuAdapter(),
         admission_profile=profile,
     )
+    selected._web_owned = True
     incompatible = _queue_generation(earlier, "different-containment")
     compatible = _queue_generation(selected, "selected-containment")
 
@@ -578,6 +583,7 @@ def test_web_worker_skips_valid_incompatible_output_directory(tmp_path) -> None:
         database, tmp_path / "media-selected", DeterministicCpuAdapter(),
         admission_profile=profile,
     )
+    selected._web_owned = True
     incompatible = _queue_generation(earlier, "different-output-directory")
     compatible = _queue_generation(selected, "selected-output-directory")
 
@@ -608,6 +614,7 @@ def test_web_dispatch_status_reports_admission_and_actionable_reason(tmp_path) -
         DeterministicCpuAdapter(),
         admission_profile=_admission_profile(8 * GIB),
     )
+    selected._web_owned = True
     incompatible = _queue_generation(earlier, "different-admission-profile")
 
     status = selected.web_dispatch_status(incompatible.job_id, _demand())
@@ -646,6 +653,24 @@ def test_web_dispatch_status_distinguishes_saved_busy_admission_from_active_clai
 
     active = _queue_generation(service, "active-reservation")
     waiting = _queue_generation(service, "waiting-for-reservation")
+    web_service = GenerationService(
+        tmp_path / "studio.sqlite3",
+        tmp_path / "media",
+        DeterministicCpuAdapter(),
+        admission_profile=_admission_profile(8 * GIB),
+    )
+    web_service._web_owned = True
+    web_waiting = _queue_generation(web_service, "web-waiting-for-reservation")
+
+    available_status = service.web_dispatch_status(waiting.job_id, _demand())
+    assert available_status["dispatch_state"] == "blocked"
+    assert available_status["reason_code"] == "different_owner"
+    assert available_status["actionable_reason"] == (
+        "Use the authorized headless worker for this generation."
+    )
+    web_available_status = web_service.web_dispatch_status(web_waiting.job_id, _demand())
+    assert web_available_status["dispatch_state"] == "waiting"
+
     _, adapter_configuration_json, _, privacy_compliance_json = (
         service._current_privacy_snapshot()
     )
@@ -666,12 +691,72 @@ def test_web_dispatch_status_distinguishes_saved_busy_admission_from_active_clai
 
     waiting_status = service.web_dispatch_status(waiting.job_id, _demand())
 
-    assert waiting_status["dispatch_state"] == "waiting"
-    assert waiting_status["reason_code"] == "resource_busy"
+    assert waiting_status["dispatch_state"] == "blocked"
+    assert waiting_status["reason_code"] == "different_owner"
     assert waiting_status["actionable_reason"] == (
+        "Use the authorized headless worker for this generation."
+    )
+
+    web_waiting_status = web_service.web_dispatch_status(web_waiting.job_id, _demand())
+    assert web_waiting_status["dispatch_state"] == "waiting"
+    assert web_waiting_status["reason_code"] == "resource_busy"
+    assert web_waiting_status["actionable_reason"] == (
         "Wait for the active execution to release the shared resource."
     )
-    assert waiting_status["operator_action_required"] is False
+    assert web_waiting_status["operator_action_required"] is False
+
+    active_status = service.web_dispatch_status(active.job_id, _demand())
+    assert active_status["dispatch_state"] == "active"
+    assert active_status["resource_state"] == "claimed"
+
+    with service._store._connection(transaction=True) as connection:
+        resource = connection.execute(
+            "SELECT state, job_id, attempt_id, owner_id, reason, updated_at "
+            "FROM execution_resource WHERE id=1"
+        ).fetchone()
+        assert resource is not None
+        resource_values = tuple(resource[key] for key in (
+            "state", "job_id", "attempt_id", "owner_id", "reason", "updated_at"
+        ))
+        connection.execute(
+            "UPDATE execution_resource SET state='quarantined', reason=? WHERE id=1",
+            ("controlled quarantine",),
+        )
+    try:
+        quarantined_status = web_service.web_dispatch_status(web_waiting.job_id, _demand())
+        assert quarantined_status["dispatch_state"] == "attention_required"
+        assert quarantined_status["reason_code"] == "resource_quarantined"
+        assert quarantined_status["operator_action_required"] is True
+
+        running_quarantined = service.web_dispatch_status(active.job_id, _demand())
+        assert running_quarantined["dispatch_state"] == "attention_required"
+        assert running_quarantined["reason_code"] == "resource_quarantined"
+        assert running_quarantined["operator_action_required"] is True
+
+        with service._store._connection(transaction=True) as connection:
+            connection.execute("DELETE FROM execution_resource WHERE id=1")
+        running_unavailable = service.web_dispatch_status(active.job_id, _demand())
+        assert running_unavailable["dispatch_state"] == "attention_required"
+        assert running_unavailable["reason_code"] == "execution_resource_unavailable"
+        assert running_unavailable["operator_action_required"] is True
+    finally:
+        with service._store._connection(transaction=True) as connection:
+            resource = connection.execute(
+                "SELECT 1 FROM execution_resource WHERE id=1"
+            ).fetchone()
+            if resource is None:
+                connection.execute(
+                    "INSERT INTO execution_resource "
+                    "(id, state, job_id, attempt_id, owner_id, reason, updated_at) "
+                    "VALUES (1, ?, ?, ?, ?, ?, ?)" ,
+                    resource_values,
+                )
+            else:
+                connection.execute(
+                    "UPDATE execution_resource SET state=?, job_id=?, attempt_id=?, "
+                    "owner_id=?, reason=?, updated_at=? WHERE id=1",
+                    resource_values,
+                )
 
 
 def test_web_worker_fails_closed_on_malformed_incompatible_admission(tmp_path) -> None:
@@ -689,6 +774,7 @@ def test_web_worker_fails_closed_on_malformed_incompatible_admission(tmp_path) -
         adapter,
         admission_profile=_admission_profile(8 * GIB),
     )
+    web_service._web_owned = True
     incompatible = _queue_generation(earlier, "malformed-earlier")
     compatible = _queue_generation(web_service, "later-compatible")
     with web_service._store._connection(transaction=True) as connection:
@@ -698,25 +784,27 @@ def test_web_worker_fails_closed_on_malformed_incompatible_admission(tmp_path) -
         )
 
     assert web_service.web_dispatch_state(incompatible.job_id, _demand()) == "attention_required"
-    try:
-        web_service.work_web_queue(
-            workload_demand=_demand(),
-            claim_control=ExecutionClaimControl(),
-        )
-    except RuntimeError:
-        pass
-    else:
-        raise AssertionError("malformed authoritative admission evidence was skipped")
-
-    assert web_service.get_provenance(compatible.job_id)["status"] == "queued"
+    web_service.work_web_queue(
+        workload_demand=_demand(),
+        claim_control=ExecutionClaimControl(),
+    )
+    assert web_service.get_provenance(compatible.job_id)["status"] == "succeeded"
+    with web_service._store._connection() as connection:
+        assert connection.execute(
+            "SELECT status FROM execution_jobs WHERE job_id = ?", (incompatible.job_id,)
+        ).fetchone()["status"] == "queued"
 
 
 @pytest.mark.parametrize(
-    ("column", "value"),
-    [("canonical_json", "{"), ("request_digest", "0" * 64)],
+    ("column", "value", "web_owned"),
+    [
+        ("canonical_json", "{", False),
+        ("request_digest", "0" * 64, False),
+        ("canonical_json", "{", True),
+    ],
 )
 def test_web_worker_fails_closed_on_malformed_request_before_skipping_incompatible(
-    tmp_path, column, value
+    tmp_path, column, value, web_owned
 ) -> None:
     database = tmp_path / "studio.sqlite3"
     profile = _admission_profile(8 * GIB)
@@ -734,6 +822,8 @@ def test_web_worker_fails_closed_on_malformed_request_before_skipping_incompatib
         DeterministicCpuAdapter(),
         admission_profile=profile,
     )
+    earlier._web_owned = web_owned
+    web_service._web_owned = True
     incompatible = _queue_generation(earlier, "malformed-incompatible-request")
     compatible = _queue_generation(web_service, "valid-compatible-request")
 
@@ -753,14 +843,33 @@ def test_web_worker_fails_closed_on_malformed_request_before_skipping_incompatib
     status = web_service.web_dispatch_status(incompatible.job_id, _demand())
     assert status["dispatch_state"] == "attention_required"
     assert status["reason_code"] == "claim_evidence_malformed"
+    with web_service._store._connection() as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM execution_attempts WHERE job_id = ?", (incompatible.job_id,)
+        ).fetchone()[0] == 0
 
-    with pytest.raises(RuntimeError, match="web queue claim evidence is malformed"):
+    if web_owned:
+        with pytest.raises(RuntimeError, match="web queue claim evidence is malformed"):
+            web_service.work_web_queue(
+                workload_demand=_demand(), claim_control=ExecutionClaimControl()
+            )
+    else:
         web_service.work_web_queue(
             workload_demand=_demand(),
             claim_control=ExecutionClaimControl(),
         )
-
-    assert web_service.get_provenance(compatible.job_id)["status"] == "queued"
+        assert web_service.get_provenance(compatible.job_id)["status"] == "succeeded"
+    with web_service._store._connection() as connection:
+        assert connection.execute(
+            "SELECT status FROM execution_jobs WHERE job_id = ?", (incompatible.job_id,)
+        ).fetchone()["status"] == "queued"
+        assert connection.execute(
+            "SELECT count(*) FROM execution_attempts WHERE job_id = ?", (incompatible.job_id,)
+        ).fetchone()[0] == 0
+        if web_owned:
+            assert connection.execute(
+                "SELECT status FROM execution_jobs WHERE job_id = ?", (compatible.job_id,)
+            ).fetchone()["status"] == "queued"
 
 
 def test_web_dispatch_and_claim_inputs_fail_closed(tmp_path, monkeypatch) -> None:
@@ -769,6 +878,7 @@ def test_web_dispatch_and_claim_inputs_fail_closed(tmp_path, monkeypatch) -> Non
         tmp_path / "cpu-media",
         DeterministicCpuAdapter(),
     )
+    cpu_service._web_owned = True
     control = ExecutionClaimControl()
 
     assert cpu_service.web_dispatch_state("missing", None) == "waiting"
@@ -784,6 +894,7 @@ def test_web_dispatch_and_claim_inputs_fail_closed(tmp_path, monkeypatch) -> Non
         DeterministicCpuAdapter(),
         admission_profile=_admission_profile(8 * GIB),
     )
+    profiled_service._web_owned = True
     assert profiled_service.web_dispatch_state("missing", None) == "attention_required"
     assert profiled_service.web_dispatch_state("missing", _demand()) == "attention_required"
 

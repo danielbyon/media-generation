@@ -5,18 +5,31 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
 
 from media_generation import engine, publication as publication_module
+from media_generation.admission import parse_workload_demand
+from media_generation.adapters import trusted_containment_contract
 from media_generation.errors import BackendEvidenceError, PublicationError
 from media_generation.publication import PublicationManager
+from media_generation.service import GenerationService, _canonical_json, _lease_deadline
 from media_generation.store import SQLiteStore
+from media_generation.web import WebSettings, create_app
+from media_generation.web_auth import OwnerAuthenticator
 from test_backend_evidence import _claim, _launch, _observed, _plan, _raw_connection, _request, _service
+import test_scene_web_api as scene_web_api
+from test_scene_web_api import _project_and_character
 from test_engine_adapter import RUNTIME
+from test_web_api import ORIGIN, PASSWORD, _login, _protected_qualification_paths
 from test_t08_support import build_bundle, heavy_workload_demand
 
 
@@ -90,13 +103,13 @@ def test_current_schema_preserves_write_once_recovery_evidence(tmp_path: Path) -
     path = tmp_path / "studio.sqlite3"
     SQLiteStore(path)
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (17,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (19,)
         columns = {row[1] for row in connection.execute("PRAGMA table_info(execution_attempts)")}
         assert "recovery_evidence_json" in columns
         connection.execute("PRAGMA user_version = 13")
     before = path.read_bytes()
     for read_only in (True, False):
-        with pytest.raises(RuntimeError, match="expected 17"):
+        with pytest.raises(RuntimeError, match="expected 19"):
             SQLiteStore(path, read_only=read_only)
         assert path.read_bytes() == before
 
@@ -315,6 +328,11 @@ def test_restart_quarantines_before_owned_cleanup_and_commits_evidence(prepared_
     assert recovered["boot_session_sha256"] == CURRENT_BOOT
     assert recovered["released_at"] == STAMP
     assert provenance["attempts"] == [provenance["attempt"]]
+    controls = restarted.web_job_controls(claim.job_id, targeted=True)
+    assert controls["execution_status"] == "ambiguous"
+    assert controls["attempt_id"] == claim.attempt_id
+    assert controls["resource_state"] == "available"
+    assert controls["settled"] is False
     reopened = SQLiteStore(restarted.database_path, read_only=True)
     assert reopened.get_provenance(claim.job_id)["attempt"]["recovery_evidence"] == recovered
     assert not restarted.retry_execution(claim.job_id, STAMP)
@@ -332,6 +350,151 @@ def test_restart_quarantines_before_owned_cleanup_and_commits_evidence(prepared_
                 f"INSERT OR REPLACE INTO execution_attempts ({columns}) "
                 f"SELECT {columns} FROM execution_attempts"
             )
+
+
+def test_restart_evidence_is_readable_through_project_receipt_endpoint(
+    prepared_metal, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_service, source_claim, _ = prepared_metal
+    profile = source_service._admission_profile
+    admission = source_service._store.inspect_admission(source_claim.job_id).admission
+    demand = parse_workload_demand(admission.demand)
+    assert profile is not None and demand is not None
+
+    root = tmp_path / "receipt-app"
+    application = root / "application"
+    application.mkdir(parents=True, mode=0o700)
+    database = application / "studio.sqlite3"
+    initialized = SQLiteStore(database)
+    os.chmod(database, 0o600)
+    OwnerAuthenticator(initialized).set_password(PASSWORD)
+    assets = root / "assets"
+    assets.mkdir(mode=0o700)
+    (assets / "index.html").write_text("<!doctype html><title>Receipt fixture</title>")
+    app = create_app(
+        WebSettings(
+            database_path=database,
+            media_directory=root / "media",
+            staging_directory=root / "staging",
+            protected_qualification_paths=_protected_qualification_paths(root / "qualification"),
+            public_origin=ORIGIN,
+            assets_directory=assets,
+        ),
+        adapter=source_service.adapter,
+        admission_profile=profile,
+        workload_demand=demand,
+    )
+
+    worker_entered = threading.Event()
+    release_worker = threading.Event()
+
+    def conditioning_png() -> bytes:
+        image = BytesIO()
+        Image.new("RGB", (512, 512), color=(24, 48, 72)).save(image, format="PNG")
+        return image.getvalue()
+
+    monkeypatch.setattr(scene_web_api, "_png_bytes", conditioning_png)
+
+    def park_web_worker(service, *, workload_demand, claim_control):
+        del service, workload_demand, claim_control
+        worker_entered.set()
+        release_worker.wait(timeout=10)
+        return {"status": "waiting", "processed": 0}
+
+    monkeypatch.setattr(GenerationService, "work_web_queue", park_web_worker)
+    prepared = None
+    try:
+        with TestClient(app, base_url=ORIGIN) as client:
+            csrf = _login(client)
+            project, character = _project_and_character(client, csrf)
+            project_id = project["project_id"]
+            scene_response = client.post(
+                f"/api/projects/{project_id}/scenes",
+                headers={
+                    "Origin": ORIGIN,
+                    "X-CSRF-Token": csrf,
+                    "Idempotency-Key": str(uuid4()),
+                },
+                json={
+                    "character_id": character["character"]["character_id"],
+                    "character_revision_id": character["revision"]["revision_id"],
+                    "activity": "walking beside a quiet river",
+                },
+            )
+            assert scene_response.status_code == 201, scene_response.text
+            scene = scene_response.json()
+            operation_key = str(uuid4())
+            accepted = client.post(
+                f"/api/projects/{project_id}/scenes/{scene['scene']['scene_id']}/generations",
+                headers={
+                    "Origin": ORIGIN,
+                    "X-CSRF-Token": csrf,
+                    "Idempotency-Key": operation_key,
+                },
+                json={
+                    "scene_revision_id": scene["revision"]["revision_id"],
+                    "preview_digest": scene["preview_digest"],
+                    "prompt_override": "manual restart receipt test",
+                    "seed": 7,
+                    "width": 512,
+                    "height": 512,
+                },
+            )
+            assert accepted.status_code == 202, accepted.text
+            assert worker_entered.wait(timeout=3)
+            service = client.app.state.service
+            store = service._store
+            _, configuration_json, _, privacy_json = service._current_privacy_snapshot()
+            containment = trusted_containment_contract(service.adapter)
+            claim = store.claim_next_execution(
+                attempt_id=f"att-receipt-{uuid4()}",
+                owner_id=f"owner-receipt-{uuid4()}",
+                adapter_id=service.adapter.adapter_id,
+                adapter_configuration_json=configuration_json,
+                privacy_compliance_json=privacy_json,
+                resolved_output_directory=str(service.output_directory),
+                process_contained=containment is not None,
+                containment_contract=containment,
+                timestamp=STAMP,
+                lease_expires_at=_lease_deadline(service._lease),
+                job_id=accepted.json()["job_id"],
+                allow_not_required=False,
+                web_selection=True,
+                selected_profile_fingerprint=profile.fingerprint,
+                selected_workload_demand_json=_canonical_json(demand.to_dict()),
+            )
+            assert claim is not None
+            prepared = service.adapter.resolve_execution(_plan(claim))
+            _record_launch(store, claim, prepared)
+            with store.resource_lock() as locked:
+                assert locked
+                evidence = _prepare(store, claim)
+                assert evidence is not None
+                cleanup = PublicationManager(store, service.output_directory).cleanup_metal_restart_recovery(
+                    evidence=evidence
+                )
+                assert store.release_metal_restart_recovery(
+                    evidence=evidence, cleanup=cleanup, timestamp=STAMP,
+                )
+            stored_recovery = store.get_provenance(claim.job_id)["attempt"]["recovery_evidence"]
+            assert stored_recovery["attempt_id"] == claim.attempt_id
+            assert stored_recovery["released_at"] == STAMP
+
+            release_worker.set()
+            receipt = client.get(
+                f"/api/projects/{project_id}/generation-operations/{operation_key}"
+            )
+            assert receipt.status_code == 200, receipt.text
+            payload = receipt.json()
+            assert payload["execution_status"] == "ambiguous"
+            assert payload["settled"] is False
+            attempt = payload["execution_provenance"]["attempts"][-1]
+            assert attempt["attempt_id"] == claim.attempt_id
+            assert "recovery_evidence" not in attempt
+    finally:
+        release_worker.set()
+        if prepared is not None:
+            source_service.adapter.cleanup_execution(prepared)
 
 
 def test_restart_preserves_a_terminal_quarantined_attempt(prepared_metal) -> None:

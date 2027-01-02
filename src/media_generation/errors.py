@@ -59,6 +59,12 @@ class IdempotencyConflictError(GenerationError):
     code = "scene_operation_conflict"
 
 
+class BatchOperationDiscardedError(GenerationError):
+    """A project-scoped batch key was fenced before its admission committed."""
+
+    code = "generation_operation_discarded"
+
+
 class ReferenceImportConflictError(GenerationError):
     """A Project reference operation ID was reused for different upload bytes."""
 
@@ -170,6 +176,10 @@ class BackendEvidenceError(GenerationError):
     process termination or evidence persistence cannot be proven must never
     release the singleton heavyweight resource.
     """
+
+
+class MalformedStoredPrivacyEvidenceError(BackendEvidenceError):
+    """Persisted privacy evidence cannot be decoded or trusted."""
 
 
 class AmbiguousBackendOutcome(BackendEvidenceError):

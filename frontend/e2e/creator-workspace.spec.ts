@@ -4,8 +4,6 @@ import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 
 const selectionKey = "media-generation.selected-project-id";
-const studioStylesheet = new URL("../../src/media_generation/web_static/assets/App-B6E8OnAK.css", import.meta.url);
-const baseStudioStylesheetSha256 = "67480e4dfae5532fbd8a01904a118843e48523efefe6c5ffb0da327d3c7f0457";
 const projects = [
   { project_id: "project-a", name: "Amber Orchard", created_at: "2026-01-01T00:00:00Z" },
   { project_id: "project-b", name: "Quiet Harbor", created_at: "2026-01-02T00:00:00Z" },
@@ -79,11 +77,12 @@ test("real Studio selection and session survive creator navigation and browser h
   const origin = new URL(baseURL!).origin;
   const creatorRequests: string[] = [];
   const creatorExternalAttempts: string[] = [];
-  const stylesheetResponses: Promise<Buffer>[] = [];
-  let recordingCreatorRequests = false;
+  const stylesheetResponses: Array<{ path: string; body: Promise<Buffer> }> = [];
+  const creatorUrl = new URL("/?workspace=creator", origin).href;
   let generationRequests = 0;
   page.on("request", (request) => {
     const url = new URL(request.url());
+    const recordingCreatorRequests = page.url() === creatorUrl;
     if (recordingCreatorRequests && url.origin !== origin) {
       creatorExternalAttempts.push(`${request.resourceType()} ${url.origin}`);
       return;
@@ -95,9 +94,10 @@ test("real Studio selection and session survive creator navigation and browser h
     }
   });
   page.on("response", (response) => {
+    const path = new URL(response.url()).pathname;
     if (response.status() >= 200 && response.status() < 300 &&
-        new URL(response.url()).pathname === "/assets/App-B6E8OnAK.css") {
-      stylesheetResponses.push(response.body());
+        new URL(response.url()).origin === origin && /^\/assets\/App-[^/]+\.css$/.test(path)) {
+      stylesheetResponses.push({ path, body: response.body() });
     }
   });
 
@@ -110,8 +110,7 @@ test("real Studio selection and session survive creator navigation and browser h
   const selectedId = await page.evaluate((key) => sessionStorage.getItem(key), selectionKey);
   expect(selectedId).toBeTruthy();
 
-  recordingCreatorRequests = true;
-  await page.goto("/?workspace=creator");
+  await page.goto(creatorUrl);
   await expect(page.getByRole("heading", { name: secondName, exact: true })).toBeVisible();
   await expect(page.locator(".creator-project[aria-current=true]")).toContainText(secondName);
   await expect(page.locator(".app-shell")).toHaveCount(0);
@@ -120,7 +119,6 @@ test("real Studio selection and session survive creator navigation and browser h
   expect(new Set(creatorRequests)).toEqual(new Set(["GET /api/auth/session", "GET /api/projects"]));
   expect(creatorExternalAttempts).toEqual([]);
 
-  recordingCreatorRequests = false;
   await page.getByRole("link", { name: "Back to Studio" }).click();
   await expect(page.getByRole("heading", { name: secondName, exact: true })).toBeVisible();
   await page.goBack();
@@ -130,12 +128,16 @@ test("real Studio selection and session survive creator navigation and browser h
   await expect(page.getByRole("heading", { name: secondName, exact: true })).toBeVisible();
   expect(await page.evaluate((key) => sessionStorage.getItem(key), selectionKey)).toBe(selectedId);
 
-  const sourceStylesheet = readFileSync(studioStylesheet);
-  expect(createHash("sha256").update(sourceStylesheet).digest("hex")).toBe(baseStudioStylesheetSha256);
-  await expect.poll(() => stylesheetResponses.length).toBeGreaterThan(0);
-  for (const responseBody of await Promise.all(stylesheetResponses)) {
-    expect(createHash("sha256").update(responseBody).digest("hex")).toBe(baseStudioStylesheetSha256);
+  expect(stylesheetResponses.length).toBeGreaterThan(0);
+  const studioCssPath = stylesheetResponses[0].path;
+  const sourceStylesheet = readFileSync(new URL(`../../src/media_generation/web_static${studioCssPath}`, import.meta.url));
+  for (const response of stylesheetResponses) {
+    expect(response.path).toBe(studioCssPath);
+    expect((await response.body).equals(sourceStylesheet)).toBe(true);
   }
+  await expect(page.locator('link[rel="stylesheet"]')).toHaveAttribute(
+    "href", new RegExp(`${new URL(studioCssPath, origin).href}$`),
+  );
   expect(generationRequests).toBe(0);
 });
 

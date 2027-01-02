@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import {
   SceneApiError,
+  generationStatus,
+  clearSceneGenerationOperationMarker,
   clearSceneGenerationPayload,
   clearSceneGenerationOperation,
   getSceneGenerationOperation,
@@ -40,8 +42,9 @@ type Callbacks = {
   csrfToken: string;
   setError: Dispatch<SetStateAction<string>>;
   setMessage: Dispatch<SetStateAction<string>>;
-  onGenerationAccepted: (receipt: SceneGenerationReceipt) => void;
-  onGenerationReconciled: (receipt: SceneGenerationReceipt) => void;
+  onGenerationAccepted: (receipt: SceneGenerationReceipt) => boolean;
+  onGenerationReconciled: (receipt: SceneGenerationReceipt) => boolean;
+  getGenerationHistoryEpoch: () => number;
 };
 
 type RecoverySnapshot = { recoverySceneId?: string };
@@ -52,6 +55,14 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
   callbacksRef.current = callbacks;
   const [operationMarker, setOperationMarker] = useState<SceneGenerationMarker | null>(null);
   const [recoveryState, setRecoveryState] = useState<GenerationRecoveryState>(null);
+  // Offer recovery after a stale read only when the operation is checked again at the current history epoch.
+  const staleAbsentRecoveryRef = useRef<{
+    projectId: string;
+    sceneId: string;
+    sceneRevisionId: string;
+    operationKey: string;
+    state: "replay" | "missing";
+  } | null>(null);
   const expiredCsrfTokenRef = useRef<string | null>(null);
   const activeSceneContextRef = useRef({
     projectId: callbacks.projectId,
@@ -64,14 +75,49 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
       current.activeSceneId === marker.scene_id;
   }
 
+  function isCurrentHistoryEpoch(epoch: number): boolean {
+    return callbacksRef.current.getGenerationHistoryEpoch() === epoch;
+  }
+
+  function resumeAfterStaleRead(
+    marker: SceneGenerationMarker,
+    absentState?: "replay" | "missing",
+  ): void {
+    staleAbsentRecoveryRef.current = null;
+    if (!isCurrentScene(marker)) return;
+    const hasSavedPayload = readSceneGenerationPayload(marker) !== null;
+    const safeAbsentState = marker.durable_admission === true ||
+      (hasUnresolvedSubmission(marker) && !hasSavedPayload)
+      ? undefined
+      : absentState ?? (hasSavedPayload ? "replay" : "missing");
+    if (safeAbsentState) {
+      staleAbsentRecoveryRef.current = {
+        projectId: marker.project_id,
+        sceneId: marker.scene_id,
+        sceneRevisionId: marker.scene_revision_id,
+        operationKey: marker.operation_key,
+        state: safeAbsentState,
+      };
+    }
+    setRecoveryState("polling");
+  }
+
   function receiptExecutionStatus(receipt: SceneGenerationReceipt): string {
     return receipt.execution_status ?? receipt.status;
   }
 
   function receiptIsTerminal(receipt: SceneGenerationReceipt): boolean {
-    return ["succeeded", "failed", "canceled"].includes(
-      receiptExecutionStatus(receipt),
-    );
+    if (receiptExecutionStatus(receipt) === "canceled") return receipt.settled === true;
+    return receipt.settled !== false &&
+      ["succeeded", "failed"].includes(receiptExecutionStatus(receipt));
+  }
+
+  function receiptAwaitsCancellationSettlement(receipt: SceneGenerationReceipt): boolean {
+    return receiptExecutionStatus(receipt) === "canceled" &&
+      receipt.settled !== true &&
+      receipt.cancellation_state === "requested" &&
+      receipt.resource_state === "claimed" &&
+      !receiptNeedsOperatorAction(receipt);
   }
 
   function pauseForAuthentication(cause: unknown): boolean {
@@ -117,11 +163,17 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
 
   function receiptNeedsOperatorAction(receipt: SceneGenerationReceipt): boolean {
     const status = receiptExecutionStatus(receipt);
+    const transientSnapshotChange =
+      ["queued", "running"].includes(status) &&
+      receipt.dispatch_state === "attention_required" &&
+      receipt.dispatch_reason_code === "execution_snapshot_changed" &&
+      receipt.operator_action_required === false;
     return ["ambiguous", "blocked", "attention_required"].includes(status) ||
-    ["ambiguous", "blocked", "attention_required"].includes(receipt.dispatch_state ?? "") ||
       receipt.operator_action_required === true ||
       receipt.worker_operator_action_required === true ||
-      receipt.worker_state === "attention_required";
+      receipt.worker_state === "attention_required" ||
+      (!transientSnapshotChange &&
+        ["ambiguous", "blocked", "attention_required"].includes(receipt.dispatch_state ?? ""));
   }
 
   function receiptHasCommittedArtifact(receipt: SceneGenerationReceipt): boolean {
@@ -172,19 +224,78 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
     return "durable_admission" in value && value.durable_admission === true;
   }
 
+  function hasUnresolvedSubmission(marker: SceneGenerationMarker): boolean {
+    return marker.durable_admission === true || marker.admission_uncertain !== false;
+  }
+
+  function blockAfterAbsentReceipt(
+    marker: SceneGenerationMarker,
+    setError: Dispatch<SetStateAction<string>>,
+  ): void {
+    setRecoveryState("ambiguous");
+    setError(marker.durable_admission === true
+      ? "Admission was confirmed, but no current receipt is visible. Keep the marker and check again."
+      : "The request may have reached the server, but no current receipt is visible. Keep the marker and check again.");
+  }
+
+  function applyConfirmedAbsence(
+    marker: SceneGenerationMarker,
+    setError: Dispatch<SetStateAction<string>>,
+  ): void {
+    if (marker.durable_admission === true) {
+      blockAfterAbsentReceipt(marker, setError);
+      return;
+    }
+    if (marker.admission_rejection_status === 422) {
+      clearSceneGenerationOperation(marker);
+      setOperationMarker(null);
+      setRecoveryState(null);
+      setError("The generation request was rejected before admission.");
+      return;
+    }
+    if (marker.admission_rejection_code === "scene_prompt_review_stale" ||
+        marker.admission_rejection_code === "scene_preview_stale") {
+      setRecoveryState("conflict");
+      setError(marker.admission_rejection_code === "scene_prompt_review_stale"
+        ? "Scene prompt review is stale. Review the current prompt before submitting again."
+        : "Scene preview is stale. Review the current preview before submitting again.");
+      return;
+    }
+    if (readSceneGenerationPayload(marker) !== null) {
+      setError("");
+      setRecoveryState("replay");
+      return;
+    }
+    if (hasUnresolvedSubmission(marker)) {
+      blockAfterAbsentReceipt(marker, setError);
+      return;
+    }
+    setError("");
+    setRecoveryState("missing");
+  }
+
   async function acceptReceipt(
     marker: SceneGenerationMarker,
     receipt: SceneGenerationReceipt,
     stored: StoredSceneGeneration | null,
-    explicitlyReconciled = false,
-    restoreInputsOnTerminal = false,
+    options: {
+      explicitlyReconciled?: boolean;
+      restoreInputsOnTerminal?: boolean;
+      observedHistoryEpoch?: number;
+    } = {},
   ): Promise<boolean> {
+    // True means the existing poll should continue checking this operation.
+    staleAbsentRecoveryRef.current = null;
     const callbacks = callbacksRef.current;
+    if (
+      options.observedHistoryEpoch !== undefined &&
+      !isCurrentHistoryEpoch(options.observedHistoryEpoch)
+    ) return true;
     const isCurrent = isCurrentScene(marker);
     if (
       stored === null &&
       !marker.durable_admission &&
-      !explicitlyReconciled &&
+      !options.explicitlyReconciled &&
       generationReceiptIdentityMatches(marker, receipt)
     ) {
       setOperationMarker(marker);
@@ -212,10 +323,24 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
       admittedMarker.job_id !== receipt.job_id ||
       admittedMarker.request_digest !== receipt.request_digest
     ) {
-      setOperationMarker(marker);
+      // A matching durable receipt proves admission, so its exact payload must not remain replayable.
+      const confirmedMarker: SceneGenerationMarker = {
+        ...marker,
+        durable_admission: true,
+        admission_uncertain: false,
+        request_id: receipt.request_id,
+        job_id: receipt.job_id,
+        request_digest: receipt.request_digest,
+        preview_digest: marker.preview_digest ?? receipt.preview_digest,
+      };
+      const payloadCleared = clearSceneGenerationPayload(marker);
+      if (!payloadCleared) clearSceneGenerationOperationMarker(confirmedMarker);
+      setOperationMarker(confirmedMarker);
       setRecoveryState("attention_required");
       if (callbacks.projectId === marker.project_id) {
-        callbacks.setError("The receipt is valid, but its identity could not be saved in the recovery marker. Keep the exact request payload and resolve browser storage before continuing.");
+        callbacks.setError(payloadCleared
+          ? "The receipt is valid, but its identity could not be saved in the recovery marker. Keep the operation marker and resolve browser storage before continuing."
+          : "The server accepted this generation, but browser storage could not save or clear its recovery data. Check generation history before retrying.");
       }
       return false;
     }
@@ -234,21 +359,39 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
     }
     clearSceneGenerationPayload(admittedMarker);
     if (receiptIsTerminal(receipt)) {
+      const historyAccepted = callbacks.projectId === marker.project_id &&
+        (options.restoreInputsOnTerminal
+          ? callbacks.onGenerationAccepted(receipt)
+          : callbacks.onGenerationReconciled(receipt));
+      if (!historyAccepted) {
+        if (callbacks.projectId !== marker.project_id) return false;
+        setOperationMarker(admittedMarker);
+        setRecoveryState("polling");
+        return true;
+      }
       clearSceneGenerationOperation(admittedMarker);
       setOperationMarker(null);
       setRecoveryState(null);
-      if (callbacks.projectId === marker.project_id) {
-        if (restoreInputsOnTerminal) callbacks.onGenerationAccepted(receipt);
-        callbacks.onGenerationReconciled(receipt);
-        if (isCurrent) {
-          callbacks.setMessage(
-            `Generation finished with status “${receiptExecutionStatus(receipt)}”.`,
-          );
-        }
+      if (isCurrent) {
+        callbacks.setMessage(
+          `Generation finished with status “${receiptExecutionStatus(receipt)}”.`,
+        );
+      }
+      return false;
+    }
+    setOperationMarker(admittedMarker);
+    if (receiptAwaitsCancellationSettlement(receipt)) {
+      setRecoveryState("polling");
+      if (
+        callbacks.projectId === marker.project_id &&
+        callbacks.onGenerationAccepted(receipt)
+      ) {
+        callbacks.setMessage(
+          `Generation: ${generationStatus(receipt)}; waiting for settlement.`,
+        );
       }
       return true;
     }
-    setOperationMarker(admittedMarker);
     if (receiptNeedsOperatorAction(receipt)) {
       const status = receiptExecutionStatus(receipt);
       const nextState = status === "ambiguous"
@@ -256,23 +399,29 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
         : receipt.dispatch_state === "blocked"
           ? "blocked"
           : "attention_required";
-      setRecoveryState(nextState);
       if (callbacks.projectId === marker.project_id) {
-        callbacks.onGenerationAccepted(receipt);
+        if (!callbacks.onGenerationAccepted(receipt)) {
+          setRecoveryState("polling");
+          return true;
+        }
         callbacks.setError(
           receipt.actionable_reason ??
             receipt.dispatch_reason ??
             "Operator attention is required before this generation can continue.",
         );
+        setRecoveryState(nextState);
+        return false;
       }
+      setRecoveryState(nextState);
       return true;
     }
     setRecoveryState("polling");
     if (!isCurrent) return true;
-    callbacks.onGenerationAccepted(receipt);
-    callbacks.setMessage(
-      `Generation was durably admitted and is ${receiptExecutionStatus(receipt)}.`,
-    );
+    if (callbacks.onGenerationAccepted(receipt)) {
+      callbacks.setMessage(
+        `Generation was durably admitted: ${generationStatus(receipt)}.`,
+      );
+    }
     return true;
   }
 
@@ -280,7 +429,13 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
     marker: SceneGenerationMarker,
     body: string,
   ): Promise<void> {
+    staleAbsentRecoveryRef.current = null;
     const { projectId, csrfToken, setError, setMessage } = callbacksRef.current;
+    const wasKnownPreAdmission = marker.durable_admission !== true &&
+      marker.admission_uncertain === false;
+    marker = { ...marker, admission_uncertain: true };
+    writeSceneGenerationOperation(marker, body);
+    const submissionHistoryEpoch = callbacksRef.current.getGenerationHistoryEpoch();
     setOperationMarker(marker);
     setRecoveryState("checking");
     setError("");
@@ -296,38 +451,173 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
       if (!receipt.durable_admission) {
         throw new Error("The server did not confirm durable admission.");
       }
-      await acceptReceipt(marker, receipt, readSceneGenerationPayload(marker), false, true);
+      if (!isCurrentHistoryEpoch(submissionHistoryEpoch)) {
+        const submittedPayload: StoredSceneGeneration = { ...marker, body };
+        if (receiptMatches(marker, receipt, submittedPayload)) {
+          const admittedMarker = markSceneGenerationAdmitted(marker, receipt);
+          const admissionWasPersisted =
+            admittedMarker.durable_admission === true &&
+            admittedMarker.request_id === receipt.request_id &&
+            admittedMarker.job_id === receipt.job_id &&
+            admittedMarker.request_digest === receipt.request_digest;
+          const confirmedMarker = admissionWasPersisted ? admittedMarker : {
+            ...marker,
+            durable_admission: true,
+            admission_uncertain: false,
+            admission_rejection_status: undefined,
+            admission_rejection_code: undefined,
+            request_id: receipt.request_id,
+            job_id: receipt.job_id,
+            request_digest: receipt.request_digest,
+            preview_digest: marker.preview_digest ?? receipt.preview_digest,
+          };
+          if (!admissionWasPersisted && !clearSceneGenerationPayload(confirmedMarker)) {
+            clearSceneGenerationOperationMarker(confirmedMarker);
+          }
+          marker = confirmedMarker;
+          setOperationMarker((current) =>
+            current?.project_id === confirmedMarker.project_id &&
+            current.operation_key === confirmedMarker.operation_key
+              ? confirmedMarker
+              : current,
+          );
+        }
+        const reconciliationEpoch = callbacksRef.current.getGenerationHistoryEpoch();
+        let currentReceipt: SceneGenerationReceipt | { status: "absent" };
+        try {
+          currentReceipt = await getSceneGenerationOperation(
+            marker.project_id,
+            marker.operation_key,
+          );
+        } catch (cause) {
+          if (!isCurrentHistoryEpoch(reconciliationEpoch)) {
+            resumeAfterStaleRead(marker);
+            return;
+          }
+          if (pauseForAuthentication(cause)) return;
+          setRecoveryState("check_failed");
+          setError("The admission response is stale and its current receipt could not be checked.");
+          return;
+        }
+        if (!isCurrentHistoryEpoch(reconciliationEpoch)) {
+          resumeAfterStaleRead(marker);
+          return;
+        }
+        if (!isDurableReceipt(currentReceipt)) {
+          setRecoveryState("check_failed");
+          setError("Admission was confirmed, but the current receipt is absent. Check the operation before continuing.");
+          return;
+        }
+        await acceptReceipt(marker, currentReceipt, readSceneGenerationPayload(marker), {
+          restoreInputsOnTerminal: true,
+          observedHistoryEpoch: reconciliationEpoch,
+        });
+        return;
+      }
+      await acceptReceipt(marker, receipt, readSceneGenerationPayload(marker), {
+        restoreInputsOnTerminal: true,
+        observedHistoryEpoch: submissionHistoryEpoch,
+      });
       return;
     } catch (cause) {
+      const definitiveRejection = cause instanceof SceneApiError &&
+        (cause.status === 409 || cause.status === 422);
+      let rejectionSaved = true;
+      if (definitiveRejection && wasKnownPreAdmission) {
+        const rejectedMarker: SceneGenerationMarker = {
+          ...marker,
+          admission_uncertain: false,
+        };
+        if (cause.status === 422) {
+          rejectedMarker.admission_rejection_status = 422;
+          delete rejectedMarker.admission_rejection_code;
+        } else {
+          delete rejectedMarker.admission_rejection_status;
+          const stalePreviewCode = cause instanceof SceneApiError &&
+            (cause.code === "scene_prompt_review_stale" || cause.code === "scene_preview_stale")
+            ? cause.code
+            : undefined;
+          if (stalePreviewCode) rejectedMarker.admission_rejection_code = stalePreviewCode;
+          else delete rejectedMarker.admission_rejection_code;
+        }
+        try {
+          writeSceneGenerationOperation(rejectedMarker, body);
+          marker = rejectedMarker;
+          setOperationMarker(rejectedMarker);
+        } catch {
+          rejectionSaved = false;
+          setRecoveryState("attention_required");
+          setError("The request was rejected, but its status could not be saved. Keep the marker and resolve browser storage before continuing.");
+        }
+      }
+      let observedHistoryEpoch = callbacksRef.current.getGenerationHistoryEpoch();
       let receipt: SceneGenerationReceipt | { status: "absent" };
       try {
         receipt = await getSceneGenerationOperation(marker.project_id, marker.operation_key);
       } catch (cause) {
+        if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
+          resumeAfterStaleRead(marker);
+          return;
+        }
         if (pauseForAuthentication(cause)) return;
+        if (!rejectionSaved) return;
         setRecoveryState("check_failed");
-        setError("Submission outcome is unknown. Check the server receipt before replaying.");
+        setError(definitiveRejection
+          ? "The request was rejected, but its current receipt could not be checked."
+          : "Submission outcome is unknown. Check the server receipt before replaying.");
         return;
       }
+      if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
+        if (!definitiveRejection) {
+          resumeAfterStaleRead(marker);
+          return;
+        }
+        observedHistoryEpoch = callbacksRef.current.getGenerationHistoryEpoch();
+        try {
+          receipt = await getSceneGenerationOperation(marker.project_id, marker.operation_key);
+        } catch (cause) {
+          if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
+            setRecoveryState("check_failed");
+            setError("The rejected submission changed while its receipt was being checked. Check it before continuing.");
+            return;
+          }
+          if (pauseForAuthentication(cause)) return;
+          if (!rejectionSaved) return;
+          setRecoveryState("check_failed");
+          setError("The request was rejected, but its current receipt could not be checked.");
+          return;
+        }
+        if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
+          setRecoveryState("check_failed");
+          setError("The rejected submission changed while its receipt was being checked. Check it before continuing.");
+          return;
+        }
+      }
       if (isDurableReceipt(receipt)) {
-        await acceptReceipt(marker, receipt, readSceneGenerationPayload(marker), false, true);
+        await acceptReceipt(marker, receipt, readSceneGenerationPayload(marker), {
+          restoreInputsOnTerminal: true,
+          observedHistoryEpoch,
+        });
         return;
       }
       if (cause instanceof SceneApiError && cause.status === 409) {
-        setRecoveryState("conflict");
-        setError(cause.message.toLowerCase().includes("preview")
-          ? cause.message
-          : "The operation key was rejected because it conflicts with stored content. Reconcile before creating a new request.");
+        if (!wasKnownPreAdmission) {
+          applyConfirmedAbsence(marker, setError);
+          return;
+        }
+        if (!rejectionSaved) return;
+        applyConfirmedAbsence(marker, setError);
         return;
       }
-      if (cause instanceof SceneApiError && cause.status === 422) {
+      if (cause instanceof SceneApiError && cause.status === 422 && wasKnownPreAdmission) {
+        if (!rejectionSaved) return;
         clearSceneGenerationOperation(marker);
         setOperationMarker(null);
         setRecoveryState(null);
         setError("The generation request was rejected before admission.");
         return;
       }
-      setRecoveryState(readSceneGenerationPayload(marker) ? "replay" : "missing");
-      setError("No server receipt is visible. Replay is available only with the original saved payload.");
+      applyConfirmedAbsence(marker, setError);
     }
   }
 
@@ -343,6 +633,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
       scene_revision_id: revision.revision_id,
       operation_key: continuation.operation_key,
       created_at: createdAt,
+      admission_uncertain: false,
       preview_digest: payload.preview_digest,
     };
     const body = JSON.stringify(payload);
@@ -362,6 +653,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
       scene_revision_id: revision.revision_id,
       operation_key: operationKey ?? crypto.randomUUID(),
       created_at: new Date().toISOString(),
+      admission_uncertain: false,
       preview_digest: payload.preview_digest,
     };
     const body = JSON.stringify(payload);
@@ -371,16 +663,36 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
     return submitStored(marker, body);
   }
 
-  async function inspectOperation(marker: SceneGenerationMarker): Promise<void> {
+  async function inspectOperation(
+    marker: SceneGenerationMarker,
+    absentState?: "replay" | "missing",
+  ): Promise<void> {
+    staleAbsentRecoveryRef.current = null;
     const { setError } = callbacksRef.current;
     setRecoveryState("checking");
     setError("");
-    const receipt = await getSceneGenerationOperation(marker.project_id, marker.operation_key);
-    if (isDurableReceipt(receipt)) {
-      await acceptReceipt(marker, receipt, readSceneGenerationPayload(marker));
+    const observedHistoryEpoch = callbacksRef.current.getGenerationHistoryEpoch();
+    let receipt: SceneGenerationReceipt | { status: "absent" };
+    try {
+      receipt = await getSceneGenerationOperation(marker.project_id, marker.operation_key);
+    } catch (cause) {
+      if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
+        resumeAfterStaleRead(marker, absentState);
+        return;
+      }
+      throw cause;
+    }
+    if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
+      resumeAfterStaleRead(marker, absentState);
       return;
     }
-    setRecoveryState(readSceneGenerationPayload(marker) ? "replay" : "missing");
+    if (isDurableReceipt(receipt)) {
+      await acceptReceipt(marker, receipt, readSceneGenerationPayload(marker), {
+        observedHistoryEpoch,
+      });
+      return;
+    }
+    applyConfirmedAbsence(marker, setError);
   }
 
   async function restoreOperations(isActive: () => boolean): Promise<RecoverySnapshot> {
@@ -389,16 +701,27 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
     setOperationMarker(marker);
     setRecoveryState(marker ? "checking" : null);
     if (marker) {
+      const observedHistoryEpoch = callbacksRef.current.getGenerationHistoryEpoch();
       try {
         const receipt = await getSceneGenerationOperation(projectId, marker.operation_key);
         if (!isActive()) return { recoverySceneId: marker.scene_id };
+        if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
+          resumeAfterStaleRead(marker);
+          return { recoverySceneId: marker.scene_id };
+        }
         if (isDurableReceipt(receipt)) {
-          await acceptReceipt(marker, receipt, readSceneGenerationPayload(marker));
+          await acceptReceipt(marker, receipt, readSceneGenerationPayload(marker), {
+            observedHistoryEpoch,
+          });
         } else {
-          setRecoveryState(readSceneGenerationPayload(marker) ? "replay" : "missing");
+          applyConfirmedAbsence(marker, setError);
         }
       } catch (cause) {
         if (!isActive()) return { recoverySceneId: marker.scene_id };
+        if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
+          resumeAfterStaleRead(marker);
+          return { recoverySceneId: marker.scene_id };
+        }
         if (pauseForAuthentication(cause)) {
           return { recoverySceneId: marker.scene_id };
         }
@@ -422,8 +745,11 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
 
   async function checkReceipt(): Promise<void> {
     if (!operationMarker) return;
+    const absentState = recoveryState === "replay" || recoveryState === "missing"
+      ? recoveryState
+      : undefined;
     try {
-      await inspectOperation(operationMarker);
+      await inspectOperation(operationMarker, absentState);
     } catch (cause) {
       if (pauseForAuthentication(cause)) return;
       setRecoveryState("check_failed");
@@ -435,13 +761,25 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
     if (!operationMarker || recoveryState !== "missing") return;
     const { setError, setMessage } = callbacksRef.current;
     setError("");
+    const observedHistoryEpoch = callbacksRef.current.getGenerationHistoryEpoch();
     try {
       const receipt = await getSceneGenerationOperation(
         operationMarker.project_id,
         operationMarker.operation_key,
       );
+      if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
+        return;
+      }
       if (isDurableReceipt(receipt)) {
-        await acceptReceipt(operationMarker, receipt, null);
+        await acceptReceipt(operationMarker, receipt, null, { observedHistoryEpoch });
+        return;
+      }
+      if (operationMarker.admission_rejection_status === 422) {
+        applyConfirmedAbsence(operationMarker, setError);
+        return;
+      }
+      if (hasUnresolvedSubmission(operationMarker)) {
+        blockAfterAbsentReceipt(operationMarker, setError);
         return;
       }
       clearSceneGenerationOperation(operationMarker);
@@ -449,6 +787,9 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
       setRecoveryState(null);
       setMessage("The server confirms no receipt exists. The unavailable payload was not replayed; reconciliation is complete.");
     } catch (cause) {
+      if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
+        return;
+      }
       if (pauseForAuthentication(cause)) return;
       setRecoveryState("check_failed");
       setError(cause instanceof Error ? cause.message : "Could not reconcile the missing request payload.");
@@ -459,21 +800,33 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
     if (!operationMarker || recoveryState !== "unverified") return;
     const { setError, setMessage } = callbacksRef.current;
     setError("");
+    const observedHistoryEpoch = callbacksRef.current.getGenerationHistoryEpoch();
     try {
       const receipt = await getSceneGenerationOperation(
         operationMarker.project_id,
         operationMarker.operation_key,
       );
+      if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
+        resumeAfterStaleRead(operationMarker);
+        return;
+      }
       if (!isDurableReceipt(receipt) || !generationReceiptIdentityMatches(operationMarker, receipt)) {
         setRecoveryState("conflict");
         setError("The operation receipt no longer matches this marker. Keep it for manual reconciliation.");
         return;
       }
-      await acceptReceipt(operationMarker, receipt, null, true);
+      await acceptReceipt(operationMarker, receipt, null, {
+        explicitlyReconciled: true,
+        observedHistoryEpoch,
+      });
       setMessage(
         "The receipt identity is confirmed. Its original request contents remain unverified; generation status tracking has resumed.",
       );
     } catch (cause) {
+      if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
+        resumeAfterStaleRead(operationMarker);
+        return;
+      }
       if (pauseForAuthentication(cause)) return;
       setRecoveryState("check_failed");
       setError(cause instanceof Error ? cause.message : "Could not reconcile the generation receipt.");
@@ -521,19 +874,30 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
 
     let active = true;
     async function checkCurrentOperation(): Promise<void> {
+      const observedHistoryEpoch = callbacksRef.current.getGenerationHistoryEpoch();
       try {
         const receipt = await getSceneGenerationOperation(
           currentMarker.project_id,
           currentMarker.operation_key,
         );
         if (!active || !isCurrentScene(currentMarker)) return;
+        if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
+          resumeAfterStaleRead(currentMarker);
+          return;
+        }
         if (isDurableReceipt(receipt)) {
-          await acceptReceipt(currentMarker, receipt, readSceneGenerationPayload(currentMarker));
+          await acceptReceipt(currentMarker, receipt, readSceneGenerationPayload(currentMarker), {
+            observedHistoryEpoch,
+          });
         } else {
-          setRecoveryState(readSceneGenerationPayload(currentMarker) ? "replay" : "missing");
+          applyConfirmedAbsence(currentMarker, callbacksRef.current.setError);
         }
       } catch (cause) {
         if (!active || !isCurrentScene(currentMarker)) return;
+        if (!isCurrentHistoryEpoch(observedHistoryEpoch)) {
+          resumeAfterStaleRead(currentMarker);
+          return;
+        }
         if (pauseForAuthentication(cause)) return;
         setRecoveryState("check_failed");
         callbacksRef.current.setError(
@@ -555,6 +919,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
     recoveryState,
   ]);
 
+  // Restart polling when admission changes the marker's receipt recovery path.
   useEffect(() => {
     const marker = operationMarker;
     if (marker === null) return;
@@ -569,6 +934,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const controller = new AbortController();
     let lastObservedStatus = "";
+    let admissionAccepted = currentMarker.durable_admission === true;
     const isCurrent = () =>
       active &&
       callbacksRef.current.projectId === currentMarker.project_id &&
@@ -576,6 +942,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
 
     async function poll(): Promise<void> {
       while (isCurrent()) {
+        const observedHistoryEpoch = callbacksRef.current.getGenerationHistoryEpoch();
         try {
           const receipt = await getSceneGenerationOperation(
             currentMarker.project_id,
@@ -583,35 +950,68 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
             controller.signal,
           );
           if (!isCurrent()) return;
-          if (isDurableReceipt(receipt)) {
+          const responseIsCurrent = isCurrentHistoryEpoch(observedHistoryEpoch);
+          if (responseIsCurrent && isDurableReceipt(receipt)) {
+            staleAbsentRecoveryRef.current = null;
             const executionStatus = receiptExecutionStatus(receipt);
             const stored = readSceneGenerationPayload(currentMarker);
             if (
               !generationReceiptIdentityMatches(currentMarker, receipt) ||
               (stored !== null && !receiptMatches(currentMarker, receipt, stored))
             ) {
-              await acceptReceipt(currentMarker, receipt, stored);
+              await acceptReceipt(currentMarker, receipt, stored, { observedHistoryEpoch });
               return;
             }
-            if (receiptNeedsOperatorAction(receipt)) {
-              await acceptReceipt(currentMarker, receipt, stored);
-              return;
+            if (!admissionAccepted) {
+              const keepPolling = await acceptReceipt(currentMarker, receipt, stored, {
+                observedHistoryEpoch,
+              });
+              if (!keepPolling) return;
+              admissionAccepted = true;
+              lastObservedStatus = executionStatus;
+            }
+            if (!receiptAwaitsCancellationSettlement(receipt) && receiptNeedsOperatorAction(receipt)) {
+              const keepPolling = await acceptReceipt(currentMarker, receipt, stored, {
+                observedHistoryEpoch,
+              });
+              if (!keepPolling) return;
             }
             if (receiptIsTerminal(receipt)) {
-              await acceptReceipt(currentMarker, receipt, stored);
-              return;
+              const keepPolling = await acceptReceipt(currentMarker, receipt, stored, {
+                observedHistoryEpoch,
+              });
+              if (!keepPolling) return;
             }
             if (executionStatus !== lastObservedStatus) {
-              lastObservedStatus = executionStatus;
-              callbacksRef.current.onGenerationAccepted(receipt);
-              callbacksRef.current.setMessage(
-                `Generation is ${executionStatus}; waiting for a terminal result.`,
-              );
+              if (callbacksRef.current.onGenerationAccepted(receipt)) {
+                lastObservedStatus = executionStatus;
+                callbacksRef.current.setMessage(
+                  `Generation: ${generationStatus(receipt)}; waiting for a terminal result.`,
+                );
+              }
+            }
+          } else if (
+            responseIsCurrent &&
+            receipt.status === "absent" &&
+            !("durable_admission" in receipt)
+          ) {
+            const absentRecovery = staleAbsentRecoveryRef.current;
+            if (absentRecovery !== null) {
+              staleAbsentRecoveryRef.current = null;
+              if (
+                absentRecovery.projectId === currentMarker.project_id &&
+                absentRecovery.sceneId === currentMarker.scene_id &&
+                absentRecovery.sceneRevisionId === currentMarker.scene_revision_id &&
+                absentRecovery.operationKey === currentMarker.operation_key
+              ) {
+                applyConfirmedAbsence(currentMarker, callbacksRef.current.setError);
+                return;
+              }
             }
           }
         } catch (cause) {
           if (!isCurrent() || controller.signal.aborted) return;
-          if (pauseForAuthentication(cause)) return;
+          if (isCurrentHistoryEpoch(observedHistoryEpoch) && pauseForAuthentication(cause)) return;
         }
 
         await new Promise<void>((resolve) => {
@@ -630,6 +1030,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
   }, [
     callbacks.activeSceneId,
     callbacks.projectId,
+    operationMarker?.durable_admission,
     operationMarker?.operation_key,
     operationMarker?.project_id,
     operationMarker?.scene_id,

@@ -19,7 +19,7 @@ from media_generation.domain import (
     GenerationRequest,
     SceneRevisionBinding,
 )
-from media_generation.errors import InputValidationError
+from media_generation.errors import IdempotencyConflictError, InputValidationError
 from media_generation.publication import PublicationManager
 from media_generation.service import GenerationService
 from media_generation.store import (
@@ -169,6 +169,27 @@ def test_batch_cli_runs_and_reports_without_executor_inputs(
     assert reported["slots"][0]["artifact_integrity"] == "ok"
 
 
+def test_generic_batch_entrypoints_reject_web_owned_service_before_persisting(
+    tmp_path: Path,
+) -> None:
+    service = _service(tmp_path)
+    service._web_owned = True
+    batches = GenerationBatchService(service)
+    request = _request("only", "web-owned generic batch")
+
+    with pytest.raises(IdempotencyConflictError, match="web-owned services"):
+        batches.submit("generic-web-submit", (request,))
+    with pytest.raises(IdempotencyConflictError, match="web-owned services"):
+        batches.prepare(
+            "generic-web-prepare", (request,), workload_demands=None, max_attempts=2
+        )
+
+    with sqlite3.connect(service.database_path) as connection:
+        assert connection.execute("SELECT count(*) FROM generation_batches").fetchone() == (0,)
+        assert connection.execute("SELECT count(*) FROM generation_batch_slots").fetchone() == (0,)
+        assert connection.execute("SELECT count(*) FROM generation_jobs").fetchone() == (0,)
+
+
 def test_batch_cli_rejects_heavyweight_adapter_without_admission_evidence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -305,6 +326,7 @@ def test_retryable_failure_queued_job_uses_t04_retry_then_submit(
     assert repeated["slots"][0]["job_id"] == first_slot["job_id"]
     assert repeated["slots"][0]["attempt_count"] == 1
     assert repeated["slots"][0]["retry_pending"] is True
+    assert repeated["slots"][0]["attempt_history"] == first_slot["attempt_history"]
     assert calls == 1
 
     resumed_service = GenerationService(
@@ -320,6 +342,7 @@ def test_retryable_failure_queued_job_uses_t04_retry_then_submit(
     assert resumed["coordinator_state"] == "complete"
     assert resumed["slots"][0]["execution_status"] == "succeeded"
     assert resumed["slots"][0]["attempt_count"] == 2
+    assert [attempt["attempt_number"] for attempt in resumed["slots"][0]["attempt_history"]] == [1, 2]
     history = resumed["slots"][0]["attempt_history"]
     assert [attempt["attempt_number"] for attempt in history] == [1, 2]
     assert [attempt["status"] for attempt in history] == ["failed", "succeeded"]

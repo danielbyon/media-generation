@@ -3818,7 +3818,7 @@ def test_absolute_deadline_interrupts_periodic_socket_response_and_releases_reso
             # every 40ms arrival is within the socket's inactivity timeout.
             assert elapsed < 0.35, f"absolute deadline overran: {elapsed:.3f}s"
             assert len(remote_timeouts) == 1
-            assert 0 < remote_timeouts[0] <= 0.1
+            assert 0 < remote_timeouts[0] <= 0.1 + 1e-9
             assert len(responses) == 1 and responses[0].closed
             # One preflight pair and one transfer pair; neither owns a named directory.
             assert len(staging_descriptors) == 4

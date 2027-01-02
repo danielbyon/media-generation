@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import type { CharacterRevision, CharacterSummary } from "./characterApi";
+import { SceneBatchPanel } from "./SceneBatchPanel";
+import { GenerationJobControls } from "./GenerationJobControls";
+import {
+  canApplySceneHistoryResponse,
+  sceneGenerationHistoryVersion,
+} from "./sceneHistoryAcceptance";
+import { generationStatus } from "./sceneApi";
 import { ScenePlanningPanel } from "./ScenePlanningPanel";
 import {
   getSceneRuntimeInfo,
@@ -105,11 +112,64 @@ function upsertScene(current: SceneEnvelope[], incoming: SceneEnvelope): SceneEn
   return [...current.filter((item) => item.scene.scene_id !== id), incoming];
 }
 
+const ACTIVE_HISTORY_POLL_MS = 1_000;
+const IDLE_HISTORY_POLL_MS = 10_000;
+
+function hasSameAttemptIdentity(
+  current: SceneGenerationReceipt,
+  incoming: SceneGenerationReceipt,
+): boolean {
+  return Boolean(
+    current.job_id && current.job_id === incoming.job_id &&
+    current.attempt_id && current.attempt_id === incoming.attempt_id &&
+    current.attempt_count !== undefined && current.attempt_count === incoming.attempt_count &&
+    current.project_id === incoming.project_id && current.scene_id === incoming.scene_id &&
+    current.request_id && current.request_id === incoming.request_id &&
+    current.request_digest && current.request_digest === incoming.request_digest &&
+    current.operation_key && current.operation_key === incoming.operation_key
+  );
+}
+
+// A queued retry keeps the failed attempt ID until the worker claims its replacement.
+// The old failure's can_retry flag may be stale after another tab submits that retry.
+function isAuthorizedRetryReceipt(
+  current: SceneGenerationReceipt,
+  incoming: SceneGenerationReceipt,
+): boolean {
+  return hasSameAttemptIdentity(current, incoming) &&
+    current.settled === true &&
+    (current.execution_status ?? current.status) === "failed" &&
+    incoming.settled !== true &&
+    (incoming.execution_status ?? incoming.status) === "queued" &&
+    incoming.can_retry === false;
+}
+
 function upsertGeneration(
   current: SceneGenerationReceipt[],
   receipt: SceneGenerationReceipt,
 ): SceneGenerationReceipt[] {
   const identity = receipt.job_id ?? receipt.request_id;
+  const existing = current.find((item) => (item.job_id ?? item.request_id) === identity);
+  // Initial receipts can lack an attempt ID, so attempt count also rejects older snapshots.
+  if (
+    existing?.attempt_count !== undefined &&
+    receipt.attempt_count !== undefined &&
+    receipt.attempt_count < existing.attempt_count
+  ) return current;
+  if (existing && existing.attempt_id === receipt.attempt_id) {
+    const currentStatus = existing.execution_status ?? existing.status;
+    const incomingStatus = receipt.execution_status ?? receipt.status;
+    if (
+      existing.settled && receipt.settled !== true &&
+      !isAuthorizedRetryReceipt(existing, receipt)
+    ) return current;
+    if (
+      currentStatus === "canceled" && (incomingStatus === "queued" || incomingStatus === "running")
+    ) return current;
+    if (
+      currentStatus === "queued" && incomingStatus !== "queued" && incomingStatus !== "canceled"
+    ) return current;
+  }
   return [
     receipt,
     ...current.filter((item) => (item.job_id ?? item.request_id) !== identity),
@@ -186,6 +246,8 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
   const [width, setWidth] = useState(64);
   const [height, setHeight] = useState(64);
   const [history, setHistory] = useState<SceneGenerationReceipt[]>([]);
+  // Async receipt callbacks use this ref to report whether the current history accepted a receipt.
+  const generationHistoryRef = useRef<SceneGenerationReceipt[]>([]);
   const [runtimeInfo, setRuntimeInfo] = useState<SceneRuntimeInfo | null>(null);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -201,7 +263,76 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     receipt: SceneGenerationReceipt;
     restoreInputs: boolean;
   }>>([]);
+  const generationHistoryEpochRef = useRef(0);
+  const wakeHistoryPollRef = useRef<(() => void) | null>(null);
   currentProjectIdRef.current = projectId;
+
+  // History polling also follows explicit retries after the admission marker has been cleared.
+  useEffect(() => {
+    const sceneId = sceneEnvelope?.scene.scene_id;
+    if (!sceneId) return;
+    let active = true;
+    let inFlight = false;
+    let wakeRequested = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let nextPollMs = IDLE_HISTORY_POLL_MS;
+    const schedule = (delay: number) => {
+      if (!active) return;
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(() => { timer = undefined; void pollHistory(); }, delay);
+    };
+    async function pollHistory() {
+      if (!active || inFlight) return;
+      inFlight = true;
+      const observedEpoch = generationHistoryEpochRef.current;
+      try {
+        const receipts = await listSceneGenerations(projectId, sceneId!);
+        // Selection updates this ref before the old polling effect is cleaned up.
+        if (canApplySceneHistoryResponse({
+          active,
+          requestedSceneId: sceneId!,
+          selectedSceneId: displayedSceneIdRef.current,
+          requestEpoch: observedEpoch,
+          currentEpoch: generationHistoryEpochRef.current,
+        })) {
+          nextPollMs = receipts.some((receipt) => receipt.settled !== true)
+            ? ACTIVE_HISTORY_POLL_MS : IDLE_HISTORY_POLL_MS;
+          const historyChanged = sceneGenerationHistoryVersion(generationHistoryRef.current) !==
+            sceneGenerationHistoryVersion(receipts);
+          generationHistoryRef.current = receipts;
+          if (historyChanged) {
+            // Only changed receipt snapshots invalidate other reads.
+            generationHistoryEpochRef.current += 1;
+          }
+          setHistory(receipts);
+        }
+      } catch {
+        // Keep the last receipt visible; recovery and action errors report failed requests.
+      } finally {
+        inFlight = false;
+        if (active) {
+          const delay = wakeRequested ? ACTIVE_HISTORY_POLL_MS : nextPollMs;
+          wakeRequested = false;
+          schedule(delay);
+        }
+      }
+    }
+    wakeHistoryPollRef.current = () => {
+      nextPollMs = ACTIVE_HISTORY_POLL_MS;
+      if (inFlight) wakeRequested = true;
+      else schedule(ACTIVE_HISTORY_POLL_MS);
+    };
+    schedule(ACTIVE_HISTORY_POLL_MS);
+    return () => {
+      active = false;
+      if (timer !== undefined) clearTimeout(timer);
+      if (wakeHistoryPollRef.current) wakeHistoryPollRef.current = null;
+    };
+  }, [projectId, sceneEnvelope?.scene.scene_id]);
+
+  useEffect(() => {
+    if (history.some((receipt) => receipt.settled !== true)) wakeHistoryPollRef.current?.();
+  }, [history.some((receipt) => receipt.settled !== true)]);
 
   function applyGenerationInputs(receipt: SceneGenerationReceipt): void {
     setPromptOverride(receipt.prompt_override ?? "");
@@ -210,20 +341,26 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     if (receipt.height) setHeight(receipt.height);
   }
 
-  function handleGenerationReceipt(receipt: SceneGenerationReceipt, restoreInputs: boolean): void {
-    if (receipt.project_id !== projectId) return;
+  function handleGenerationReceipt(receipt: SceneGenerationReceipt, restoreInputs: boolean): boolean {
+    if (receipt.project_id !== projectId) return false;
     const selectedSceneId = displayedSceneIdRef.current;
     if (selectedSceneId === null || receipt.scene_id !== selectedSceneId) {
       pendingGenerationReceiptsRef.current.push({
         receipt,
         restoreInputs: restoreInputs && selectedSceneId === null && !sceneSelectionInitializedRef.current,
       });
-      return;
+      return true;
     }
-    setHistory((current) => upsertGeneration(current, receipt));
+    const current = generationHistoryRef.current;
+    const updated = upsertGeneration(current, receipt);
+    if (updated === current) return false;
+    generationHistoryRef.current = updated;
+    setHistory(updated);
+    generationHistoryEpochRef.current += 1;
     if (restoreInputs && receipt.scene_revision_id === selectedRevisionIdRef.current) {
       applyGenerationInputs(receipt);
     }
+    return true;
   }
 
   function markWorkspaceIntent(): void {
@@ -240,6 +377,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     onSceneSaved: applySavedScene,
     onGenerationAccepted: (receipt) => handleGenerationReceipt(receipt, true),
     onGenerationReconciled: (receipt) => handleGenerationReceipt(receipt, false),
+    getGenerationHistoryEpoch: () => generationHistoryEpochRef.current,
     buildGenerationPayload,
   });
   const {
@@ -273,7 +411,13 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     envelope: SceneEnvelope,
     revisions: SceneRevision[],
     generations: SceneGenerationReceipt[],
+    refreshRead?: { historyEpoch: number; targetWasDisplayed: boolean },
   ): void {
+    // A job control can update history while the parallel Scene reads are pending.
+    const keepNewerHistory =
+      refreshRead?.targetWasDisplayed === true &&
+      displayedSceneIdRef.current === envelope.scene.scene_id &&
+      generationHistoryEpochRef.current !== refreshRead.historyEpoch;
     sceneSelectionInitializedRef.current = true;
     displayedSceneIdRef.current = envelope.scene.scene_id;
     selectedRevisionIdRef.current = envelope.revision.revision_id;
@@ -296,10 +440,14 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     setParentSceneId(envelope.revision.parent_scene_id);
     setCharacterId(envelope.revision.character_binding.character_id);
     setCharacterRevisionId(envelope.revision.character_binding.revision_id);
-    setHistory(recoveredReceipts.reduce(
+    const recoveredHistory = recoveredReceipts.reduce(
       (current, { receipt }) => upsertGeneration(current, receipt),
-      generations,
-    ));
+      keepNewerHistory ? generationHistoryRef.current : generations,
+    );
+    generationHistoryRef.current = recoveredHistory;
+    setHistory(recoveredHistory);
+    generationHistoryEpochRef.current += 1;
+    if (keepNewerHistory) wakeHistoryPollRef.current?.();
     for (const { receipt, restoreInputs } of recoveredReceipts) {
       if (restoreInputs && receipt.scene_revision_id === envelope.revision.revision_id) {
         applyGenerationInputs(receipt);
@@ -312,6 +460,10 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     options: { shouldApplyToWorkspace?: () => boolean } = {},
   ): Promise<boolean> {
     const requestedProjectId = projectId;
+    const refreshRead = {
+      historyEpoch: generationHistoryEpochRef.current,
+      targetWasDisplayed: displayedSceneIdRef.current === sceneId,
+    };
     const [envelope, revisions, generations] = await Promise.all([
       getScene(projectId, sceneId),
       listSceneRevisions(projectId, sceneId),
@@ -319,7 +471,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     ]);
     if (currentProjectIdRef.current !== requestedProjectId) return false;
     const applyToWorkspace = options.shouldApplyToWorkspace?.() ?? true;
-    if (applyToWorkspace) applySceneData(envelope, revisions, generations);
+    if (applyToWorkspace) applySceneData(envelope, revisions, generations, refreshRead);
     setScenes((current) => upsertScene(current, envelope));
     return applyToWorkspace;
   }
@@ -405,6 +557,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     setSeed("");
     setWidth(64);
     setHeight(64);
+    generationHistoryRef.current = [];
     setHistory([]);
     setError("");
     setMessage("");
@@ -584,7 +737,7 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
     const revisions = sameScene
       ? [envelope.revision, ...sceneRevisions.filter((item) => item.revision_id !== envelope.revision.revision_id)]
       : [envelope.revision];
-    applySceneData(envelope, revisions, sameScene ? history : []);
+    applySceneData(envelope, revisions, sameScene ? generationHistoryRef.current : []);
     setScenes((current) => upsertScene(current, envelope));
   }
 
@@ -841,6 +994,17 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
 
       {error && <p className="notice error" role="alert">{error}</p>}
       {message && <p className="notice success" role="status">{message}</p>}
+
+      <SceneBatchPanel
+        key={projectId}
+        projectId={projectId}
+        csrfToken={csrfToken}
+        scenes={scenes}
+        defaultDimensions={{
+          width: runtimeInfo?.workload_limits.default_width ?? null,
+          height: runtimeInfo?.workload_limits.default_height ?? null,
+        }}
+      />
 
       <ScenePlanningPanel
         planningEnabled={runtimeInfo?.scene_planning_enabled === true}
@@ -1216,6 +1380,9 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
             <h3 id="scene-history-title">Generation history</h3>
             <span className="muted">{history.length} requests</span>
           </div>
+          <p className="generation-live-status" role="status" aria-live="polite" aria-atomic="true">
+            {history.map((item) => `Job ${item.job_id}: ${generationStatus(item)}`).join(". ")}
+          </p>
           {history.length === 0 ? (
             <p className="muted">No images have been generated from this Scene yet.</p>
           ) : (
@@ -1224,8 +1391,18 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
                 <li key={item.job_id ?? item.request_id}>
                   <div className="scene-generation-heading">
                     <strong>Revision {sceneRevisions.find((revision) => revision.revision_id === item.scene_revision_id)?.revision_number ?? "unknown"}</strong>
-                    <span className="count-pill">{item.status}</span>
+                    <span className="count-pill">{generationStatus(item)}</span>
                   </div>
+                  <GenerationJobControls projectId={projectId} csrfToken={csrfToken} receipt={item}
+                    showStatus={false}
+                    onRefresh={() => wakeHistoryPollRef.current?.()}
+                  onUpdated={(receipt) => {
+                    generationHistoryEpochRef.current += 1;
+                    const updated = generationHistoryRef.current.map((entry) =>
+                      entry.job_id === receipt.job_id ? receipt : entry);
+                    generationHistoryRef.current = updated;
+                    setHistory(updated);
+                  }} />
                   {(item.dispatch_state || item.worker_state) && (
                     <p className="muted">
                       Dispatch {item.dispatch_state ?? "unknown"}
