@@ -3926,11 +3926,17 @@ END"""
             attempt_adapter_id == NATIVE_IMAGE_ADAPTER_ID
             and _persisted_metal_configuration(attempt_adapter_id, row["adapter_configuration_json"]) is not None
         )
-        retry = (
+        retry_eligible_without_resource = (
             owned and status == "failed" and settled and bool(row["retry_eligible"])
-            and row["resource_state"] == "available"
             and bool(row["termination_proven"]) and count < row["max_attempts"]
             and not row["published"] and row["failure_class"] in ("retryable", "crash")
+        )
+        retry = retry_eligible_without_resource and row["resource_state"] == "available"
+        retry_blocked_by_claimed_resource = (
+            retry_eligible_without_resource
+            and row["resource_state"] == "claimed"
+            and row["held_job"] is not None
+            and row["held_job"] != job_id
         )
         reason = {
             "succeeded": "Output already published.",
@@ -3938,6 +3944,8 @@ END"""
             "ambiguous": "Reconcile the previous attempt before continuing.",
             "failed": "The original inputs can be retried." if retry else "A safe retry is unavailable.",
         }.get(status)
+        if status == "failed" and retry_blocked_by_claimed_resource:
+            reason = "The shared generation resource is claimed by another job; retry when it is released."
         if status == "running" and not attempt_targeted:
             reason = "This adapter does not support targeted cancellation."
         if not owned:

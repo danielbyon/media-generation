@@ -840,28 +840,53 @@ export function readSceneGenerationMarker(projectId: string): SceneGenerationMar
   }
 }
 
+/** Save a recovery marker without discarding the prior same-key record on failure. */
 export function writeSceneGenerationOperation(
   marker: SceneGenerationMarker,
   body: string,
 ): void {
   const stored: StoredSceneGeneration = { ...marker, body };
+  const payloadKey = payloadStorageKey(marker);
+  const ownerKey = operationOwnerStorageKey(marker.project_id, marker.operation_key);
+  const markerKey = operationStorageKey(marker.project_id, marker.operation_key);
+  let previous: {
+    payload: string | null;
+    owner: string | null;
+    marker: string | null;
+  };
   try {
-    const ownerTabId = sceneOperationTabId();
-    window.sessionStorage.setItem(payloadStorageKey(marker), JSON.stringify(stored));
-    window.sessionStorage.setItem(operationOwnerStorageKey(marker.project_id, marker.operation_key), "1");
-    window.localStorage.setItem(
-      operationStorageKey(marker.project_id, marker.operation_key),
-      JSON.stringify({ ...marker, owner_tab_id: ownerTabId }),
-    );
-    markSceneTabActive(ownerTabId);
+    previous = {
+      payload: window.sessionStorage.getItem(payloadKey),
+      owner: window.sessionStorage.getItem(ownerKey),
+      marker: window.localStorage.getItem(markerKey),
+    };
   } catch (error) {
-    try {
-      window.sessionStorage.removeItem(payloadStorageKey(marker));
-      window.sessionStorage.removeItem(operationOwnerStorageKey(marker.project_id, marker.operation_key));
-      markSceneTabActive(sceneOperationTabId());
-    } catch { /* Browser storage can be unavailable in restricted contexts. */ }
     throw new Error("The exact request could not be saved for recovery; nothing was submitted.", {
       cause: error,
+    });
+  }
+  try {
+    const ownerTabId = sceneOperationTabId();
+    window.sessionStorage.setItem(payloadKey, JSON.stringify(stored));
+    window.sessionStorage.setItem(ownerKey, "1");
+    window.localStorage.setItem(markerKey, JSON.stringify({ ...marker, owner_tab_id: ownerTabId }));
+    markSceneTabActive(ownerTabId);
+  } catch (error) {
+    let restoreError: unknown;
+    for (const [storage, key, value] of [
+      [window.sessionStorage, payloadKey, previous.payload],
+      [window.sessionStorage, ownerKey, previous.owner],
+      [window.localStorage, markerKey, previous.marker],
+    ] as const) {
+      try {
+        if (value === null) storage.removeItem(key);
+        else storage.setItem(key, value);
+      } catch (cause) {
+        restoreError ??= cause;
+      }
+    }
+    throw new Error("The exact request could not be saved for recovery; nothing was submitted.", {
+      cause: restoreError ?? error,
     });
   }
 }

@@ -1924,6 +1924,50 @@ def test_explicit_retry_preserves_logical_slot_and_successful_sibling(tmp_path, 
         assert all(len(_history(client, project_id, d)) == 1 for d in documents)
 
 
+def test_retry_reason_identifies_another_jobs_claimed_resource(tmp_path, monkeypatch):
+    from media_generation.errors import RetryableGenerationError
+
+    adapter = DeterministicCpuAdapter()
+    generate = adapter.generate
+    failed_calls = 0
+    sibling_started = threading.Event()
+    release_sibling = threading.Event()
+
+    def controlled_generate(plan, destination):
+        nonlocal failed_calls
+        if plan.resolved_prompt == "fail before sibling claims resource":
+            failed_calls += 1
+            if failed_calls == 1:
+                raise RetryableGenerationError("controlled retryable failure")
+        if plan.resolved_prompt == "hold sibling resource":
+            sibling_started.set()
+            if not release_sibling.wait(timeout=10):
+                raise TimeoutError("controlled sibling was not released")
+        return generate(plan, destination)
+
+    monkeypatch.setattr(adapter, "generate", controlled_generate)
+    with _client(tmp_path, adapter=adapter) as client:
+        try:
+            csrf = _login(client)
+            project_id, documents = _scenes(client, csrf, 2)
+            batch = _accepted(_submit(client, csrf, project_id, [
+                _item(documents[0], prompt_override="fail before sibling claims resource"),
+                _item(documents[1], prompt_override="hold sibling resource"),
+            ]))
+            assert sibling_started.wait(timeout=3)
+            failed, active_sibling = _read(client, project_id, batch["batch_id"])["slots"]
+            assert failed["execution_status"] == "failed"
+            assert failed["settled"] is True
+            assert active_sibling["execution_status"] == "running"
+            assert failed["resource_state"] == "claimed"
+            assert failed["can_retry"] is False
+            assert failed["control_reason"] == (
+                "The shared generation resource is claimed by another job; retry when it is released."
+            )
+        finally:
+            release_sibling.set()
+
+
 def test_batch_and_job_controls_require_authentication_origin_and_csrf(tmp_path, monkeypatch):
     with _blocked_client(tmp_path, monkeypatch) as (client, started, release):
         csrf = _login(client)

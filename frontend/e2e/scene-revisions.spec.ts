@@ -2045,11 +2045,122 @@ test("offers an explicit same-key replay after stale and manual absent lookups",
   expect(JSON.parse(retainedMarker ?? "null").admission_uncertain).toBe(true);
   expect(JSON.parse(retainedPayload ?? "null").body).toBe(submitted.body);
 
+  const ownerKey = `media-generation.scene-generation-owner.${project.project_id}.${submitted.key}`;
+  const storageBeforeReplay = await page.evaluate(({ projectId, operationKey, ownerStorageKey }) => ({
+    marker: localStorage.getItem(`media-generation.scene-generation-operation.${projectId}.${operationKey}`),
+    payload: sessionStorage.getItem(`media-generation.scene-generation-payload.${projectId}.${operationKey}`),
+    owner: sessionStorage.getItem(ownerStorageKey),
+  }), { projectId: project.project_id, operationKey: submitted.key, ownerStorageKey: ownerKey });
+
+  await page.evaluate(({ projectId, operationKey }) => {
+    const markerKey = `media-generation.scene-generation-operation.${projectId}.${operationKey}`;
+    const originalSetItem = Storage.prototype.setItem;
+    let failMarkerWrite = true;
+    Storage.prototype.setItem = function (this: Storage, key: string, value: string): void {
+      if (this === window.localStorage && key === markerKey && failMarkerWrite) {
+        failMarkerWrite = false;
+        throw new Error("controlled operation marker write failure");
+      }
+      originalSetItem.call(this, key, value);
+    };
+    const windowWithRestore = window as Window & { __restoreOperationMarkerWrite?: () => void };
+    windowWithRestore.__restoreOperationMarkerWrite = () => {
+      Storage.prototype.setItem = originalSetItem;
+      delete windowWithRestore.__restoreOperationMarkerWrite;
+    };
+  }, { projectId: project.project_id, operationKey: submitted.key });
+  try {
+    await scenes.getByRole("button", { name: "Replay exact request" }).click();
+    expect(studio.requests).toHaveLength(1);
+    const storageAfterFailedReplay = await page.evaluate(({ projectId, operationKey, ownerStorageKey }) => ({
+      marker: localStorage.getItem(`media-generation.scene-generation-operation.${projectId}.${operationKey}`),
+      payload: sessionStorage.getItem(`media-generation.scene-generation-payload.${projectId}.${operationKey}`),
+      owner: sessionStorage.getItem(ownerStorageKey),
+    }), { projectId: project.project_id, operationKey: submitted.key, ownerStorageKey: ownerKey });
+    expect(storageAfterFailedReplay).toEqual(storageBeforeReplay);
+  } finally {
+    await page.evaluate(() => {
+      const windowWithRestore = window as Window & { __restoreOperationMarkerWrite?: () => void };
+      windowWithRestore.__restoreOperationMarkerWrite?.();
+    });
+  }
+
   await scenes.getByRole("button", { name: "Replay exact request" }).click();
   await expect(scenes.getByRole("region", { name: "Generation history" }))
     .toContainText("Job job-a: succeeded");
   expect(studio.requests).toHaveLength(2);
   expect(studio.requests[1]).toEqual(submitted);
+});
+
+test("accepts a matching durable receipt before recovery status polling", async ({ page }) => {
+  await page.clock.install();
+  let releaseInitialLookup = () => {};
+  let markInitialLookupHeld = () => {};
+  let markRecoveryPollLookup = () => {};
+  const initialLookupGate = new Promise<void>((resolve) => { releaseInitialLookup = resolve; });
+  const initialLookupHeld = new Promise<void>((resolve) => { markInitialLookupHeld = resolve; });
+  const recoveryPollLookup = new Promise<void>((resolve) => { markRecoveryPollLookup = resolve; });
+  const studio = await mockStudio(page, {
+    withScene: true,
+    admitOnFirstPost: true,
+    generationStatus: "queued",
+    matchOperationLookupKey: true,
+    snapshotGenerationOperationBeforeWait: true,
+    beforeGenerationOperationLookup: async (lookup) => {
+      if (lookup === 1) {
+        markInitialLookupHeld();
+        await initialLookupGate;
+      } else if (lookup === 2) {
+        markRecoveryPollLookup();
+      }
+    },
+  });
+
+  const initialHistory = page.waitForResponse((response) =>
+    response.request().method() === "GET" &&
+    new URL(response.url()).pathname.endsWith("/generations"));
+  await page.goto("/");
+  expect(await (await initialHistory).json()).toEqual([]);
+  const initialLookup = page.waitForResponse((response) =>
+    response.request().method() === "GET" &&
+    new URL(response.url()).pathname.includes("/generation-operations/"));
+  await page.getByRole("region", { name: "Scenes" })
+    .getByRole("button", { name: "Generate", exact: true }).click();
+  await initialLookupHeld;
+  expect(studio.requests).toHaveLength(1);
+  const operationKey = studio.requests[0].key;
+
+  const refreshedHistory = page.waitForResponse(async (response) => {
+    if (
+      response.request().method() !== "GET" ||
+      !new URL(response.url()).pathname.endsWith("/generations")
+    ) return false;
+    const receipts = await response.json() as Record<string, unknown>[];
+    return receipts.some((item) =>
+      item.operation_key === operationKey && item.execution_status === "queued");
+  });
+  await page.clock.runFor(10_000);
+  await refreshedHistory;
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByRole("region", { name: "Generation history" }))
+    .toContainText("Job job-a: queued");
+
+  releaseInitialLookup();
+  expect(await (await initialLookup).json()).toEqual({ status: "absent" });
+  await recoveryPollLookup;
+  const markerKey = `media-generation.scene-generation-operation.${project.project_id}.${operationKey}`;
+  await expect.poll(() => page.evaluate((key) => JSON.parse(localStorage.getItem(key) ?? "null"), markerKey))
+    .toMatchObject({
+      durable_admission: true,
+      admission_uncertain: false,
+      request_id: "request-a",
+      job_id: "job-a",
+      request_digest: "d".repeat(64),
+    });
+  await expect.poll(() => page.evaluate((key) => sessionStorage.getItem(key),
+    `media-generation.scene-generation-payload.${project.project_id}.${operationKey}`)).toBeNull();
+  expect(studio.requests).toHaveLength(1);
+  expect(studio.requests[0].key).toBe(operationKey);
 });
 
 test("rescans durable markers after the current tab operation clears", async ({ page }) => {

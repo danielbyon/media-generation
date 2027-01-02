@@ -933,6 +933,7 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const controller = new AbortController();
     let lastObservedStatus = "";
+    let admissionAccepted = currentMarker.durable_admission === true;
     const isCurrent = () =>
       active &&
       callbacksRef.current.projectId === currentMarker.project_id &&
@@ -959,6 +960,14 @@ export function useSceneGenerationRecovery(callbacks: Callbacks) {
             ) {
               await acceptReceipt(currentMarker, receipt, stored, { observedHistoryEpoch });
               return;
+            }
+            if (!admissionAccepted) {
+              const keepPolling = await acceptReceipt(currentMarker, receipt, stored, {
+                observedHistoryEpoch,
+              });
+              if (!keepPolling) return;
+              admissionAccepted = true;
+              lastObservedStatus = executionStatus;
             }
             if (!receiptAwaitsCancellationSettlement(receipt) && receiptNeedsOperatorAction(receipt)) {
               const keepPolling = await acceptReceipt(currentMarker, receipt, stored, {

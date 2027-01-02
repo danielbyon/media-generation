@@ -3,7 +3,10 @@ import type { ChangeEvent } from "react";
 import type { CharacterRevision, CharacterSummary } from "./characterApi";
 import { SceneBatchPanel } from "./SceneBatchPanel";
 import { GenerationJobControls } from "./GenerationJobControls";
-import { canApplySceneHistoryResponse } from "./sceneHistoryAcceptance";
+import {
+  canApplySceneHistoryResponse,
+  sceneGenerationHistoryVersion,
+} from "./sceneHistoryAcceptance";
 import { generationStatus } from "./sceneApi";
 import { ScenePlanningPanel } from "./ScenePlanningPanel";
 import {
@@ -294,7 +297,8 @@ export function SceneWorkspace({ projectId, csrfToken, characterRevisionRefreshV
         })) {
           nextPollMs = receipts.some((receipt) => receipt.settled !== true)
             ? ACTIVE_HISTORY_POLL_MS : IDLE_HISTORY_POLL_MS;
-          const historyChanged = JSON.stringify(generationHistoryRef.current) !== JSON.stringify(receipts);
+          const historyChanged = sceneGenerationHistoryVersion(generationHistoryRef.current) !==
+            sceneGenerationHistoryVersion(receipts);
           generationHistoryRef.current = receipts;
           if (historyChanged) {
             // Only changed receipt snapshots invalidate other reads.
