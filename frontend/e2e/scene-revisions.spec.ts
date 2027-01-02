@@ -662,6 +662,7 @@ function seedOperation(
     jobId?: string;
     requestDigest?: string;
     omitMarkerPreviewDigest?: boolean;
+    omitAdmissionUncertain?: boolean;
   } = {},
 ): Promise<void> {
   const originalPreviewDigest = "a".repeat(64);
@@ -671,6 +672,7 @@ function seedOperation(
     scene_revision_id: revisionId,
     operation_key: operationKey,
     created_at: createdAt,
+    ...(!generationOptions.omitAdmissionUncertain && { admission_uncertain: false }),
     ...(!generationOptions.omitMarkerPreviewDigest && {
       preview_digest: originalPreviewDigest,
     }),
@@ -732,6 +734,7 @@ async function seedCurrentTabOperation(
     scene_revision_id: revisionId,
     operation_key: operationKey,
     created_at: new Date().toISOString(),
+    admission_uncertain: false,
     preview_digest: previewDigest,
   };
   const savedPayload = { ...payload, preview_digest: previewDigest };
@@ -1162,20 +1165,25 @@ test("uses the receipt Scene when recovery clears the operation marker", async (
   ).toHaveValue("scene-b");
 });
 
-test("continues Save & Generate from the persisted revision and replays without saving again", async ({ page }) => {
-  const studio = await mockStudio(page, { rejectSceneReadAfterSave: true });
+test("continues Save & Generate after a pre-admission rejection without saving again", async ({ page }) => {
+  const studio = await mockStudio(page, { rejectFirstGenerationStatus: 409 });
   await page.goto("/");
   const scenes = page.getByRole("region", { name: "Scenes" });
   await scenes.getByLabel("Activity", { exact: true }).fill("walking");
   await scenes.getByLabel(/Exact prompt override/).fill("retry the saved generation");
   await scenes.getByRole("button", { name: "Save & Generate" }).click();
 
-  await expect(scenes.getByRole("button", { name: "Replay exact request" })).toBeVisible();
+  await expect(scenes.getByText(/operation key was rejected because it conflicts/i)).toBeVisible();
+  await expect(scenes.getByRole("button", { name: "Replay exact request" })).toHaveCount(0);
   expect(studio.sceneSaves).toBe(1);
   expect(studio.requests).toHaveLength(1);
   const original = studio.requests[0];
-  await scenes.getByRole("button", { name: "Replay exact request" }).click();
-  await expect(scenes.getByText("Generation history")).toBeVisible();
+
+  await page.reload();
+  const refreshedScenes = page.getByRole("region", { name: "Scenes" });
+  await expect(refreshedScenes.getByRole("button", { name: "Replay exact request" })).toBeVisible();
+  await refreshedScenes.getByRole("button", { name: "Replay exact request" }).click();
+  await expect(refreshedScenes.getByText("Generation history")).toBeVisible();
   expect(studio.sceneSaves).toBe(1);
   expect(studio.requests).toHaveLength(2);
   expect(studio.requests[1]).toEqual(original);
@@ -1596,6 +1604,7 @@ test("replays the exact generation payload after the current preview changes", a
   const refreshedPreviewDigest = "f".repeat(64);
   const studio = await mockStudio(page, {
     previewDigestAfterFirstGeneration: refreshedPreviewDigest,
+    rejectFirstGenerationStatus: 409,
     rejectReplayAsStale: true,
   });
   await page.goto("/");
@@ -1608,7 +1617,8 @@ test("replays the exact generation payload after the current preview changes", a
   await expect(scenes.getByRole("button", { name: "Generate", exact: true })).toBeDisabled();
   await scenes.getByRole("button", { name: "Save & Generate" }).click();
 
-  await expect(scenes.getByRole("button", { name: "Replay exact request" })).toBeVisible();
+  await expect(scenes.getByRole("alert")).toContainText(/operation key was rejected because it conflicts/i);
+  await expect(scenes.getByRole("button", { name: "Replay exact request" })).toHaveCount(0);
   expect(studio.requests).toHaveLength(1);
   const original = studio.requests[0];
   const originalPayload = JSON.parse(original.body) as Record<string, unknown>;
@@ -1654,6 +1664,349 @@ test("replays the exact generation payload after the current preview changes", a
     prompt_override: submittedOverride,
   });
   expect(JSON.parse(original.body).preview_digest).not.toBe(refreshedPreviewDigest);
+});
+
+for (const recoveryCase of [
+  { name: "replay", promptOverride: "known absent prompt", includePayload: true },
+  { name: "missing-payload", promptOverride: null, includePayload: false },
+]) {
+  test(`restores safe ${recoveryCase.name} after a stale conflict check and current absence`, async ({ page }) => {
+    await page.clock.install();
+    let releaseLookup = () => {};
+    let markLookupHeld = () => {};
+    const lookupGate = new Promise<void>((resolve) => { releaseLookup = resolve; });
+    const lookupHeld = new Promise<void>((resolve) => { markLookupHeld = resolve; });
+    const operationOrdinals = new WeakMap<object, number>();
+    let operationReadCount = 0;
+    page.on("request", (request) => {
+      if (
+        request.method() === "GET" &&
+        new URL(request.url()).pathname.includes("/generation-operations/")
+      ) operationOrdinals.set(request, ++operationReadCount);
+    });
+    const operationResponse = (ordinal: number) => page.waitForResponse((response) =>
+      operationOrdinals.get(response.request()) === ordinal);
+    const studio = await mockStudio(page, {
+      withScene: true,
+      rejectFirstGenerationStatus: 409,
+      matchOperationLookupKey: true,
+      snapshotGenerationOperationBeforeWait: true,
+      beforeGenerationOperationLookup: async (lookup) => {
+        if (lookup === 2) {
+          markLookupHeld();
+          await lookupGate;
+        }
+      },
+    });
+    const initialHistory = page.waitForResponse((response) =>
+      response.request().method() === "GET" &&
+      new URL(response.url()).pathname.endsWith("/generations"));
+    try {
+      await page.goto("/");
+      expect(await initialHistory.then((response) => response.json())).toEqual([]);
+
+      const scenes = page.getByRole("region", { name: "Scenes" });
+      await scenes.getByLabel(/Exact prompt override/).fill(
+        recoveryCase.promptOverride ?? "request payload removed before reconciliation",
+      );
+      await scenes.getByRole("button", { name: "Generate", exact: true }).click();
+      await expect(scenes.getByText(/operation key was rejected because it conflicts/i)).toBeVisible();
+      expect(studio.requests).toHaveLength(1);
+      const operationKey = studio.requests[0].key;
+      const markerKey = `media-generation.scene-generation-operation.${project.project_id}.${operationKey}`;
+      const marker = await page.evaluate((key) => {
+        const stored = localStorage.getItem(key);
+        return stored ? JSON.parse(stored) as Record<string, unknown> : null;
+      }, markerKey);
+      expect(marker?.admission_uncertain).toBe(false);
+      if (!recoveryCase.includePayload) {
+        await page.evaluate((key) => sessionStorage.removeItem(key),
+          `media-generation.scene-generation-payload.${project.project_id}.${operationKey}`);
+      }
+
+      await scenes.getByRole("button", { name: "Check receipt" }).click();
+      await lookupHeld;
+      const staleAbsence = operationResponse(2);
+      const currentAbsence = operationResponse(3);
+
+      const unrelatedReceipt = makeReceipt({
+        scene_revision_id: "scene-rev-1",
+        preview_digest: "a".repeat(64),
+        prompt_override: "independent history update",
+        seed: null,
+        width: 64,
+        height: 64,
+      }, "scene-a", "unrelated-history-update", "succeeded", "complete");
+      studio.setDurableReceipt(unrelatedReceipt, true);
+      const refreshedHistory = page.waitForResponse(async (response) => {
+        if (
+          response.request().method() !== "GET" ||
+          !new URL(response.url()).pathname.endsWith("/generations")
+        ) return false;
+        const receipts = await response.json() as Record<string, unknown>[];
+        return receipts.some((receipt) => receipt.operation_key === "unrelated-history-update");
+      });
+      await page.clock.runFor(10_000);
+      await refreshedHistory;
+      await expect(scenes.getByRole("region", { name: "Generation history" }))
+        .toContainText("independent history update");
+
+      releaseLookup();
+      expect(await staleAbsence.then((response) => response.json())).toEqual({ status: "absent" });
+      expect(await currentAbsence.then((response) => response.json())).toEqual({ status: "absent" });
+
+      const recoveryAction = recoveryCase.includePayload
+        ? scenes.getByRole("button", { name: "Replay exact request" })
+        : scenes.getByRole("button", { name: "Reconcile missing payload" });
+      await expect(recoveryAction).toBeVisible();
+      expect(studio.requests).toHaveLength(1);
+      const retainedMarker = await page.evaluate((key) =>
+        localStorage.getItem(`media-generation.scene-generation-operation.${key}`),
+      `${project.project_id}.${operationKey}`);
+      expect(retainedMarker).not.toBeNull();
+      expect(studio.operationLookups).toBe(3);
+    } finally {
+      releaseLookup();
+    }
+  });
+
+  test(`restores ${recoveryCase.name} after a stale lookup is followed by current absence`, async ({ page }) => {
+    await page.clock.install();
+    const operationKey = `known-absent-${recoveryCase.name}`;
+    let releaseLookup = () => {};
+    let markLookupHeld = () => {};
+    const lookupGate = new Promise<void>((resolve) => { releaseLookup = resolve; });
+    const lookupHeld = new Promise<void>((resolve) => { markLookupHeld = resolve; });
+    const studio = await mockStudio(page, {
+      withScene: true,
+      matchOperationLookupKey: true,
+      snapshotGenerationOperationBeforeWait: true,
+      beforeGenerationOperationLookup: async (lookup) => {
+        if (lookup === 2) {
+          markLookupHeld();
+          await lookupGate;
+        }
+      },
+    });
+    await seedOperation(page, "scene-a", "scene-rev-1", operationKey,
+      recoveryCase.promptOverride, undefined, { includePayload: recoveryCase.includePayload });
+
+    const operationOrdinals = new WeakMap<object, number>();
+    let operationReadCount = 0;
+    page.on("request", (request) => {
+      if (
+        request.method() === "GET" &&
+        new URL(request.url()).pathname.includes("/generation-operations/")
+      ) operationOrdinals.set(request, ++operationReadCount);
+    });
+    const operationResponse = (ordinal: number) => page.waitForResponse((response) =>
+      operationOrdinals.get(response.request()) === ordinal);
+    const initialLookup = operationResponse(1);
+    const initialHistory = page.waitForResponse((response) =>
+      response.request().method() === "GET" &&
+      new URL(response.url()).pathname.endsWith("/generations"));
+    try {
+      await page.goto("/");
+      expect(await initialLookup.then((response) => response.json())).toEqual({ status: "absent" });
+      expect(await initialHistory.then((response) => response.json())).toEqual([]);
+
+      const scenes = page.getByRole("region", { name: "Scenes" });
+      const recoveryAction = recoveryCase.includePayload
+        ? scenes.getByRole("button", { name: "Replay exact request" })
+        : scenes.getByRole("button", { name: "Reconcile missing payload" });
+      await expect(recoveryAction).toBeVisible();
+      await scenes.getByRole("button", { name: "Check receipt" }).click();
+      await lookupHeld;
+
+      const unrelatedOperationKey = "unrelated-history-update";
+      const unrelatedReceipt = makeReceipt({
+        scene_revision_id: "scene-rev-1",
+        preview_digest: "a".repeat(64),
+        prompt_override: "independent history update",
+        seed: null,
+        width: 64,
+        height: 64,
+      }, "scene-a", unrelatedOperationKey, "succeeded", "complete");
+      studio.setDurableReceipt(unrelatedReceipt, true);
+      const refreshedHistory = page.waitForResponse(async (response) => {
+        if (
+          response.request().method() !== "GET" ||
+          !new URL(response.url()).pathname.endsWith("/generations")
+        ) return false;
+        const receipts = await response.json() as Record<string, unknown>[];
+        return receipts.some((receipt) => receipt.operation_key === unrelatedOperationKey);
+      });
+      await page.clock.runFor(10_000);
+      await refreshedHistory;
+      await expect(scenes.getByRole("region", { name: "Generation history" }))
+        .toContainText("independent history update");
+
+      const currentAbsence = operationResponse(3);
+      releaseLookup();
+      expect(await currentAbsence.then((response) => response.json())).toEqual({ status: "absent" });
+      await expect(recoveryAction).toBeVisible();
+      expect(studio.requests).toHaveLength(0);
+      const retainedMarker = await page.evaluate((key) =>
+        localStorage.getItem(`media-generation.scene-generation-operation.${key}`),
+      `${project.project_id}.${operationKey}`);
+      expect(retainedMarker).not.toBeNull();
+      expect(studio.operationLookups).toBe(3);
+    } finally {
+      releaseLookup();
+    }
+  });
+}
+
+test("keeps a legacy marker blocked when its submission status is unknown", async ({ page }) => {
+  const operationKey = "legacy-unknown-admission-marker";
+  const studio = await mockStudio(page, { withScene: true, matchOperationLookupKey: true });
+  await seedOperation(page, "scene-a", "scene-rev-1", operationKey, "saved legacy prompt",
+    undefined, { omitAdmissionUncertain: true });
+
+  const initialLookup = page.waitForResponse((response) =>
+    response.request().method() === "GET" &&
+    new URL(response.url()).pathname.endsWith(`/generation-operations/${operationKey}`));
+  await page.goto("/");
+  expect(await initialLookup.then((response) => response.json())).toEqual({ status: "absent" });
+
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByText(
+    "The request may have reached the server, but no current receipt is visible. Keep the marker and check again.",
+    { exact: true },
+  )).toBeVisible();
+  await expect(scenes.getByRole("button", { name: "Replay exact request" })).toHaveCount(0);
+  expect(studio.requests).toHaveLength(0);
+  const retainedMarker = await page.evaluate((key) =>
+    localStorage.getItem(`media-generation.scene-generation-operation.${key}`),
+  `${project.project_id}.${operationKey}`);
+  expect(retainedMarker).not.toBeNull();
+});
+
+test("keeps a durably admitted operation blocked when startup and manual checks return absent", async ({ page }) => {
+  const studio = await mockStudio(page, { withScene: true, matchOperationLookupKey: true });
+  await seedOperation(
+    page,
+    "scene-a",
+    "scene-rev-1",
+    "durably-admitted-operation",
+    "confirmed request",
+    "2026-01-04T00:00:00Z",
+    {
+      requestId: "request-a",
+      jobId: "job-a",
+      requestDigest: "d".repeat(64),
+    },
+  );
+
+  const initialLookup = page.waitForResponse((response) =>
+    response.request().method() === "GET" &&
+    new URL(response.url()).pathname.includes("/generation-operations/"));
+  await page.goto("/");
+  expect(await (await initialLookup).json()).toEqual({ status: "absent" });
+
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByRole("region", { name: "Generation recovery" })).toBeVisible();
+  await expect(scenes.getByRole("button", { name: "Replay exact request" })).toHaveCount(0);
+  await expect(scenes.getByRole("button", { name: "Reconcile missing payload" })).toHaveCount(0);
+  const secondLookup = page.waitForResponse((response) =>
+    response.request().method() === "GET" &&
+    new URL(response.url()).pathname.includes("/generation-operations/"));
+  await scenes.getByRole("button", { name: "Check receipt" }).click();
+  expect(await (await secondLookup).json()).toEqual({ status: "absent" });
+  await expect(scenes.getByRole("button", { name: "Replay exact request" })).toHaveCount(0);
+  await expect(scenes.getByRole("button", { name: "Reconcile missing payload" })).toHaveCount(0);
+  expect(studio.requests).toHaveLength(0);
+  const retainedMarker = await page.evaluate((key) => localStorage.getItem(key),
+    `media-generation.scene-generation-operation.${project.project_id}.durably-admitted-operation`);
+  expect(JSON.parse(retainedMarker ?? "null")).toMatchObject({
+    durable_admission: true,
+    admission_uncertain: false,
+    request_id: "request-a",
+    job_id: "job-a",
+  });
+});
+
+test("keeps an ambiguous submission blocked after stale, current, and manual absent lookups", async ({ page }) => {
+  await page.clock.install();
+  let releaseLookup = () => {};
+  let markLookupHeld = () => {};
+  const lookupGate = new Promise<void>((resolve) => { releaseLookup = resolve; });
+  const lookupHeld = new Promise<void>((resolve) => { markLookupHeld = resolve; });
+  const studio = await mockStudio(page, {
+    withScene: true,
+    matchOperationLookupKey: true,
+    snapshotGenerationOperationBeforeWait: true,
+    beforeGenerationOperationLookup: async (lookup) => {
+      if (lookup === 1) {
+        markLookupHeld();
+        await lookupGate;
+      }
+    },
+  });
+
+  const operationOrdinals = new WeakMap<object, number>();
+  let operationReadCount = 0;
+  page.on("request", (request) => {
+    if (
+      request.method() === "GET" &&
+      new URL(request.url()).pathname.includes("/generation-operations/")
+    ) operationOrdinals.set(request, ++operationReadCount);
+  });
+  const operationResponse = (ordinal: number) => page.waitForResponse((response) =>
+    operationOrdinals.get(response.request()) === ordinal);
+  const initialHistory = page.waitForResponse((response) =>
+    response.request().method() === "GET" &&
+    new URL(response.url()).pathname.endsWith("/generations"));
+  await page.goto("/");
+  expect(await initialHistory.then((response) => response.json())).toEqual([]);
+  await page.getByRole("region", { name: "Scenes" })
+    .getByRole("button", { name: "Generate", exact: true }).click();
+  await lookupHeld;
+  expect(studio.requests).toHaveLength(1);
+
+  const operationKey = "unrelated-history-update";
+  const unrelatedReceipt = makeReceipt({
+    scene_revision_id: "scene-rev-1",
+    preview_digest: "a".repeat(64),
+    prompt_override: "independent history update",
+    seed: null,
+    width: 64,
+    height: 64,
+  }, "scene-a", operationKey, "succeeded", "complete");
+  studio.setDurableReceipt(unrelatedReceipt, true);
+  const refreshedHistory = page.waitForResponse(async (response) => {
+    if (
+      response.request().method() !== "GET" ||
+      !new URL(response.url()).pathname.endsWith("/generations")
+    ) return false;
+    const receipts = await response.json() as Record<string, unknown>[];
+    return receipts.some((receipt) => receipt.operation_key === operationKey);
+  });
+  await page.clock.runFor(10_000);
+  await refreshedHistory;
+  const scenes = page.getByRole("region", { name: "Scenes" });
+  await expect(scenes.getByRole("region", { name: "Generation history" }))
+    .toContainText("independent history update");
+
+  const currentAbsence = operationResponse(2);
+  releaseLookup();
+  expect(await currentAbsence.then((response) => response.json())).toEqual({ status: "absent" });
+  await expect(scenes.getByRole("region", { name: "Generation recovery" })).toBeVisible();
+  await expect(scenes.getByRole("button", { name: "Replay exact request" })).toHaveCount(0);
+  const manualCheck = operationResponse(3);
+  await scenes.getByRole("button", { name: "Check receipt" }).click();
+  expect(await manualCheck.then((response) => response.json())).toEqual({ status: "absent" });
+  await expect(scenes.getByRole("button", { name: "Replay exact request" })).toHaveCount(0);
+  await expect(scenes.getByRole("button", { name: "Reconcile missing payload" })).toHaveCount(0);
+  expect(studio.requests).toHaveLength(1);
+  const submitted = studio.requests[0];
+  const retainedMarker = await page.evaluate((key) => localStorage.getItem(key),
+    `media-generation.scene-generation-operation.${project.project_id}.${submitted.key}`);
+  const retainedPayload = await page.evaluate((key) => sessionStorage.getItem(key),
+    `media-generation.scene-generation-payload.${project.project_id}.${submitted.key}`);
+  expect(retainedMarker).not.toBeNull();
+  expect(JSON.parse(retainedMarker ?? "null").admission_uncertain).toBe(true);
+  expect(JSON.parse(retainedPayload ?? "null").body).toBe(submitted.body);
 });
 
 test("rescans durable markers after the current tab operation clears", async ({ page }) => {
@@ -1932,13 +2285,14 @@ test("retains metadata-only save and generation markers after the owning tab clo
   ))).toEqual([]);
 });
 
-test("keeps a reconciliation marker when the temporary payload is lost", async ({ page }) => {
+test("keeps an ambiguous marker when the temporary payload is lost", async ({ page }) => {
   const studio = await mockStudio(page, { withScene: true });
   await page.goto("/");
   const scenes = page.getByRole("region", { name: "Scenes" });
   await scenes.getByLabel(/Exact prompt override/).fill("private prompt that must not enter localStorage");
   await scenes.getByRole("button", { name: "Generate", exact: true }).click();
-  await expect(scenes.getByRole("button", { name: "Replay exact request" })).toBeVisible();
+  await expect(scenes.getByText(/execution outcome is ambiguous/i)).toBeVisible();
+  await expect(scenes.getByRole("button", { name: "Replay exact request" })).toHaveCount(0);
   await page.evaluate(() => {
     const markerKey = Object.keys(localStorage).find((key) =>
       key.startsWith("media-generation.scene-generation-operation.project-a."),
@@ -1955,8 +2309,9 @@ test("keeps a reconciliation marker when the temporary payload is lost", async (
 
   await page.reload();
   const refreshedScenes = page.getByRole("region", { name: "Scenes" });
-  await expect(refreshedScenes.getByText(/temporary request payload is unavailable/i)).toBeVisible();
+  await expect(refreshedScenes.getByText(/execution outcome is ambiguous/i)).toBeVisible();
   await expect(refreshedScenes.getByRole("button", { name: "Replay exact request" })).toHaveCount(0);
+  await expect(refreshedScenes.getByRole("button", { name: "Reconcile missing payload" })).toHaveCount(0);
   expect(studio.requests).toHaveLength(1);
   const storage = await page.evaluate(() => ({
     local: Object.entries(localStorage).filter(([key]) => key.includes("scene-generation-operation")),
@@ -1965,11 +2320,7 @@ test("keeps a reconciliation marker when the temporary payload is lost", async (
   expect(storage.local).toHaveLength(1);
   expect(JSON.stringify(storage.local)).not.toContain("private prompt");
   expect(storage.session).toHaveLength(0);
-
-  await refreshedScenes.getByRole("button", { name: "Reconcile missing payload" }).click();
-  await expect(refreshedScenes.getByRole("button", { name: "Generate", exact: true })).toBeEnabled();
-  expect(studio.requests).toHaveLength(1);
-  expect(await page.evaluate(() => Object.keys(localStorage).filter((key) => key.includes("scene-generation-operation")))).toEqual([]);
+  expect(JSON.parse(storage.local[0][1]).admission_uncertain).toBe(true);
 });
 
 test("keeps missing-payload reconciliation available after a stale absence lookup", async ({ page }) => {
@@ -2118,7 +2469,8 @@ test("uses the durable receipt after refresh instead of submitting again", async
   const scenes = page.getByRole("region", { name: "Scenes" });
   await scenes.getByLabel(/Exact prompt override/).fill("receipt-first prompt");
   await scenes.getByRole("button", { name: "Generate", exact: true }).click();
-  await expect(scenes.getByRole("button", { name: "Replay exact request" })).toBeVisible();
+  await expect(scenes.getByText(/execution outcome is ambiguous/i)).toBeVisible();
+  await expect(scenes.getByRole("button", { name: "Replay exact request" })).toHaveCount(0);
   expect(studio.requests).toHaveLength(1);
 
   await page.reload();

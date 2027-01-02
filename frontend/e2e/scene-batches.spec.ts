@@ -152,6 +152,12 @@ test("batch history polls actively after local admission and idles after settlem
 
   await page.clock.install();
   const { projectId, envelopes } = await manualScenes(page);
+  await page.route(`**${batchPath(projectId)}`, async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    const response = await route.fetch();
+    const batch = await response.json() as Batch;
+    return route.fulfill({ response, json: queuedReceipt(batch) });
+  });
   await page.clock.pauseAt(new Date(Date.now() + 1_000));
   await expect.poll(() => readsInFlight).toBe(0);
   await page.evaluate((path) => {

@@ -151,6 +151,8 @@ export type SceneGenerationMarker = {
   operation_key: string;
   created_at: string;
   durable_admission?: boolean;
+  /** True while a submitted operation has no confirmed admission or rejection yet. */
+  admission_uncertain?: boolean;
   request_id?: string;
   job_id?: string;
   request_digest?: string;
@@ -800,6 +802,9 @@ export function readSceneGenerationMarker(projectId: string): SceneGenerationMar
           operation_key: value.operation_key,
           created_at: value.created_at,
           durable_admission: value.durable_admission === true,
+          ...(typeof value.admission_uncertain === "boolean"
+            ? { admission_uncertain: value.admission_uncertain }
+            : {}),
           ...(typeof value.request_id === "string" ? { request_id: value.request_id } : {}),
           ...(typeof value.job_id === "string" ? { job_id: value.job_id } : {}),
           ...(typeof value.request_digest === "string" && /^[0-9a-f]{64}$/.test(value.request_digest)
@@ -892,6 +897,7 @@ export function markSceneGenerationAdmitted(
   const admitted = {
     ...marker,
     durable_admission: true,
+    admission_uncertain: false,
     request_id: receipt.request_id,
     job_id: receipt.job_id,
     request_digest: receipt.request_digest,
