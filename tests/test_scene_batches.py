@@ -253,10 +253,19 @@ def _read(client, project_id, batch_id):
 
 
 def _wait(client, project_id, batch_id, predicate, timeout=5):
+    """Wait for a matching batch receipt, skipping samples with unresolved slots.
+
+    Unresolved slot projections may omit fields used by the predicate. The existing
+    deadline still bounds the wait while those slots reconcile.
+    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         batch = _read(client, project_id, batch_id)
-        if predicate(batch["slots"]):
+        slots = batch["slots"]
+        has_unresolved_slot = any(
+            slot.get("receipt_unresolved") is True for slot in slots
+        )
+        if not has_unresolved_slot and predicate(slots):
             return batch
         time.sleep(0.01)
     raise AssertionError(f"batch did not reach expected state: {batch!r}")
@@ -266,6 +275,37 @@ def _settled(client, project_id, batch_id):
     return _wait(client, project_id, batch_id, lambda slots: all(
         s["settled"] and s["execution_status"] not in {"queued", "running"} for s in slots
     ))
+
+
+def test_settled_wait_skips_unresolved_receipt_sample():
+    batches = iter((
+        {"slots": [{"slot_id": "slot-a", "receipt_unresolved": True}]},
+        {"slots": [{
+            "slot_id": "slot-a",
+            "receipt_unresolved": False,
+            "settled": True,
+            "execution_status": "succeeded",
+        }]},
+    ))
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return next(batches)
+
+    class Client:
+        reads = 0
+
+        def get(self, _path):
+            self.reads += 1
+            return Response()
+
+    client = Client()
+    result = _settled(client, "project-a", "batch-a")
+
+    assert client.reads == 2
+    assert result["slots"][0]["execution_status"] == "succeeded"
 
 
 def _identity(batch):
